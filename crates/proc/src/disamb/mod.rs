@@ -78,7 +78,9 @@ pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
 pub use ref_context::RefContext;
 
-pub use finite_automata::{Dfa, EdgeData, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES};
+pub use finite_automata::{
+    CachedNfa, Dfa, EdgeData, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES,
+};
 
 use crate::choose::CondChecker;
 use csl::{
@@ -805,28 +807,303 @@ pub fn create_single_ref_ir<O: OutputFormat>(db: &dyn IrDatabase, ctx: &RefConte
     ir
 }
 
-/// Direct single-context fallback matcher: evaluates `other_ref` strictly at `cite_ctx`'s
-/// concrete `(position, locator_type, locator_is_numeric, has_frnn)` without building a
-/// full-style DFA, and checks if its single-context NFA accepts `edges`.
-pub fn direct_ref_matches_edges(
+/// Salsa cache key for single-context fallback NFA construction (`direct_ref_nfa`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DirectNfaKey {
+    pub ref_id: csl::Atom,
+    pub position: Position,
+    pub locator_type: Option<LocatorType>,
+    pub locator_is_numeric: bool,
+    pub has_frnn: bool,
+}
+
+impl DirectNfaKey {
+    pub fn from_cite_context(ref_id: csl::Atom, ctx: &CiteContext<'_, Markup>) -> Self {
+        use citeproc_io::{Locator, Locators, NumericValue};
+        let and_term = ctx.locale.and_term(None).unwrap_or("and");
+        let locator_is_numeric = ctx
+            .cite
+            .locators
+            .as_ref()
+            .and_then(|ls| ls.single())
+            .map(Locator::value)
+            .map(NumericValue::from_localized(and_term))
+            .map_or(false, |v| v.is_numeric());
+        let locator_type = ctx.cite.locators.as_ref().and_then(|locs| match locs {
+            Locators::Single(l) => Some(l.loc_type),
+            Locators::Multiple { .. } => None,
+        });
+        DirectNfaKey {
+            ref_id,
+            position: ctx.position.0,
+            locator_type,
+            locator_is_numeric,
+            has_frnn: ctx.position.1.is_some(),
+        }
+    }
+}
+
+/// Static summary of which dynamic citation-context fields a style can observe,
+/// used to canonicalize [`DirectNfaKey`] without changing semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StyleDirectDeps {
+    pub pos_first_or_subsequent: bool,
+    pub pos_any_fine: bool,
+    pub uses_locator: bool,
+    pub uses_locator_is_numeric: bool,
+    pub tested_locators: u32,
+    pub tests_nonstandard_locator: bool,
+    pub uses_frnn: bool,
+}
+
+impl StyleDirectDeps {
+    /// Normalizes irrelevant key dimensions to canonical values so equivalent contexts
+    /// share a single Salsa-cached `direct_ref_nfa`.
+    pub fn canonicalize_key(&self, mut key: DirectNfaKey) -> DirectNfaKey {
+        if !self.uses_frnn {
+            key.has_frnn = false;
+        }
+        if !self.uses_locator_is_numeric {
+            key.locator_is_numeric = false;
+        }
+        if !self.uses_locator && self.tested_locators == 0 && !self.tests_nonstandard_locator {
+            key.locator_type = None;
+            key.locator_is_numeric = false;
+        } else if let Some(lt) = key.locator_type {
+            if !self.tests_nonstandard_locator {
+                let bit = locator_bit(lt);
+                if bit == 0 || (self.tested_locators & bit) == 0 {
+                    if let Some(&canonical_lt) = STANDARD_LOCATORS
+                        .iter()
+                        .find(|&&cand| (self.tested_locators & locator_bit(cand)) == 0)
+                    {
+                        key.locator_type = Some(canonical_lt);
+                    }
+                }
+            }
+        }
+        if !self.pos_any_fine {
+            if !self.pos_first_or_subsequent {
+                key.position = Position::First;
+            } else if key.position != Position::First {
+                key.position = Position::Subsequent;
+            }
+        }
+        key
+    }
+}
+
+/// Computes `(StyleDirectDeps, has_disambiguate_cond)` for a style in a single memoized walk.
+/// `has_disambiguate_cond` is true if any `disambiguate="true"` / `disambiguate="false"`
+/// condition is reachable from `<citation>` or `<bibliography>`.
+pub fn compute_style_direct_deps(style: &csl::Style) -> (StyleDirectDeps, bool) {
+    use fnv::FnvHashSet;
+
+    fn scan_conds(
+        conds: &Conditions,
+        deps: &mut StyleDirectDeps,
+        has_disamb: &mut bool,
+        record_deps: bool,
+    ) {
+        for cs in &conds.1 {
+            for cond in &cs.conds {
+                match cond {
+                    Cond::Disambiguate(_) => {
+                        *has_disamb = true;
+                    }
+                    Cond::Position(pos) if record_deps => match pos {
+                        Position::First | Position::Subsequent => {
+                            deps.pos_first_or_subsequent = true;
+                        }
+                        Position::Ibid
+                        | Position::IbidNear
+                        | Position::IbidWithLocator
+                        | Position::IbidWithLocatorNear
+                        | Position::NearNote
+                        | Position::FarNote
+                        | Position::ContainerSubsequent => {
+                            deps.pos_any_fine = true;
+                        }
+                    },
+                    Cond::ContainerSubsequent(_) if record_deps => {
+                        deps.pos_any_fine = true;
+                    }
+                    Cond::Locator(lt) if record_deps => {
+                        deps.uses_locator = true;
+                        let bit = locator_bit(*lt);
+                        if bit != 0 {
+                            deps.tested_locators |= bit;
+                        } else {
+                            deps.tests_nonstandard_locator = true;
+                        }
+                    }
+                    Cond::Variable(AnyVariable::Number(NumberVariable::Locator)) if record_deps => {
+                        deps.uses_locator = true;
+                    }
+                    Cond::IsNumeric(AnyVariable::Number(NumberVariable::Locator))
+                        if record_deps =>
+                    {
+                        deps.uses_locator = true;
+                        deps.uses_locator_is_numeric = true;
+                    }
+                    Cond::Variable(AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber))
+                    | Cond::IsNumeric(AnyVariable::Number(
+                        NumberVariable::FirstReferenceNoteNumber,
+                    )) if record_deps => {
+                        deps.uses_frnn = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn walk_els<'a>(
+        style: &'a csl::Style,
+        elements: &'a [Element],
+        visited: &mut FnvHashSet<&'a SmartString>,
+        deps: &mut StyleDirectDeps,
+        has_disamb: &mut bool,
+        record_deps: bool,
+    ) {
+        for el in elements {
+            match el {
+                Element::Group(g) => {
+                    walk_els(style, &g.elements, visited, deps, has_disamb, record_deps);
+                }
+                Element::Choose(c) => {
+                    let Choose(head, rest, last) = &**c;
+                    for IfThen(conds, body) in std::iter::once(head).chain(rest.iter()) {
+                        scan_conds(conds, deps, has_disamb, record_deps);
+                        walk_els(style, body, visited, deps, has_disamb, record_deps);
+                    }
+                    walk_els(style, &last.0, visited, deps, has_disamb, record_deps);
+                }
+                Element::Text(t) => match &t.source {
+                    TextSource::Macro(name) => {
+                        if visited.insert(name) {
+                            if let Some(mac) = style.macros.get(name) {
+                                walk_els(style, mac, visited, deps, has_disamb, record_deps);
+                            }
+                        }
+                    }
+                    TextSource::Variable(sv, _) if record_deps => match sv {
+                        StandardVariable::Number(NumberVariable::Locator) => {
+                            deps.uses_locator = true;
+                        }
+                        StandardVariable::Number(NumberVariable::FirstReferenceNoteNumber) => {
+                            deps.uses_frnn = true;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                },
+                Element::Number(num) if record_deps => match num.variable {
+                    NumberVariable::Locator => deps.uses_locator = true,
+                    NumberVariable::FirstReferenceNoteNumber => deps.uses_frnn = true,
+                    _ => {}
+                },
+                Element::Label(lab) if record_deps => match lab.variable {
+                    NumberVariable::Locator => deps.uses_locator = true,
+                    NumberVariable::FirstReferenceNoteNumber => deps.uses_frnn = true,
+                    _ => {}
+                },
+                Element::Names(names) => {
+                    if record_deps {
+                        if names.name.as_ref().map_or(false, |n| {
+                            n.et_al_subsequent_min.is_some()
+                                || n.et_al_subsequent_use_first.is_some()
+                        }) {
+                            deps.pos_first_or_subsequent = true;
+                        }
+                    }
+                    if let Some(subst) = &names.substitute {
+                        walk_els(style, &subst.0, visited, deps, has_disamb, record_deps);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut deps = StyleDirectDeps::default();
+    let mut has_disamb = false;
+
+    let (_, cit_name_el) = style.name_info_citation();
+    if cit_name_el.et_al_subsequent_min.is_some()
+        || cit_name_el.et_al_subsequent_use_first.is_some()
+    {
+        deps.pos_first_or_subsequent = true;
+    }
+
+    let mut cit_visited = FnvHashSet::default();
+    walk_els(
+        style,
+        &style.citation.layout.elements,
+        &mut cit_visited,
+        &mut deps,
+        &mut has_disamb,
+        true,
+    );
+
+    if !has_disamb {
+        if let Some(bib) = style.bibliography.as_ref() {
+            let mut bib_visited = FnvHashSet::default();
+            walk_els(
+                style,
+                &bib.layout.elements,
+                &mut bib_visited,
+                &mut deps,
+                &mut has_disamb,
+                false,
+            );
+        }
+    }
+
+    (deps, has_disamb)
+}
+
+/// Builds a pre-closed single-context NFA for `other_ref` strictly at `key`'s
+/// concrete `(position, locator_type, locator_is_numeric, has_frnn)`.
+/// Designed to be memoized via `IrDatabase::direct_ref_nfa`.
+pub fn create_direct_ref_nfa(
     db: &dyn IrDatabase,
     other_ref: &Reference,
-    cite_ctx: &CiteContext<'_, Markup>,
-    edges: &[EdgeData],
-) -> bool {
+    key: &DirectNfaKey,
+) -> CachedNfa {
+    let style = db.style();
+    let locale = db.default_locale();
     let fmt = db.get_formatter();
+    let (names_delimiter, name_el) = db.name_info_citation();
+    let has_disamb_cond = db.style_has_disambiguate_cond();
+
     let ysh_explicit_edge = EdgeData::YearSuffixExplicit;
     let ysh_plain_edge = EdgeData::YearSuffixPlain;
     let ysh_edge = EdgeData::YearSuffix;
 
-    let base_ctx = RefContext::from_cite_context(other_ref, cite_ctx);
-    let year_suffix_opts: &[bool] = if cite_ctx.style.citation.disambiguate_add_year_suffix {
+    let base_ctx = RefContext::from_parts_with_disamb_flag(
+        &fmt,
+        &style,
+        &locale,
+        other_ref,
+        key.position,
+        key.locator_type,
+        key.locator_is_numeric,
+        key.has_frnn,
+        false,
+        names_delimiter,
+        name_el,
+        CiteOrBib::Citation,
+        has_disamb_cond,
+    );
+
+    let year_suffix_opts: &[bool] = if style.citation.disambiguate_add_year_suffix {
         &[false, true]
     } else {
         &[false]
     };
 
-    let mut nfa = Nfa::new();
+    let mut unique_irs: Vec<RefIR> = Vec::new();
     for &ys in year_suffix_opts {
         let mut ctx = base_ctx.clone();
         ctx.year_suffix = ys;
@@ -835,7 +1112,7 @@ pub fn direct_ref_matches_edges(
             ctx.disamb_count = c;
             let mut state = IrState::new();
             let (mut ir, _gv) = Disambiguation::<Markup>::ref_ir(
-                cite_ctx.style,
+                &*style,
                 db,
                 &ctx,
                 &mut state,
@@ -846,13 +1123,38 @@ pub fn direct_ref_matches_edges(
                 ysh_plain_edge.clone(),
                 ysh_edge.clone(),
             );
-            let first = nfa.graph.add_node(());
-            nfa.start.insert(first);
-            let last = add_to_graph(&fmt, &mut nfa, &ir, first, None);
-            nfa.accepting.insert(last);
+            if !unique_irs.iter().any(|existing| existing == &ir) {
+                unique_irs.push(ir);
+            }
         }
     }
-    nfa.accepts_data(edges)
+
+    let mut nfa = Nfa::new();
+    for ir in &unique_irs {
+        let first = nfa.graph.add_node(());
+        nfa.start.insert(first);
+        let last = add_to_graph(&fmt, &mut nfa, ir, first, None);
+        nfa.accepting.insert(last);
+    }
+    CachedNfa::from_nfa(nfa)
+}
+
+/// Direct single-context fallback matcher: evaluates `other_ref` strictly at `cite_ctx`'s
+/// concrete `(position, locator_type, locator_is_numeric, has_frnn)` using the Salsa-cached
+/// `direct_ref_nfa` query.
+pub fn direct_ref_matches_edges(
+    db: &dyn IrDatabase,
+    other_ref: &Reference,
+    cite_ctx: &CiteContext<'_, Markup>,
+    edges: &[EdgeData],
+) -> bool {
+    let (deps, _) = db.style_direct_deps();
+    let key = deps.canonicalize_key(DirectNfaKey::from_cite_context(
+        other_ref.id.clone(),
+        cite_ctx,
+    ));
+    db.direct_ref_nfa(key)
+        .map_or(false, |nfa| nfa.accepts_data(edges))
 }
 
 /// Computes per-reference statically-pruned `RefIR` runs capped at `MAX_BRANCH_RUNS`.
@@ -1000,10 +1302,11 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         }
     }
 
+    let has_disamb_cond = db.style_has_disambiguate_cond();
     let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(run_specs.len());
     'specs: for (pos, loc, loc_num, has_frnn, ys) in run_specs {
         let fc = run_spec_to_free_cond(pos, loc, ys);
-        let ctx = RefContext::from_parts(
+        let ctx = RefContext::from_parts_with_disamb_flag(
             &fmt,
             &style,
             &locale,
@@ -1016,6 +1319,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             names_delimiter.clone(),
             name_el.clone(),
             CiteOrBib::Citation,
+            has_disamb_cond,
         );
         let count = ctx.disamb_count;
         for c in 0..=count {

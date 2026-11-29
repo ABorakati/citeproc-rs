@@ -12,7 +12,10 @@ use std::sync::Arc;
 
 use crate::cluster;
 use crate::disamb::names::{replace_single_child, NameDisambPass};
-use crate::disamb::{Dfa, DisambName, DisambNameData, EdgeData, FreeCondSets};
+use crate::disamb::{
+    CachedNfa, Dfa, DirectNfaKey, DisambName, DisambNameData, EdgeData, FreeCondSets,
+    StyleDirectDeps,
+};
 use crate::prelude::*;
 use crate::sort::BibNumber;
 use crate::{CiteContext, DisambPass, IrState, Proc, IR};
@@ -40,6 +43,14 @@ pub trait IrDatabase:
     fn ref_dfa(&self, key: Atom) -> Option<Arc<Dfa>>;
     #[salsa::transparent]
     fn all_ref_dfas(&self) -> Arc<FnvHashMap<Atom, Arc<Dfa>>>;
+
+    /// Static summary of dynamic citation-context dependencies and whether any
+    /// `disambiguate="true"`/`"false"` condition exists in `<citation>` or `<bibliography>`.
+    fn style_direct_deps(&self) -> (StyleDirectDeps, bool);
+    fn style_has_disambiguate_cond(&self) -> bool;
+
+    /// Memoized single-context fallback NFA for references whose full-style DFA exceeded budget.
+    fn direct_ref_nfa(&self, key: DirectNfaKey) -> Option<Arc<CachedNfa>>;
 
     // TODO: cache this
     // #[salsa::invoke(crate::disamb::create_ref_ir)]
@@ -240,7 +251,20 @@ fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
     Arc::new(collector)
 }
 
-use crate::disamb::create_dfa;
+use crate::disamb::{compute_style_direct_deps, create_dfa, create_direct_ref_nfa};
+
+fn style_direct_deps(db: &dyn IrDatabase) -> (StyleDirectDeps, bool) {
+    compute_style_direct_deps(&db.style())
+}
+
+fn style_has_disambiguate_cond(db: &dyn IrDatabase) -> bool {
+    db.style_direct_deps().1
+}
+
+fn direct_ref_nfa(db: &dyn IrDatabase, key: DirectNfaKey) -> Option<Arc<CachedNfa>> {
+    db.reference(key.ref_id.clone())
+        .map(|refr| Arc::new(create_direct_ref_nfa(db, &refr, &key)))
+}
 
 fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     if let Some(refr) = db.reference(key) {
@@ -492,9 +516,23 @@ macro_rules! preamble {
 }
 
 
+/// Checks whether `ref_id` could have produced `edges` at `cite_ctx` using the
+/// canonicalized, Salsa-memoized `direct_ref_nfa` query.
+fn direct_ref_matches_cite(
+    db: &dyn IrDatabase,
+    ref_id: &Atom,
+    cite_ctx: &CiteContext<'_, Markup>,
+    edges: &[EdgeData],
+) -> bool {
+    let (deps, _) = db.style_direct_deps();
+    let key = deps.canonicalize_key(DirectNfaKey::from_cite_context(ref_id.clone(), cite_ctx));
+    db.direct_ref_nfa(key)
+        .map_or(false, |nfa| nfa.accepts_data(edges))
+}
+
 /// Checks whether reference `ref_id` could have produced `edges`.
 /// Uses the cached bounded DFA in the fast path; when the DFA exceeded budget, falls back
-/// cleanly to direct single-context rendered-IR comparison against `cite_ctx`.
+/// cleanly to the Salsa-cached single-context NFA against `cite_ctx`.
 fn ref_matches_cite_edges(
     db: &dyn IrDatabase,
     ref_id: &Atom,
@@ -508,8 +546,8 @@ fn ref_matches_cite_edges(
         return true;
     }
     if dfa.exceeded_budget {
-        if let (Some(ctx), Some(other_ref)) = (cite_ctx, db.reference(ref_id.clone())) {
-            if crate::disamb::direct_ref_matches_edges(db, &other_ref, ctx, edges) {
+        if let Some(ctx) = cite_ctx {
+            if direct_ref_matches_cite(db, ref_id, ctx, edges) {
                 return true;
             }
         }
@@ -523,9 +561,12 @@ fn is_unambiguous(
     self_id: &Atom,
     cite_ctx: Option<&CiteContext<'_, Markup>>,
 ) -> bool {
+    let participants = db.disamb_participants();
+    if participants.len() <= 1 {
+        return true;
+    }
     let fmt = db.get_formatter();
     let edges = tree.to_edge_stream(&fmt);
-    let participants = db.disamb_participants();
 
     for k in participants.iter() {
         if k == self_id {
@@ -756,9 +797,7 @@ fn disambiguate_add_names(
                     if dfa.accepts_data(&edges) {
                         true
                     } else if any_exceeded && dfa.exceeded_budget {
-                        db.reference((*k).clone()).map_or(false, |other_ref| {
-                            crate::disamb::direct_ref_matches_edges(db, &other_ref, cite_ctx, &edges)
-                        })
+                        direct_ref_matches_cite(db, k, cite_ctx, &edges)
                     } else {
                         false
                     }
@@ -1028,11 +1067,14 @@ fn disambiguate_true(
         "attempting to disambiguate {:?} ({}) with {:?}",
         ctx.cite_id, &ctx.reference.id, ctx.disamb_pass
     );
+    let cond_refs = list_all_cond_disambs(tree.tree_ref());
+    if cond_refs.is_empty() {
+        return;
+    }
     let un = is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx));
     if un {
         return;
     }
-    let cond_refs = list_all_cond_disambs(tree.tree_ref());
     for cid in cond_refs.into_iter() {
         if is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx)) {
             debug!("successfully disambiguated with Cond");
@@ -1182,7 +1224,12 @@ impl IrGenCow {
             disambiguate_add_givennames(db, cloned.tree_mut(), ctx, also_add_names);
         }
     }
-    fn disambiguate_add_year_suffix(&mut self, db: &dyn IrDatabase, ctx: &mut CiteContext<Markup>) {
+    fn disambiguate_add_year_suffix(
+        &mut self,
+        db: &dyn IrDatabase,
+        ctx: &mut CiteContext<Markup>,
+        has_disamb_cond: bool,
+    ) {
         // the other disambiguate_ routines would exit here if disambiguation_finished was true,
         // but whether we apply year suffixes is actually unconditional at this point.
         // Year suffixes have been produced already through db.year_suffix_for(refId).
@@ -1194,9 +1241,9 @@ impl IrGenCow {
             let cloned = self.to_mut();
             ctx.disamb_pass = Some(DisambPass::AddYearSuffix(year_suffix));
             disambiguate_add_year_suffix(cloned.tree_mut(), &ctx, year_suffix);
-            // if it's already unambiguous on names alone, then adding year suffixes is hardly
-            // going to improve it. So avoid the cost.
-            if !self.disambiguation_finished {
+            // Only recompute ambiguity if the style actually has `<if disambiguate="true">`
+            // conditionals that could inspect `disambiguation_finished` in the next pass.
+            if has_disamb_cond && !self.disambiguation_finished {
                 self.update_is_ambiguous(db, ctx);
             }
         }
@@ -1223,6 +1270,15 @@ impl IrGenCow {
 
 /// Starts with ir_gen0, and disambiguates through add_names and add_givenname
 fn ir_gen2_add_given_name(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
+    let style_check = db.style();
+    let has_disamb_cond = db.style_has_disambiguate_cond();
+    if !style_check.citation.disambiguate_add_names
+        && !style_check.citation.disambiguate_add_givenname
+        && !has_disamb_cond
+    {
+        return db.ir_gen0(id);
+    }
+
     let style;
     let locale;
     let cite;
@@ -1239,6 +1295,12 @@ fn ir_gen2_add_given_name(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
 }
 
 fn ir_fully_disambiguated(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
+    let style_check = db.style();
+    let has_disamb_cond = db.style_has_disambiguate_cond();
+    if !style_check.citation.disambiguate_add_year_suffix && !has_disamb_cond {
+        return db.ir_gen2_add_given_name(id);
+    }
+
     let style;
     let locale;
     let cite;
@@ -1248,9 +1310,11 @@ fn ir_fully_disambiguated(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
 
     // Start with the given names done.
     let mut irgen = IrGenCow::new(db.ir_gen2_add_given_name(id));
-    irgen.disambiguate_add_year_suffix(db, &mut ctx);
+    irgen.disambiguate_add_year_suffix(db, &mut ctx, has_disamb_cond);
     log::debug!("ir_add_year_suffix: {}", irgen.deref().tree);
-    irgen.disambiguate_conditionals(db, &mut ctx);
+    if has_disamb_cond {
+        irgen.disambiguate_conditionals(db, &mut ctx);
+    }
     log::debug!("ir_fully_disambiguated: {}", irgen.deref().tree);
     irgen.into_arc()
 }
@@ -1514,7 +1578,9 @@ fn bib_item_gen0_acontextual(
                 log::debug!("bib_ir add_year_suffix: {}", tree);
             }
 
-            if first_cite_used_disambiguate_true(db, ref_id.clone()) {
+            if db.style_has_disambiguate_cond()
+                && first_cite_used_disambiguate_true(db, ref_id.clone())
+            {
                 ctx.disamb_pass = Some(DisambPass::Conditionals);
                 disambiguate_true(db, &mut tree, &mut state, &ctx);
                 log::debug!("bib_ir disambiguate_true: {}", tree);

@@ -121,12 +121,43 @@ where
     a_ns.eq(b_ns) && a_es.eq(b_es)
 }
 
-/// We have to have an Eq impl for Nfa so RefIR can have one
+/// We have to have an Eq impl for Nfa so RefIR and CachedNfa can have one
+impl std::cmp::Eq for Nfa {}
 impl std::cmp::PartialEq for Nfa {
     fn eq(&self, other: &Self) -> bool {
         self.accepting == other.accepting
             && self.start == other.start
             && graph_eq(&self.graph, &other.graph)
+    }
+}
+
+/// Pre-closed NFA wrapper suitable for Salsa memoization and fast repeated `accepts_data` checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedNfa {
+    nfa: Nfa,
+    initial_states: Vec<NodeIndex>,
+    initial_is_accepting: bool,
+}
+
+impl CachedNfa {
+    pub fn from_nfa(mut nfa: Nfa) -> Self {
+        epsilon_closure(&nfa.graph, &mut nfa.start);
+        let initial_states: Vec<NodeIndex> = nfa.start.iter().copied().collect();
+        let initial_is_accepting = initial_states.iter().any(|s| nfa.accepting.contains(s));
+        CachedNfa {
+            nfa,
+            initial_states,
+            initial_is_accepting,
+        }
+    }
+
+    pub fn accepts_data(&self, data: &[EdgeData]) -> bool {
+        accepts_data_from_initial(
+            &self.nfa,
+            &self.initial_states,
+            self.initial_is_accepting,
+            data,
+        )
     }
 }
 
@@ -350,78 +381,137 @@ impl Nfa {
     /// Simulates this NFA directly against a token stream (handling Output prefix splits just like
     /// `Dfa::accepts_data`), without running powerset construction.
     pub fn accepts_data(&self, data: &[EdgeData]) -> bool {
-        use std::cmp::min;
         let mut initial = self.start.clone();
         epsilon_closure(&self.graph, &mut initial);
+        let initial_vec: Vec<NodeIndex> = initial.into_iter().collect();
+        let initial_is_accepting = initial_vec.iter().any(|s| self.accepting.contains(s));
+        accepts_data_from_initial(self, &initial_vec, initial_is_accepting, data)
+    }
+}
 
-        let mut cursors: Vec<(NodeIndex, Option<EdgeData>, usize)> = Vec::new();
-        let mut visited: FnvHashSet<(NodeIndex, usize, usize)> = FnvHashSet::default();
-        for s in initial {
-            if visited.insert((s, 0, 0)) {
-                cursors.push((s, None, 0));
+#[inline]
+fn match_nfa_token(
+    weight: &EdgeData,
+    token: &EdgeData,
+    next_idx_if_consumed: usize,
+) -> Option<(Option<EdgeData>, usize)> {
+    match (weight, token) {
+        (w, t) if w == t => Some((None, next_idx_if_consumed)),
+        (EdgeData::Output(w), EdgeData::Output(t)) => {
+            if w == t {
+                Some((None, next_idx_if_consumed))
+            } else if !w.is_empty() && t.starts_with(w.as_str()) {
+                let t_rest = &t[w.len()..];
+                if t_rest.is_empty() {
+                    Some((None, next_idx_if_consumed))
+                } else {
+                    Some((Some(EdgeData::Output(t_rest.into())), next_idx_if_consumed))
+                }
+            } else {
+                None
             }
         }
+        _ => None,
+    }
+}
 
-        let mut steps = 0usize;
-        let mut eps_buf = BTreeSet::new();
-        while let Some((cursor, prepended, idx)) = cursors.pop() {
-            steps += 1;
-            if steps > MAX_MATCH_STEPS {
-                break;
-            }
-            let first = prepended.as_ref().or_else(|| data.get(idx));
-            if first.is_none() && self.accepting.contains(&cursor) {
-                return true;
-            }
-            let Some(token) = first else {
+fn accepts_data_from_initial(
+    nfa: &Nfa,
+    initial: &[NodeIndex],
+    initial_is_accepting: bool,
+    data: &[EdgeData],
+) -> bool {
+    use std::cmp::min;
+    let Some(first_token) = data.first() else {
+        return initial_is_accepting;
+    };
+
+    // Fast path: check first-token transitions before allocating worklists/sets so non-matching
+    // references reject with zero heap allocations.
+    let mut cursors: Vec<(NodeIndex, Option<EdgeData>, usize)> = Vec::new();
+    let mut visited: FnvHashSet<(NodeIndex, usize, usize)> = FnvHashSet::default();
+    let mut eps_buf: BTreeSet<NodeIndex> = BTreeSet::new();
+
+    for &s in initial {
+        for edge in nfa.graph.edges(s) {
+            let NfaEdge::Token(weight) = edge.weight() else {
                 continue;
             };
-            let next_idx_if_consumed = if prepended.is_some() {
-                idx
-            } else {
-                min(idx + 1, data.len())
-            };
-            for edge in self.graph.edges(cursor) {
-                let target = edge.target();
-                let NfaEdge::Token(weight) = edge.weight() else {
-                    continue;
+            if let Some((next_prep, next_idx)) = match_nfa_token(weight, first_token, 1) {
+                let prep_len = match &next_prep {
+                    Some(EdgeData::Output(rem)) => rem.len(),
+                    _ => 0,
                 };
-                let pushed: Option<(Option<EdgeData>, usize)> = match (weight, token) {
-                    (w, t) if w == t => Some((None, next_idx_if_consumed)),
-                    (EdgeData::Output(w), EdgeData::Output(t)) => {
-                        if w == t {
-                            Some((None, next_idx_if_consumed))
-                        } else if !w.is_empty() && t.starts_with(w.as_str()) {
-                            let t_rest = &t[w.len()..];
-                            if t_rest.is_empty() {
-                                Some((None, next_idx_if_consumed))
-                            } else {
-                                Some((Some(EdgeData::Output(t_rest.into())), next_idx_if_consumed))
-                            }
-                        } else {
-                            None
-                        }
+                eps_buf.clear();
+                eps_buf.insert(edge.target());
+                epsilon_closure(&nfa.graph, &mut eps_buf);
+                for &next_node in &eps_buf {
+                    if next_prep.is_none()
+                        && next_idx == data.len()
+                        && nfa.accepting.contains(&next_node)
+                    {
+                        return true;
                     }
-                    _ => None,
-                };
-                if let Some((next_prep, next_idx)) = pushed {
-                    let prep_len = match &next_prep {
-                        Some(EdgeData::Output(s)) => s.len(),
-                        _ => 0,
-                    };
-                    eps_buf.clear();
-                    eps_buf.insert(target);
-                    epsilon_closure(&self.graph, &mut eps_buf);
-                    for &next_node in &eps_buf {
-                        if visited.insert((next_node, next_idx, prep_len)) {
-                            cursors.push((next_node, next_prep.clone(), next_idx));
-                        }
+                    if visited.insert((next_node, next_idx, prep_len)) {
+                        cursors.push((next_node, next_prep.clone(), next_idx));
                     }
                 }
             }
         }
-        false
     }
+
+    if cursors.is_empty() {
+        return false;
+    }
+
+    let mut steps = 0usize;
+    while let Some((cursor, prepended, idx)) = cursors.pop() {
+        steps += 1;
+        if steps > MAX_MATCH_STEPS {
+            break;
+        }
+        let first = prepended.as_ref().or_else(|| data.get(idx));
+        if first.is_none() && nfa.accepting.contains(&cursor) {
+            return true;
+        }
+        let Some(token) = first else {
+            continue;
+        };
+        let next_idx_if_consumed = if prepended.is_some() {
+            idx
+        } else {
+            min(idx + 1, data.len())
+        };
+        for edge in nfa.graph.edges(cursor) {
+            let target = edge.target();
+            let NfaEdge::Token(weight) = edge.weight() else {
+                continue;
+            };
+            if let Some((next_prep, next_idx)) =
+                match_nfa_token(weight, token, next_idx_if_consumed)
+            {
+                let prep_len = match &next_prep {
+                    Some(EdgeData::Output(s)) => s.len(),
+                    _ => 0,
+                };
+                eps_buf.clear();
+                eps_buf.insert(target);
+                epsilon_closure(&nfa.graph, &mut eps_buf);
+                for &next_node in &eps_buf {
+                    if next_prep.is_none()
+                        && next_idx == data.len()
+                        && nfa.accepting.contains(&next_node)
+                    {
+                        return true;
+                    }
+                    if visited.insert((next_node, next_idx, prep_len)) {
+                        cursors.push((next_node, next_prep.clone(), next_idx));
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 use std::fmt::{self, Formatter};
@@ -708,4 +798,19 @@ fn test_brzozowski_minimise() {
 
     assert!(dfa.accepts(&[a(), b(), e()]));
     assert!(!dfa.accepts(&[a(), b(), c(), d(), e()]));
+}
+
+#[test]
+fn test_cached_nfa_accepts_data() {
+    let a = || EdgeData::Output("Smith".into());
+    let b = || EdgeData::Output(", ".into());
+    let c = || EdgeData::Output("2020".into());
+    let mut nfa = Nfa::new();
+    nfa.add_complete_sequence(vec![a(), b(), c()]);
+    let cached = CachedNfa::from_nfa(nfa.clone());
+    assert!(cached.accepts_data(&[a(), b(), c()]));
+    assert!(cached.accepts_data(&[EdgeData::Output("Smith, 2020".into())]));
+    assert!(!cached.accepts_data(&[EdgeData::Output("Doe".into()), b(), c()]));
+    assert!(!cached.accepts_data(&[]));
+    assert_eq!(cached, CachedNfa::from_nfa(nfa));
 }

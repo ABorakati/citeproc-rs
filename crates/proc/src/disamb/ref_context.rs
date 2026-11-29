@@ -102,6 +102,39 @@ where
         name_el: Arc<NameEl>,
         location: CiteOrBib,
     ) -> Self {
+        Self::from_parts_with_disamb_flag(
+            format,
+            style,
+            locale,
+            reference,
+            position,
+            locator_type,
+            locator_is_numeric,
+            has_frnn,
+            year_suffix,
+            names_delimiter,
+            name_el,
+            location,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_with_disamb_flag(
+        format: &'c O,
+        style: &'c Style,
+        locale: &'c Locale,
+        reference: &'c Reference,
+        position: Position,
+        locator_type: Option<LocatorType>,
+        locator_is_numeric: bool,
+        has_frnn: bool,
+        year_suffix: bool,
+        names_delimiter: Option<SmartString>,
+        name_el: Arc<NameEl>,
+        location: CiteOrBib,
+        count_disamb_branches: bool,
+    ) -> Self {
         let mut ctx = RefContext {
             format,
             style,
@@ -116,7 +149,9 @@ where
             name_el,
             disamb_count: 0,
         };
-        ctx.count_disambiguate_branches(location);
+        if count_disamb_branches {
+            ctx.count_disambiguate_branches(location);
+        }
         ctx
     }
 

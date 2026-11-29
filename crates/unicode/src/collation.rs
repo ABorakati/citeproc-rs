@@ -6,11 +6,19 @@
 //! BCE/CE sort-year key encoding.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use icu_collator::options::{AlternateHandling, CollatorOptions, MaxVariable, Strength};
 use icu_collator::preferences::CollationNumericOrdering;
 use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 use icu_locale::Locale;
+
+const MAX_COLLATOR_CACHE_ENTRIES: usize = 128;
+
+type CollatorCache = HashMap<(String, CollationOptions), Arc<CollatorBorrowed<'static>>>;
+
+static COLLATOR_CACHE: OnceLock<Mutex<CollatorCache>> = OnceLock::new();
 
 /// Comparison strength for [`LocaleCollator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -81,8 +89,9 @@ impl CollationOptions {
 ///
 /// Never panics on malformed or unknown BCP-47 locale tags; falls back cleanly
 /// to the root (`und`) collation.
+#[derive(Clone)]
 pub struct LocaleCollator {
-    inner: CollatorBorrowed<'static>,
+    inner: Arc<CollatorBorrowed<'static>>,
 }
 
 impl std::fmt::Debug for LocaleCollator {
@@ -108,20 +117,45 @@ impl LocaleCollator {
     /// Invalid or unrecognized locale tags fall back cleanly without panicking.
     pub fn with_options(locale: &str, options: CollationOptions) -> Self {
         let parsed = parse_locale_fallback(locale);
+        let cache_key = (parsed.to_string(), options);
+        let cache_lock = COLLATOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+        {
+            let guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&cache_key) {
+                return Self {
+                    inner: Arc::clone(cached),
+                };
+            }
+        }
+
         let icu_opts = to_icu_options(options);
         let prefs = to_icu_prefs(&parsed, options);
 
-        let inner = Collator::try_new(prefs, icu_opts)
-            .or_else(|_| {
-                let fallback = Locale::UNKNOWN;
-                Collator::try_new(to_icu_prefs(&fallback, options), icu_opts)
-            })
-            .or_else(|_| {
-                Collator::try_new(CollatorPreferences::default(), CollatorOptions::default())
-            })
-            .expect("ICU4X compiled root collation data must be present");
+        let built = Arc::new(
+            Collator::try_new(prefs, icu_opts)
+                .or_else(|_| {
+                    let fallback = Locale::UNKNOWN;
+                    Collator::try_new(to_icu_prefs(&fallback, options), icu_opts)
+                })
+                .or_else(|_| {
+                    Collator::try_new(CollatorPreferences::default(), CollatorOptions::default())
+                })
+                .expect("ICU4X compiled root collation data must be present"),
+        );
 
-        Self { inner }
+        let mut guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&cache_key) {
+            return Self {
+                inner: Arc::clone(existing),
+            };
+        }
+        if guard.len() >= MAX_COLLATOR_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(cache_key, Arc::clone(&built));
+
+        Self { inner: built }
     }
 
     /// Compare two strings according to this collator's locale and options.
@@ -386,5 +420,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn collator_cache_reuses_arc_across_normalized_tags() {
+        let a = LocaleCollator::new("en-US");
+        let b = LocaleCollator::new("en_US");
+        let c = LocaleCollator::new("  en-us ");
+        let cloned = a.clone();
+        assert!(Arc::ptr_eq(&a.inner, &b.inner));
+        assert!(Arc::ptr_eq(&a.inner, &c.inner));
+        assert!(Arc::ptr_eq(&a.inner, &cloned.inner));
+
+        let primary = LocaleCollator::with_options("en-US", CollationOptions::citeproc_js());
+        assert!(!Arc::ptr_eq(&a.inner, &primary.inner));
     }
 }
