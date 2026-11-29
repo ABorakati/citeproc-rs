@@ -17,7 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use citeproc_io::Reference;
-use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Locale, Style, StyleClass};
+use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Style, StyleClass};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -219,7 +219,7 @@ impl ZincCiteCache {
                 return Some(hit);
             }
         }
-        if Locale::parse(xml).is_err() {
+        if citeproc_db::parse_locale_cached(xml).is_err() {
             return None;
         }
         let arc = Arc::new(xml.to_owned());

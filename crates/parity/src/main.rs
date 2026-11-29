@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
@@ -50,7 +50,7 @@ impl LocaleFetcher for DirLocaleFetcher {
         let filename = format!("locales-{}.xml", key);
         let path = self.locales_dir.join(&filename);
         let loaded = match fs::read_to_string(&path) {
-            Ok(xml) if csl::Locale::parse(&xml).is_ok() => Some(xml),
+            Ok(xml) if citeproc_db::parse_locale_cached(&xml).is_ok() => Some(xml),
             _ => None,
         };
 
@@ -293,9 +293,38 @@ fn parse_csl_json_item(val: &Value, idx: usize) -> Reference {
     Reference::empty(Atom::from(id.as_str()), CslType::Article)
 }
 
+fn all_cluster_ids_unique_and_nonempty(clusters: &[JobClusterInput]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(clusters.len());
+    for c in clusters {
+        let trimmed = c.id.trim();
+        if trimmed.is_empty() || trimmed != c.id || !seen.insert(trimmed) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_job_clusters(clusters: &[JobClusterInput]) -> Result<Vec<ClusterInput>, String> {
+    let mut out = Vec::with_capacity(clusters.len());
+    for (c_idx, c) in clusters.iter().enumerate() {
+        let mut cite_inputs = Vec::with_capacity(c.items.len());
+        for (i_idx, item_val) in c.items.iter().enumerate() {
+            let cite = parse_cite_input(item_val)
+                .map_err(|e| format!("cluster[{}].items[{}] parse error: {}", c_idx, i_idx, e))?;
+            cite_inputs.push(cite);
+        }
+        out.push(ClusterInput::new(
+            Some(c.id.clone()),
+            cite_inputs,
+            c.note_index,
+        ));
+    }
+    Ok(out)
+}
+
 /// Processes clusters sequentially in document order via `Engine::process_citation_cluster`,
-/// matching `processClusters` in Zinc's `tools/csl-parity/engines/citeproc-js.ts`.
-fn process_clusters(
+/// used as a fallback when a job contains duplicate or empty cluster IDs.
+fn process_clusters_sequential(
     engine: &mut Engine,
     clusters: &[JobClusterInput],
 ) -> Result<Vec<String>, String> {
@@ -325,6 +354,30 @@ fn process_clusters(
         .iter()
         .map(|c| one_line(latest.get(&c.id).map(String::as_str).unwrap_or("")))
         .collect())
+}
+
+/// Processes clusters in document order. When all cluster IDs are unique and non-empty
+/// (whole-document final state), uses single-shot `Engine::rebuild_processor_state` to avoid
+/// O(N) redundant Salsa recomputations; falls back to sequential `process_citation_cluster`
+/// if duplicate or empty cluster IDs are present.
+fn process_clusters(
+    engine: &mut Engine,
+    clusters: &[JobClusterInput],
+) -> Result<Vec<String>, String> {
+    if clusters.is_empty() {
+        return Ok(Vec::new());
+    }
+    if all_cluster_ids_unique_and_nonempty(clusters) {
+        let cluster_inputs = parse_job_clusters(clusters)?;
+        let rebuilt = engine
+            .rebuild_processor_state(cluster_inputs, None)
+            .map_err(|e| format!("cluster rebuild error: {}", e))?;
+        return Ok(rebuilt
+            .into_iter()
+            .map(|(_id, _note, text)| one_line(&text))
+            .collect());
+    }
+    process_clusters_sequential(engine, clusters)
 }
 
 fn run_job(job: &Job, fetcher: &Arc<dyn LocaleFetcher>) -> Result<String, String> {
@@ -368,9 +421,18 @@ fn run_job(job: &Job, fetcher: &Arc<dyn LocaleFetcher>) -> Result<String, String
         }
         "bibliography" => {
             if !clusters.is_empty() {
-                process_clusters(&mut engine, clusters)?;
-            }
-            if let Some(ref uncited) = job.uncited {
+                if all_cluster_ids_unique_and_nonempty(clusters) {
+                    let cluster_inputs = parse_job_clusters(clusters)?;
+                    engine
+                        .set_clusters(cluster_inputs, job.uncited.as_deref())
+                        .map_err(|e| format!("cluster rebuild error: {}", e))?;
+                } else {
+                    process_clusters_sequential(&mut engine, clusters)?;
+                    if let Some(ref uncited) = job.uncited {
+                        engine.update_uncited_items(uncited);
+                    }
+                }
+            } else if let Some(ref uncited) = job.uncited {
                 engine.update_uncited_items(uncited);
             }
             match engine.make_bibliography(None) {
@@ -759,5 +821,147 @@ mod tests {
         assert!(fr.contains("et"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_batch_matches_sequential_for_citations_and_bibliography() {
+        let disamb_style = r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-year-suffix="true">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author"><name form="short"/></names>
+        <group>
+          <date variable="issued"><date-part name="year"/></date>
+          <text variable="year-suffix"/>
+        </group>
+      </group>
+    </layout>
+  </citation>
+  <bibliography>
+    <sort>
+      <key variable="author"/>
+      <key variable="issued"/>
+      <key variable="title"/>
+    </sort>
+    <layout suffix=".">
+      <group delimiter=". ">
+        <names variable="author"><name/></names>
+        <group>
+          <date variable="issued"><date-part name="year"/></date>
+          <text variable="year-suffix"/>
+        </group>
+        <text variable="title"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#;
+
+        let fetcher = build_locale_fetcher(None);
+        let items = vec![
+            json!({
+                "id": "A",
+                "type": "book",
+                "title": "Alpha",
+                "author": [{ "family": "Smith", "given": "Jane" }],
+                "issued": { "date-parts": [[2020]] }
+            }),
+            json!({
+                "id": "B",
+                "type": "book",
+                "title": "Beta",
+                "author": [{ "family": "Smith", "given": "Jane" }],
+                "issued": { "date-parts": [[2020]] }
+            }),
+            json!({
+                "id": "C",
+                "type": "book",
+                "title": "Gamma",
+                "author": [{ "family": "Jones", "given": "Alan" }],
+                "issued": { "date-parts": [[2021]] }
+            }),
+        ];
+
+        let clusters = vec![
+            JobClusterInput {
+                id: "c1".into(),
+                note_index: 0,
+                items: vec![json!({ "id": "B" })],
+            },
+            JobClusterInput {
+                id: "c2".into(),
+                note_index: 0,
+                items: vec![json!({ "id": "A" }), json!({ "id": "B" })],
+            },
+        ];
+
+        let refs: Vec<Reference> = items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| parse_csl_json_item(v, i))
+            .collect();
+
+        let mut eng_batch =
+            Engine::new(disamb_style, Some("en-US"), false, Some(Arc::clone(&fetcher))).unwrap();
+        eng_batch.set_format_options(FormatOptions::test_suite());
+        eng_batch.update_items(refs.clone());
+        let batch_cites = process_clusters(&mut eng_batch, &clusters).unwrap();
+
+        let mut eng_seq =
+            Engine::new(disamb_style, Some("en-US"), false, Some(Arc::clone(&fetcher))).unwrap();
+        eng_seq.set_format_options(FormatOptions::test_suite());
+        eng_seq.update_items(refs.clone());
+        let seq_cites = process_clusters_sequential(&mut eng_seq, &clusters).unwrap();
+
+        assert_eq!(batch_cites, seq_cites);
+        assert_eq!(batch_cites, vec!["(Smith, 2020b)", "(Smith, 2020a; Smith, 2020b)"]);
+
+        // Bibliography mode with uncited item C: batch set_clusters vs sequential
+        let mut eng_bib_batch =
+            Engine::new(disamb_style, Some("en-US"), false, Some(Arc::clone(&fetcher))).unwrap();
+        eng_bib_batch.set_format_options(FormatOptions::test_suite());
+        eng_bib_batch.update_items(refs.clone());
+        eng_bib_batch
+            .set_clusters(parse_job_clusters(&clusters).unwrap(), Some(&["C".into()]))
+            .unwrap();
+        let bib_batch = eng_bib_batch.make_bibliography(None).unwrap();
+
+        let mut eng_bib_seq =
+            Engine::new(disamb_style, Some("en-US"), false, Some(Arc::clone(&fetcher))).unwrap();
+        eng_bib_seq.set_format_options(FormatOptions::test_suite());
+        eng_bib_seq.update_items(refs);
+        process_clusters_sequential(&mut eng_bib_seq, &clusters).unwrap();
+        eng_bib_seq.update_uncited_items(&["C".into()]);
+        let bib_seq = eng_bib_seq.make_bibliography(None).unwrap();
+
+        assert_eq!(bib_batch.entries, bib_seq.entries);
+        assert_eq!(bib_batch.params.entry_ids, bib_seq.params.entry_ids);
+
+        // Duplicate cluster IDs fall back to sequential path cleanly
+        let dup_clusters = vec![
+            JobClusterInput {
+                id: "dup".into(),
+                note_index: 0,
+                items: vec![json!({ "id": "A" })],
+            },
+            JobClusterInput {
+                id: "dup".into(),
+                note_index: 0,
+                items: vec![json!({ "id": "C" })],
+            },
+        ];
+        assert!(!all_cluster_ids_unique_and_nonempty(&dup_clusters));
+        let job = Job {
+            id: "dup-test".into(),
+            corpus: None,
+            style: SIMPLE_STYLE.into(),
+            locale: Some("en-US".into()),
+            items,
+            mode: "citation".into(),
+            clusters: Some(dup_clusters),
+            uncited: None,
+            format: Some("html".into()),
+        };
+        let dup_out = run_job(&job, &fetcher).unwrap();
+        assert!(!dup_out.is_empty());
     }
 }

@@ -30,14 +30,37 @@ impl MicroNode {
     }
 }
 
+/// Returns `true` when `fragment` can bypass `html5ever` completely with 100% identical output.
+///
+/// HTML5 fragment parsing in `<p>` context leaves text verbatim unless the input contains `<`
+/// (tag/comment), `&` (character reference), `\r` (CRLF/CR -> LF normalization), `\0`
+/// (NUL replacement/stripping), or a leading UTF-8 BOM (`\u{FEFF}`).
+#[inline]
+fn is_plain_html5_text(fragment: &str) -> bool {
+    !fragment
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'<' | b'&' | b'\r' | b'\0'))
+        && !fragment.starts_with('\u{FEFF}')
+}
+
 impl MicroNode {
     pub fn parse(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
         if options.is_attribute {
             let plain = options.plain(fragment);
             super::superscript::parse_sup_sub(&plain)
         } else {
-            let mut tag_parser = TagParser::new(&fragment);
-            let result: Vec<MicroNode> = tag_parser.walk(&MicroHtmlReader { options });
+            let result: Vec<MicroNode> = if is_plain_html5_text(fragment) {
+                if fragment.is_empty() {
+                    Vec::new()
+                } else {
+                    let plain = options.plain(fragment);
+                    super::superscript::parse_sup_sub(&plain)
+                }
+            } else {
+                let mut tag_parser = TagParser::new(&fragment);
+                tag_parser.walk(&MicroHtmlReader { options })
+            };
             if options.no_parse_quotes {
                 result
             } else {
@@ -81,6 +104,12 @@ fn is_small_caps_style(style: &str) -> bool {
 }
 
 pub fn micro_html_to_string(fragment: &str, options: &IngestOptions) -> String {
+    if is_plain_html5_text(fragment) {
+        if fragment.is_empty() {
+            return String::new();
+        }
+        return options.plain(fragment).into_owned();
+    }
     let mut parser = TagParser::new(&fragment);
     let reader = PlainHtmlReader {
         options: options.clone(),
@@ -196,6 +225,128 @@ fn test_decorated_affix_tags() {
             Formatted(vec![Text("a".into())], VerticalAlignmentSubscript),
         ]
     );
+}
+
+#[cfg(test)]
+mod fast_path_equivalence_tests {
+    use super::*;
+
+    fn parse_via_tag_parser(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
+        let mut tag_parser = TagParser::new(fragment);
+        let result: Vec<MicroNode> = tag_parser.walk(&MicroHtmlReader { options });
+        if options.no_parse_quotes {
+            result
+        } else {
+            super::super::parse_quotes::parse_quotes(result, options)
+        }
+    }
+
+    fn to_string_via_tag_parser(fragment: &str, options: &IngestOptions) -> String {
+        let mut parser = TagParser::new(fragment);
+        let reader = PlainHtmlReader {
+            options: options.clone(),
+        };
+        let result: Vec<String> = parser.walk(&reader);
+        let mut res: Option<String> = None;
+        for r in result {
+            res = match res {
+                Some(ref mut acc) => {
+                    acc.push_str(&r);
+                    continue;
+                }
+                None => Some(r),
+            }
+        }
+        res.unwrap_or_default()
+    }
+
+    #[test]
+    fn fast_path_matches_tag_parser_bit_for_bit() {
+        let samples = [
+            "",
+            " ",
+            "   ",
+            "\n",
+            "\t",
+            "Plain ASCII title",
+            "St. Louis, Mo.",
+            "...",
+            "1999-2000",
+            "O'Connor's \"Quote\" and 'single' quotes",
+            "Don't stop rock 'n' roll",
+            "“Outer ‘inner’ quotes”",
+            "1ʳᵉ édition H₂O normalʳᵉ₉",
+            "Greater > sign without less-than",
+            "Café naïve résumé 日本語",
+            "Line1\r\nLine2\rLine3",
+            "Null\0byte",
+            "\u{FEFF}Leading BOM",
+            "Smith &amp; Jones",
+            "A &lt; B &gt; C &#x2014; D",
+            "<i>Italic</i> and <sc>Small Caps</sc>",
+            r#"<span class="nocase">DNA</span> and <span style="font-variant:small-caps;">Sc</span>"#,
+            r#"<i>"Quoted"</i> 'apostrophe' &amp; <sup>1</sup><sub>a</sub>"#,
+        ];
+
+        let option_sets = [
+            IngestOptions::default(),
+            IngestOptions {
+                strip_periods: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                replace_hyphens: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                strip_periods: true,
+                replace_hyphens: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                no_parse_quotes: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                is_external: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                text_case: csl::TextCase::Title,
+                is_english: true,
+                ..Default::default()
+            },
+        ];
+
+        for opts in &option_sets {
+            for sample in &samples {
+                assert_eq!(
+                    MicroNode::parse(sample, opts),
+                    parse_via_tag_parser(sample, opts),
+                    "MicroNode::parse mismatch for sample={:?}, opts={:?}",
+                    sample,
+                    opts
+                );
+                assert_eq!(
+                    micro_html_to_string(sample, opts),
+                    to_string_via_tag_parser(sample, opts),
+                    "micro_html_to_string mismatch for sample={:?}, opts={:?}",
+                    sample,
+                    opts
+                );
+            }
+        }
+
+        // Verify the predicate routes plain strings to the fast path and HTML/entities to TagParser.
+        assert!(is_plain_html5_text("Plain title with 'quotes' and \"double\""));
+        assert!(!is_plain_html5_text("Smith &amp; Jones"));
+        assert!(!is_plain_html5_text("<i>Italic</i>"));
+        assert!(!is_plain_html5_text("<sc>Small</sc>"));
+        assert!(!is_plain_html5_text(r#"<span class="nocase">DNA</span>"#));
+        assert!(!is_plain_html5_text("a\r\nb"));
+        assert!(!is_plain_html5_text("a\0b"));
+        assert!(!is_plain_html5_text("\u{FEFF}bom"));
+    }
 }
 
 // The following is based on the MIT-licensed html_sanitizer crate,

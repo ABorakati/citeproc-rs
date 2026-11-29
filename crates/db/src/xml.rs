@@ -4,8 +4,9 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use citeproc_io::output::markup::Markup;
 use csl::{
@@ -229,19 +230,73 @@ fn inline_locale(db: &dyn LocaleDatabase, key: Option<Lang>) -> Option<Arc<Local
     db.style().locale_overrides.get(&key).cloned().map(Arc::new)
 }
 
+const LOCALE_CACHE_CAP: usize = 128;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Returns the process-wide cached parsed `Arc<Locale>` for the built-in `csl::locale::EN_US`.
+pub fn cached_en_us_locale() -> Arc<Locale> {
+    static EN_US_LOCALE: OnceLock<Arc<Locale>> = OnceLock::new();
+    Arc::clone(EN_US_LOCALE.get_or_init(|| {
+        Arc::new(Locale::parse(EN_US).unwrap_or_else(|e| {
+            error!("failed to parse built-in EN_US locale: {:?}", e);
+            Locale::default()
+        }))
+    }))
+}
+
+/// Parses a CSL locale XML string using a bounded process-wide cache of parsed `Arc<Locale>`s.
+///
+/// The built-in `csl::locale::EN_US` XML is cached in a dedicated lock-free `OnceLock<Arc<Locale>>`.
+/// Other locale XML strings are cached by FNV-1a 64-bit hash with exact string verification,
+/// bounded to 128 entries. Uses pure `std::sync` and is `wasm32-unknown-unknown`-compatible.
+pub fn parse_locale_cached(xml: &str) -> Result<Arc<Locale>, csl::StyleError> {
+    if xml.len() == EN_US.len() && (std::ptr::eq(xml.as_ptr(), EN_US.as_ptr()) || xml == EN_US) {
+        return Ok(cached_en_us_locale());
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<u64, (String, Arc<Locale>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let hash = fnv1a_64(xml.as_bytes());
+
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_xml, locale)) = guard.get(&hash) {
+            if cached_xml == xml {
+                return Ok(Arc::clone(locale));
+            }
+        }
+    }
+
+    let parsed = Arc::new(Locale::parse(xml)?);
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= LOCALE_CACHE_CAP && !guard.contains_key(&hash) {
+            guard.clear();
+        }
+        guard.insert(hash, (xml.to_owned(), Arc::clone(&parsed)));
+    }
+
+    Ok(parsed)
+}
+
 fn parsed_locale(db: &dyn LocaleDatabase, key: LocaleSource) -> Option<Arc<Locale>> {
     match key {
         LocaleSource::File(ref lang) => {
             let string = db.locale_xml(lang.clone());
-            string
-                .and_then(|s| match Locale::parse(&s) {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        error!("failed to parse locale for lang {}: {:?}", lang, e);
-                        None
-                    }
-                })
-                .map(Arc::new)
+            string.and_then(|s| match parse_locale_cached(&s) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    error!("failed to parse locale for lang {}: {:?}", lang, e);
+                    None
+                }
+            })
         }
         LocaleSource::Inline(ref lang) => db.inline_locale(lang.clone()),
     }
@@ -249,10 +304,13 @@ fn parsed_locale(db: &dyn LocaleDatabase, key: LocaleSource) -> Option<Arc<Local
 
 fn merged_locale(db: &dyn LocaleDatabase, key: Lang) -> Arc<Locale> {
     debug!("requested locale {:?}", key);
-    let locales = key
+    let mut locales = key
         .iter()
         .filter_map(|src| db.parsed_locale(src))
         .collect::<Vec<_>>();
+    if locales.len() == 1 {
+        return locales.pop().unwrap();
+    }
     Arc::new(
         locales
             .into_iter()
@@ -283,7 +341,7 @@ cfg_if::cfg_if! {
             fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError>;
             fn fetch_locale(&self, lang: &Lang) -> Option<Locale> {
                 let s = self.fetch_string(lang).ok()??;
-                Some(Locale::parse(&s).ok()?)
+                Some((*parse_locale_cached(&s).ok()?).clone())
             }
         }
     } else {
@@ -291,7 +349,7 @@ cfg_if::cfg_if! {
             fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError>;
             fn fetch_locale(&self, lang: &Lang) -> Option<Locale> {
                 let s = self.fetch_string(lang).ok()??;
-                Some(Locale::parse(&s).ok()?)
+                Some((*parse_locale_cached(&s).ok()?).clone())
             }
         }
     }
@@ -315,8 +373,6 @@ impl From<io::Error> for LocaleFetchError {
     }
 }
 
-use std::collections::HashMap;
-
 pub struct PredefinedLocales(pub HashMap<Lang, String>);
 
 impl PredefinedLocales {
@@ -330,5 +386,59 @@ impl PredefinedLocales {
 impl LocaleFetcher for PredefinedLocales {
     fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError> {
         Ok(self.0.get(lang).cloned())
+    }
+}
+
+#[cfg(test)]
+mod locale_cache_tests {
+    use super::*;
+
+    #[test]
+    fn en_us_locale_is_cached_in_once_lock() {
+        let a = cached_en_us_locale();
+        let b = parse_locale_cached(EN_US).unwrap();
+        let owned = EN_US.to_owned();
+        let c = parse_locale_cached(&owned).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &c));
+        assert_eq!(*a, Locale::parse(EN_US).unwrap());
+    }
+
+    #[test]
+    fn custom_locales_are_cached_and_bounded() {
+        let xml_a = r#"<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
+  <terms><term name="and">AND_A</term></terms>
+</locale>"#;
+        let xml_b = r#"<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
+  <terms><term name="and">AND_B</term></terms>
+</locale>"#;
+
+        let a1 = parse_locale_cached(xml_a).unwrap();
+        let a2 = parse_locale_cached(xml_a).unwrap();
+        let b1 = parse_locale_cached(xml_b).unwrap();
+
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b1));
+        assert_eq!(*a1, Locale::parse(xml_a).unwrap());
+        assert_eq!(*b1, Locale::parse(xml_b).unwrap());
+
+        // Malformed XML returns Err gracefully without poisoning the cache.
+        let bad = parse_locale_cached("<locale></wrong>");
+        assert!(bad.is_err(), "expected Err for malformed XML, got: {:?}", bad);
+
+        // Exceeding LOCALE_CACHE_CAP evicts cleanly without panicking.
+        for i in 0..(LOCALE_CACHE_CAP + 8) {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
+  <terms><term name="and">CUSTOM_{}</term></terms>
+</locale>"#,
+                i
+            );
+            let parsed = parse_locale_cached(&xml).unwrap();
+            assert_eq!(*parsed, Locale::parse(&xml).unwrap());
+        }
     }
 }

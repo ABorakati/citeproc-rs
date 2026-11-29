@@ -16,8 +16,7 @@ use citeproc_db::{LocaleFetchError, LocaleFetcher};
 use citeproc_io::output::markup::{FormatOptions, Markup};
 use citeproc_io::{Cite, CiteMode, ClusterMode, Locator, Locators, NumberLike, Reference};
 use csl::{
-    AnyVariable, Atom, Features, GetAttribute, Lang, Locale, LocatorType, Style, StyleClass,
-    StyleError,
+    AnyVariable, Atom, Features, GetAttribute, Lang, LocatorType, Style, StyleClass, StyleError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +50,7 @@ impl LocaleFetcher for BundledLocaleFetcher {
         #[cfg(feature = "bundled-locales")]
         {
             if let Some(xml) = citeproc_locales::locale_xml(&tag) {
-                if Locale::parse(xml).is_ok() {
+                if citeproc_db::parse_locale_cached(xml).is_ok() {
                     return Ok(Some(xml.to_owned()));
                 }
                 log::debug!(
@@ -131,7 +130,7 @@ impl LocaleFetcher for MapLocaleFetcher {
     fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError> {
         let tag = lang.to_string();
         if let Some(xml) = self.lookup_xml(&tag) {
-            if Locale::parse(xml).is_ok() {
+            if citeproc_db::parse_locale_cached(xml).is_ok() {
                 return Ok(Some(xml.to_owned()));
             }
             log::debug!(
@@ -877,17 +876,15 @@ impl Engine {
         self.preview_citation_cluster(cluster, &[], &[], None)
     }
 
-    /// Rebuilds the processor state from a complete ordered list of document clusters and
-    /// an optional list of uncited reference IDs, returning `(citation_id, note_index, rendered)`
-    /// triples in document order.
-    pub fn rebuild_processor_state(
+    fn load_clusters_batch(
         &mut self,
         clusters: Vec<ClusterInput>,
         uncited: Option<&[String]>,
-    ) -> Result<Vec<(String, u32, String)>, EngineError> {
+    ) -> Result<Vec<citeproc_db::ClusterId>, EngineError> {
         let mut internal_clusters = Vec::with_capacity(clusters.len());
         let mut order = Vec::with_capacity(clusters.len());
         let mut positions = Vec::with_capacity(clusters.len());
+        let mut cids = Vec::with_capacity(clusters.len());
 
         for c in clusters {
             let citation_id = c
@@ -905,6 +902,7 @@ impl Engine {
             internal_clusters.push(Cluster::new(cid, cites, mode));
             order.push((citation_id, note_index));
             positions.push(make_cluster_position(cid, note_index));
+            cids.push(cid);
         }
 
         self.processor.init_clusters(internal_clusters);
@@ -916,16 +914,46 @@ impl Engine {
         }
         self.sync_uncited();
 
-        // Synchronize Processor's cached last_clusters / last_bibliography for future diffs.
-        let _ = self.processor.batched_updates();
+        Ok(cids)
+    }
+
+    /// Batch-loads a complete ordered list of document clusters and an optional list of uncited
+    /// reference IDs without formatting cluster strings (useful when only bibliography output is
+    /// required).
+    pub fn set_clusters(
+        &mut self,
+        clusters: Vec<ClusterInput>,
+        uncited: Option<&[String]>,
+    ) -> Result<(), EngineError> {
+        let _ = self.load_clusters_batch(clusters, uncited)?;
+        Ok(())
+    }
+
+    /// Rebuilds the processor state from a complete ordered list of document clusters and
+    /// an optional list of uncited reference IDs, returning `(citation_id, note_index, rendered)`
+    /// triples in document order.
+    pub fn rebuild_processor_state(
+        &mut self,
+        clusters: Vec<ClusterInput>,
+        uncited: Option<&[String]>,
+    ) -> Result<Vec<(String, u32, String)>, EngineError> {
+        let cids = self.load_clusters_batch(clusters, uncited)?;
+
+        // Single-shot compute of all clusters without forcing an unneeded bibliography render.
+        let computed = self.processor.compute();
+        let computed_map: HashMap<citeproc_db::ClusterId, Arc<citeproc_io::SmartString>> =
+            computed.into_iter().collect();
 
         let mut out = Vec::with_capacity(self.cluster_order.len());
-        for (citation_id, note_index) in &self.cluster_order {
-            let rendered = self
-                .processor
-                .get_cluster_str(citation_id)
-                .map(|s| self.postprocess_citation(&s))
-                .unwrap_or_default();
+        for (cid, (citation_id, note_index)) in cids.into_iter().zip(self.cluster_order.iter()) {
+            let rendered = if let Some(s) = computed_map.get(&cid) {
+                self.postprocess_citation(s)
+            } else {
+                self.processor
+                    .get_cluster(cid)
+                    .map(|s| self.postprocess_citation(&s))
+                    .unwrap_or_default()
+            };
             out.push((citation_id.clone(), *note_index, rendered));
         }
 
@@ -1276,7 +1304,7 @@ fn extract_field_values(field: &str, id: &str, refr: Option<&Reference>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use csl::{CslType, Variable};
+    use csl::{CslType, Locale, Variable};
 
     const AUTHOR_DATE_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
