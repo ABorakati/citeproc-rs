@@ -1,0 +1,14 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+#
+# Copyright © 2026 Zinc Contributors
+
+[package]
+name = "citeproc-parse"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Pure-Rust ports of citeproc-js page-range, numeric/locator, raw date/EDTF, and name-particle parsing algorithms"
+
+[dependencies]

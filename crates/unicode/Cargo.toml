@@ -1,0 +1,18 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+# Temporary standalone workspace marker; removed when joining root workspace.
+[package]
+name = "citeproc-unicode"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Pure-Rust ICU4X Unicode collation, locale-aware case folding, CSL title/sentence case, and Roman numerals for citeproc-rs"
+
+[dependencies]
+icu_casemap = "2"
+icu_collator = "2"
+icu_locale = "2"
+roman-numerals-rs = "3"
+unicode-segmentation = "1.12"
