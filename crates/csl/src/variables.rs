@@ -114,7 +114,7 @@ impl IsIndependent for Variable {
         match self {
             // Variable::CitationLabel is not independent, it just implies a YearSuffix
             // which is, and that is handled in FreeCondWalker::text_variable()
-            Variable::LocatorExtra | Variable::YearSuffix | Variable::Hereinafter => true,
+            Variable::YearSuffix | Variable::Hereinafter => true,
             _ => false,
         }
     }
@@ -140,11 +140,7 @@ pub enum Variable {
     /// geographic location of the archive,
     ArchivePlace,
     /// issuing or judicial authority (e.g. “USPTO” for a patent, “Fairfax Circuit Court” for a legal case)
-    /// CSL-M only
-    #[strum(props(csl = "1", cslM = "0"))]
     Authority,
-    /// active={true} call number (to locate the item in a library)
-    CallNumber,
     /// label identifying the item in in-text citations of label styles (e.g. “Ferr78”). May be assigned by the CSL processor based on item metadata.
     CitationLabel,
     /// title of the collection holding the item (e.g. the series title for a book)
@@ -203,9 +199,6 @@ pub enum Variable {
     ReviewedTitle,
     /// scale of e.g. a map
     Scale,
-    /// container section holding the item (e.g. “politics” for a newspaper article).
-    /// TODO: CSL-M appears to interpret this as a number variable?
-    Section,
     /// from whence the item originates (e.g. a library catalog or database)
     Source,
     /// (publication) status of the item (e.g. “forthcoming”)
@@ -218,62 +211,50 @@ pub enum Variable {
     ///  URL (e.g. “https://aem.asm.org/cgi/content/full/74/9/2766”)
     #[strum(serialize = "URL", serialize = "url")]
     URL,
-    /// version of the item (e.g. “2.0.9” for a software program)
-    Version,
     /// disambiguating year suffix in author-date styles (e.g. “a” in “Doe, 1999a”)
     YearSuffix,
 
-    // These are in the CSL-JSON spec
+    // These are in the CSL 1.0.2 / CSL-JSON spec
     CitationKey,
-    Division,
     EventTitle,
     PartTitle,
     ReviewedGenre,
     #[strum(serialize = "archive-collection", serialize = "archive_collection")]
     ArchiveCollection,
+    VolumeTitle,
     VolumeTitleShort,
 
-    /// CSL-M only
+    /// CSL-M / citeproc-js extensions
     // Intercept Hereinafter at CiteContext, as it isn't known at Reference-time.
     // Global-per-document config should be its own thing separate from references.
     // TODO: delete any noRef="true" and replace with serde directives not to read from
     // CSL-JSON.
-    #[strum(props(csl = "0", cslM = "1", noRef = "true"))]
+    #[strum(props(noRef = "true"))]
     Hereinafter,
-    /// CSL-M only
-    #[strum(props(csl = "0", cslM = "1"))]
-    LocatorExtra,
-    /// CSL-M only
-    #[strum(props(csl = "0", cslM = "1"))]
-    VolumeTitle,
 
-    /// CSL-M only
-    ///
-    /// Not documented in the CSL-M spec.
-    #[strum(props(csl = "0", cslM = "1"))]
+    /// CSL-M: committee
     Committee,
 
-    /// CSL-M only
-    ///
-    /// Not documented in the CSL-M spec. See [Indigo Book][ib] section 'R26. Short Form
-    /// Citation for Court Documents' for its intended use case, and the Juris-M [US cheat
-    /// sheet][uscs]
-    ///
-    /// [uscs]: https://juris-m.github.io/cheat-sheets/us.pdf
-    ///
-    /// [ib]: https://law.resource.org/pub/us/code/blue/IndigoBook.html
-    #[strum(props(csl = "0", cslM = "1"))]
+    /// CSL-M: document-name
     DocumentName,
 
-    /// CSL-M only
-    ///
-    /// Not documented in the CSL-M spec.
-    ///
-    /// TODO: I think variable="gazette-flag" may have been superseded by type="gazette",
-    /// but clearly you can still tick the "Gazette Ref" checkbox in Juris-M on a statute.
-    /// Ask Frank. See also https://juris-m.github.io/cheat-sheets/us.pdf
-    #[strum(props(csl = "0", cslM = "1"))]
+    /// CSL-M: gazette-flag
     GazetteFlag,
+
+    /// CSL-M: admin-flag
+    AdminFlag,
+
+    /// CSL-M / citeproc-js multilingual & legal variables
+    Country,
+    CourtClass,
+    LanguageName,
+    LanguageNameOriginal,
+    LocatorRevision,
+    TitleMain,
+    TitleSub,
+    AltContainerTitle,
+    AltTitle,
+    License,
 
     // TODO: should not be accessible in condition blocks
     Language,
@@ -297,8 +278,10 @@ impl Variable {
 impl IsIndependent for NumberVariable {
     fn is_independent(&self) -> bool {
         match self {
-            NumberVariable::Locator => true,
-            NumberVariable::FirstReferenceNoteNumber => true,
+            NumberVariable::Locator
+            | NumberVariable::LocatorExtra
+            | NumberVariable::FirstReferenceNoteNumber
+            | NumberVariable::FirstContainerReferenceNoteNumber => true,
             _ => false,
         }
     }
@@ -331,21 +314,33 @@ pub enum NumberVariable {
     /// number of a preceding note containing the first reference to the item. Assigned by the CSL processor. The variable holds no value for non-note-based styles, or when the item hasn’t been cited in any preceding notes.
     FirstReferenceNoteNumber,
 
+    /// CSL-M: first reference note number of the container
+    FirstContainerReferenceNoteNumber,
+
     /// index (starting at 1) of the cited reference in the bibliography (generated by the CSL processor)
     CitationNumber,
 
-    /// feature = var_publications
-    #[strum(props(feature = "var_publications"))]
+    /// call number (to locate the item in a library) — numeric in citeproc-js
+    CallNumber,
+    /// division — numeric in citeproc-js
+    Division,
+    /// CSL-M locator-extra — numeric in citeproc-js
+    LocatorExtra,
+    /// container section holding the item — numeric in citeproc-js
+    Section,
+    /// version of the item (e.g. “2.0.9” for a software program) — numeric in CSL 1.0.2 & citeproc-js
+    Version,
+
+    /// CSL 1.0.2 numeric variables
+    PartNumber,
+    PrintingNumber,
+    SupplementNumber,
+
     PublicationNumber,
-
-    #[strum(props(feature = "var_supplement"))]
     Supplement,
-
-    /// CSL-M only
-    #[strum(props(csl = "0", cslM = "1"))]
     Authority,
 
-    // From CSL-JSON schema
+    // From CSL-JSON schema / locale terms
     Part,
     Printing,
 }
@@ -400,25 +395,19 @@ pub enum NameVariable {
     /// translator
     Translator,
 
-    /// feature = var_editortranslator
-    #[strum(
-        serialize = "editortranslator",
-        props(feature = "var_editortranslator")
-    )]
+    /// CSL 1.0.2: editor-translator / editortranslator
+    #[strum(serialize = "editortranslator", serialize = "editor-translator")]
     EditorTranslator,
 
-    /// CSL-M only
-    #[strum(props(feature = "cslm_legal"))]
+    /// CSL-M: authority as a name variable
     Authority,
 
     /// The dummy name variable is always empty. Use it to force all name variables called through
     /// a cs:names node to render through cs:substitute, and so suppress whichever is chosen for
     /// rendering to be suppressed through the remainder of the current cite.
-    // TODO: make this an error for CSL-JSON but not for `<names variable="dummy">`.
-    #[strum(props(feature = "var_dummy_name"))]
     Dummy,
 
-    // From the CSL-JSON schema
+    // From CSL 1.0.2 / CSL-JSON schema / citeproc-js
     Curator,
     ScriptWriter,
     Performer,
@@ -432,6 +421,8 @@ pub enum NameVariable {
     SeriesCreator,
     Organizer,
     Host,
+    Commenter,
+    AltTranslator,
 }
 
 impl Default for NameVariable {
@@ -456,13 +447,14 @@ pub enum DateVariable {
     OriginalDate,
     /// date the item (e.g. a manuscript) has been submitted for publication
     Submitted,
-    /// feature = var_locator_date
-    #[strum(props(feature = "var_locator_date"))]
+    /// CSL-M: locator-date
     LocatorDate,
-    /// feature = var_publications
-    #[strum(props(feature = "var_publications"))]
+    /// CSL-M: publication-date
     PublicationDate,
-    /// feature = var_publications
-    #[strum(props(feature = "var_publications"))]
+    /// CSL 1.0.2: available-date
     AvailableDate,
+    /// citeproc-js / CSL-M: alt-issued
+    AltIssued,
+    /// citeproc-js / CSL-M: alt-event
+    AltEvent,
 }

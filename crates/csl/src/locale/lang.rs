@@ -337,26 +337,84 @@ impl Lang {
 use nom::{
     branch::alt,
     bytes::complete::{tag, take_while, take_while_m_n},
-    combinator::{map, opt},
-    sequence::{preceded, tuple},
+    combinator::{map, opt, peek, verify},
+    multi::many0,
+    sequence::{pair, preceded},
     IResult,
 };
 
-fn iso_lang(inp: &str) -> IResult<&str, IsoLang> {
-    map(take_while_m_n(2, 3, char::is_alphabetic), |lang| {
-        // You can unwrap because codegen has a default case with no Err output
-        IsoLang::from_str(lang).unwrap()
-    })(inp)
+fn is_ascii_alpha(c: char) -> bool {
+    c.is_ascii_alphabetic()
 }
 
-fn iso_country(inp: &str) -> IResult<&str, IsoCountry> {
-    map(
-        preceded(tag("-"), take_while_m_n(2, 2, char::is_alphabetic)),
-        |country| {
-            // You can unwrap because codegen has a default case with no Err output
-            IsoCountry::from_str(country).unwrap()
-        },
-    )(inp)
+fn is_ascii_alnum(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+fn is_ascii_digit(c: char) -> bool {
+    c.is_ascii_digit()
+}
+
+fn subtag_boundary(inp: &str) -> IResult<&str, ()> {
+    if inp.is_empty() || inp.starts_with('-') {
+        Ok((inp, ()))
+    } else {
+        Err(nom::Err::Error(nom::error::Error::new(
+            inp,
+            nom::error::ErrorKind::Tag,
+        )))
+    }
+}
+
+fn iso_lang(inp: &str) -> IResult<&str, IsoLang> {
+    let (rest, lang) = take_while_m_n(2, 3, is_ascii_alpha)(inp)?;
+    let (rest, _) = peek(subtag_boundary)(rest)?;
+    let lower = lang.to_ascii_lowercase();
+    // IsoLang::from_str has a #[strum(default)] catch-all so unwrap is infallible
+    Ok((rest, IsoLang::from_str(&lower).unwrap()))
+}
+
+fn iso_script(inp: &str) -> IResult<&str, &str> {
+    let (rest, script) = preceded(tag("-"), take_while_m_n(4, 4, is_ascii_alpha))(inp)?;
+    let (rest, _) = peek(subtag_boundary)(rest)?;
+    Ok((rest, script))
+}
+
+fn iso_region(inp: &str) -> IResult<&str, &str> {
+    let (rest, region) = preceded(
+        tag("-"),
+        alt((
+            take_while_m_n(2, 2, is_ascii_alpha),
+            take_while_m_n(3, 3, is_ascii_digit),
+        )),
+    )(inp)?;
+    let (rest, _) = peek(subtag_boundary)(rest)?;
+    Ok((rest, region))
+}
+
+/// Matches a BCP-47 variant, extension (`-u-...`, `-t-...`, etc.), or private-use (`-x-...`) subtag chain.
+fn bcp47_tail_subtag(inp: &str) -> IResult<&str, ()> {
+    alt((
+        // Singleton extension or private-use: `-[0-9A-Za-z]` followed by one or more `-[0-9A-Za-z]{1,8}`
+        map(
+            pair(
+                preceded(tag("-"), take_while_m_n(1, 1, is_ascii_alnum)),
+                nom::multi::many1(preceded(tag("-"), take_while_m_n(1, 8, is_ascii_alnum))),
+            ),
+            |_| (),
+        ),
+        // Variant subtag: 5..=8 alnum or digit followed by 3 alnum
+        map(
+            verify(
+                preceded(tag("-"), take_while_m_n(4, 8, is_ascii_alnum)),
+                |s: &str| {
+                    s.len() >= 5
+                        || (s.len() == 4 && s.as_bytes()[0].is_ascii_digit())
+                },
+            ),
+            |_| (),
+        ),
+    ))(inp)
 }
 
 fn parse_iana(inp: &str) -> IResult<&str, Lang> {
@@ -366,16 +424,45 @@ fn parse_iana(inp: &str) -> IResult<&str, Lang> {
 }
 
 fn parse_unofficial(inp: &str) -> IResult<&str, Lang> {
-    map(
-        preceded(tag("x-"), take_while_m_n(1, 8, char::is_alphanumeric)),
-        |lang| Lang::Unofficial(SmartString::from(lang)),
-    )(inp)
+    let (rest, first) = preceded(tag("x-"), take_while_m_n(1, 8, is_ascii_alnum))(inp)?;
+    let (rest, more) = many0(preceded(tag("-"), take_while_m_n(1, 8, is_ascii_alnum)))(rest)?;
+    if more.is_empty() {
+        Ok((rest, Lang::Unofficial(SmartString::from(first))))
+    } else {
+        let mut s = SmartString::from(first);
+        for seg in more {
+            s.push('-');
+            s.push_str(seg);
+        }
+        Ok((rest, Lang::Unofficial(s)))
+    }
 }
 
 fn parse_iso(inp: &str) -> IResult<&str, Lang> {
-    map(tuple((iso_lang, opt(iso_country))), |(lang, country)| {
-        Lang::Iso(lang, country)
-    })(inp)
+    let (rest, lang) = iso_lang(inp)?;
+    let (rest, script) = opt(iso_script)(rest)?;
+    let (rest, region) = opt(iso_region)(rest)?;
+    let (rest, _) = many0(bcp47_tail_subtag)(rest)?;
+
+    let country = match (script, region) {
+        (Some(sc), Some(rg)) => {
+            let mut combined = SmartString::from(sc);
+            combined.push('-');
+            combined.push_str(rg);
+            Some(IsoCountry::Other(combined))
+        }
+        (Some(sc), None) => Some(IsoCountry::Other(SmartString::from(sc))),
+        (None, Some(rg)) => {
+            if rg.len() == 2 && rg.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let upper = rg.to_ascii_uppercase();
+                Some(IsoCountry::from_str(&upper).unwrap())
+            } else {
+                Some(IsoCountry::Other(SmartString::from(rg)))
+            }
+        }
+        (None, None) => None,
+    };
+    Ok((rest, Lang::Iso(lang, country)))
 }
 
 fn parse_iso_garbage(inp: &str) -> IResult<&str, Lang> {
@@ -402,4 +489,30 @@ fn lang_from_str() {
     assert_eq!(Lang::from_str("de"), Ok(de));
     assert_eq!(Lang::from_str("i-Navajo"), Ok(iana));
     assert_eq!(Lang::from_str("x-Newspeak"), Ok(unofficial));
+
+    // Script + region (official CSL locales)
+    let sr_cyrl = Lang::from_str("sr-Cyrl-RS").expect("sr-Cyrl-RS");
+    assert_eq!(sr_cyrl.to_string(), "sr-Cyrl-RS");
+    let sr_latn = Lang::from_str("sr-Latn-RS").expect("sr-Latn-RS");
+    assert_eq!(sr_latn.to_string(), "sr-Latn-RS");
+
+    // Extended private-use subtags (csl-suite & citeproc-js)
+    assert_eq!(Lang::from_str("en-US-x-sort-ja-alalc97"), Ok(Lang::en_us()));
+    assert_eq!(Lang::from_str("en-US-x-sort-ja-Hrkt"), Ok(Lang::en_us()));
+    assert_eq!(
+        Lang::from_str("en-US-x-sort-ja-alalc97-x-sec-en-x-pri-ja-alalc97"),
+        Ok(Lang::en_us())
+    );
+    assert_eq!(
+        Lang::from_str("fr-FR-x-translat-ja-Latn-hepburn"),
+        Ok(Lang::Iso(IsoLang::French, Some(IsoCountry::FR)))
+    );
+    assert_eq!(
+        Lang::from_str("ko-x-translat-en"),
+        Ok(Lang::Iso(IsoLang::Other("ko".into()), None))
+    );
+
+    // Non-language garbage must still fail
+    assert!(Lang::from_str("English").is_err());
+    assert!(Lang::from_str("garbage").is_err());
 }

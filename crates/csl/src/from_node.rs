@@ -147,6 +147,7 @@ where
             .find(|a| Self::filter_attribute_full(a))
             != None
     }
+    #[allow(dead_code)]
     fn relevant_attrs<'a>(node: &'a Node) -> Vec<String> {
         node.attributes()
             .iter()

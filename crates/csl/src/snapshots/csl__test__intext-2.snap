@@ -1,6 +1,6 @@
 ---
 source: crates/csl/src/test.rs
-expression: "crate::Style::parse_for_test(::indoc::indoc!(r#\"<style class=\"in-text\">\n            <citation><layout></layout></citation>\n            <intext><layout><text variable=\"title\" /></layout></intext>\n        </style>\"#),\n                             Some(options.clone())).expect(\"should have parsed successfully\")"
+expression: "$crate :: Style ::\nparse_for_test(:: indoc :: indoc!\n(r#\"<style class=\"in-text\">\n            <citation><layout></layout></citation>\n            <intext><layout><text variable=\"title\" /></layout></intext>\n        </style>\"#),\nSome(options.clone())).expect(\"should have parsed successfully\")"
 ---
 Style {
     class: InText,
@@ -17,6 +17,7 @@ Style {
             elements: [],
             locale: [],
         },
+        locale_layouts: [],
         name_inheritance: Name {
             and: None,
             delimiter: None,

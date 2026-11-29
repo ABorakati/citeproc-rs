@@ -12,7 +12,7 @@ use crate::locale::{Lang, Locale};
 use crate::terms::LocatorType;
 use crate::variables::*;
 use crate::version::{CslVersionReq, Features};
-use crate::SmartString;
+use crate::{Atom, SmartString};
 use fnv::{FnvHashMap, FnvHashSet};
 #[cfg(feature = "serde")]
 use serde::Serialize;
@@ -34,6 +34,10 @@ pub enum TextSource {
     Value(SmartString),
     Variable(StandardVariable, VariableForm),
     Term(TextTermSelector, TermPlural),
+    /// Open-ended fallback for unknown / future variable names on `<text variable="...">`
+    CustomVariable(Atom, VariableForm),
+    /// Open-ended fallback for unknown / future term names on `<text term="...">`
+    CustomTerm(Atom, TermFormExtended, TermPlural),
 }
 impl Default for TextSource {
     fn default() -> Self {
@@ -258,6 +262,7 @@ impl EnumGetAttribute for DisplayMode {}
 #[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[strum(serialize_all = "kebab_case")]
 pub enum TextCase {
+    #[strum(serialize = "none", serialize = "normal")]
     None,
     Lowercase,
     Uppercase,
@@ -398,6 +403,27 @@ pub enum Cond {
     IsPlural(NameVariable),
     Jurisdiction(SmartString),
     SubJurisdiction(u32),
+
+    // CSL-M condition extensions
+    ContainerMultiple(bool),
+    ContainerSubsequent(bool),
+    Country(SmartString),
+    CourtClass(SmartString),
+    Locale(SmartString),
+    Number(SmartString),
+    Page(SmartString),
+    IsMultiple(AnyVariable),
+    HasSubunit(bool),
+    CiteForm(SmartString),
+
+    // Open-ended / forward-compatible condition variants
+    CustomType(Atom),
+    CustomVariable(Atom),
+    CustomIsNumeric(Atom),
+    CustomLocator(Atom),
+    CustomPosition(Atom),
+    CustomIsPlural(Atom),
+    CustomCondition(Atom, Atom),
 }
 
 #[derive(Debug, Eq, Clone, PartialEq)]
@@ -407,31 +433,109 @@ pub struct CondSet {
 }
 
 impl From<ConditionParser> for CondSet {
-    #[rustfmt::skip]
-    // Much neater to treat them all the same
-    #[allow(clippy::for_loop_over_option)]
     fn from(cp: ConditionParser) -> Self {
         let mut conds = FnvHashSet::default();
-        for x in cp.position { conds.insert(Cond::Position(x)); }
-        for x in cp.csl_type { conds.insert(Cond::Type(x)); }
-        for x in cp.locator { conds.insert(Cond::Locator(x)); }
-        for x in cp.variable { conds.insert(Cond::Variable(x)); }
-        for x in cp.is_numeric { conds.insert(Cond::IsNumeric(x)); }
-        for x in cp.is_plural { conds.insert(Cond::IsPlural(x)); }
-        for x in cp.context { conds.insert(Cond::Context(x)); }
-        for x in cp.disambiguate { conds.insert(Cond::Disambiguate(x)); }
-        for x in cp.is_uncertain_date { conds.insert(Cond::IsUncertainDate(x)); }
+        for x in cp.position {
+            conds.insert(Cond::Position(x));
+        }
+        for x in cp.csl_type {
+            conds.insert(Cond::Type(x));
+        }
+        for x in cp.locator {
+            conds.insert(Cond::Locator(x));
+        }
+        for x in cp.variable {
+            conds.insert(Cond::Variable(x));
+        }
+        for x in cp.is_numeric {
+            conds.insert(Cond::IsNumeric(x));
+        }
+        for x in cp.is_plural {
+            conds.insert(Cond::IsPlural(x));
+        }
+        if let Some(x) = cp.context {
+            conds.insert(Cond::Context(x));
+        }
+        if let Some(x) = cp.disambiguate {
+            conds.insert(Cond::Disambiguate(x));
+        }
+        for x in cp.is_uncertain_date {
+            conds.insert(Cond::IsUncertainDate(x));
+        }
 
         // CSL-M
-        for x in cp.has_year_only { conds.insert(Cond::HasYearOnly(x)); }
-        for x in cp.has_month_or_season { conds.insert(Cond::HasMonthOrSeason(x)); }
-        for x in cp.has_day { conds.insert(Cond::HasDay(x)); }
-        for x in cp.jurisdiction { conds.insert(Cond::Jurisdiction(x)); }
-        for x in cp.subjurisdictions { conds.insert(Cond::SubJurisdiction(x)); }
+        for x in cp.has_year_only {
+            conds.insert(Cond::HasYearOnly(x));
+        }
+        for x in cp.has_month_or_season {
+            conds.insert(Cond::HasMonthOrSeason(x));
+        }
+        for x in cp.has_day {
+            conds.insert(Cond::HasDay(x));
+        }
+        if let Some(x) = cp.jurisdiction {
+            conds.insert(Cond::Jurisdiction(x));
+        }
+        if let Some(x) = cp.subjurisdictions {
+            conds.insert(Cond::SubJurisdiction(x));
+        }
+        if let Some(x) = cp.container_multiple {
+            conds.insert(Cond::ContainerMultiple(x));
+        }
+        if let Some(x) = cp.container_subsequent {
+            conds.insert(Cond::ContainerSubsequent(x));
+        }
+        for x in cp.country {
+            conds.insert(Cond::Country(x));
+        }
+        for x in cp.court_class {
+            conds.insert(Cond::CourtClass(x));
+        }
+        for x in cp.locale {
+            conds.insert(Cond::Locale(x));
+        }
+        for x in cp.number {
+            conds.insert(Cond::Number(x));
+        }
+        for x in cp.page {
+            conds.insert(Cond::Page(x));
+        }
+        for x in cp.is_multiple {
+            conds.insert(Cond::IsMultiple(x));
+        }
+        if let Some(x) = cp.has_subunit {
+            conds.insert(Cond::HasSubunit(x));
+        }
+        for x in cp.cite_form {
+            conds.insert(Cond::CiteForm(x));
+        }
+
+        // Open-ended / forward-compatible custom conditions
+        for x in cp.custom_type {
+            conds.insert(Cond::CustomType(x));
+        }
+        for x in cp.custom_variable {
+            conds.insert(Cond::CustomVariable(x));
+        }
+        for x in cp.custom_is_numeric {
+            conds.insert(Cond::CustomIsNumeric(x));
+        }
+        for x in cp.custom_locator {
+            conds.insert(Cond::CustomLocator(x));
+        }
+        for x in cp.custom_position {
+            conds.insert(Cond::CustomPosition(x));
+        }
+        for x in cp.custom_is_plural {
+            conds.insert(Cond::CustomIsPlural(x));
+        }
+        for (k, v) in cp.custom_conditions {
+            conds.insert(Cond::CustomCondition(k, v));
+        }
 
         CondSet {
             match_type: cp.match_type,
-            conds
+            conds,
         }
     }
 }
@@ -443,9 +547,7 @@ impl From<ConditionParser> for CondSet {
 pub(crate) struct ConditionParser {
     pub match_type: Match,
 
-    /// TODO: apparently CSL-M has disambiguate="check-ambiguity-and-backreference" as an
-    /// option here. Frank alone knows what that means.
-    /// https://github.com/Juris-M/citeproc-js/blob/30ceaf50a0ef86517a9a8cd46362e450133c7f91/src/attributes.js#L17-L46
+    /// Supports `true`, `false`, and CSL-M `check-ambiguity-and-backreference`.
     pub disambiguate: Option<bool>,
 
     /// It doesn't make much sense to test non-numeric variables, but the spec definitely says you
@@ -457,7 +559,6 @@ pub(crate) struct ConditionParser {
     pub locator: Vec<LocatorType>,
     pub is_uncertain_date: Vec<DateVariable>,
 
-    // TODO: do not populate in plain CSL mode
     pub jurisdiction: Option<SmartString>,
     pub subjurisdictions: Option<u32>,
 
@@ -466,15 +567,32 @@ pub(crate) struct ConditionParser {
     /// https://citeproc-js.readthedocs.io/en/latest/csl-m/index.html#has-day-extension
     pub has_day: Vec<DateVariable>,
     /// https://citeproc-js.readthedocs.io/en/latest/csl-m/index.html#has-to-month-or-season-extension
-    /// Original CSL-M is "has-to-month-or-season" which makes no sense.
+    /// Accepts both `has-month-or-season` and `has-to-month-or-season`.
     pub has_month_or_season: Vec<DateVariable>,
     pub context: Option<Context>,
 
-    // undocumented CSL-M features
-    // are there are more of these lurking in the citeproc-js codebase?
-
-    // https://github.com/Juris-M/citeproc-js/blob/30ceaf50a0ef86517a9a8cd46362e450133c7f91/src/attributes.js#L599-L627
     pub is_plural: Vec<NameVariable>,
+
+    // Additional CSL-M conditions
+    pub container_multiple: Option<bool>,
+    pub container_subsequent: Option<bool>,
+    pub country: Vec<SmartString>,
+    pub court_class: Vec<SmartString>,
+    pub locale: Vec<SmartString>,
+    pub number: Vec<SmartString>,
+    pub page: Vec<SmartString>,
+    pub is_multiple: Vec<AnyVariable>,
+    pub has_subunit: Option<bool>,
+    pub cite_form: Vec<SmartString>,
+
+    // Open-ended / forward-compatible custom conditions
+    pub custom_type: Vec<Atom>,
+    pub custom_variable: Vec<Atom>,
+    pub custom_is_numeric: Vec<Atom>,
+    pub custom_locator: Vec<Atom>,
+    pub custom_position: Vec<Atom>,
+    pub custom_is_plural: Vec<Atom>,
+    pub custom_conditions: Vec<(Atom, Atom)>,
 }
 
 #[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -482,6 +600,7 @@ pub(crate) struct ConditionParser {
 pub enum Context {
     Citation,
     Bibliography,
+    Alternative,
 }
 impl EnumGetAttribute for Context {}
 
@@ -501,6 +620,23 @@ impl ConditionParser {
             && self.subjurisdictions.is_none()
             && self.is_plural.is_empty()
             && self.context.is_none()
+            && self.container_multiple.is_none()
+            && self.container_subsequent.is_none()
+            && self.country.is_empty()
+            && self.court_class.is_empty()
+            && self.locale.is_empty()
+            && self.number.is_empty()
+            && self.page.is_empty()
+            && self.is_multiple.is_empty()
+            && self.has_subunit.is_none()
+            && self.cite_form.is_empty()
+            && self.custom_type.is_empty()
+            && self.custom_variable.is_empty()
+            && self.custom_is_numeric.is_empty()
+            && self.custom_locator.is_empty()
+            && self.custom_position.is_empty()
+            && self.custom_is_plural.is_empty()
+            && self.custom_conditions.is_empty()
     }
 }
 
@@ -510,15 +646,14 @@ pub enum Match {
     Any,
     All,
     None,
-    /// CSL-M only
-    #[strum(props(csl = "0", cslM = "1"))]
+    /// CSL-M `nand`
     Nand,
 }
 
 impl EnumGetAttribute for Match {}
 impl Default for Match {
     fn default() -> Self {
-        Match::Any
+        Match::All
     }
 }
 
@@ -957,6 +1092,8 @@ pub struct Citation {
     pub givenname_disambiguation_rule: GivenNameDisambiguationRule,
     pub disambiguate_add_year_suffix: bool,
     pub layout: Layout,
+    /// Additional locale-specific `<layout locale="...">` blocks in CSL-M styles
+    pub locale_layouts: Vec<Layout>,
     pub name_inheritance: Name,
     pub names_delimiter: Option<SmartString>,
     pub near_note_distance: u32,
@@ -975,6 +1112,7 @@ impl Default for Citation {
             givenname_disambiguation_rule: Default::default(),
             disambiguate_add_year_suffix: false,
             layout: Default::default(),
+            locale_layouts: Vec::new(),
             name_inheritance: Default::default(),
             names_delimiter: None,
             near_note_distance: 5,
@@ -1017,6 +1155,8 @@ impl Citation {
 pub struct Bibliography {
     pub sort: Option<Sort>,
     pub layout: Layout,
+    /// Additional locale-specific `<layout locale="...">` blocks in CSL-M styles
+    pub locale_layouts: Vec<Layout>,
     pub hanging_indent: bool, // default is false
     pub second_field_align: Option<SecondFieldAlign>,
     pub line_spacing: u32,  // >= 1 only. default is 1
@@ -1097,6 +1237,8 @@ impl SortKey {
 pub enum SortSource {
     Variable(AnyVariable),
     Macro(SmartString),
+    /// Open-ended fallback for unknown / future variable names on `<key variable="...">`
+    CustomVariable(Atom),
 }
 
 #[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -1304,6 +1446,8 @@ impl Default for MonthForm {
 pub enum YearForm {
     Long,
     Short,
+    /// CSL-M Japanese imperial calendar year
+    Imperial,
 }
 impl EnumGetAttribute for YearForm {}
 impl Default for YearForm {
@@ -1410,13 +1554,11 @@ pub enum Position {
     #[strum(props(csl = "0", cslM = "0"))]
     IbidWithLocatorNear,
 
-    /// CSL-M only
-    ///
-    /// It [would
-    /// appear](https://github.com/Juris-M/citeproc-js/blob/30ceaf50a0ef86517a9a8cd46362e450133c7f91/src/attributes.js#L165-L172)
-    /// this means `subsequent && NOT near-note`, but it is not defined in any specification.
-    #[strum(props(csl = "0", cslM = "1"))]
+    /// CSL-M: far-note (`subsequent && !near-note`)
     FarNote,
+
+    /// CSL-M: container-subsequent
+    ContainerSubsequent,
 }
 
 impl EnumGetAttribute for Position {}
@@ -1441,6 +1583,7 @@ impl Position {
             (Ibid, Subsequent) => true,
             (FarNote, Subsequent) => true,
             (NearNote, Subsequent) => true,
+            (ContainerSubsequent, Subsequent) => true,
             (x, y) => x == y,
         }
     }
@@ -1451,6 +1594,10 @@ impl Position {
 #[strum(serialize_all = "kebab_case")]
 pub enum PageRangeFormat {
     Chicago,
+    #[strum(serialize = "chicago-15")]
+    Chicago15,
+    #[strum(serialize = "chicago-16")]
+    Chicago16,
     Expanded,
     Minimal,
     MinimalTwo,
@@ -1468,53 +1615,52 @@ pub enum CslType {
     Book,
     Broadcast,
     Chapter,
+    Classic,
+    Collection,
     Dataset,
+    Document,
     Entry,
     EntryDictionary,
     EntryEncyclopedia,
+    Event,
     Figure,
     Graphic,
+    Hearing,
     Interview,
     Legislation,
-    #[strum(serialize = "legal_case")]
+    #[strum(serialize = "legal_case", serialize = "legal-case")]
     LegalCase,
     Manuscript,
     Map,
-    #[strum(serialize = "motion_picture")]
+    #[strum(serialize = "motion_picture", serialize = "motion-picture")]
     MotionPicture,
-    #[strum(serialize = "musical_score")]
+    #[strum(serialize = "musical_score", serialize = "musical-score")]
     MusicalScore,
     Pamphlet,
     PaperConference,
     Patent,
+    Performance,
+    Periodical,
     Post,
     PostWeblog,
-    #[strum(serialize = "personal_communication")]
+    #[strum(serialize = "personal_communication", serialize = "personal-communication")]
     PersonalCommunication,
+    Regulation,
     Report,
     Review,
     ReviewBook,
+    Software,
     Song,
     Speech,
+    Standard,
     Thesis,
     Treaty,
     Webpage,
 
-    /// CSL-M only
-    #[strum(props(csl = "0", cslM = "1"))]
-    Classic,
-    /// CSL-M only
-    #[strum(props(csl = "0", cslM = "1"))]
+    // CSL-M item types (un-gated)
     Video,
-
-    /// feature = "cslm_legal_types"
-    #[strum(props(feature = "cslm_legal_types"))]
     Gazette,
-    /// feature = cslm_legal_types
-    #[strum(props(feature = "cslm_legal_types"))]
-    Hearing,
-    /// feature = cslm_legal_types
-    #[strum(props(feature = "cslm_legal_types"))]
-    Regulation,
+    #[strum(serialize = "legal_commentary", serialize = "legal-commentary")]
+    LegalCommentary,
 }
 impl EnumGetAttribute for CslType {}

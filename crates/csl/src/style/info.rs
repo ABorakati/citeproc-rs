@@ -277,22 +277,40 @@ const DATETIME_HINT: &str = "e.g. \"2019-11-26T19:32:52Z\"";
 struct UpdatedNode(DateTime<FixedOffset>);
 impl FromNode for UpdatedNode {
     fn from_node(node: &Node, _info: &ParseInfo) -> FromNodeResult<Self> {
-        let txt = node.text().filter(|x| !x.is_empty()).ok_or_else(|| {
-            InvalidCsl::no_content(
-                node,
-                "a DateTime representing when the style was last updated",
-                Some(DATETIME_HINT),
-            )
-        })?;
-        let dt = DateTime::parse_from_rfc3339(txt).map_err(|e| {
-            InvalidCsl::new(
-                node,
-                format!(
-                    "Could not parse DateTime, expected {} ({})",
-                    DATETIME_HINT, e
-                ),
-            )
-        })?;
+        let txt = node
+            .text()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| {
+                InvalidCsl::no_content(
+                    node,
+                    "a DateTime representing when the style was last updated",
+                    Some(DATETIME_HINT),
+                )
+            })?;
+        let dt = DateTime::parse_from_rfc3339(txt)
+            .or_else(|e| {
+                let utc = FixedOffset::east_opt(0).unwrap();
+                chrono::NaiveDateTime::parse_from_str(txt, "%Y-%m-%dT%H:%M:%S%.f")
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(txt, "%Y-%m-%dT%H:%M:%S"))
+                    .or_else(|_| {
+                        chrono::NaiveDate::parse_from_str(txt, "%Y-%m-%d")
+                            .ok()
+                            .and_then(|d| d.and_hms_opt(0, 0, 0))
+                            .ok_or(e)
+                    })
+                    .map(|ndt| DateTime::from_naive_utc_and_offset(ndt, utc))
+                    .map_err(|_| e)
+            })
+            .map_err(|e| {
+                InvalidCsl::new(
+                    node,
+                    format!(
+                        "Could not parse DateTime, expected {} ({})",
+                        DATETIME_HINT, e
+                    ),
+                )
+            })?;
         Ok(UpdatedNode(dt))
     }
     fn select_child(node: &Node) -> bool {
@@ -389,7 +407,17 @@ impl FromNode for Info {
         let summary = max_one_child::<LSHelper<SummaryHint>>(node, info, &mut errors);
         let rights = max_one_child(node, info, &mut errors);
         let citation_format = max_one_child::<CitationFormat>(node, info, &mut errors);
-        let categories = many_children::<Category>(node, info, &mut errors);
+        let categories: Vec<Category> = node
+            .children()
+            .filter(Category::select_child)
+            .filter_map(|child| match Category::from_node(&child, info) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::warn!("ignoring unknown <category field>: {}", e);
+                    None
+                }
+            })
+            .collect();
         let parent_link = max_one_child::<ParentLink>(node, info, &mut errors);
         let links = many_children::<Link>(node, info, &mut errors);
         if parent_link.as_ref().map_or(false, |x| x.is_some()) {
@@ -407,9 +435,12 @@ impl FromNode for Info {
         mk_hint!(IssnHint, "issn", None);
         mk_hint!(EIssnHint, "eissn", None);
         mk_hint!(IssnLHint, "issnl", None);
-        let issn = max_one_child::<StringTag<IssnHint>>(node, info, &mut errors);
-        let eissn = max_one_child::<StringTag<EIssnHint>>(node, info, &mut errors);
-        let issnl = max_one_child::<StringTag<IssnLHint>>(node, info, &mut errors);
+        let issn = many_children::<StringTag<IssnHint>>(node, info, &mut errors)
+            .map(|v| v.into_iter().next());
+        let eissn = many_children::<StringTag<EIssnHint>>(node, info, &mut errors)
+            .map(|v| v.into_iter().next());
+        let issnl = many_children::<StringTag<IssnLHint>>(node, info, &mut errors)
+            .map(|v| v.into_iter().next());
         if !errors.is_empty() {
             return Err(CslError(errors));
         }
@@ -421,7 +452,7 @@ impl FromNode for Info {
             summary: summary?.map(Into::into),
             rights: rights?,
             citation_format: citation_format?,
-            categories: categories?,
+            categories,
             parent: parent_link?,
             links: links?,
             issn: issn?.map(|x| x.0),

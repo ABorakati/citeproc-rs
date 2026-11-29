@@ -60,6 +60,9 @@ pub enum AnyTermName {
     Role(RoleTerm),
 
     Ordinal(OrdinalTerm),
+
+    /// CSL-M numbered custom terms (`number-00` .. `number-99`)
+    Numbered(u8),
 }
 
 impl EnumGetAttribute for MonthTerm {}
@@ -76,26 +79,45 @@ impl EnumGetAttribute for TermForm {}
 impl EnumGetAttribute for TermFormExtended {}
 impl EnumGetAttribute for TermPlurality {}
 
+impl AnyTermName {
+    fn lookup_exact(s: &str, features: &Features) -> Option<Self> {
+        if let Ok(v) = MiscTerm::get_attr(s, features) {
+            return Some(AnyTermName::Misc(v));
+        } else if let Ok(v) = MonthTerm::get_attr(s, features) {
+            return Some(AnyTermName::Month(v));
+        } else if let Ok(v) = NumberVariable::get_attr(s, features) {
+            return Some(AnyTermName::Number(v));
+        } else if let Ok(v) = LocatorType::get_attr(s, features) {
+            return Some(AnyTermName::Loc(v));
+        } else if let Ok(v) = SeasonTerm::get_attr(s, features) {
+            return Some(AnyTermName::Season(v));
+        } else if let Ok(v) = QuoteTerm::get_attr(s, features) {
+            return Some(AnyTermName::Quote(v));
+        } else if let Ok(v) = RoleTerm::get_attr(s, features) {
+            return Some(AnyTermName::Role(v));
+        } else if let Ok(v) = OrdinalTerm::get_attr(s, features) {
+            return Some(AnyTermName::Ordinal(v));
+        } else if let Ok(v) = Category::get_attr(s, features) {
+            return Some(AnyTermName::Category(v));
+        } else if let Some(rest) = s.strip_prefix("number-") {
+            if let Ok(n) = rest.parse::<u8>() {
+                return Some(AnyTermName::Numbered(n));
+            }
+        }
+        None
+    }
+}
+
 impl GetAttribute for AnyTermName {
     fn get_attr(s: &str, features: &Features) -> Result<Self, UnknownAttributeValue> {
-        if let Ok(v) = MiscTerm::get_attr(s, features) {
-            return Ok(AnyTermName::Misc(v));
-        } else if let Ok(v) = MonthTerm::get_attr(s, features) {
-            return Ok(AnyTermName::Month(v));
-        } else if let Ok(v) = NumberVariable::get_attr(s, features) {
-            return Ok(AnyTermName::Number(v));
-        } else if let Ok(v) = LocatorType::get_attr(s, features) {
-            return Ok(AnyTermName::Loc(v));
-        } else if let Ok(v) = SeasonTerm::get_attr(s, features) {
-            return Ok(AnyTermName::Season(v));
-        } else if let Ok(v) = QuoteTerm::get_attr(s, features) {
-            return Ok(AnyTermName::Quote(v));
-        } else if let Ok(v) = RoleTerm::get_attr(s, features) {
-            return Ok(AnyTermName::Role(v));
-        } else if let Ok(v) = OrdinalTerm::get_attr(s, features) {
-            return Ok(AnyTermName::Ordinal(v));
-        } else if let Ok(v) = Category::get_attr(s, features) {
-            return Ok(AnyTermName::Category(v));
+        if let Some(v) = Self::lookup_exact(s, features) {
+            return Ok(v);
+        }
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = s.to_ascii_lowercase();
+            if let Some(v) = Self::lookup_exact(&lower, features) {
+                return Ok(v);
+            }
         }
         Err(UnknownAttributeValue::new(s))
     }
@@ -107,6 +129,8 @@ pub enum SimpleTermSelector {
     Misc(MiscTerm, TermFormExtended),
     Category(Category, TermForm),
     Quote(QuoteTerm),
+    /// CSL-M numbered custom terms (`number-00` .. `number-99`)
+    Numbered(u8, TermFormExtended),
 }
 
 impl SimpleTermSelector {
@@ -123,6 +147,10 @@ impl SimpleTermSelector {
                 // Quotes don't do fallback. Not spec'd, but what on earth is the long form of a
                 // close quote mark? "', she said sarcastically."?
                 std::iter::once(SimpleTermSelector::Quote(t)),
+            ),
+            SimpleTermSelector::Numbered(n, form) => Box::new(
+                form.fallback()
+                    .map(move |x| SimpleTermSelector::Numbered(n, x)),
             ),
         }
     }
@@ -240,6 +268,14 @@ impl GenderedTermSelector {
             Number(NumberVariable::Page, x) => Locator(LocatorType::Page, x),
             Number(NumberVariable::Issue, x) => Locator(LocatorType::Issue, x),
             Number(NumberVariable::Volume, x) => Locator(LocatorType::Volume, x),
+            Number(NumberVariable::Part, x) | Number(NumberVariable::PartNumber, x) => {
+                Locator(LocatorType::Part, x)
+            }
+            Number(NumberVariable::PrintingNumber, x) => Number(NumberVariable::Printing, x),
+            Number(NumberVariable::Section, x) => Locator(LocatorType::Section, x),
+            Number(NumberVariable::Supplement, x)
+            | Number(NumberVariable::SupplementNumber, x) => Locator(LocatorType::Supplement, x),
+            Locator(LocatorType::Version, x) => Number(NumberVariable::Version, x),
             g => g,
         }
     }
@@ -288,7 +324,10 @@ pub enum TermForm {
     Long,
     Short,
     Symbol,
-    // XXX form="static", e.g. in jm-oscola, for CSL-M only
+    Verb,
+    VerbShort,
+    /// CSL-M static form (e.g. `<label variable="locator" form="static"/>`)
+    Static,
 }
 
 impl Default for TermForm {
@@ -310,6 +349,9 @@ impl Iterator for TermFallbackIter {
     fn next(&mut self) -> Option<TermForm> {
         use self::TermForm::*;
         let next = match self.0 {
+            Some(VerbShort) => Some(Verb),
+            Some(Verb) => Some(Long),
+            Some(Static) => Some(Long),
             Some(Symbol) => Some(Short),
             Some(Short) => Some(Long),
             _ => None,
@@ -326,6 +368,8 @@ pub enum TermFormExtended {
     Symbol,
     Verb,
     VerbShort,
+    /// CSL-M static form
+    Static,
 }
 
 impl Default for TermFormExtended {
@@ -352,6 +396,7 @@ impl Iterator for TermFallbackExtendedIter {
             Some(VerbShort) => Some(Verb),
             Some(Symbol) => Some(Short),
             Some(Verb) => Some(Long),
+            Some(Static) => Some(Long),
             Some(Short) => Some(Long),
             _ => None,
         };
@@ -491,26 +536,50 @@ pub enum LocatorType {
     Verse,
     Volume,
 
-    #[strum(props(feature = "legal_locators"))]
-    Article,
-    #[strum(props(feature = "legal_locators"))]
-    Subparagraph,
-    #[strum(props(feature = "legal_locators"))]
+    // CSL 1.0.2 locators
+    Act,
+    Appendix,
+    ArticleLocator,
+    Canon,
+    Elocation,
+    Equation,
     Rule,
-    #[strum(props(feature = "legal_locators"))]
-    Subsection,
-    #[strum(props(feature = "legal_locators"))]
-    Schedule,
-    #[strum(props(feature = "legal_locators"))]
-    Title,
-
-    /// feature = term_unpublished
-    #[strum(props(feature = "term_unpublished"))]
-    Unpublished,
-
-    // Not documented but in use?
-    #[strum(props(csl = "0", cslM = "1"))]
+    Scene,
     Supplement,
+    Table,
+    Timestamp,
+    TitleLocator,
+
+    // CSL-M / legal locators (un-gated)
+    Article,
+    Subparagraph,
+    Subsection,
+    Schedule,
+    Title,
+    Unpublished,
+    Addendum,
+    Amendment,
+    Annotation,
+    Bibliography,
+    Clause,
+    Comment,
+    Decision,
+    Department,
+    Example,
+    Field,
+    Hypothetical,
+    Illustration,
+    Introduction,
+    Preamble,
+    Principle,
+    Publication,
+    Randnummer,
+    #[strum(serialize = "series", serialize = "series,")]
+    #[cfg_attr(feature = "serde", serde(rename = "series", alias = "series,"))]
+    Series,
+    Subchapter,
+    Subdivision,
+    Version,
 }
 
 impl Default for LocatorType {
@@ -555,7 +624,7 @@ pub enum RoleTerm {
     Director,
     Editor,
     EditorialDirector,
-    #[strum(serialize = "editortranslator")]
+    #[strum(serialize = "editortranslator", serialize = "editor-translator")]
     EditorTranslator,
     Illustrator,
     Interviewer,
@@ -564,7 +633,7 @@ pub enum RoleTerm {
     ReviewedAuthor,
     Translator,
 
-    // From the CSL-JSON schema
+    // From CSL 1.0.2 / CSL-JSON schema / citeproc-js
     Curator,
     ScriptWriter,
     Performer,
@@ -578,6 +647,8 @@ pub enum RoleTerm {
     SeriesCreator,
     Organizer,
     Host,
+    Commenter,
+    AltTranslator,
 }
 
 impl RoleTerm {
@@ -611,6 +682,8 @@ impl RoleTerm {
             NameVariable::SeriesCreator => RoleTerm::SeriesCreator,
             NameVariable::Organizer => RoleTerm::Organizer,
             NameVariable::Host => RoleTerm::Host,
+            NameVariable::Commenter => RoleTerm::Commenter,
+            NameVariable::AltTranslator => RoleTerm::AltTranslator,
             // CSL-M only
             NameVariable::Authority => {
                 warn!("unimplemented: CSL-M authority role term");
@@ -671,21 +744,30 @@ pub enum Category {
 pub enum MiscTerm {
     Accessed,
     Ad,
+    AdvanceOnlinePublication,
+    Album,
     And,
     #[strum(serialize = "and others")]
     AndOthers,
     Anonymous,
     At,
+    AudioRecording,
     #[strum(serialize = "available at")]
     AvailableAt,
     Bc,
+    Bce,
     By,
+    Ce,
     Circa,
     Cited,
-    // Edition,
+    Colon,
+    Comma,
+    // Edition and Version are gendered NumberVariable terms
     EtAl,
+    Film,
     Forthcoming,
     From,
+    Henceforth,
     Ibid,
     In,
     #[strum(serialize = "in press")]
@@ -693,15 +775,82 @@ pub enum MiscTerm {
     Internet,
     Interview,
     Letter,
+    LocCit,
     #[strum(serialize = "no date")]
     NoDate,
+    NoPlace,
+    NoPublisher,
+    On,
     Online,
+    OpCit,
+    OriginalWorkPublished,
+    #[strum(serialize = "personal-communication", serialize = "personal_communication")]
+    PersonalCommunication,
+    Podcast,
+    PodcastEpisode,
+    Preprint,
     #[strum(serialize = "presented at")]
     PresentedAt,
+    RadioBroadcast,
+    RadioSeries,
+    RadioSeriesEpisode,
     Reference,
     Retrieved,
+    ReviewOf,
     Scale,
-    Version,
+    Semicolon,
+    SpecialIssue,
+    SpecialSection,
+    TelevisionBroadcast,
+    TelevisionSeries,
+    TelevisionSeriesEpisode,
+    Video,
+    WorkingPaper,
+
+    // CSL 1.0.2 item-type terms (book, chapter, figure are in LocatorType; interview is above)
+    Article,
+    ArticleJournal,
+    ArticleMagazine,
+    ArticleNewspaper,
+    Bill,
+    Broadcast,
+    Classic,
+    Collection,
+    Dataset,
+    Document,
+    Entry,
+    EntryDictionary,
+    EntryEncyclopedia,
+    Event,
+    Graphic,
+    Hearing,
+    #[strum(serialize = "legal_case")]
+    LegalCase,
+    Legislation,
+    Manuscript,
+    Map,
+    #[strum(serialize = "motion_picture")]
+    MotionPicture,
+    #[strum(serialize = "musical_score")]
+    MusicalScore,
+    Pamphlet,
+    PaperConference,
+    Patent,
+    Performance,
+    Periodical,
+    Post,
+    PostWeblog,
+    Regulation,
+    Report,
+    Review,
+    ReviewBook,
+    Software,
+    Song,
+    Speech,
+    Standard,
+    Thesis,
+    Treaty,
+    Webpage,
 
     // not technically in the list in either spec:
 

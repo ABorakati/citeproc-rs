@@ -5,7 +5,7 @@ expression: "parse_as::<StyleMeta>(indoc::indoc! {\n                          r#
 {
   "info": {
     "id": "dependent-style",
-    "updated": "2020-01-01T00:00:00+00:00",
+    "updated": "2020-01-01T00:00:00Z",
     "title": {
       "value": "A Dependent Style",
       "lang": null

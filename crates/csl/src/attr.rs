@@ -180,6 +180,30 @@ pub(crate) fn attribute_option<T: GetAttribute>(
     T::attribute_option(node, attr, info)
 }
 
+#[inline]
+pub(crate) fn attribute_option_forgiving<T: GetAttribute>(
+    node: &Node,
+    attr: impl Into<ExpName>,
+    info: &ParseInfo,
+) -> Option<T> {
+    let attr = attr.into();
+    match node.attribute(attr) {
+        Some(a) => match T::get_attr(a, &info.features) {
+            Ok(val) => Some(val),
+            Err(_) => {
+                log::warn!(
+                    "ignoring unknown attribute value {:?}=\"{}\" on <{}>",
+                    attr,
+                    a,
+                    node.tag_name().name()
+                );
+                None
+            }
+        },
+        None => None,
+    }
+}
+
 pub(crate) fn attribute_optional<T: Default + GetAttribute>(
     node: &Node,
     attr: impl Into<ExpName>,
@@ -188,6 +212,16 @@ pub(crate) fn attribute_optional<T: Default + GetAttribute>(
     T::attribute_default(node, attr, info)
 }
 
+#[inline]
+pub(crate) fn attribute_optional_forgiving<T: Default + GetAttribute>(
+    node: &Node,
+    attr: impl Into<ExpName>,
+    info: &ParseInfo,
+) -> T {
+    attribute_option_forgiving(node, attr, info).unwrap_or_else(Default::default)
+}
+
+#[allow(dead_code)]
 pub(crate) fn attribute_array_var<T: GetAttribute>(
     node: &Node,
     attr: &'static str,
@@ -216,6 +250,7 @@ pub(crate) fn attribute_array_var<T: GetAttribute>(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn attribute_array<T: GetAttribute>(
     node: &Node,
     attr: &'static str,

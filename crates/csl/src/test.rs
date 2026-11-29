@@ -53,13 +53,18 @@ fn intext() {
         </style>"#,
         options.clone()
     );
-    assert_snapshot_err!(
-        Style,
-        r#"<style class="in-text">
-             <citation><layout></layout></citation>
-             <intext><layout></layout></intext>
-         </style>"#
-    );
+    // <intext> is also accepted without an explicit <features> block (citeproc-js compatibility)
+    let style_no_feat = Style::parse_for_test(
+        indoc::indoc!(
+            r#"<style class="in-text">
+                <citation><layout></layout></citation>
+                <intext><layout></layout></intext>
+            </style>"#
+        ),
+        None,
+    )
+    .expect("<intext> should parse without explicit feature flag");
+    assert!(style_no_feat.intext.is_some());
 }
 
 #[test]
@@ -170,3 +175,224 @@ fn wrong_tag_name() {
     "#
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_all_official_locales() {
+    use std::fs;
+    use std::path::Path;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../locales/data");
+    let mut entries: Vec<_> = fs::read_dir(&dir)
+        .expect("read locales/data dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map_or(false, |n| n.starts_with("locales-") && n.ends_with(".xml"))
+        })
+        .collect();
+    entries.sort();
+    assert!(
+        entries.len() >= 63,
+        "expected at least 63 locale files, found {}",
+        entries.len()
+    );
+    let mut failures = Vec::new();
+    for path in &entries {
+        let xml = fs::read_to_string(path).expect("read locale xml");
+        if let Err(e) = Locale::parse(&xml) {
+            failures.push((
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                format!("{}", e),
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        for (name, err) in &failures {
+            eprintln!("LOCALE FAIL {}: {}", name, err);
+        }
+        panic!(
+            "{} / {} locale files failed to parse",
+            failures.len(),
+            entries.len()
+        );
+    }
+}
+
+#[test]
+fn test_csl_102_features() {
+    let xml = indoc::indoc!(
+        r#"
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0.2"
+               default-locale="en-US-x-sort-ja-alalc97" page-range-format="chicago-16">
+          <info>
+            <id>http://example.org/csl-102</id>
+            <title>CSL 1.0.2 Test</title>
+            <updated>2024-01-01T00:00:00</updated>
+            <issn>1234-5678</issn>
+            <issn>8765-4321</issn>
+          </info>
+          <locale xml:lang="en">
+            <terms>
+              <term name="editor-translator" form="short">ed. &amp; trans.</term>
+              <term name="advance-online-publication">advance online publication</term>
+              <term name="review-of">review of</term>
+              <term name="hearing" form="verb">testimony of</term>
+            </terms>
+          </locale>
+          <citation>
+            <layout>
+              <choose>
+                <if type="software standard periodical collection document event performance classic hearing regulation" match="any">
+                  <number variable="version"/>
+                  <number variable="part-number"/>
+                  <number variable="supplement-number"/>
+                  <number variable="printing-number"/>
+                  <label variable="version" form="short"/>
+                  <label variable="section" form="symbol"/>
+                  <text variable="volume-title"/>
+                  <text variable="event-title"/>
+                  <text variable="part-title"/>
+                  <text variable="reviewed-genre"/>
+                  <text variable="archive_collection"/>
+                  <text variable="citation-key"/>
+                  <date variable="available-date" form="text"/>
+                  <names variable="editor-translator chair compiler contributor curator executive-producer guest host narrator organizer performer producer script-writer series-creator"/>
+                  <text term="advance-online-publication"/>
+                  <text term="preprint"/>
+                  <text term="review-of"/>
+                  <text term="original-work-published"/>
+                  <text term="hearing" form="verb"/>
+                  <text term="volume" form="verb-short"/>
+                </if>
+                <else-if locator="act appendix article-locator canon elocation equation rule scene subsection table timestamp title title-locator" match="any">
+                  <text variable="locator"/>
+                </else-if>
+              </choose>
+            </layout>
+          </citation>
+        </style>
+        "#
+    );
+    let style = Style::parse(xml).expect("CSL 1.0.2 style should parse cleanly");
+    assert_eq!(style.page_range_format, Some(PageRangeFormat::Chicago16));
+    assert_eq!(style.default_locale, Some(Lang::en_us()));
+
+    // Also test chicago-15
+    assert_eq!(
+        PageRangeFormat::get_attr("chicago-15", &Features::default()),
+        Ok(PageRangeFormat::Chicago15)
+    );
+}
+
+#[test]
+fn test_cslm_features() {
+    let xml = indoc::indoc!(
+        r#"
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.1mlz1" default-locale="ja-JP-x-translit-ja-alalc97">
+          <info>
+            <id>http://example.org/cslm</id>
+            <title>CSL-M Test</title>
+            <updated>2024-01-01T00:00:00Z</updated>
+          </info>
+          <locale>
+            <court-class name="admin" country="fi" courts="hao kho"/>
+            <terms>
+              <term name="number-00">UN Sales No.</term>
+              <term name="paragraph" form="static">[para]</term>
+            </terms>
+          </locale>
+          <citation>
+            <layout locale="ja">
+              <text term="number-00"/>
+              <date variable="issued">
+                <date-part name="year" form="imperial"/>
+              </date>
+              <alternative prefix="(" suffix=")">
+                <alternative-text/>
+              </alternative>
+            </layout>
+            <layout>
+              <choose>
+                <if>
+                  <conditions match="all">
+                    <condition has-to-month-or-season="issued" has-year-only="issued" has-day="issued"/>
+                    <condition context="alternative" container-subsequent="true" has-subunit="true" country="at" court-class="o1" is-multiple="author" cite-form="short"/>
+                    <condition disambiguate="check-ambiguity-and-backreference" position="container-subsequent"/>
+                  </conditions>
+                  <names variable="author">
+                    <name/>
+                    <institution and="none" institution-parts="short-long"/>
+                  </names>
+                  <label variable="locator" form="static"/>
+                  <number variable="version" text-case="normal"/>
+                </if>
+              </choose>
+            </layout>
+          </citation>
+        </style>
+        "#
+    );
+    let style = Style::parse(xml).expect("CSL-M 1.1mlz1 style should parse cleanly");
+    assert_eq!(style.citation.locale_layouts.len(), 1);
+    assert!(style.features.condition_date_parts);
+    assert!(style.features.conditions);
+}
+
+#[test]
+fn test_forward_compatible_open_ended_parsing() {
+    let xml = indoc::indoc!(
+        r#"
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.3"
+               page-range-format="chicago-25" future-style-attr="enabled">
+          <info>
+            <id>http://example.org/future</id>
+            <title>Future CSL 1.3 Style</title>
+            <updated>2030-01-01T00:00:00Z</updated>
+            <category field="quantum-computing"/>
+          </info>
+          <future-top-level-section foo="bar"/>
+          <locale xml:lang="en-US">
+            <terms>
+              <term name="future-custom-term">Future Term</term>
+              <term name="future-custom-term" form="short">Fut.</term>
+            </terms>
+          </locale>
+          <citation>
+            <sort>
+              <key variable="future-sort-var"/>
+            </sort>
+            <layout>
+              <choose>
+                <if type="future-item-type" variable="future-var" is-numeric="future-num" locator="future-loc" future-condition="yes">
+                  <text variable="future-var"/>
+                  <text term="future-custom-term" form="short"/>
+                  <number variable="future-num"/>
+                  <label variable="future-num"/>
+                  <date variable="future-date" form="text"/>
+                  <names variable="author future-role"/>
+                  <future-body-element attr="123"/>
+                </if>
+              </choose>
+            </layout>
+          </citation>
+        </style>
+        "#
+    );
+    let style = Style::parse(xml).expect("Future/custom CSL style should parse cleanly");
+    let loc = style
+        .locale_overrides
+        .get(&Some(Lang::en_us()))
+        .expect("inline en-US locale");
+    assert_eq!(
+        loc.get_custom_term(&Atom::from("future-custom-term"), TermFormExtended::Short, false),
+        Some("Fut.")
+    );
+    assert_eq!(
+        loc.get_custom_term(&Atom::from("future-custom-term"), TermFormExtended::Long, false),
+        Some("Future Term")
+    );
+}
+
+

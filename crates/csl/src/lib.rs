@@ -110,6 +110,7 @@ pub mod style;
 pub mod terms;
 pub mod variables;
 pub mod version;
+pub mod xml_json;
 
 #[cfg(test)]
 mod test;
@@ -121,6 +122,10 @@ pub use self::style::{dependent::*, info::*, *};
 pub use self::terms::*;
 pub use self::variables::*;
 pub use self::version::*;
+pub use self::xml_json::{
+    parse_citeproc_js_locale_json, parse_citeproc_js_style_json,
+    parse_citeproc_js_style_json_with_opts, xml_json_to_xml,
+};
 
 use self::attr::*;
 use fnv::FnvHashMap;
@@ -149,7 +154,14 @@ impl Style {
         Style::parse_with_opts(xml, ParseOptions::default())
     }
     pub fn parse_with_opts(xml: &str, options: ParseOptions) -> Result<Self, StyleError> {
-        let doc = Document::parse(xml)?;
+        let converted;
+        let xml_str = if xml.trim_start().starts_with('{') {
+            converted = crate::xml_json::xml_json_to_xml(xml)?;
+            converted.as_str()
+        } else {
+            xml
+        };
+        let doc = Document::parse(xml_str)?;
         let node = &doc.root_element();
 
         if node.tag_name().name() != "style" {
@@ -289,15 +301,44 @@ impl AttrChecker for Affixes {
 impl FromNode for Formatting {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         Ok(Formatting {
-            font_style: attribute_option(node, "font-style", info)?,
-            font_variant: attribute_option(node, "font-variant", info)?,
-            font_weight: attribute_option(node, "font-weight", info)?,
-            text_decoration: attribute_option(node, "text-decoration", info)?,
-            vertical_alignment: attribute_option(node, "vertical-align", info)?,
+            font_style: attribute_option_forgiving(node, "font-style", info),
+            font_variant: attribute_option_forgiving(node, "font-variant", info),
+            font_weight: attribute_option_forgiving(node, "font-weight", info),
+            text_decoration: attribute_option_forgiving(node, "text-decoration", info),
+            vertical_alignment: attribute_option_forgiving(node, "vertical-align", info),
             // TODO: carry options from root
             // hyperlink: String::from(""),
         })
     }
+}
+
+fn split_layouts(
+    node: &Node,
+    parent_tag: &str,
+    info: &ParseInfo,
+) -> FromNodeResult<(Layout, Vec<Layout>)> {
+    let layout_nodes: Vec<_> = node
+        .children()
+        .filter(|n| n.has_tag_name("layout"))
+        .collect();
+    if layout_nodes.is_empty() {
+        return Err(InvalidCsl::new(
+            node,
+            format!("<{}> must contain at least one <layout>", parent_tag),
+        )
+        .into());
+    }
+    let mut parsed: Vec<Layout> = layout_nodes
+        .iter()
+        .map(|ln| Layout::from_node(ln, info))
+        .partition_results()?;
+    // In CSL-M multi-layout styles, locale-specific layouts come before the default (no-locale) layout.
+    let default_idx = parsed
+        .iter()
+        .rposition(|l| l.locale.is_empty())
+        .unwrap_or(parsed.len() - 1);
+    let default_layout = parsed.remove(default_idx);
+    Ok((default_layout, parsed))
 }
 
 impl FromNode for Citation {
@@ -306,17 +347,7 @@ impl FromNode for Citation {
     }
     const CHILD_DESC: &'static str = "citation";
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        // TODO: remove collect() using Peekable
-        let layouts: Vec<_> = node
-            .children()
-            .filter(|n| n.has_tag_name("layout"))
-            .collect();
-        if layouts.len() != 1 {
-            return Err(
-                InvalidCsl::new(node, "<citation> must contain exactly one <layout>").into(),
-            );
-        }
-        let layout_node = layouts[0];
+        let (layout, locale_layouts) = split_layouts(node, "citation", info)?;
         let sorts: Vec<_> = node.children().filter(|n| n.has_tag_name("sort")).collect();
         if sorts.len() > 1 {
             return Err(InvalidCsl::new(node, "<citation> can only contain one <sort>").into());
@@ -339,25 +370,26 @@ impl FromNode for Citation {
                 info,
                 false,
             )?,
-            givenname_disambiguation_rule: attribute_optional(
+            givenname_disambiguation_rule: attribute_optional_forgiving(
                 node,
                 "givenname-disambiguation-rule",
                 info,
-            )?,
+            ),
             disambiguate_add_year_suffix: bool::attribute_default_val(
                 node,
                 "disambiguate-add-year-suffix",
                 info,
                 false,
             )?,
-            layout: Layout::from_node(&layout_node, info)?,
+            layout,
+            locale_layouts,
             name_inheritance: Name::from_node(&node, info)?,
             names_delimiter: attribute_option(node, "names-delimiter", info)?,
             near_note_distance: attribute_option_int(node, "near-note-distance")?.unwrap_or(5),
             cite_group_delimiter: attribute_option(node, "cite-group-delimiter", info)?,
             year_suffix_delimiter: attribute_option(node, "year-suffix-delimiter", info)?,
             after_collapse_delimiter: attribute_option(node, "after-collapse-delimiter", info)?,
-            collapse: attribute_option(node, "collapse", info)?,
+            collapse: attribute_option_forgiving(node, "collapse", info),
             sort,
         })
     }
@@ -395,19 +427,19 @@ impl FromNode for SortSource {
         match (macro_, variable) {
             (Some(mac), None) => {
                 let mac: SmartString = mac.into();
-                if !info.macros.as_ref().map_or(false, |ms| ms.contains(&mac)) {
-                    return Err(
-                        InvalidCsl::new(node, format!("macro `{}` not defined", mac)).into(),
-                    );
+                if let Some(ms) = info.macros.as_ref() {
+                    if !ms.contains(&mac) {
+                        return Err(
+                            InvalidCsl::new(node, format!("macro `{}` not defined", mac)).into(),
+                        );
+                    }
                 }
                 Ok(SortSource::Macro(mac))
             }
-            (None, Some(_)) => Ok(SortSource::Variable(attribute_var_type(
-                node,
-                "variable",
-                NeedVarType::Any,
-                info,
-            )?)),
+            (None, Some(v)) => match AnyVariable::get_attr(v, &info.features) {
+                Ok(av) => Ok(SortSource::Variable(av)),
+                Err(_) => Ok(SortSource::CustomVariable(Atom::from(v))),
+            },
             _ => Err(InvalidCsl::new(node, err).into()),
         }
     }
@@ -439,19 +471,9 @@ impl FromNode for Bibliography {
     }
     const CHILD_DESC: &'static str = "bibliography";
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        // TODO: layouts matching locales in CSL-M mode
         // TODO: make sure that all elements are under the control of a display attribute
         //       if any of them are
-        let layouts: Vec<_> = node
-            .children()
-            .filter(|n| n.has_tag_name("layout"))
-            .collect();
-        if layouts.len() != 1 {
-            return Err(
-                InvalidCsl::new(node, "<citation> must contain exactly one <layout>").into(),
-            );
-        }
-        let layout_node = layouts[0];
+        let (layout, locale_layouts) = split_layouts(node, "bibliography", info)?;
         let line_spacing = attribute_int(node, "line-spacing", 1)?;
         if line_spacing < 1 {
             return Err(InvalidCsl::new(node, "line-spacing must be >= 1").into());
@@ -468,9 +490,10 @@ impl FromNode for Bibliography {
         };
         Ok(Bibliography {
             sort,
-            layout: Layout::from_node(&layout_node, info)?,
+            layout,
+            locale_layouts,
             hanging_indent: bool::attribute_default_val(node, "hanging-indent", info, false)?,
-            second_field_align: attribute_option(node, "second-field-align", info)?,
+            second_field_align: attribute_option_forgiving(node, "second-field-align", info),
             line_spacing,
             entry_spacing,
             name_inheritance: Name::from_node(&node, info)?,
@@ -479,11 +502,11 @@ impl FromNode for Bibliography {
                 "subsequent-author-substitute",
                 info,
             )?,
-            subsequent_author_substitute_rule: attribute_optional(
+            subsequent_author_substitute_rule: attribute_optional_forgiving(
                 node,
                 "subsequent-author-substitute-rule",
                 info,
-            )?,
+            ),
             names_delimiter: attribute_option(node, "names-delimiter", info)?,
         })
     }
@@ -500,11 +523,25 @@ impl FromNode for Layout {
             .filter(|n| n.is_element())
             .map(|el| Element::from_node(&el, info))
             .partition_results()?;
+        let locale = node
+            .attribute("locale")
+            .map(|s| {
+                s.split_whitespace()
+                    .filter_map(|tok| match Lang::get_attr(tok, &info.features) {
+                        Ok(l) => Some(l),
+                        Err(_) => {
+                            warn!("ignoring unknown layout locale \"{}\"", tok);
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Layout {
             formatting: Option::from_node(node, info)?,
             affixes: Option::from_node(node, info)?,
             delimiter: attribute_option(node, "delimiter", info)?,
-            locale: attribute_array(node, "locale", info)?,
+            locale,
             elements,
         })
     }
@@ -549,6 +586,10 @@ impl TextTermSelector {
                 read_term_form()?,
             ))),
             Quote(t) => Ok(TextTermSelector::Simple(SimpleTermSelector::Quote(t))),
+            Numbered(n) => Ok(TextTermSelector::Simple(SimpleTermSelector::Numbered(
+                n,
+                read_term_form_extended()?,
+            ))),
             Role(t) => Ok(TextTermSelector::Role(RoleTermSelector(
                 t,
                 read_term_form_extended()?,
@@ -601,12 +642,12 @@ impl FromNode for LabelElement {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         Ok(LabelElement {
             variable: attribute_var_type(node, "variable", NeedVarType::NumberVariable, info)?,
-            form: attribute_optional(node, "form", info)?,
+            form: attribute_optional_forgiving(node, "form", info),
             formatting: Option::from_node(node, info)?,
             affixes: Option::from_node(node, info)?,
             strip_periods: bool::attribute_default_val(node, "strip-periods", info, false)?,
-            text_case: TextCase::from_node(node, info)?,
-            plural: attribute_optional(node, "plural", info)?,
+            text_case: attribute_optional_forgiving(node, "text-case", info),
+            plural: attribute_optional_forgiving(node, "plural", info),
         })
     }
 }
@@ -622,22 +663,34 @@ impl FromNode for TextElement {
         let source = match (macro_, value, variable, term) {
             (Some(mac), None, None, None) => {
                 let mac: SmartString = mac.into();
-                if !info.macros.as_ref().map_or(false, |ms| ms.contains(&mac)) {
-                    return Err(
-                        InvalidCsl::new(node, format!("macro `{}` not defined", mac)).into(),
-                    );
+                if let Some(ms) = info.macros.as_ref() {
+                    if !ms.contains(&mac) {
+                        return Err(
+                            InvalidCsl::new(node, format!("macro `{}` not defined", mac)).into(),
+                        );
+                    }
                 }
                 TextSource::Macro(mac)
             }
             (None, Some(val), None, None) => TextSource::Value(val.into()),
-            (None, None, Some(_vv), None) => TextSource::Variable(
-                attribute_var_type(node, "variable", NeedVarType::TextVariable, info)?,
-                attribute_optional(node, "form", info)?,
-            ),
-            (None, None, None, Some(_tt)) => TextSource::Term(
-                TextTermSelector::from_node(node, info)?,
-                bool::attribute_default_val(node, "plural", info, false)?,
-            ),
+            (None, None, Some(vv), None) => {
+                let form: VariableForm = attribute_optional_forgiving(node, "form", info);
+                match StandardVariable::get_attr(vv, &info.features) {
+                    Ok(sv) => TextSource::Variable(sv, form),
+                    Err(_) => TextSource::CustomVariable(Atom::from(vv), form),
+                }
+            }
+            (None, None, None, Some(tt)) => {
+                let plural = bool::attribute_default_val(node, "plural", info, false)?;
+                match TextTermSelector::from_node(node, info) {
+                    Ok(sel) => TextSource::Term(sel, plural),
+                    Err(_) => {
+                        let form: TermFormExtended =
+                            attribute_optional_forgiving(node, "form", info);
+                        TextSource::CustomTerm(Atom::from(tt), form, plural)
+                    }
+                }
+            }
             _ => return Err(InvalidCsl::new(node, invalid).into()),
         };
 
@@ -645,8 +698,8 @@ impl FromNode for TextElement {
         let affixes = Option::from_node(node, info)?;
         let quotes = bool::attribute_default_val(node, "quotes", info, false)?;
         let strip_periods = bool::attribute_default_val(node, "strip-periods", info, false)?;
-        let text_case = TextCase::from_node(node, info)?;
-        let display = attribute_option(node, "display", info)?;
+        let text_case = attribute_optional_forgiving(node, "text-case", info);
+        let display = attribute_option_forgiving(node, "display", info);
 
         Ok(TextElement {
             source,
@@ -664,11 +717,11 @@ impl FromNode for NumberElement {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         Ok(NumberElement {
             variable: attribute_var_type(node, "variable", NeedVarType::NumberVariable, info)?,
-            form: attribute_optional(node, "form", info)?,
+            form: attribute_optional_forgiving(node, "form", info),
             formatting: Option::from_node(node, info)?,
             affixes: Option::from_node(node, info)?,
-            text_case: attribute_optional(node, "text-case", info)?,
-            display: attribute_option(node, "display", info)?,
+            text_case: attribute_optional_forgiving(node, "text-case", info),
+            display: attribute_option_forgiving(node, "display", info),
         })
     }
 }
@@ -742,38 +795,215 @@ impl From<Vec<CslError>> for ConditionError {
     }
 }
 
+fn parse_cond_list<T: GetAttribute>(
+    node: &Node,
+    attr: &str,
+    info: &ParseInfo,
+    known: &mut Vec<T>,
+    unknown: &mut Vec<Atom>,
+) {
+    if let Some(raw) = node.attribute(attr) {
+        for tok in raw.split_whitespace() {
+            match T::get_attr(tok, &info.features) {
+                Ok(val) => known.push(val),
+                Err(_) => unknown.push(Atom::from(tok)),
+            }
+        }
+    }
+}
+
+fn parse_cond_date_list(
+    node: &Node,
+    attr: &str,
+    info: &ParseInfo,
+    known: &mut Vec<DateVariable>,
+    custom_conditions: &mut Vec<(Atom, Atom)>,
+) {
+    if let Some(raw) = node.attribute(attr) {
+        for tok in raw.split_whitespace() {
+            match DateVariable::get_attr(tok, &info.features) {
+                Ok(val) => known.push(val),
+                Err(_) => custom_conditions.push((Atom::from(attr), Atom::from(tok))),
+            }
+        }
+    }
+}
+
+fn parse_cond_strings(node: &Node, attr: &str) -> Vec<SmartString> {
+    node.attribute(attr)
+        .map(|s| s.split_whitespace().map(SmartString::from).collect())
+        .unwrap_or_default()
+}
+
+fn parse_cond_bool(node: &Node, attr: &str) -> Option<bool> {
+    node.attribute(attr).map(|v| match v {
+        "false" => false,
+        "true" => true,
+        other => {
+            log::debug!("treating {}=\"{}\" as true", attr, other);
+            true
+        }
+    })
+}
+
 impl ConditionParser {
     fn from_node_custom(node: &Node, info: &ParseInfo) -> Result<Self, ConditionError> {
-        let (has_year_only, has_month_or_season, has_day) = if info.features.condition_date_parts {
-            (
-                attribute_array_var(node, "has-year-only", NeedVarType::CondDate, info)?,
-                attribute_array_var(node, "has-month-or-season", NeedVarType::CondDate, info)?,
-                attribute_array_var(node, "has-day", NeedVarType::CondDate, info)?,
-            )
-        } else {
-            Default::default()
-        };
+        let mut custom_type = Vec::new();
+        let mut custom_variable = Vec::new();
+        let mut custom_is_numeric = Vec::new();
+        let mut custom_locator = Vec::new();
+        let mut custom_position = Vec::new();
+        let mut custom_is_plural = Vec::new();
+        let mut custom_conditions = Vec::new();
+
+        let mut variable = Vec::new();
+        parse_cond_list(node, "variable", info, &mut variable, &mut custom_variable);
+
+        let mut position = Vec::new();
+        parse_cond_list(node, "position", info, &mut position, &mut custom_position);
+
+        let mut is_plural = Vec::new();
+        parse_cond_list(
+            node,
+            "is-plural",
+            info,
+            &mut is_plural,
+            &mut custom_is_plural,
+        );
+
+        let mut csl_type = Vec::new();
+        parse_cond_list(node, "type", info, &mut csl_type, &mut custom_type);
+
+        let mut locator = Vec::new();
+        parse_cond_list(node, "locator", info, &mut locator, &mut custom_locator);
+
+        let mut is_numeric = Vec::new();
+        parse_cond_list(
+            node,
+            "is-numeric",
+            info,
+            &mut is_numeric,
+            &mut custom_is_numeric,
+        );
+
+        let mut is_uncertain_date = Vec::new();
+        parse_cond_date_list(
+            node,
+            "is-uncertain-date",
+            info,
+            &mut is_uncertain_date,
+            &mut custom_conditions,
+        );
+
+        let mut has_year_only = Vec::new();
+        parse_cond_date_list(
+            node,
+            "has-year-only",
+            info,
+            &mut has_year_only,
+            &mut custom_conditions,
+        );
+
+        let mut has_month_or_season = Vec::new();
+        parse_cond_date_list(
+            node,
+            "has-month-or-season",
+            info,
+            &mut has_month_or_season,
+            &mut custom_conditions,
+        );
+        parse_cond_date_list(
+            node,
+            "has-to-month-or-season",
+            info,
+            &mut has_month_or_season,
+            &mut custom_conditions,
+        );
+
+        let mut has_day = Vec::new();
+        parse_cond_date_list(node, "has-day", info, &mut has_day, &mut custom_conditions);
+
+        let mut is_multiple = Vec::new();
+        let mut custom_is_multiple = Vec::new();
+        parse_cond_list(
+            node,
+            "is-multiple",
+            info,
+            &mut is_multiple,
+            &mut custom_is_multiple,
+        );
+        for tok in custom_is_multiple {
+            custom_conditions.push((Atom::from("is-multiple"), tok));
+        }
+
+        // Capture any unknown / future condition attributes so styles never fail as unconditional
+        for attr in node.attributes() {
+            match attr.name() {
+                "match"
+                | "jurisdiction"
+                | "subjurisdictions"
+                | "context"
+                | "disambiguate"
+                | "variable"
+                | "position"
+                | "is-plural"
+                | "type"
+                | "locator"
+                | "is-uncertain-date"
+                | "is-numeric"
+                | "has-year-only"
+                | "has-month-or-season"
+                | "has-to-month-or-season"
+                | "has-day"
+                | "container-multiple"
+                | "container-subsequent"
+                | "country"
+                | "court-class"
+                | "locale"
+                | "number"
+                | "page"
+                | "is-multiple"
+                | "has-subunit"
+                | "cite-form" => {}
+                other => {
+                    custom_conditions.push((Atom::from(other), Atom::from(attr.value())));
+                }
+            }
+        }
+
         let cond = ConditionParser {
-            match_type: Match::from_node(node, info)?,
+            match_type: attribute_optional_forgiving(node, "match", info),
             jurisdiction: attribute_option(node, "jurisdiction", info)?,
             subjurisdictions: attribute_option_int(node, "subjurisdictions")?,
-            context: attribute_option(node, "context", info)?,
-            disambiguate: bool::attribute_option(node, "disambiguate", info)?,
-            variable: attribute_array_var(node, "variable", NeedVarType::Any, info)?,
-            position: attribute_array_var(node, "position", NeedVarType::CondPosition, info)?,
-            is_plural: attribute_array_var(node, "is-plural", NeedVarType::CondIsPlural, info)?,
-            csl_type: attribute_array_var(node, "type", NeedVarType::CondType, info)?,
-            locator: attribute_array_var(node, "locator", NeedVarType::CondLocator, info)?,
-            is_uncertain_date: attribute_array_var(
-                node,
-                "is-uncertain-date",
-                NeedVarType::CondDate,
-                info,
-            )?,
-            is_numeric: attribute_array_var(node, "is-numeric", NeedVarType::Any, info)?,
+            context: attribute_option_forgiving(node, "context", info),
+            disambiguate: parse_cond_bool(node, "disambiguate"),
+            variable,
+            position,
+            is_plural,
+            csl_type,
+            locator,
+            is_uncertain_date,
+            is_numeric,
             has_year_only,
             has_month_or_season,
             has_day,
+            container_multiple: parse_cond_bool(node, "container-multiple"),
+            container_subsequent: parse_cond_bool(node, "container-subsequent"),
+            country: parse_cond_strings(node, "country"),
+            court_class: parse_cond_strings(node, "court-class"),
+            locale: parse_cond_strings(node, "locale"),
+            number: parse_cond_strings(node, "number"),
+            page: parse_cond_strings(node, "page"),
+            is_multiple,
+            has_subunit: parse_cond_bool(node, "has-subunit"),
+            cite_form: parse_cond_strings(node, "cite-form"),
+            custom_type,
+            custom_variable,
+            custom_is_numeric,
+            custom_locator,
+            custom_position,
+            custom_is_plural,
+            custom_conditions,
         };
         // technically, only a match="..." on an <if> is ignored when a <conditions> block is
         // present, but that's ok
@@ -790,7 +1020,7 @@ impl ConditionParser {
 
 impl FromNode for Conditions {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        let match_type = attribute_required(node, "match", info)?;
+        let match_type = attribute_optional_forgiving(node, "match", info);
         let conds = node
             .children()
             .filter(|n| n.has_tag_name("condition"))
@@ -810,7 +1040,6 @@ impl CondSet {
     }
 }
 
-// TODO: need context to determine if the CSL-M syntax can be used
 impl FromNode for IfThen {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         let tag = "if or else-if";
@@ -822,23 +1051,9 @@ impl FromNode for IfThen {
         let own_conditions: Result<Conditions, ConditionError> =
             CondSet::from_node_custom(node, info).map(|c| Conditions(Match::All, vec![c]));
 
-        // these are child nodes
-        let sub_conditions: Result<Option<Conditions>, CslError> = if info.features.conditions {
-            // TODO: only accept <conditions> in head position
-            max1_child(tag, "conditions", node.children(), info)
-        } else if let Some(invalid) = node
-            .children()
-            .filter(|n| n.has_tag_name("conditions"))
-            .nth(0)
-        {
-            Err(InvalidCsl::new(
-                &invalid,
-                "You must opt-in to the `conditions` feature to use <conditions>",
-            )
-            .into())
-        } else {
-            Ok(None)
-        };
+        // these are child nodes (always accepted for CSL-M / forward compatibility)
+        let sub_conditions: Result<Option<Conditions>, CslError> =
+            max1_child(tag, "conditions", node.children(), info);
 
         use self::ConditionError::*;
 
@@ -973,30 +1188,7 @@ where
 
 impl FromNode for TextCase {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        Ok(attribute_optional(node, "text-case", info)?)
-    }
-}
-
-fn disallow_default<T: Default + FromNode + AttrChecker>(
-    node: &Node,
-    disallow: bool,
-    info: &ParseInfo,
-) -> Result<T, CslError> {
-    if disallow {
-        if T::is_on_node(node) {
-            Err(InvalidCsl::new(
-                node,
-                &format!(
-                    "Disallowed attribute on node: {:?}",
-                    T::relevant_attrs(node)
-                ),
-            )
-            .into())
-        } else {
-            Ok(T::default())
-        }
-    } else {
-        T::from_node(node, info)
+        Ok(attribute_optional_forgiving(node, "text-case", info))
     }
 }
 
@@ -1004,19 +1196,25 @@ impl DatePart {
     fn from_node_dp(node: &Node, full: bool, info: &ParseInfo) -> FromNodeResult<Self> {
         let name: DatePartName = attribute_required(node, "name", info)?;
         let form = match name {
-            DatePartName::Year => DatePartForm::Year(attribute_optional(node, "form", info)?),
+            DatePartName::Year => {
+                DatePartForm::Year(attribute_optional_forgiving(node, "form", info))
+            }
             DatePartName::Month => DatePartForm::Month(
-                attribute_optional(node, "form", info)?,
+                attribute_optional_forgiving(node, "form", info),
                 bool::attribute_default_val(node, "strip-periods", info, false)?,
             ),
-            DatePartName::Day => DatePartForm::Day(attribute_optional(node, "form", info)?),
+            DatePartName::Day => DatePartForm::Day(attribute_optional_forgiving(node, "form", info)),
         };
         Ok(DatePart {
             form,
-            // affixes not allowed in a locale date
-            affixes: disallow_default(node, !full, info)?,
+            // affixes are ignored on locale-date date-parts (matching citeproc-js)
+            affixes: if full {
+                Option::from_node(node, info)?
+            } else {
+                None
+            },
             formatting: Option::from_node(node, info)?,
-            text_case: Option::from_node(node, info)?,
+            text_case: attribute_option_forgiving(node, "text-case", info),
             range_delimiter: Option::from_node(node, info)?,
         })
     }
@@ -1032,10 +1230,10 @@ impl FromNode for IndependentDate {
         Ok(IndependentDate {
             variable: attribute_var_type(node, "variable", NeedVarType::Date, info)?,
             date_parts: elements,
-            text_case: TextCase::from_node(node, info)?,
+            text_case: attribute_optional_forgiving(node, "text-case", info),
             affixes: Option::from_node(node, info)?,
             formatting: Option::from_node(node, info)?,
-            display: attribute_option(node, "display", info)?,
+            display: attribute_option_forgiving(node, "display", info),
             delimiter: attribute_option(node, "delimiter", info)?,
         })
     }
@@ -1051,13 +1249,13 @@ impl FromNode for LocalizedDate {
             .partition_results()?;
         Ok(LocalizedDate {
             variable: attribute_var_type(node, "variable", NeedVarType::Date, info)?,
-            parts_selector: attribute_optional(node, "date-parts", info)?,
+            parts_selector: attribute_optional_forgiving(node, "date-parts", info),
             date_parts: elements,
             form: attribute_required(node, "form", info)?,
             affixes: Option::from_node(node, info)?,
             formatting: Option::from_node(node, info)?,
-            display: attribute_option(node, "display", info)?,
-            text_case: TextCase::from_node(node, info)?,
+            display: attribute_option_forgiving(node, "display", info),
+            text_case: attribute_optional_forgiving(node, "text-case", info),
         })
     }
 }
@@ -1072,17 +1270,73 @@ impl FromNode for BodyDate {
     }
 }
 
+fn empty_group() -> Element {
+    Element::Group(Group {
+        elements: Vec::new(),
+        formatting: None,
+        delimiter: None,
+        affixes: None,
+        display: None,
+        is_parallel: false,
+    })
+}
+
 impl FromNode for Element {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         match node.tag_name().name() {
             "text" => Ok(Element::Text(TextElement::from_node(node, info)?)),
-            "label" => Ok(Element::Label(LabelElement::from_node(node, info)?)),
-            "number" => Ok(Element::Number(NumberElement::from_node(node, info)?)),
-            "group" => Ok(Element::Group(Group::from_node(node, info)?)),
+            "label" => match node.attribute("variable") {
+                Some(v) if NumberVariable::get_attr(v, &info.features).is_ok() => {
+                    Ok(Element::Label(LabelElement::from_node(node, info)?))
+                }
+                Some(v) => {
+                    warn!("ignoring <label> with unknown variable \"{}\"", v);
+                    Ok(empty_group())
+                }
+                None => {
+                    warn!("ignoring <label> without variable attribute");
+                    Ok(empty_group())
+                }
+            },
+            "number" => match node.attribute("variable") {
+                Some(v) if NumberVariable::get_attr(v, &info.features).is_ok() => {
+                    Ok(Element::Number(NumberElement::from_node(node, info)?))
+                }
+                Some(v) => Ok(Element::Text(TextElement {
+                    source: TextSource::CustomVariable(Atom::from(v), VariableForm::Long),
+                    formatting: Option::from_node(node, info)?,
+                    affixes: Option::from_node(node, info)?,
+                    quotes: false,
+                    strip_periods: false,
+                    text_case: attribute_optional_forgiving(node, "text-case", info),
+                    display: attribute_option_forgiving(node, "display", info),
+                })),
+                None => {
+                    warn!("ignoring <number> without variable attribute");
+                    Ok(empty_group())
+                }
+            },
+            "group" | "alternative" => Ok(Element::Group(Group::from_node(node, info)?)),
+            "alternative-text" => Ok(empty_group()),
             "names" => Ok(Element::Names(Arc::new(Names::from_node(node, info)?))),
             "choose" => Ok(choose_el(node, info)?),
-            "date" => Ok(Element::Date(Arc::new(BodyDate::from_node(node, info)?))),
-            _ => Err(InvalidCsl::new(node, "Unrecognised node.").into()),
+            "date" => match node.attribute("variable") {
+                Some(v) if DateVariable::get_attr(v, &info.features).is_ok() => {
+                    Ok(Element::Date(Arc::new(BodyDate::from_node(node, info)?)))
+                }
+                Some(v) => {
+                    warn!("ignoring <date> with unknown variable \"{}\"", v);
+                    Ok(empty_group())
+                }
+                None => {
+                    warn!("ignoring <date> without variable attribute");
+                    Ok(empty_group())
+                }
+            },
+            other => {
+                warn!("ignoring unrecognised CSL element <{}>", other);
+                Ok(empty_group())
+            }
         }
     }
 }
@@ -1173,14 +1427,29 @@ impl FromNode for Names {
                 }
                 "with" => write_slot_once(&child, info, &mut with)?,
                 "substitute" => write_slot_once(&child, info, &mut substitute)?,
-                _ => {
-                    return Err(InvalidCsl::unknown_element(node, &child).into());
+                other => {
+                    warn!("ignoring unknown element <{}> inside <names>", other);
                 }
             }
         }
 
+        let variables = node
+            .attribute("variable")
+            .map(|s| {
+                s.split_whitespace()
+                    .filter_map(|tok| match NameVariable::get_attr(tok, &info.features) {
+                        Ok(nv) => Some(nv),
+                        Err(_) => {
+                            warn!("ignoring unknown name variable \"{}\"", tok);
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(Names {
-            variables: attribute_array_var(node, "variable", NeedVarType::Name, info)?,
+            variables,
             name,
             institution,
             with,
@@ -1189,7 +1458,7 @@ impl FromNode for Names {
             substitute,
             affixes: Option::from_node(node, info)?,
             formatting: Option::from_node(node, info)?,
-            display: attribute_option(node, "display", info)?,
+            display: attribute_option_forgiving(node, "display", info),
             delimiter: attribute_option(node, "delimiter", info)?,
         })
     }
@@ -1200,12 +1469,10 @@ impl FromNode for Institution {
         use crate::style::InstitutionUseFirst::*;
         let uf = node.attribute("use-first");
         let suf = node.attribute("substitute-use-first");
-        let invalid = "<institution> may only use one of `use-first` or `substitute-use-first`";
         let use_first = match (uf, suf) {
-            (Some(_), None) => Some(Normal(attribute_int(node, "use-first", 1)?)),
+            (Some(_), _) => Some(Normal(attribute_int(node, "use-first", 1)?)),
             (None, Some(_)) => Some(Substitute(attribute_int(node, "substitute-use-first", 1)?)),
             (None, None) => None,
-            _ => return Err(InvalidCsl::new(node, invalid).into()),
         };
 
         let institution_parts = node
@@ -1214,13 +1481,18 @@ impl FromNode for Institution {
             .map(|el| InstitutionPart::from_node(&el, info))
             .partition_results()?;
 
+        let and = match node.attribute("and") {
+            Some("none") | None => None,
+            Some(_) => attribute_option_forgiving(node, "and", info),
+        };
+
         Ok(Institution {
-            and: attribute_option(node, "and", info)?,
+            and,
             delimiter: attribute_option(node, "delimiter", info)?,
             use_first,
             use_last: attribute_option_int(node, "use-last")?,
             reverse_order: bool::attribute_default_val(node, "reverse-order", info, false)?,
-            parts_selector: attribute_optional(node, "institution-parts", info)?,
+            parts_selector: attribute_optional_forgiving(node, "institution-parts", info),
             institution_parts,
         })
     }
@@ -1275,19 +1547,27 @@ impl FromNode for Name {
             name_part_family = parts("family").nth(0);
         }
         Ok(Name {
-            and: attribute_option(node, "and", info)?,
+            and: attribute_option_forgiving(node, "and", info),
             delimiter: attribute_option(node, delim_attr, info)?,
-            delimiter_precedes_et_al: attribute_option(node, "delimiter-precedes-et-al", info)?,
-            delimiter_precedes_last: attribute_option(node, "delimiter-precedes-last", info)?,
+            delimiter_precedes_et_al: attribute_option_forgiving(
+                node,
+                "delimiter-precedes-et-al",
+                info,
+            ),
+            delimiter_precedes_last: attribute_option_forgiving(
+                node,
+                "delimiter-precedes-last",
+                info,
+            ),
             et_al_min: attribute_option_int(node, "et-al-min")?,
             et_al_use_last: bool::attribute_option(node, "et-al-use-last", info)?,
             et_al_use_first: attribute_option_int(node, "et-al-use-first")?,
             et_al_subsequent_min: attribute_option_int(node, "et-al-subsequent-min")?,
             et_al_subsequent_use_first: attribute_option_int(node, "et-al-subsequent-use-first")?,
-            form: attribute_option(node, form_attr, info)?,
+            form: attribute_option_forgiving(node, form_attr, info),
             initialize: bool::attribute_option(node, "initialize", info)?,
             initialize_with: attribute_option(node, "initialize-with", info)?,
-            name_as_sort_order: attribute_option(node, "name-as-sort-order", info)?,
+            name_as_sort_order: attribute_option_forgiving(node, "name-as-sort-order", info),
             sort_separator: attribute_option(node, "sort-separator", info)?,
             formatting: Option::from_node(node, info)?,
             affixes: Option::from_node(node, info)?,
@@ -1329,12 +1609,12 @@ impl FromNode for NamePart {
 impl FromNode for NameLabelInput {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         Ok(NameLabelInput {
-            form: attribute_option(node, "form", info)?,
-            plural: attribute_option(node, "plural", info)?,
+            form: attribute_option_forgiving(node, "form", info),
+            plural: attribute_option_forgiving(node, "plural", info),
             strip_periods: bool::attribute_option(node, "strip-periods", info)?,
             formatting: Option::from_node(node, info)?,
             affixes: Option::from_node(node, info)?,
-            text_case: Option::from_node(node, info)?,
+            text_case: attribute_option_forgiving(node, "text-case", info),
             // Context-dependent; we set this in Names::from_node()
             after_name: false,
         })
@@ -1377,7 +1657,6 @@ impl FromNode for TermPlurality {
         let always: Option<String> = TextContent::from_node(node, info)?.0.map(|s| s.into());
         let single: Option<TextContent> = max1_child("term", "single", node.children(), info)?;
         let multiple: Option<TextContent> = max1_child("term", "multiple", node.children(), info)?;
-        let msg = "<term> must contain either only text content or both <single> and <multiple>";
         match (always, single, multiple) {
             // empty term is valid
             (None, None, None) => Ok(TermPlurality::Invariant("".into())),
@@ -1388,8 +1667,9 @@ impl FromNode for TermPlurality {
                 single: s.0.unwrap_or_else(|| "".into()),
                 multiple: m.0.unwrap_or_else(|| "".into()),
             }),
-            // had one of <single> or <multiple>, but not the other
-            _ => Err(InvalidCsl::new(node, msg).into()),
+            // forgiving: single-only or multiple-only
+            (_, Some(s), None) => Ok(TermPlurality::Invariant(s.0.unwrap_or_default())),
+            (_, None, Some(m)) => Ok(TermPlurality::Invariant(m.0.unwrap_or_default())),
         }
     }
 }
@@ -1406,32 +1686,60 @@ impl OrdinalMatch {
 
 impl FromNode for TermFormExtended {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        Ok(attribute_optional(node, "form", info)?)
+        Ok(attribute_optional_forgiving(node, "form", info))
     }
 }
 
 impl FromNode for TermForm {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        Ok(attribute_optional(node, "form", info)?)
+        Ok(attribute_optional_forgiving(node, "form", info))
     }
+}
+
+fn is_cslm_version_str(version: &str) -> bool {
+    let v = version.trim();
+    v.contains("mlz") || v.starts_with("1.1")
 }
 
 impl FromNode for CslVersionReq {
     fn from_node(node: &Node, _info: &ParseInfo) -> FromNodeResult<Self> {
-        let version = attribute_string(node, "version");
-        let req = VersionReq::parse(&version).map_err(|_| {
-            InvalidCsl::new(
-                node,
-                &format!("could not parse version string \"{}\"", &version),
-            )
-        })?;
-        let supported = COMPILED_VERSION;
-        if !req.matches(&supported) {
+        let raw_version = attribute_string(node, "version");
+        let version = raw_version.trim();
+        // Strip CSL-M suffix such as "1.1mlz1" -> "1.1"
+        let normalized = if let Some(idx) = version.find("mlz") {
+            &version[..idx]
+        } else {
+            version
+        };
+        let req = match VersionReq::parse(normalized) {
+            Ok(r) => r,
+            Err(_) if normalized.starts_with("1.") => VersionReq::exact(&COMPILED_VERSION_M),
+            Err(_) => {
+                return Err(InvalidCsl::new(
+                    node,
+                    &format!("could not parse version string \"{}\"", &raw_version),
+                )
+                .into());
+            }
+        };
+        // Accept CSL 1.0.x, CSL 1.1 / CSL-M 1.1mlz*, and forward-compatible CSL 1.x versions
+        let supported_1x = semver::Version {
+            major: 1,
+            minor: 99,
+            patch: 0,
+            pre: Vec::new(),
+            build: Vec::new(),
+        };
+        let matches_1x = req.matches(&COMPILED_VERSION)
+            || req.matches(&COMPILED_VERSION_M)
+            || req.matches(&supported_1x)
+            || normalized.starts_with("1.");
+        if !matches_1x {
             return Err(InvalidCsl::new(
                 node,
                 &format!(
                     "Unsupported CSL version: \"{}\". This engine supports {}.",
-                    req, supported
+                    req, COMPILED_VERSION
                 ),
             )
             .into());
@@ -1516,12 +1824,6 @@ impl FromNode for Features {
 //     };
 // }
 
-fn whitelist_child_nodes(node: &Node, whitelist: &[&str], errors: &mut Vec<InvalidCsl>) {
-    node.children()
-        .filter(|x| x.is_element() && !whitelist.contains(&x.tag_name().name()))
-        .for_each(|unspec_node| errors.push(InvalidCsl::unknown_element(node, &unspec_node)))
-}
-
 impl Style {
     fn from_node_custom(
         node: &Node,
@@ -1529,9 +1831,11 @@ impl Style {
         info_block: Info,
     ) -> FromNodeResult<Self> {
         let version_req = CslVersionReq::from_node(node, default_info)?;
+        let raw_version = attribute_string(node, "version");
+        let is_cslm = is_cslm_version_str(&raw_version);
         let mut errors: Vec<InvalidCsl> = Vec::new();
 
-        let whitelist_intext: &[&str] = &[
+        let known_children: &[&str] = &[
             "macro",        // 1
             "info",         // 2
             "features",     // 3
@@ -1540,10 +1844,9 @@ impl Style {
             "locale",       // 6
             "intext",       // 7
         ];
-        let whitelist: &[&str] = &whitelist_intext[..6];
 
         // Parse features first so we know how to interpret the rest.
-        let features = max_one_child::<Features>(node, default_info, &mut errors)
+        let mut features = max_one_child::<Features>(node, default_info, &mut errors)
             .ok()
             .flatten()
             .unwrap_or_else(|| {
@@ -1554,15 +1857,19 @@ impl Style {
                     .unwrap_or_else(Default::default)
             });
 
-        whitelist_child_nodes(
-            node,
-            if features.custom_intext {
-                whitelist_intext
-            } else {
-                whitelist
-            },
-            &mut errors,
-        );
+        // Automatically enable CSL-M runtime features for CSL-M styles (1.1 / 1.1mlz*)
+        if is_cslm {
+            features.condition_date_parts = true;
+            features.conditions = true;
+        }
+
+        // Log but do not reject unknown top-level child elements (forward compatibility)
+        for child in node.children().filter(|x| x.is_element()) {
+            let tag = child.tag_name().name();
+            if !known_children.contains(&tag) {
+                warn!("ignoring unknown top-level element <{}> in <style>", tag);
+            }
+        }
 
         // We will check again later (for MacroMap) if there are macros without names.
         let mut throwaway = Vec::new();
@@ -1574,19 +1881,16 @@ impl Style {
             .collect();
 
         // Create our own info struct, ignoring the one passed in.
+        // Modular CSL-M styles may reference external jurisdiction-module macros.
         let parse_info = ParseInfo {
             options: default_info.options.clone(),
             features: features.clone(),
-            macros: Some(macro_names),
+            macros: if is_cslm { None } else { Some(macro_names) },
         };
 
         let citation = exactly_one_child::<Citation>(node, &parse_info, &mut errors);
         let bibliography = max_one_child::<Bibliography>(node, &parse_info, &mut errors);
-        let intext = if parse_info.features.custom_intext {
-            max_one_child::<InText>(node, &parse_info, &mut errors)
-        } else {
-            Ok(None)
-        };
+        let intext = max_one_child::<InText>(node, &parse_info, &mut errors);
 
         let mut macros = HashMap::default();
         let mut locale_overrides = FnvHashMap::default();
@@ -1619,14 +1923,14 @@ impl Style {
             bibliography: bibliography?,
             intext: intext?,
             class: attribute_required(node, "class", &parse_info)?,
-            default_locale: attribute_option(node, "default-locale", &parse_info)?,
+            default_locale: attribute_option_forgiving(node, "default-locale", &parse_info),
             name_inheritance: Name::from_node(&node, &parse_info)?,
-            page_range_format: attribute_option(node, "page-range-format", &parse_info)?,
-            demote_non_dropping_particle: attribute_optional(
+            page_range_format: attribute_option_forgiving(node, "page-range-format", &parse_info),
+            demote_non_dropping_particle: attribute_optional_forgiving(
                 node,
                 "demote-non-dropping-particle",
                 &parse_info,
-            )?,
+            ),
             initialize_with_hyphen: bool::attribute_default_val(
                 node,
                 "initialize-with-hyphen",

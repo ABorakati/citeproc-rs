@@ -8,7 +8,7 @@ use crate::error::{InvalidCsl, PartitionResults, StyleError};
 use crate::style::{DateForm, DatePart, Formatting, TextCase};
 use crate::terms::*;
 use crate::variables::NumberVariable;
-use crate::{attr::*, CslError, Severity};
+use crate::{attr::*, Atom, CslError, Severity};
 use crate::{AttrChecker, FromNode, FromNodeResult, ParseInfo, SmartString};
 use fnv::FnvHashMap;
 use roxmltree::{Document, Node};
@@ -72,6 +72,8 @@ pub struct Locale {
     pub gendered_terms: FnvHashMap<GenderedTermSelector, GenderedTerm>,
     pub ordinal_terms: FnvHashMap<OrdinalTermSelector, String>,
     pub role_terms: FnvHashMap<RoleTermSelector, TermPlurality>,
+    /// Open-ended storage for custom / future `<term name="...">` entries not in the fixed enums.
+    pub custom_terms: FnvHashMap<(Atom, TermFormExtended), TermPlurality>,
     pub dates: DateMapping,
 }
 
@@ -84,7 +86,14 @@ impl FromStr for Locale {
 
 impl Locale {
     pub fn parse(xml: &str) -> Result<Self, StyleError> {
-        let doc = Document::parse(&xml)?;
+        let converted;
+        let xml_str = if xml.trim_start().starts_with('{') {
+            converted = crate::xml_json::xml_json_to_xml(xml)?;
+            converted.as_str()
+        } else {
+            xml
+        };
+        let doc = Document::parse(xml_str)?;
         let info = ParseInfo::default();
         let locale = Locale::from_node(&doc.root_element(), &info)?;
         Ok(locale)
@@ -150,6 +159,7 @@ impl FromNode for Locale {
         let mut gendered_terms = FnvHashMap::default();
         let mut ordinal_terms = FnvHashMap::default();
         let mut role_terms = FnvHashMap::default();
+        let mut custom_terms = FnvHashMap::default();
 
         let options_node = node
             .children()
@@ -161,18 +171,24 @@ impl FromNode for Locale {
         let terms_node = node.children().filter(|el| el.has_tag_name("terms")).nth(0);
         if let Some(tn) = terms_node {
             for n in tn.children().filter(|el| el.has_tag_name("term")) {
-                match TermEl::from_node(&n, info)? {
-                    TermEl::Simple(sel, con) => {
+                match TermEl::from_node(&n, info) {
+                    Ok(TermEl::Simple(sel, con)) => {
                         simple_terms.insert(sel, con);
                     }
-                    TermEl::Gendered(sel, con) => {
+                    Ok(TermEl::Gendered(sel, con)) => {
                         gendered_terms.insert(sel.normalise(), con);
                     }
-                    TermEl::Ordinal(sel, con) => {
+                    Ok(TermEl::Ordinal(sel, con)) => {
                         ordinal_terms.insert(sel, con);
                     }
-                    TermEl::Role(sel, con) => {
+                    Ok(TermEl::Role(sel, con)) => {
                         role_terms.insert(sel, con);
+                    }
+                    Ok(TermEl::Custom(name, form, con)) => {
+                        custom_terms.insert((name, form), con);
+                    }
+                    Err(e) => {
+                        warn!("ignoring malformed <term> in locale: {}", e);
                     }
                 }
             }
@@ -186,6 +202,7 @@ impl FromNode for Locale {
             gendered_terms,
             ordinal_terms,
             role_terms,
+            custom_terms,
             dates,
         })
     }
@@ -218,63 +235,78 @@ impl FromNode for LocaleDate {
     }
 }
 
-// Intermediate type for transforming a list of many terms into 4 different hashmaps
+// Intermediate type for transforming a list of many terms into 5 different hashmaps
 enum TermEl {
     Simple(SimpleTermSelector, TermPlurality),
     Gendered(GenderedTermSelector, GenderedTerm),
     Ordinal(OrdinalTermSelector, String),
     Role(RoleTermSelector, TermPlurality),
+    Custom(Atom, TermFormExtended, TermPlurality),
 }
 
 impl FromNode for TermEl {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         use crate::terms::AnyTermName::*;
-        let name: AnyTermName = attribute_required(node, "name", info)?;
+        let raw_name = node
+            .attribute("name")
+            .ok_or_else(|| InvalidCsl::missing(node, "name"))?;
         let content = TermPlurality::from_node(node, info)?;
+        let name = match AnyTermName::get_attr(raw_name, &info.features) {
+            Ok(n) => n,
+            Err(_) => {
+                let form: TermFormExtended = attribute_optional_forgiving(node, "form", info);
+                return Ok(TermEl::Custom(Atom::from(raw_name), form, content));
+            }
+        };
         match name {
             Number(v) => Ok(TermEl::Gendered(
-                GenderedTermSelector::Number(v, TermForm::from_node(node, info)?),
-                GenderedTerm(content, attribute_optional(node, "gender", info)?),
+                GenderedTermSelector::Number(v, attribute_optional_forgiving(node, "form", info)),
+                GenderedTerm(content, attribute_optional_forgiving(node, "gender", info)),
             )),
             Month(mt) => Ok(TermEl::Gendered(
-                GenderedTermSelector::Month(mt, TermForm::from_node(node, info)?),
-                GenderedTerm(content, attribute_optional(node, "gender", info)?),
+                GenderedTermSelector::Month(mt, attribute_optional_forgiving(node, "form", info)),
+                GenderedTerm(content, attribute_optional_forgiving(node, "gender", info)),
             )),
             Season(t) => Ok(TermEl::Gendered(
-                GenderedTermSelector::Season(t, TermForm::from_node(node, info)?),
-                GenderedTerm(content, attribute_optional(node, "gender", info)?),
+                GenderedTermSelector::Season(t, attribute_optional_forgiving(node, "form", info)),
+                GenderedTerm(content, attribute_optional_forgiving(node, "gender", info)),
             )),
             Loc(lt) => Ok(TermEl::Gendered(
-                GenderedTermSelector::Locator(lt, TermForm::from_node(node, info)?),
-                GenderedTerm(content, attribute_optional(node, "gender", info)?),
+                GenderedTermSelector::Locator(lt, attribute_optional_forgiving(node, "form", info)),
+                GenderedTerm(content, attribute_optional_forgiving(node, "gender", info)),
             )),
             Misc(t) => Ok(TermEl::Simple(
-                SimpleTermSelector::Misc(t, TermFormExtended::from_node(node, info)?),
+                SimpleTermSelector::Misc(t, attribute_optional_forgiving(node, "form", info)),
                 content,
             )),
             Category(t) => Ok(TermEl::Simple(
-                SimpleTermSelector::Category(t, TermForm::from_node(node, info)?),
+                SimpleTermSelector::Category(t, attribute_optional_forgiving(node, "form", info)),
                 content,
             )),
             Quote(t) => Ok(TermEl::Simple(SimpleTermSelector::Quote(t), content)),
-            Role(t) => Ok(TermEl::Role(
-                RoleTermSelector(t, TermFormExtended::from_node(node, info)?),
+            Numbered(n) => Ok(TermEl::Simple(
+                SimpleTermSelector::Numbered(n, attribute_optional_forgiving(node, "form", info)),
                 content,
             )),
-            Ordinal(mut t) => match content {
-                TermPlurality::Invariant(a) => {
-                    if let OrdinalTerm::Mod100(_, ref mut m) = t {
-                        if let Some(overrider) = attribute_option(node, "match", info)? {
-                            *m = overrider;
-                        }
+            Role(t) => Ok(TermEl::Role(
+                RoleTermSelector(t, attribute_optional_forgiving(node, "form", info)),
+                content,
+            )),
+            Ordinal(mut t) => {
+                let a = match content {
+                    TermPlurality::Invariant(a) => a,
+                    TermPlurality::Pluralized { single, .. } => single,
+                };
+                if let OrdinalTerm::Mod100(_, ref mut m) = t {
+                    if let Some(overrider) = attribute_option_forgiving(node, "match", info) {
+                        *m = overrider;
                     }
-                    Ok(TermEl::Ordinal(
-                        OrdinalTermSelector(t, attribute_optional(node, "gender-form", info)?),
-                        a,
-                    ))
                 }
-                _ => Err(InvalidCsl::new(node, "ordinal terms cannot be pluralized").into()),
-            },
+                Ok(TermEl::Ordinal(
+                    OrdinalTermSelector(t, attribute_optional_forgiving(node, "gender-form", info)),
+                    a,
+                ))
+            }
         }
     }
 }
@@ -318,6 +350,18 @@ impl Locale {
         }
     }
 
+    pub fn get_custom_term(
+        &self,
+        name: &Atom,
+        form: TermFormExtended,
+        plural: bool,
+    ) -> Option<&str> {
+        form.fallback()
+            .filter_map(|f| self.custom_terms.get(&(name.clone(), f)))
+            .next()
+            .map(|r| r.get(plural))
+    }
+
     pub fn get_ordinal_term(&self, selector: OrdinalTermSelector) -> Option<&str> {
         let mut found = None;
         for sel in selector.fallback() {
@@ -333,7 +377,7 @@ impl Locale {
 
     pub fn get_gendered_term(&self, selector: GenderedTermSelector) -> Option<&GenderedTerm> {
         let mut found = None;
-        for sel in selector.fallback() {
+        for sel in selector.normalise().fallback() {
             if let f @ Some(_) = self.gendered_terms.get(&sel) {
                 found = f;
                 break;
@@ -397,7 +441,7 @@ impl Locale {
 
     pub fn get_num_gender(&self, var: NumberVariable, locator_type: LocatorType) -> Gender {
         let selector = if var == NumberVariable::Locator {
-            GenderedTermSelector::Locator(locator_type, TermForm::Long)
+            GenderedTermSelector::Locator(locator_type, TermForm::Long).normalise()
         } else {
             GenderedTermSelector::Number(var, TermForm::Long).normalise()
         };
@@ -420,6 +464,7 @@ impl Locale {
         extend(&mut self.simple_terms, &with.simple_terms);
         extend(&mut self.gendered_terms, &with.gendered_terms);
         extend(&mut self.role_terms, &with.role_terms);
+        extend(&mut self.custom_terms, &with.custom_terms);
         extend(&mut self.dates, &with.dates);
         // replace the whole ordinals configuration if any of them are specified
         if !with.ordinal_terms.is_empty() {
