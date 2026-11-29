@@ -5,16 +5,16 @@
 # Copyright © 2018 Corporation for Digital Scholarship
 
 [workspace]
-members = [ "crates/*", "bindings/ffi" ]
-# for running `cargo test`, `cargo doc` etc at the workspace root
-default-members = [
+members = [
   "crates/csl",
+  "crates/locales",
+  "crates/unicode",
+  "crates/parse",
   "crates/io",
   "crates/db",
   "crates/proc",
-  "crates/wasm",
   "crates/citeproc",
-  "bindings/ffi",
+  "crates/parity",
 ]
 resolver = "2"
 
@@ -30,11 +30,3 @@ debug = true
 [profile.release]
 lto = "thin"
 debug = false
-
-# [profile.dev]
-# rpath = true
-
-[patch.'crates-io'.wasm-bindgen]
-version = "0.2.78"
-git = "https://github.com/cormacrelf/wasm-bindgen"
-tag = "no-unwrap"

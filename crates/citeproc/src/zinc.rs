@@ -1,0 +1,1675 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+//
+// Copyright © 2026 Zinc Contributors
+
+//! Zinc drop-in embedding facade for `zn-cite`, `zn-cite-runtime`, `zn-core-napi`, and `zn-core-wasm`.
+//!
+//! Mirrors the exact JSON request/response contracts of Zinc's `zn-cite/src/driver.rs` and
+//! `core/src/cite/docformat.ts` (`BibliographyStyleFormat`), with HTML, Plain, and standalone
+//! RTF output, a thread-safe (`Send + Sync`) bounded LRU cache, and panic-safe JSON entry points.
+//!
+//! 100% pure Rust, zero filesystem access, and `wasm32-unknown-unknown`-compatible.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use citeproc_io::Reference;
+use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Locale, Style, StyleClass};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::api::SecondFieldAlign;
+use crate::engine::{
+    BibliographyParams, ChainedLocaleFetcher, CiteInput, ClusterInput, Engine, EngineError,
+    OutputFormatKind,
+};
+
+/// Zinc's full standalone RTF document header (Times New Roman, 12pt = 24 half-points).
+pub const ZINC_RTF_HEADER: &str =
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Times New Roman;}}\\f0\\fs24 ";
+
+const DEFAULT_STYLE_CACHE_CAP: usize = 16;
+const DEFAULT_LOCALE_CACHE_CAP: usize = 32;
+
+// ---------------------------------------------------------------------------
+// Error Type
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum ZincError {
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("{0}")]
+    NoBibliography(String),
+    #[error("CSL style parse error: {0}")]
+    Style(#[from] csl::StyleError),
+    #[error("citation engine error: {0}")]
+    Engine(#[from] EngineError),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("internal citation engine error: {0}")]
+    Internal(String),
+}
+
+impl ZincError {
+    /// Suggested HTTP-like status code matching Zinc's `CoreError` conventions
+    /// (422 for styles without a `<bibliography>`, 400 for invalid input, 500 for internal).
+    pub fn status_code(&self) -> u16 {
+        match self {
+            ZincError::NoBibliography(_) => 422,
+            ZincError::InvalidInput(_)
+            | ZincError::Style(_)
+            | ZincError::Engine(_)
+            | ZincError::Json(_) => 400,
+            ZincError::Internal(_) => 500,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-Safe Bounded LRU Cache (`Send + Sync`, wasm32-compatible)
+// ---------------------------------------------------------------------------
+
+struct LruEntry<T> {
+    hash: u64,
+    key: String,
+    value: Arc<T>,
+}
+
+struct BoundedLru<T> {
+    cap: usize,
+    entries: Vec<LruEntry<T>>,
+}
+
+impl<T> BoundedLru<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: Vec::with_capacity(cap.max(1)),
+        }
+    }
+
+    fn get(&mut self, hash: u64, key: &str) -> Option<Arc<T>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.hash == hash && e.key == key)?;
+        let entry = self.entries.remove(pos);
+        let arc = Arc::clone(&entry.value);
+        self.entries.push(entry);
+        Some(arc)
+    }
+
+    fn insert(&mut self, hash: u64, key: String, value: Arc<T>) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.hash == hash && e.key == key)
+        {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.cap {
+            self.entries.remove(0);
+        }
+        self.entries.push(LruEntry { hash, key, value });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+struct CacheInner {
+    styles: BoundedLru<Style>,
+    locales: BoundedLru<String>,
+}
+
+/// Thread-safe (`Send + Sync`) bounded LRU cache for parsed CSL styles and validated locale XMLs.
+///
+/// Works identically on native multi-threaded targets and single-threaded `wasm32-unknown-unknown`.
+pub struct ZincCiteCache {
+    inner: Mutex<CacheInner>,
+}
+
+impl Default for ZincCiteCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZincCiteCache {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_STYLE_CACHE_CAP, DEFAULT_LOCALE_CACHE_CAP)
+    }
+
+    pub fn with_capacity(style_cap: usize, locale_cap: usize) -> Self {
+        Self {
+            inner: Mutex::new(CacheInner {
+                styles: BoundedLru::new(style_cap),
+                locales: BoundedLru::new(locale_cap),
+            }),
+        }
+    }
+
+    /// Clears all cached parsed styles and locales.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.styles.clear();
+            guard.locales.clear();
+        }
+    }
+
+    /// Returns `(cached_styles_count, cached_locales_count)`.
+    pub fn stats(&self) -> (usize, usize) {
+        match self.inner.lock() {
+            Ok(guard) => (guard.styles.len(), guard.locales.len()),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Retrieves a cached parsed `Arc<Style>` or parses and caches `xml`.
+    pub fn get_or_parse_style(&self, xml: &str) -> Result<Arc<Style>, ZincError> {
+        let hash = fnv1a_64(xml.as_bytes());
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(hit) = guard.styles.get(hash, xml) {
+                return Ok(hit);
+            }
+        }
+
+        let parsed = Style::parse_with_opts(
+            xml,
+            csl::ParseOptions {
+                allow_no_info: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| ZincError::InvalidInput(format!("failed to parse CSL style XML: {}", e)))?;
+        let arc = Arc::new(parsed);
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.styles.insert(hash, xml.to_owned(), Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    /// Validates and caches a custom locale XML string. Returns `Ok(None)` if the XML
+    /// is empty or cannot yet be parsed (allowing fallback to bundled locales).
+    pub fn validate_locale_xml(&self, xml: &str) -> Option<Arc<String>> {
+        if xml.trim().is_empty() {
+            return None;
+        }
+        let hash = fnv1a_64(xml.as_bytes());
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(hit) = guard.locales.get(hash, xml) {
+                return Some(hit);
+            }
+        }
+        if Locale::parse(xml).is_err() {
+            return None;
+        }
+        let arc = Arc::new(xml.to_owned());
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.locales.insert(hash, xml.to_owned(), Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
+    fn build_fetcher(
+        &self,
+        locales: &HashMap<String, String>,
+    ) -> Arc<dyn citeproc_db::LocaleFetcher> {
+        let mut valid_map = HashMap::with_capacity(locales.len());
+        // Sort keys for deterministic cache insertion order.
+        let mut keys: Vec<&String> = locales.keys().collect();
+        keys.sort();
+        for k in keys {
+            let xml = &locales[k];
+            if let Some(validated) = self.validate_locale_xml(xml) {
+                valid_map.insert(k.clone(), (*validated).clone());
+            }
+        }
+        Arc::new(ChainedLocaleFetcher::with_custom_map(valid_map))
+    }
+
+    /// Formats a list of items as a bibliography or citation in the requested formats
+    /// (`"html"`, `"text"`/`"plain"`, `"rtf"`).
+    pub fn format_items(&self, req: ZincFormatRequest) -> Result<ZincFormatResponse, ZincError> {
+        let style = self.get_or_parse_style(&req.style_xml)?;
+        let fetcher = self.build_fetcher(&req.locales);
+        let lang = non_empty_lang(&req.lang);
+
+        // Validate requested format strings up front.
+        let mut requested_formats = Vec::with_capacity(req.formats.len());
+        for fmt in &req.formats {
+            requested_formats.push(parse_zinc_format(fmt)?);
+        }
+
+        let refs: Vec<Reference> = req
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| csl_json_value_to_reference(v, &format!("item_{}", i)))
+            .collect();
+
+        let mut resp = ZincFormatResponse::default();
+
+        match req.mode.as_str() {
+            "bibliography" => {
+                if style.bibliography.is_none() {
+                    return Err(ZincError::NoBibliography(
+                        "this style does not define a bibliography".into(),
+                    ));
+                }
+
+                if refs.is_empty() {
+                    for fmt in requested_formats {
+                        match fmt {
+                            ZincOutputFmt::Html => {
+                                resp.html = Some("<div class=\"csl-bib-body\">\n</div>".into())
+                            }
+                            ZincOutputFmt::Text => resp.text = Some(String::new()),
+                            ZincOutputFmt::Rtf => resp.rtf = Some(format!("{}}}", ZINC_RTF_HEADER)),
+                        }
+                    }
+                    return Ok(resp);
+                }
+
+                let mut engine = Engine::from_parsed_style(style, lang, false, Some(fetcher))?;
+                engine.update_items(refs);
+
+                for fmt in requested_formats {
+                    match fmt {
+                        ZincOutputFmt::Html => {
+                            engine.set_output_format(OutputFormatKind::Html);
+                            let raw_entries = engine.processor().get_bibliography();
+                            resp.html = Some(render_bib_body_html(&raw_entries));
+                        }
+                        ZincOutputFmt::Text => {
+                            engine.set_output_format(OutputFormatKind::Plain);
+                            let raw_entries = engine.processor().get_bibliography();
+                            resp.text = Some(render_bib_body_plain(&raw_entries));
+                        }
+                        ZincOutputFmt::Rtf => {
+                            engine.set_output_format(OutputFormatKind::Rtf);
+                            let raw_entries = engine.processor().get_bibliography();
+                            resp.rtf = Some(render_bib_body_rtf(&raw_entries));
+                        }
+                    }
+                }
+            }
+            "citation" => {
+                if refs.is_empty() {
+                    for fmt in requested_formats {
+                        match fmt {
+                            ZincOutputFmt::Html => resp.html = Some(String::new()),
+                            ZincOutputFmt::Text => resp.text = Some(String::new()),
+                            ZincOutputFmt::Rtf => resp.rtf = Some(String::new()),
+                        }
+                    }
+                    return Ok(resp);
+                }
+
+                let cite_items: Vec<CiteInput> = refs
+                    .iter()
+                    .map(|r| CiteInput::new(r.id.as_ref()))
+                    .collect();
+                let mut engine = Engine::from_parsed_style(style, lang, false, Some(fetcher))?;
+                engine.update_items(refs);
+
+                for fmt in requested_formats {
+                    match fmt {
+                        ZincOutputFmt::Html => {
+                            engine.set_output_format(OutputFormatKind::Html);
+                            resp.html = Some(engine.make_citation_cluster(cite_items.clone())?);
+                        }
+                        ZincOutputFmt::Text => {
+                            engine.set_output_format(OutputFormatKind::Plain);
+                            resp.text = Some(engine.make_citation_cluster(cite_items.clone())?);
+                        }
+                        ZincOutputFmt::Rtf => {
+                            engine.set_output_format(OutputFormatKind::Rtf);
+                            resp.rtf = Some(engine.make_citation_cluster(cite_items.clone())?);
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(ZincError::InvalidInput(format!(
+                    "unsupported mode: {}",
+                    other
+                )));
+            }
+        }
+
+        Ok(resp)
+    }
+
+    /// Generates an HTML style preview (sequential citations + bibliography) for `req.items`.
+    pub fn preview_items(&self, req: ZincPreviewRequest) -> Result<ZincPreviewResponse, ZincError> {
+        let style = self.get_or_parse_style(&req.style_xml)?;
+        let is_note = style.class == StyleClass::Note;
+
+        if req.items.is_empty() {
+            return Ok(ZincPreviewResponse {
+                note: is_note,
+                citations: Vec::new(),
+                bibliography: String::new(),
+            });
+        }
+
+        let fetcher = self.build_fetcher(&req.locales);
+        let lang = non_empty_lang(&req.lang);
+
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(req.items.len());
+        let mut unique_refs: Vec<Reference> = Vec::with_capacity(req.items.len());
+        let mut seq_ids: Vec<String> = Vec::with_capacity(req.items.len());
+        for (i, v) in req.items.iter().enumerate() {
+            let refr = csl_json_value_to_reference(v, &format!("item_{}", i));
+            let key = refr.id.to_string();
+            seq_ids.push(key.clone());
+            if seen_ids.insert(key) {
+                unique_refs.push(refr);
+            }
+        }
+
+        let mut engine = Engine::from_parsed_style(style, lang, false, Some(fetcher))?;
+        engine.set_output_format(OutputFormatKind::Html);
+        engine.update_items(unique_refs);
+
+        let clusters: Vec<ClusterInput> = seq_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let note_index = if is_note { (i + 1) as u32 } else { 0 };
+                ClusterInput::new(
+                    Some(format!("preview_{}", i)),
+                    vec![CiteInput::new(id.as_str())],
+                    note_index,
+                )
+            })
+            .collect();
+
+        let rendered = engine.rebuild_processor_state(clusters, None)?;
+        let citations: Vec<String> = rendered.into_iter().map(|(_, _, html)| html).collect();
+
+        let bibliography = if engine.processor().get_style().bibliography.is_some() {
+            let raw_entries = engine.processor().get_bibliography();
+            if raw_entries.is_empty() {
+                String::new()
+            } else {
+                render_bib_body_html(&raw_entries)
+            }
+        } else {
+            String::new()
+        };
+
+        Ok(ZincPreviewResponse {
+            note: is_note,
+            citations,
+            bibliography,
+        })
+    }
+
+    /// Formats an entire Word/LibreOffice document's citations in document order and its
+    /// bibliography (including `ZincBibMeta` with Word/LibreOffice twip formatting parameters).
+    pub fn format_doc(&self, req: ZincFormatDocRequest) -> Result<ZincFormatDocResponse, ZincError> {
+        let style = self.get_or_parse_style(&req.style_xml)?;
+        let is_note = style.class == StyleClass::Note;
+
+        // Reject duplicate citationIDs (matching `zn-cite/src/driver.rs`).
+        {
+            let mut seen_ids: HashSet<&str> = HashSet::with_capacity(req.citations.len());
+            for c in &req.citations {
+                if !seen_ids.insert(c.citation_id.as_str()) {
+                    return Err(ZincError::InvalidInput(format!(
+                        "duplicate citationID: {}",
+                        c.citation_id
+                    )));
+                }
+            }
+        }
+
+        let fetcher = self.build_fetcher(&req.locales);
+        let lang = non_empty_lang(&req.lang);
+
+        // Convert all supplied items once, keyed by their exact CSL id from the map.
+        let mut refs_vec: Vec<Reference> = Vec::with_capacity(req.items.len());
+        let mut known_ids: HashSet<&str> = HashSet::with_capacity(req.items.len());
+        let mut item_keys: Vec<&String> = req.items.keys().collect();
+        item_keys.sort();
+        for id in item_keys {
+            let v = &req.items[id];
+            refs_vec.push(csl_json_value_to_reference_with_id(v, id));
+            known_ids.insert(id.as_str());
+        }
+
+        let mut clusters: Vec<ClusterInput> = Vec::with_capacity(req.citations.len());
+        let mut unsorted_cluster_ids: HashSet<String> = HashSet::new();
+        let mut cited_ids: HashSet<String> = HashSet::new();
+        let mut last_note: u32 = 0;
+
+        for c in &req.citations {
+            let mut c_items: Vec<CiteInput> = Vec::with_capacity(c.items.len());
+            for ci in &c.items {
+                if !known_ids.contains(ci.id.as_str()) {
+                    continue;
+                }
+                cited_ids.insert(ci.id.clone());
+                c_items.push(CiteInput {
+                    id: ci.id.clone(),
+                    locator: ci.locator.clone(),
+                    label: ci.label.clone(),
+                    prefix: ci.prefix.clone(),
+                    suffix: ci.suffix.clone(),
+                    suppress_author: ci.suppress_author && !ci.author_only,
+                    author_only: ci.author_only,
+                });
+            }
+            if c_items.is_empty() {
+                continue;
+            }
+
+            let note_index = if is_note {
+                let n = if c.note_index > 0 {
+                    c.note_index
+                } else {
+                    last_note + 1
+                };
+                last_note = last_note.max(n);
+                n
+            } else {
+                0
+            };
+
+            if c.unsorted {
+                unsorted_cluster_ids.insert(c.citation_id.clone());
+            }
+
+            let mut cluster = ClusterInput::new(Some(c.citation_id.clone()), c_items, note_index);
+            cluster.properties.unsorted = c.unsorted;
+            clusters.push(cluster);
+        }
+
+        // Deduplicated uncited items present in req.items and not already cited.
+        let mut uncited_filtered: Vec<String> = Vec::new();
+        if req.want_bibliography && style.bibliography.is_some() {
+            let mut seen_uncited: HashSet<&str> = HashSet::new();
+            for id in &req.uncited {
+                if !cited_ids.contains(id)
+                    && known_ids.contains(id.as_str())
+                    && seen_uncited.insert(id.as_str())
+                {
+                    uncited_filtered.push(id.clone());
+                }
+            }
+        }
+
+        let need_unsorted = style.citation.sort.is_some() && !unsorted_cluster_ids.is_empty();
+        let unsorted_clusters = if need_unsorted {
+            Some(clusters.clone())
+        } else {
+            None
+        };
+        let unsorted_refs = if need_unsorted {
+            Some(refs_vec.clone())
+        } else {
+            None
+        };
+
+        let mut engine = Engine::from_parsed_style(
+            Arc::clone(&style),
+            lang,
+            false,
+            Some(Arc::clone(&fetcher)),
+        )?;
+        engine.set_output_format(OutputFormatKind::Html);
+        engine.update_items(refs_vec);
+
+        let rebuilt = engine.rebuild_processor_state(clusters, Some(&uncited_filtered))?;
+        let mut citations_out: BTreeMap<String, String> = BTreeMap::new();
+        for (cid, _, html) in rebuilt {
+            citations_out.insert(cid, html);
+        }
+
+        // Handle per-citation `unsorted: true` when the style defines `<citation><sort>`.
+        if let (Some(u_clusters), Some(u_refs)) = (unsorted_clusters, unsorted_refs) {
+            let mut unsorted_style = (*style).clone();
+            unsorted_style.citation.sort = None;
+            let mut u_engine =
+                Engine::from_parsed_style(Arc::new(unsorted_style), lang, false, Some(fetcher))?;
+            u_engine.set_output_format(OutputFormatKind::Html);
+            u_engine.update_items(u_refs);
+            let u_rebuilt =
+                u_engine.rebuild_processor_state(u_clusters, Some(&uncited_filtered))?;
+            for (cid, _, html) in u_rebuilt {
+                if unsorted_cluster_ids.contains(&cid) {
+                    citations_out.insert(cid, html);
+                }
+            }
+        }
+
+        let bibliography = if req.want_bibliography {
+            match engine.make_bibliography(None) {
+                Some(bib) if !bib.entries.is_empty() => {
+                    let bib_entries: Vec<ZincDocBibEntryOut> = bib
+                        .params
+                        .entry_ids
+                        .iter()
+                        .zip(bib.entries.iter())
+                        .map(|(ids, html)| ZincDocBibEntryOut {
+                            ids: ids.clone(),
+                            html: html.trim().to_owned(),
+                        })
+                        .collect();
+
+                    let params = ZincBibMeta::from_params(&bib.params);
+                    Some(ZincDocBibliographyOut {
+                        entries: bib_entries,
+                        params,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        Ok(ZincFormatDocResponse {
+            citations: citations_out,
+            bibliography,
+        })
+    }
+
+    /// Generates a self-contained [`ZincEnginePreviewSnapshot`] (both HTML and plain text
+    /// citations & bibliography, plus bibliography layout metadata and timing) for side-by-side
+    /// multi-engine comparison in Zinc's Settings → Cite UI.
+    ///
+    /// Never panics: errors and unexpected panics are captured in `snapshot.error`.
+    pub fn preview_sample(
+        &self,
+        style_xml: &str,
+        locale: Option<&str>,
+        items: &[Value],
+        clusters: &[ZincDocCitationInput],
+    ) -> ZincEnginePreviewSnapshot {
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = std::time::Instant::now();
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.preview_sample_inner(style_xml, locale, items, clusters)
+        }));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let elapsed_ms = (t0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+        #[cfg(target_arch = "wasm32")]
+        let elapsed_ms = 0.0;
+
+        match outcome {
+            Ok(Ok(mut snap)) => {
+                snap.ms = elapsed_ms;
+                snap
+            }
+            Ok(Err(err)) => ZincEnginePreviewSnapshot {
+                engine: "citeproc-rs".to_owned(),
+                ms: elapsed_ms,
+                error: Some(err.to_string()),
+                ..Default::default()
+            },
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unexpected panic in citation processor".to_owned()
+                };
+                ZincEnginePreviewSnapshot {
+                    engine: "citeproc-rs".to_owned(),
+                    ms: elapsed_ms,
+                    error: Some(format!("panic: {}", msg)),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    fn preview_sample_inner(
+        &self,
+        style_xml: &str,
+        locale: Option<&str>,
+        items: &[Value],
+        clusters: &[ZincDocCitationInput],
+    ) -> Result<ZincEnginePreviewSnapshot, ZincError> {
+        let style = self.get_or_parse_style(style_xml)?;
+        let is_note = style.class == StyleClass::Note;
+        let lang = locale.and_then(non_empty_lang);
+        let fetcher: Arc<dyn citeproc_db::LocaleFetcher> =
+            Arc::new(ChainedLocaleFetcher::with_custom_map(HashMap::new()));
+
+        if items.is_empty() {
+            return Ok(ZincEnginePreviewSnapshot {
+                engine: "citeproc-rs".to_owned(),
+                note: is_note,
+                ..Default::default()
+            });
+        }
+
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(items.len());
+        let mut unique_refs: Vec<Reference> = Vec::with_capacity(items.len());
+        let mut seq_ids: Vec<String> = Vec::with_capacity(items.len());
+        for (i, v) in items.iter().enumerate() {
+            let refr = csl_json_value_to_reference(v, &format!("item_{}", i));
+            let key = refr.id.to_string();
+            seq_ids.push(key.clone());
+            if seen_ids.insert(key) {
+                unique_refs.push(refr);
+            }
+        }
+
+        let cluster_inputs: Vec<ClusterInput> = if clusters.is_empty() {
+            seq_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let note_index = if is_note { (i + 1) as u32 } else { 0 };
+                    ClusterInput::new(
+                        Some(format!("sample_{}", i)),
+                        vec![CiteInput::new(id.as_str())],
+                        note_index,
+                    )
+                })
+                .collect()
+        } else {
+            let mut out = Vec::with_capacity(clusters.len());
+            let mut last_note: u32 = 0;
+            for (idx, c) in clusters.iter().enumerate() {
+                let mut c_items = Vec::with_capacity(c.items.len());
+                for ci in &c.items {
+                    if !seen_ids.contains(&ci.id) {
+                        continue;
+                    }
+                    c_items.push(CiteInput {
+                        id: ci.id.clone(),
+                        locator: ci.locator.clone(),
+                        label: ci.label.clone(),
+                        prefix: ci.prefix.clone(),
+                        suffix: ci.suffix.clone(),
+                        suppress_author: ci.suppress_author && !ci.author_only,
+                        author_only: ci.author_only,
+                    });
+                }
+                if c_items.is_empty() {
+                    continue;
+                }
+                let note_index = if is_note {
+                    let n = if c.note_index > 0 {
+                        c.note_index
+                    } else {
+                        last_note + 1
+                    };
+                    last_note = last_note.max(n);
+                    n
+                } else {
+                    0
+                };
+                let cid = if c.citation_id.trim().is_empty() {
+                    format!("sample_{}", idx)
+                } else {
+                    c.citation_id.clone()
+                };
+                let mut cluster = ClusterInput::new(Some(cid), c_items, note_index);
+                cluster.properties.unsorted = c.unsorted;
+                out.push(cluster);
+            }
+            out
+        };
+
+        let mut engine = match Engine::from_parsed_style(
+            Arc::clone(&style),
+            lang,
+            false,
+            Some(Arc::clone(&fetcher)),
+        ) {
+            Ok(e) => e,
+            Err(EngineError::InvalidLocale(_)) => {
+                Engine::from_parsed_style(Arc::clone(&style), None, false, Some(fetcher))?
+            }
+            Err(e) => return Err(ZincError::Engine(e)),
+        };
+        engine.update_items(unique_refs);
+
+        // 1. HTML pass
+        engine.set_output_format(OutputFormatKind::Html);
+        let rendered_html = engine.rebuild_processor_state(cluster_inputs.clone(), None)?;
+        let citations_html: Vec<String> = rendered_html.into_iter().map(|(_, _, html)| html).collect();
+
+        let (bibliography_html, bibliography_entries_html, bibliography_meta) =
+            if style.bibliography.is_some() {
+                let raw_entries = engine.processor().get_bibliography();
+                let bib_body = if raw_entries.is_empty() {
+                    String::new()
+                } else {
+                    render_bib_body_html(&raw_entries)
+                };
+                match engine.make_bibliography(None) {
+                    Some(bib) if !bib.entries.is_empty() => {
+                        let entries = bib.entries.iter().map(|e| e.trim().to_owned()).collect();
+                        let meta = Some(ZincBibMeta::from_params(&bib.params));
+                        (bib_body, entries, meta)
+                    }
+                    _ => (bib_body, Vec::new(), None),
+                }
+            } else {
+                (String::new(), Vec::new(), None)
+            };
+
+        // 2. Plain text pass
+        engine.set_output_format(OutputFormatKind::Plain);
+        let rendered_plain = engine.rebuild_processor_state(cluster_inputs, None)?;
+        let citations_plain: Vec<String> = rendered_plain
+            .into_iter()
+            .map(|(_, _, plain)| plain)
+            .collect();
+
+        let (bibliography_plain, bibliography_entries_plain) = if style.bibliography.is_some() {
+            let raw_entries = engine.processor().get_bibliography();
+            if raw_entries.is_empty() {
+                (String::new(), Vec::new())
+            } else {
+                let entries: Vec<String> = raw_entries
+                    .iter()
+                    .map(|e| e.value.trim().to_owned())
+                    .collect();
+                let joined = entries.join("\n");
+                (joined, entries)
+            }
+        } else {
+            (String::new(), Vec::new())
+        };
+
+        Ok(ZincEnginePreviewSnapshot {
+            engine: "citeproc-rs".to_owned(),
+            note: is_note,
+            citations_html,
+            citations_plain,
+            bibliography_html,
+            bibliography_entries_html,
+            bibliography_plain,
+            bibliography_entries_plain,
+            bibliography_meta,
+            ms: 0.0,
+            error: None,
+        })
+    }
+}
+
+fn global_cache() -> &'static ZincCiteCache {
+    static GLOBAL_CACHE: OnceLock<ZincCiteCache> = OnceLock::new();
+    GLOBAL_CACHE.get_or_init(ZincCiteCache::new)
+}
+
+/// Clears the global [`ZincCiteCache`].
+pub fn zinc_clear_cache() {
+    global_cache().clear();
+}
+
+// ---------------------------------------------------------------------------
+// Zinc Request / Response JSON Contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZincFormatRequest {
+    pub style_xml: String,
+    #[serde(default)]
+    pub locales: HashMap<String, String>,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub items: Vec<Value>,
+    pub mode: String,
+    #[serde(default)]
+    pub formats: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZincFormatResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtf: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZincPreviewRequest {
+    pub style_xml: String,
+    #[serde(default)]
+    pub locales: HashMap<String, String>,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub items: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZincPreviewResponse {
+    pub note: bool,
+    pub citations: Vec<String>,
+    pub bibliography: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ZincDocCitationItemInput {
+    pub id: String,
+    #[serde(default)]
+    pub locator: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub suffix: Option<String>,
+    #[serde(default, rename = "suppress-author")]
+    pub suppress_author: bool,
+    #[serde(default, rename = "author-only")]
+    pub author_only: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZincDocCitationInput {
+    #[serde(rename = "citationID")]
+    pub citation_id: String,
+    #[serde(default)]
+    pub note_index: u32,
+    #[serde(default)]
+    pub unsorted: bool,
+    #[serde(default)]
+    pub items: Vec<ZincDocCitationItemInput>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZincFormatDocRequest {
+    pub style_xml: String,
+    #[serde(default)]
+    pub locales: HashMap<String, String>,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub citations: Vec<ZincDocCitationInput>,
+    #[serde(default)]
+    pub items: HashMap<String, Value>,
+    #[serde(default)]
+    pub uncited: Vec<String>,
+    #[serde(default = "default_true")]
+    pub want_bibliography: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Word / LibreOffice paragraph format for the `"Bibliography"` style, in twips (1/20 pt).
+///
+/// Exact port of `bibliographyStyleFormat` in Zinc's `core/src/cite/docformat.ts`
+/// (originating from Zotero's `getBibliographyFormatParameters`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZincBibStyleFormat {
+    pub first_line_indent: i32,
+    pub indent: i32,
+    pub line_spacing: i32,
+    pub entry_spacing: i32,
+    pub tab_stops: Vec<i32>,
+}
+
+impl ZincBibStyleFormat {
+    /// Computes Word/LibreOffice paragraph formatting in twips from [`BibliographyParams`].
+    pub fn from_params(params: &BibliographyParams) -> Self {
+        let mut f = Self {
+            first_line_indent: 0,
+            indent: 0,
+            line_spacing: 240 * (params.line_spacing as i32),
+            entry_spacing: 240 * (params.entry_spacing as i32),
+            tab_stops: Vec::new(),
+        };
+        if params.hanging_indent {
+            f.indent = 720; // 720 twips = 0.5 in
+            f.first_line_indent = -720;
+        } else if let Some(sfa) = params.second_field_align {
+            let align_at = 24 + (params.max_offset as i32) * 120;
+            f.first_line_indent = -align_at;
+            match sfa {
+                SecondFieldAlign::Margin => {
+                    f.tab_stops = vec![0];
+                }
+                SecondFieldAlign::Flush => {
+                    f.indent = align_at;
+                    f.tab_stops = vec![align_at];
+                }
+            }
+        }
+        f
+    }
+}
+
+/// Bibliography formatting metadata emitted in [`ZincDocBibliographyOut`].
+///
+/// Includes all `citeproc-js` / `zn-cite` `DocBibParamsOut` fields (`hangingindent`,
+/// `second-field-align`, `linespacing`, `entryspacing`, `maxoffset`) plus precomputed
+/// Word/LibreOffice `styleFormat` fields (`firstLineIndent`, `indent`, `lineSpacing`,
+/// `entrySpacing`, `tabStops`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZincBibMeta {
+    pub hangingindent: bool,
+    #[serde(rename = "second-field-align")]
+    pub second_field_align: Value,
+    pub linespacing: u32,
+    pub entryspacing: u32,
+    pub maxoffset: usize,
+    #[serde(rename = "styleFormat")]
+    pub style_format: ZincBibStyleFormat,
+}
+
+impl ZincBibMeta {
+    pub fn from_params(params: &BibliographyParams) -> Self {
+        let sfa_val = match params.second_field_align {
+            Some(SecondFieldAlign::Flush) => Value::String("flush".to_owned()),
+            Some(SecondFieldAlign::Margin) => Value::String("margin".to_owned()),
+            None => Value::Bool(false),
+        };
+        Self {
+            hangingindent: params.hanging_indent,
+            second_field_align: sfa_val,
+            linespacing: params.line_spacing,
+            entryspacing: params.entry_spacing,
+            maxoffset: params.max_offset,
+            style_format: ZincBibStyleFormat::from_params(params),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZincDocBibEntryOut {
+    pub ids: Vec<String>,
+    pub html: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZincDocBibliographyOut {
+    pub entries: Vec<ZincDocBibEntryOut>,
+    pub params: ZincBibMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZincFormatDocResponse {
+    pub citations: BTreeMap<String, String>,
+    pub bibliography: Option<ZincDocBibliographyOut>,
+}
+
+/// Snapshot of a single citation engine's formatted preview output for one style and dataset.
+///
+/// Designed for side-by-side multi-engine comparison in Zinc's Settings → Cite UI
+/// (`citeproc-js` vs `hayagriva` vs `citeproc-rs`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZincEnginePreviewSnapshot {
+    /// Engine identifier (e.g., `"citeproc-rs"`, `"citeproc-js"`, `"hayagriva"`).
+    pub engine: String,
+    /// Whether the style is a note style (`class="note"`).
+    pub note: bool,
+    /// Sequential citation cluster outputs in HTML format.
+    pub citations_html: Vec<String>,
+    /// Sequential citation cluster outputs in plain text format.
+    pub citations_plain: Vec<String>,
+    /// Full HTML bibliography wrapped in `<div class="csl-bib-body">` (empty if style has no bibliography).
+    pub bibliography_html: String,
+    /// Individual bibliography entries in HTML (`<div class="csl-entry">...</div>`).
+    pub bibliography_entries_html: Vec<String>,
+    /// Plain-text bibliography (newline-separated entries).
+    pub bibliography_plain: String,
+    /// Individual bibliography entries in plain text.
+    pub bibliography_entries_plain: Vec<String>,
+    /// Bibliography layout metadata (`hangingindent`, `second-field-align`, Word/LO twip `styleFormat`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bibliography_meta: Option<ZincBibMeta>,
+    /// Wall-clock elapsed time in milliseconds (`0.0` on `wasm32-unknown-unknown`).
+    pub ms: f64,
+    /// Captured error or panic message if formatting failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Side-by-side multi-engine preview sample for a single CSL style.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZincStylePreviewSample {
+    /// Style slug/id (e.g., `"apa"`, `"ieee"`, `"oscola"`).
+    pub style_id: String,
+    /// Human-readable style title.
+    pub style_title: String,
+    /// Effective locale tag used for rendering (e.g., `"en-US"`).
+    pub locale: String,
+    /// Whether the style is a note style (`class="note"`).
+    pub note: bool,
+    /// Per-engine rendered snapshots keyed by engine name (`"citeproc-js"`, `"hayagriva"`, `"citeproc-rs"`).
+    pub engines: BTreeMap<String, ZincEnginePreviewSnapshot>,
+}
+
+impl ZincStylePreviewSample {
+    /// Creates an empty multi-engine sample container for a style.
+    pub fn new(
+        style_id: impl Into<String>,
+        style_title: impl Into<String>,
+        locale: impl Into<String>,
+        note: bool,
+    ) -> Self {
+        Self {
+            style_id: style_id.into(),
+            style_title: style_title.into(),
+            locale: locale.into(),
+            note,
+            engines: BTreeMap::new(),
+        }
+    }
+
+    /// Inserts an engine snapshot keyed by its `engine` identifier.
+    pub fn insert_snapshot(&mut self, snapshot: ZincEnginePreviewSnapshot) {
+        self.engines.insert(snapshot.engine.clone(), snapshot);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Typed & Panic-Safe JSON Entry Points
+// ---------------------------------------------------------------------------
+
+pub fn zinc_format_items(req: ZincFormatRequest) -> Result<ZincFormatResponse, ZincError> {
+    global_cache().format_items(req)
+}
+
+pub fn zinc_preview_items(req: ZincPreviewRequest) -> Result<ZincPreviewResponse, ZincError> {
+    global_cache().preview_items(req)
+}
+
+pub fn zinc_format_doc(req: ZincFormatDocRequest) -> Result<ZincFormatDocResponse, ZincError> {
+    global_cache().format_doc(req)
+}
+
+/// Panic-safe multi-engine comparison preview helper backed by the global [`ZincCiteCache`].
+///
+/// Renders both HTML and plain-text citations and bibliography (plus [`ZincBibMeta`] layout
+/// parameters and elapsed `ms`) using `citeproc-rs`. If `clusters` is empty, each item in
+/// `items` is cited once in order.
+pub fn zinc_preview_sample(
+    style_xml: &str,
+    locale: Option<&str>,
+    items: &[Value],
+    clusters: &[ZincDocCitationInput],
+) -> ZincEnginePreviewSnapshot {
+    global_cache().preview_sample(style_xml, locale, items, clusters)
+}
+
+/// Panic-safe JSON entry point for formatting a citation or bibliography
+/// (drop-in replacement for `zn_cite::hayagriva_format_json`).
+pub fn zinc_format_json(req_json: &str) -> Result<String, ZincError> {
+    run_panic_safe(|| {
+        let req: ZincFormatRequest = serde_json::from_str(req_json).map_err(|e| {
+            ZincError::InvalidInput(format!("invalid format request JSON: {}", e))
+        })?;
+        let resp = zinc_format_items(req)?;
+        Ok(serde_json::to_string(&resp)?)
+    })
+}
+
+/// Panic-safe JSON entry point for generating a style preview
+/// (drop-in replacement for `zn_cite::hayagriva_preview_json`).
+pub fn zinc_preview_json(req_json: &str) -> Result<String, ZincError> {
+    run_panic_safe(|| {
+        let req: ZincPreviewRequest = serde_json::from_str(req_json).map_err(|e| {
+            ZincError::InvalidInput(format!("invalid preview request JSON: {}", e))
+        })?;
+        let resp = zinc_preview_items(req)?;
+        Ok(serde_json::to_string(&resp)?)
+    })
+}
+
+/// Panic-safe JSON entry point for whole-document Word/LibreOffice citation formatting
+/// (drop-in replacement for `zn_cite::hayagriva_format_doc_json`).
+pub fn zinc_format_doc_json(req_json: &str) -> Result<String, ZincError> {
+    run_panic_safe(|| {
+        let req: ZincFormatDocRequest = serde_json::from_str(req_json).map_err(|e| {
+            ZincError::InvalidInput(format!("invalid format_doc request JSON: {}", e))
+        })?;
+        let resp = zinc_format_doc(req)?;
+        Ok(serde_json::to_string(&resp)?)
+    })
+}
+
+/// Wraps an RTF body snippet in Zinc's standalone RTF document header (`ZINC_RTF_HEADER ... }`).
+pub fn wrap_rtf_document(body: &str) -> String {
+    let mut out = String::with_capacity(ZINC_RTF_HEADER.len() + body.len() + 1);
+    out.push_str(ZINC_RTF_HEADER);
+    out.push_str(body);
+    out.push('}');
+    out
+}
+
+fn run_panic_safe<F>(f: F) -> Result<String, ZincError>
+where
+    F: FnOnce() -> Result<String, ZincError>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unexpected panic in citation processor".to_owned()
+            };
+            Err(ZincError::Internal(msg))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Rendering & CSL-JSON Normalization Helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZincOutputFmt {
+    Html,
+    Text,
+    Rtf,
+}
+
+fn parse_zinc_format(fmt: &str) -> Result<ZincOutputFmt, ZincError> {
+    match fmt {
+        "html" => Ok(ZincOutputFmt::Html),
+        "text" | "plain" => Ok(ZincOutputFmt::Text),
+        "rtf" => Ok(ZincOutputFmt::Rtf),
+        other => Err(ZincError::InvalidInput(format!(
+            "unsupported format: {}",
+            other
+        ))),
+    }
+}
+
+fn non_empty_lang(lang: &str) -> Option<&str> {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn render_bib_body_html(entries: &[crate::api::BibEntry]) -> String {
+    let mut out = String::from("<div class=\"csl-bib-body\">");
+    for entry in entries {
+        out.push_str("\n  <div class=\"csl-entry\">");
+        out.push_str(&entry.value);
+        out.push_str("</div>");
+    }
+    out.push_str("\n</div>");
+    out
+}
+
+fn render_bib_body_plain(entries: &[crate::api::BibEntry]) -> String {
+    let mut out = String::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&entry.value);
+    }
+    out
+}
+
+fn render_bib_body_rtf(entries: &[crate::api::BibEntry]) -> String {
+    let mut out = String::from(ZINC_RTF_HEADER);
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\\par\n");
+        }
+        out.push_str(&entry.value);
+    }
+    out.push('}');
+    out
+}
+
+/// Converts a `serde_json::Value` representing CSL-JSON into a `Reference`, synthesizing
+/// `fallback_id` when `"id"` is missing or empty, normalizing lenient field types, and never panicking.
+fn csl_json_value_to_reference(val: &Value, fallback_id: &str) -> Reference {
+    let id = val
+        .get("id")
+        .and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| fallback_id.to_owned());
+    csl_json_value_to_reference_with_id(val, &id)
+}
+
+fn csl_json_value_to_reference_with_id(val: &Value, id: &str) -> Reference {
+    let normalized = normalize_csl_json_value(val, id);
+    if let Ok(refr) = serde_json::from_value::<Reference>(normalized.clone()) {
+        return refr;
+    }
+
+    // Fallback: strip any individual field whose type fails deserialization so one
+    // malformed field never discards the rest of the reference.
+    if let Value::Object(map) = normalized {
+        let mut safe_map = serde_json::Map::new();
+        safe_map.insert("id".to_owned(), Value::String(id.to_owned()));
+        if let Some(ty) = map.get("type") {
+            safe_map.insert("type".to_owned(), ty.clone());
+        }
+        for (k, v) in map {
+            if k == "id" || k == "type" {
+                continue;
+            }
+            let mut probe = serde_json::Map::new();
+            probe.insert("id".to_owned(), Value::String(id.to_owned()));
+            probe.insert(k.clone(), v.clone());
+            if serde_json::from_value::<Reference>(Value::Object(probe)).is_ok() {
+                safe_map.insert(k, v);
+            }
+        }
+        if let Ok(refr) = serde_json::from_value::<Reference>(Value::Object(safe_map)) {
+            return refr;
+        }
+    }
+
+    Reference::empty(Atom::from(id), CslType::Article)
+}
+
+fn normalize_csl_json_value(val: &Value, forced_id: &str) -> Value {
+    let features = Features::default();
+    let mut obj = match val.as_object() {
+        Some(m) => m.clone(),
+        None => serde_json::Map::new(),
+    };
+
+    obj.insert("id".to_owned(), Value::String(forced_id.to_owned()));
+
+    // Normalize unknown CSL type strings gracefully to "article" so CSL 1.0.2 types
+    // never fail deserialization.
+    let valid_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| CslType::get_attr(s, &features).is_ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "article".to_owned());
+    obj.insert("type".to_owned(), Value::String(valid_type));
+
+    // Drop nulls and coerce numbers/booleans in ordinary string variables to strings.
+    let keys: Vec<String> = obj.keys().cloned().collect();
+    for k in keys {
+        if k == "id" || k == "type" {
+            continue;
+        }
+        let remove = matches!(obj.get(&k), Some(Value::Null));
+        if remove {
+            obj.remove(&k);
+            continue;
+        }
+        if let Ok(AnyVariable::Ordinary(_)) = AnyVariable::get_attr(&k, &features) {
+            if let Some(v) = obj.get(&k) {
+                match v {
+                    Value::Number(n) => {
+                        obj.insert(k, Value::String(n.to_string()));
+                    }
+                    Value::Bool(b) => {
+                        obj.insert(k, Value::String(b.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SAMPLE_APA_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info>
+    <title>Mini APA</title>
+    <id>http://example.com/mini-apa</id>
+    <updated>2026-01-01T00:00:00Z</updated>
+  </info>
+  <citation>
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author">
+          <name form="short" and="symbol"/>
+        </names>
+        <date variable="issued">
+          <date-part name="year"/>
+        </date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography hanging-indent="true" entry-spacing="0" line-spacing="2">
+    <sort>
+      <key variable="author"/>
+    </sort>
+    <layout suffix=".">
+      <group delimiter=". ">
+        <names variable="author">
+          <name name-as-sort-order="all"/>
+        </names>
+        <date variable="issued" prefix="(" suffix=")">
+          <date-part name="year"/>
+        </date>
+        <text variable="title"/>
+        <text variable="container-title" font-style="italic"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#;
+
+    const SAMPLE_NUMERIC_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info>
+    <title>Mini Vancouver</title>
+    <id>http://example.com/mini-vancouver</id>
+    <updated>2026-01-01T00:00:00Z</updated>
+  </info>
+  <citation>
+    <layout prefix="(" suffix=")" delimiter=",">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography second-field-align="flush" entry-spacing="1" line-spacing="1">
+    <layout>
+      <text variable="citation-number" suffix=". "/>
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+
+    fn sample_article() -> Value {
+        json!({
+            "id": "ART01",
+            "type": "article-journal",
+            "title": "Enhanced recovery after surgery",
+            "author": [
+                { "family": "Smith", "given": "Jane" },
+                { "family": "Jones", "given": "Alan" }
+            ],
+            "container-title": "New England Journal of Medicine",
+            "issued": { "date-parts": [[2020, 3, 15]] }
+        })
+    }
+
+    fn sample_book() -> Value {
+        json!({
+            "id": "BOOK01",
+            "type": "book",
+            "title": "Principles of Surgery",
+            "author": [{ "family": "Schwartz", "given": "Seymour" }],
+            "issued": { "date-parts": [[2019]] }
+        })
+    }
+
+    #[test]
+    fn zinc_cite_cache_is_send_and_sync_and_bounded() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ZincCiteCache>();
+        assert_send_sync::<Arc<ZincCiteCache>>();
+
+        let cache = ZincCiteCache::with_capacity(2, 2);
+        let _ = cache.get_or_parse_style(SAMPLE_APA_STYLE).unwrap();
+        let _ = cache.get_or_parse_style(SAMPLE_NUMERIC_STYLE).unwrap();
+        assert_eq!(cache.stats(), (2, 0));
+
+        // Cache hit keeps size at 2
+        let _ = cache.get_or_parse_style(SAMPLE_APA_STYLE).unwrap();
+        assert_eq!(cache.stats(), (2, 0));
+
+        // Third distinct style evicts LRU
+        let third = SAMPLE_APA_STYLE.replace("Mini APA", "Mini APA 2");
+        let _ = cache.get_or_parse_style(&third).unwrap();
+        assert_eq!(cache.stats(), (2, 0));
+
+        cache.clear();
+        assert_eq!(cache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn zinc_format_json_emits_html_plain_and_standalone_rtf() {
+        zinc_clear_cache();
+        let req = json!({
+            "styleXml": SAMPLE_APA_STYLE,
+            "lang": "en-US",
+            "items": [sample_article(), sample_book()],
+            "mode": "bibliography",
+            "formats": ["html", "text", "rtf"]
+        });
+        let raw = zinc_format_json(&req.to_string()).unwrap();
+        let resp: ZincFormatResponse = serde_json::from_str(&raw).unwrap();
+
+        let html = resp.html.unwrap();
+        assert!(html.starts_with("<div class=\"csl-bib-body\">"));
+        assert!(html.contains("<i>New England Journal of Medicine</i>"));
+        assert!(html.contains("Principles of Surgery"));
+
+        let text = resp.text.unwrap();
+        assert!(text.contains("New England Journal of Medicine"));
+        assert!(!text.contains("<i>"));
+
+        let rtf = resp.rtf.unwrap();
+        assert!(rtf.starts_with(ZINC_RTF_HEADER));
+        assert!(rtf.contains("\\par\n"));
+        assert!(rtf.contains("{\\i New England Journal of Medicine}"));
+        assert!(rtf.ends_with('}'));
+
+        // Citation mode
+        let cite_req = json!({
+            "styleXml": SAMPLE_APA_STYLE,
+            "lang": "en-US",
+            "items": [sample_article()],
+            "mode": "citation",
+            "formats": ["html", "text", "rtf"]
+        });
+        let cite_raw = zinc_format_json(&cite_req.to_string()).unwrap();
+        let cite_resp: ZincFormatResponse = serde_json::from_str(&cite_raw).unwrap();
+        assert_eq!(cite_resp.text.as_deref(), Some("(Smith & Jones, 2020)"));
+        assert_eq!(cite_resp.html.as_deref(), Some("(Smith &amp; Jones, 2020)"));
+        assert!(cite_resp.rtf.is_some());
+    }
+
+    #[test]
+    fn zinc_preview_json_formats_sequential_citations_and_bib() {
+        let req = json!({
+            "styleXml": SAMPLE_NUMERIC_STYLE,
+            "lang": "en-US",
+            "items": [sample_article(), sample_book()]
+        });
+        let raw = zinc_preview_json(&req.to_string()).unwrap();
+        let resp: ZincPreviewResponse = serde_json::from_str(&raw).unwrap();
+
+        assert!(!resp.note);
+        assert_eq!(resp.citations, vec!["(1)", "(2)"]);
+        assert!(resp.bibliography.contains("<div class=\"csl-bib-body\">"));
+        assert!(resp.bibliography.contains("csl-left-margin"));
+    }
+
+    #[test]
+    fn zinc_format_doc_json_computes_bib_meta_and_style_format() {
+        let req = json!({
+            "styleXml": SAMPLE_NUMERIC_STYLE,
+            "lang": "en-US",
+            "citations": [
+                { "citationID": "c1", "noteIndex": 0, "items": [{ "id": "ART01" }] },
+                { "citationID": "c2", "noteIndex": 0, "items": [{ "id": "BOOK01" }] }
+            ],
+            "items": {
+                "ART01": sample_article(),
+                "BOOK01": sample_book()
+            },
+            "uncited": [],
+            "wantBibliography": true
+        });
+        let raw = zinc_format_doc_json(&req.to_string()).unwrap();
+        let resp: ZincFormatDocResponse = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(resp.citations.get("c1").map(String::as_str), Some("(1)"));
+        assert_eq!(resp.citations.get("c2").map(String::as_str), Some("(2)"));
+
+        let bib = resp.bibliography.unwrap();
+        assert_eq!(bib.entries.len(), 2);
+        assert_eq!(bib.entries[0].ids, vec!["ART01"]);
+        assert_eq!(bib.entries[1].ids, vec!["BOOK01"]);
+        assert_eq!(bib.params.second_field_align, json!("flush"));
+        assert_eq!(bib.params.maxoffset, 3); // "1. " / "2. " => 3 chars
+        assert_eq!(bib.params.linespacing, 1);
+        assert_eq!(bib.params.entryspacing, 1);
+        // alignAt = 24 + 3 * 120 = 384 twips
+        assert_eq!(bib.params.style_format.indent, 384);
+        assert_eq!(bib.params.style_format.first_line_indent, -384);
+        assert_eq!(bib.params.style_format.tab_stops, vec![384]);
+        assert_eq!(bib.params.style_format.line_spacing, 240);
+        assert_eq!(bib.params.style_format.entry_spacing, 240);
+    }
+
+    #[test]
+    fn zinc_format_doc_rejects_duplicate_citation_ids_and_handles_hanging_indent() {
+        let dup_req = json!({
+            "styleXml": SAMPLE_APA_STYLE,
+            "citations": [
+                { "citationID": "dup", "items": [{ "id": "ART01" }] },
+                { "citationID": "dup", "items": [{ "id": "BOOK01" }] }
+            ],
+            "items": { "ART01": sample_article(), "BOOK01": sample_book() }
+        });
+        let err = zinc_format_doc_json(&dup_req.to_string()).unwrap_err();
+        assert_eq!(err.status_code(), 400);
+
+        let apa_req = json!({
+            "styleXml": SAMPLE_APA_STYLE,
+            "citations": [
+                { "citationID": "c1", "items": [{ "id": "ART01" }] }
+            ],
+            "items": { "ART01": sample_article() }
+        });
+        let raw = zinc_format_doc_json(&apa_req.to_string()).unwrap();
+        let resp: ZincFormatDocResponse = serde_json::from_str(&raw).unwrap();
+        let params = resp.bibliography.unwrap().params;
+        assert!(params.hangingindent);
+        assert_eq!(params.second_field_align, json!(false));
+        assert_eq!(params.style_format.indent, 720);
+        assert_eq!(params.style_format.first_line_indent, -720);
+        assert_eq!(params.style_format.line_spacing, 480);
+        assert_eq!(params.style_format.entry_spacing, 0);
+    }
+
+    #[test]
+    fn zinc_handles_malformed_json_and_missing_bib_gracefully() {
+        let err = zinc_format_json("{not valid json").unwrap_err();
+        assert_eq!(err.status_code(), 400);
+
+        let no_bib_style = r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0"><citation><layout><text variable="title"/></layout></citation></style>"#;
+        let req = json!({
+            "styleXml": no_bib_style,
+            "items": [sample_article()],
+            "mode": "bibliography",
+            "formats": ["html"]
+        });
+        let err = zinc_format_json(&req.to_string()).unwrap_err();
+        assert_eq!(err.status_code(), 422);
+    }
+
+    #[test]
+    fn zinc_preview_sample_renders_html_plain_meta_and_captures_errors() {
+        let items = vec![sample_article(), sample_book()];
+        let clusters = vec![
+            ZincDocCitationInput {
+                citation_id: "c1".into(),
+                note_index: 0,
+                unsorted: false,
+                items: vec![ZincDocCitationItemInput {
+                    id: "ART01".into(),
+                    locator: None,
+                    label: None,
+                    prefix: Some("see ".into()),
+                    suffix: Some(" for details".into()),
+                    suppress_author: false,
+                    author_only: false,
+                }],
+            },
+            ZincDocCitationInput {
+                citation_id: "c2".into(),
+                note_index: 0,
+                unsorted: false,
+                items: vec![ZincDocCitationItemInput {
+                    id: "BOOK01".into(),
+                    locator: None,
+                    label: None,
+                    prefix: None,
+                    suffix: None,
+                    suppress_author: true,
+                    author_only: false,
+                }],
+            },
+        ];
+
+        let snap = zinc_preview_sample(SAMPLE_APA_STYLE, Some("en-US"), &items, &clusters);
+        assert_eq!(snap.engine, "citeproc-rs");
+        assert!(!snap.note);
+        assert!(snap.error.is_none());
+        assert_eq!(snap.citations_html.len(), 2);
+        assert_eq!(snap.citations_plain.len(), 2);
+        assert_eq!(snap.citations_html[0], "(see Smith &amp; Jones, 2020 for details)");
+        assert_eq!(snap.citations_plain[0], "(see Smith & Jones, 2020 for details)");
+        assert_eq!(snap.citations_plain[1], "(2019)");
+        assert!(snap.bibliography_html.contains("<i>New England Journal of Medicine</i>"));
+        assert!(!snap.bibliography_plain.contains("<i>"));
+        assert_eq!(snap.bibliography_entries_html.len(), 2);
+        assert_eq!(snap.bibliography_entries_plain.len(), 2);
+        let meta = snap.bibliography_meta.as_ref().expect("bib meta");
+        assert!(meta.hangingindent);
+        assert_eq!(meta.style_format.indent, 720);
+
+        let mut sample = ZincStylePreviewSample::new("apa", "Mini APA", "en-US", snap.note);
+        sample.insert_snapshot(snap);
+        assert!(sample.engines.contains_key("citeproc-rs"));
+        let serialized = serde_json::to_string(&sample).unwrap();
+        let roundtrip: ZincStylePreviewSample = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, sample);
+
+        // Invalid style XML is captured gracefully in `error` without panicking.
+        let err_snap = zinc_preview_sample("<not-valid-csl", Some("en-US"), &items, &[]);
+        assert_eq!(err_snap.engine, "citeproc-rs");
+        assert!(err_snap.error.is_some());
+        assert!(err_snap.citations_html.is_empty());
+    }
+}

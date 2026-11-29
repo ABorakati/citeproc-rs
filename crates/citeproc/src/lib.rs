@@ -8,17 +8,36 @@
 // extern crate log;
 
 pub(crate) mod api;
+pub mod engine;
 pub(crate) mod processor;
+pub mod zinc;
 
 #[cfg(test)]
 mod test;
 
 pub use self::api::*;
-
+pub use self::engine::{
+    BibFilterCondition, BibFilterValue, BibSectionFilter, BibliographyParams, BibliographyResult,
+    BundledLocaleFetcher, ChainedLocaleFetcher, CiteInput, ClusterInput, ClusterModeInput,
+    ClusterProperties, ClusterResult, Engine, EngineError, MapLocaleFetcher, OutputFormatKind,
+};
 pub use self::processor::{InitOptions, Processor};
+pub use self::zinc::{
+    wrap_rtf_document, zinc_clear_cache, zinc_format_doc, zinc_format_doc_json, zinc_format_items,
+    zinc_format_json, zinc_preview_items, zinc_preview_json, ZincBibMeta, ZincBibStyleFormat,
+    ZincCiteCache, ZincDocBibEntryOut, ZincDocBibliographyOut, ZincDocCitationInput,
+    ZincDocCitationItemInput, ZincError, ZincFormatDocRequest, ZincFormatDocResponse,
+    ZincFormatRequest, ZincFormatResponse, ZincPreviewRequest, ZincPreviewResponse,
+    ZINC_RTF_HEADER,
+};
 
 pub mod prelude {
     pub use crate::api::*;
+    pub use crate::engine::{
+        BibSectionFilter, BibliographyParams, BibliographyResult, BundledLocaleFetcher,
+        ChainedLocaleFetcher, CiteInput, ClusterInput, ClusterResult, Engine, EngineError,
+        MapLocaleFetcher, OutputFormatKind,
+    };
     pub use crate::processor::{InitOptions, Processor};
     pub use citeproc_db::PredefinedLocales;
     pub use citeproc_db::{
@@ -40,13 +59,24 @@ pub use citeproc_io as io;
 pub use csl;
 
 pub fn random_cluster_id() -> citeproc_io::SmartString {
-    use rand::distributions::Alphanumeric;
-    use rand::{thread_rng, Rng};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const ALPHANUMERIC: &[u8; 62] =
+        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
     let prefix = "cluster-";
     let mut string = citeproc_io::SmartString::from(prefix);
-    thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(23 - prefix.len())
-        .for_each(|ch| string.push(ch));
+    let mut state = COUNTER.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..(23 - prefix.len()) {
+        // splitmix64 step
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let idx = (z as usize) % ALPHANUMERIC.len();
+        string.push(ALPHANUMERIC[idx] as char);
+    }
     string
 }

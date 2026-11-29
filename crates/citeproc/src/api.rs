@@ -269,7 +269,7 @@ pub mod string_id {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SecondFieldAlign {
     Flush,

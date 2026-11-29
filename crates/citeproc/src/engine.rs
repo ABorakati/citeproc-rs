@@ -1,0 +1,1607 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+//
+// Copyright © 2026 Zinc Contributors
+
+//! High-level `citeproc-js` (`CSL.Engine`)-compatible Rust API and bundled locale fetchers.
+//!
+//! 100% pure Rust, zero filesystem access, and `wasm32-unknown-unknown`-compatible.
+
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use citeproc_db::{LocaleFetchError, LocaleFetcher};
+use citeproc_io::output::markup::{FormatOptions, Markup};
+use citeproc_io::{Cite, CiteMode, ClusterMode, Locator, Locators, NumberLike, Reference};
+use csl::{
+    AnyVariable, Atom, Features, GetAttribute, Lang, Locale, LocatorType, Style, StyleClass,
+    StyleError,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::api::{
+    Cluster, ClusterPosition, IncludeUncited, PreviewCluster, PreviewPosition, ReorderingError,
+    SecondFieldAlign, SupportedFormat,
+};
+use crate::processor::{compute_max_offset_for_entries, Processor};
+
+// ---------------------------------------------------------------------------
+// Locale Fetchers (pure Rust, zero FS, wasm32-compatible)
+// ---------------------------------------------------------------------------
+
+/// `LocaleFetcher` backed by the embedded CSL locales in `citeproc-locales`
+/// (when the `bundled-locales` feature is enabled), with a graceful fallback to
+/// `csl::locale::EN_US` if a bundled CSL 1.0.2 locale XML fails to parse under the
+/// current `csl::Locale::parse` implementation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BundledLocaleFetcher;
+
+impl BundledLocaleFetcher {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl LocaleFetcher for BundledLocaleFetcher {
+    fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError> {
+        let tag = lang.to_string();
+
+        #[cfg(feature = "bundled-locales")]
+        {
+            if let Some(xml) = citeproc_locales::locale_xml(&tag) {
+                if Locale::parse(xml).is_ok() {
+                    return Ok(Some(xml.to_owned()));
+                }
+                log::debug!(
+                    "bundled locale XML for `{}` failed csl::Locale::parse; falling back to built-in en-US",
+                    tag
+                );
+                return Ok(Some(csl::locale::EN_US.to_owned()));
+            }
+            if *lang == Lang::en_us() {
+                return Ok(Some(csl::locale::EN_US.to_owned()));
+            }
+            Ok(None)
+        }
+
+        #[cfg(not(feature = "bundled-locales"))]
+        {
+            if *lang == Lang::en_us() || tag.eq_ignore_ascii_case("en") {
+                Ok(Some(csl::locale::EN_US.to_owned()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// In-memory `LocaleFetcher` backed by a caller-provided map of BCP-47 tag -> locale XML.
+/// Performs case-insensitive normalization (`_` -> `-`) and primary-dialect fallback.
+#[derive(Debug, Default, Clone)]
+pub struct MapLocaleFetcher {
+    locales: HashMap<String, String>,
+}
+
+impl MapLocaleFetcher {
+    pub fn new(locales: HashMap<String, String>) -> Self {
+        let mut normalized = HashMap::with_capacity(locales.len());
+        for (k, v) in locales {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = normalize_lang_tag(&k);
+            if !key.is_empty() {
+                normalized.insert(key, v);
+            }
+        }
+        Self {
+            locales: normalized,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.locales.is_empty()
+    }
+
+    fn lookup_xml(&self, tag: &str) -> Option<&str> {
+        let norm = normalize_lang_tag(tag);
+        if let Some(xml) = self.locales.get(&norm) {
+            return Some(xml.as_str());
+        }
+        #[cfg(feature = "bundled-locales")]
+        if let Some(base) = citeproc_locales::lang_base(&norm) {
+            let base_norm = normalize_lang_tag(base);
+            if let Some(xml) = self.locales.get(&base_norm) {
+                return Some(xml.as_str());
+            }
+        }
+        if let Some((primary, _)) = norm.split_once('-') {
+            if let Some(xml) = self.locales.get(primary) {
+                return Some(xml.as_str());
+            }
+        }
+        None
+    }
+}
+
+impl LocaleFetcher for MapLocaleFetcher {
+    fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError> {
+        let tag = lang.to_string();
+        if let Some(xml) = self.lookup_xml(&tag) {
+            if Locale::parse(xml).is_ok() {
+                return Ok(Some(xml.to_owned()));
+            }
+            log::debug!(
+                "custom locale XML for `{}` failed csl::Locale::parse; deferring to fallback fetcher",
+                tag
+            );
+        }
+        Ok(None)
+    }
+}
+
+/// `LocaleFetcher` that queries an ordered chain of fetchers, returning the first
+/// `Ok(Some(xml))` match. Typically used to check caller-provided custom locales first
+/// and fall back to [`BundledLocaleFetcher`].
+pub struct ChainedLocaleFetcher {
+    fetchers: Vec<Arc<dyn LocaleFetcher>>,
+}
+
+impl ChainedLocaleFetcher {
+    pub fn new(fetchers: Vec<Arc<dyn LocaleFetcher>>) -> Self {
+        Self { fetchers }
+    }
+
+    /// Queries `primary` first, then falls back to [`BundledLocaleFetcher`].
+    pub fn with_bundled_fallback(primary: Arc<dyn LocaleFetcher>) -> Self {
+        Self {
+            fetchers: vec![primary, Arc::new(BundledLocaleFetcher::new())],
+        }
+    }
+
+    /// Queries a caller-provided `lang -> xml` map first, then falls back to [`BundledLocaleFetcher`].
+    pub fn with_custom_map(locales: HashMap<String, String>) -> Self {
+        if locales.is_empty() {
+            Self {
+                fetchers: vec![Arc::new(BundledLocaleFetcher::new())],
+            }
+        } else {
+            Self {
+                fetchers: vec![
+                    Arc::new(MapLocaleFetcher::new(locales)),
+                    Arc::new(BundledLocaleFetcher::new()),
+                ],
+            }
+        }
+    }
+}
+
+impl LocaleFetcher for ChainedLocaleFetcher {
+    fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError> {
+        for fetcher in &self.fetchers {
+            match fetcher.fetch_string(lang) {
+                Ok(Some(xml)) => return Ok(Some(xml)),
+                Ok(None) => continue,
+                Err(err) => {
+                    log::debug!("locale fetcher error for `{}`: {:?}", lang, err);
+                    continue;
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn normalize_lang_tag(tag: &str) -> String {
+    tag.trim()
+        .chars()
+        .map(|c| {
+            if c == '_' {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn parse_lang_lenient(lang: &str) -> Result<Lang, EngineError> {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::InvalidLocale(lang.to_owned()));
+    }
+    let normalized = trimmed.replace('_', "-");
+    if let Ok(parsed) = Lang::from_str(&normalized) {
+        return Ok(parsed);
+    }
+    #[cfg(feature = "bundled-locales")]
+    if let Some(base) = citeproc_locales::lang_base(&normalized) {
+        if let Ok(parsed) = Lang::from_str(base) {
+            return Ok(parsed);
+        }
+    }
+    // Try primary subtag if region/script subtag wasn't recognized by `csl::Lang`.
+    if let Some((primary, _)) = normalized.split_once('-') {
+        if let Ok(parsed) = Lang::from_str(primary) {
+            return Ok(parsed);
+        }
+    }
+    Err(EngineError::InvalidLocale(lang.to_owned()))
+}
+
+// ---------------------------------------------------------------------------
+// Engine Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("CSL style parse error: {0}")]
+    StyleParse(#[from] StyleError),
+    #[error("invalid locale tag: {0}")]
+    InvalidLocale(String),
+    #[error("cluster reordering error: {0}")]
+    Reordering(#[from] ReorderingError),
+    #[error("non-existent cluster: {0}")]
+    NonExistentCluster(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+}
+
+/// Output format supported by [`Engine`], matching `citeproc-js` (`html`, `text`/`plain`, `rtf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormatKind {
+    #[default]
+    Html,
+    #[serde(alias = "text")]
+    Plain,
+    Rtf,
+}
+
+impl From<OutputFormatKind> for SupportedFormat {
+    fn from(kind: OutputFormatKind) -> Self {
+        match kind {
+            OutputFormatKind::Html => SupportedFormat::Html,
+            OutputFormatKind::Plain => SupportedFormat::Plain,
+            OutputFormatKind::Rtf => SupportedFormat::Rtf,
+        }
+    }
+}
+
+impl From<SupportedFormat> for OutputFormatKind {
+    fn from(fmt: SupportedFormat) -> Self {
+        match fmt {
+            SupportedFormat::Html => OutputFormatKind::Html,
+            SupportedFormat::Plain => OutputFormatKind::Plain,
+            SupportedFormat::Rtf => OutputFormatKind::Rtf,
+        }
+    }
+}
+
+impl FromStr for OutputFormatKind {
+    type Err = EngineError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "html" => Ok(OutputFormatKind::Html),
+            "plain" | "text" => Ok(OutputFormatKind::Plain),
+            "rtf" => Ok(OutputFormatKind::Rtf),
+            other => Err(EngineError::InvalidInput(format!(
+                "unsupported output format: {}",
+                other
+            ))),
+        }
+    }
+}
+
+/// Single cite entry inside a [`ClusterInput`], mirroring `citeproc-js` citation items.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CiteInput {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    #[serde(default, rename = "suppress-author")]
+    pub suppress_author: bool,
+    #[serde(default, rename = "author-only")]
+    pub author_only: bool,
+}
+
+impl CiteInput {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn to_cite(&self) -> Cite<Markup> {
+        let locators = self
+            .locator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|loc_val| {
+                let (loc_type, custom_prefix) = map_locator_label(self.label.as_deref());
+                let full_val = match custom_prefix {
+                    Some(lbl) => format!("{} {}", lbl, loc_val),
+                    None => loc_val.to_owned(),
+                };
+                Locators::Single(Locator {
+                    locator: NumberLike::Str(full_val),
+                    loc_type,
+                })
+            });
+
+        let mode = if self.author_only {
+            Some(CiteMode::AuthorOnly)
+        } else if self.suppress_author {
+            Some(CiteMode::SuppressAuthor)
+        } else {
+            None
+        };
+
+        Cite {
+            ref_id: Atom::from(self.id.as_str()),
+            prefix: self.prefix.as_deref().filter(|s| !s.is_empty()).map(Into::into),
+            suffix: self.suffix.as_deref().filter(|s| !s.is_empty()).map(Into::into),
+            locators,
+            mode,
+        }
+    }
+}
+
+/// Maps a CSL locator label string (including common abbreviations) to `csl::LocatorType`.
+/// If the label is unrecognized, returns `(LocatorType::Page, Some(raw_label))` so the caller
+/// can preserve the verbatim label rather than silently dropping it.
+pub(crate) fn map_locator_label(label: Option<&str>) -> (LocatorType, Option<&str>) {
+    let raw = match label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => return (LocatorType::Page, None),
+    };
+    let lower = raw.to_ascii_lowercase();
+    if let Ok(parsed) = LocatorType::from_str(&lower) {
+        return (parsed, None);
+    }
+    let mapped = match lower.as_str() {
+        "p" | "p." | "pp" | "pp." | "pages" => Some(LocatorType::Page),
+        "bk" | "bk." | "books" => Some(LocatorType::Book),
+        "ch" | "ch." | "chap" | "chap." | "chapters" => Some(LocatorType::Chapter),
+        "col" | "col." | "columns" => Some(LocatorType::Column),
+        "fig" | "fig." | "figures" => Some(LocatorType::Figure),
+        "f" | "f." | "fol" | "fol." | "folios" => Some(LocatorType::Folio),
+        "iss" | "iss." | "no" | "no." | "issues" => Some(LocatorType::Issue),
+        "l" | "l." | "ll" | "ll." | "lines" => Some(LocatorType::Line),
+        "n" | "n." | "notes" => Some(LocatorType::Note),
+        "op" | "op." | "opera" => Some(LocatorType::Opus),
+        "para" | "para." | "par" | "par." | "paragraphs" | "¶" | "¶¶" => {
+            Some(LocatorType::Paragraph)
+        }
+        "pt" | "pt." | "parts" => Some(LocatorType::Part),
+        "sec" | "sec." | "sect" | "sect." | "sections" | "§" | "§§" => Some(LocatorType::Section),
+        "sv" | "s.v." | "sub_verbo" | "sub verbis" => Some(LocatorType::SubVerbo),
+        "v" | "v." | "vv" | "vv." | "verses" => Some(LocatorType::Verse),
+        "vol" | "vol." | "volumes" => Some(LocatorType::Volume),
+        "act" | "act." => Some(LocatorType::Act),
+        "app" | "app." => Some(LocatorType::Appendix),
+        "art" | "art." => Some(LocatorType::Article),
+        "eq" | "eq." => Some(LocatorType::Equation),
+        "r" | "r." => Some(LocatorType::Rule),
+        "sc" | "sc." => Some(LocatorType::Scene),
+        "tbl" | "tbl." => Some(LocatorType::Table),
+        "tit" | "tit." => Some(LocatorType::Title),
+        "ts" => Some(LocatorType::Timestamp),
+        "suppl" | "suppl." => Some(LocatorType::Supplement),
+        _ => None,
+    };
+    match mapped {
+        Some(lt) => (lt, None),
+        None => (LocatorType::Page, Some(raw)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClusterModeInput {
+    AuthorOnly,
+    SuppressAuthor,
+    Composite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterProperties {
+    /// 0 for in-text citations; 1-based footnote index for note citations.
+    #[serde(default, alias = "note")]
+    pub note_index: u32,
+    #[serde(default)]
+    pub unsorted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ClusterModeInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infix: Option<String>,
+}
+
+/// Citation cluster input mirroring `citeproc-js` citation objects.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClusterInput {
+    #[serde(default, rename = "citationID", alias = "id")]
+    pub citation_id: Option<String>,
+    #[serde(default, rename = "citationItems", alias = "cites")]
+    pub citation_items: Vec<CiteInput>,
+    #[serde(default)]
+    pub properties: ClusterProperties,
+}
+
+impl ClusterInput {
+    pub fn new(
+        citation_id: impl Into<Option<String>>,
+        citation_items: Vec<CiteInput>,
+        note_index: u32,
+    ) -> Self {
+        Self {
+            citation_id: citation_id.into(),
+            citation_items,
+            properties: ClusterProperties {
+                note_index,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn in_text(citation_id: impl Into<String>, citation_items: Vec<CiteInput>) -> Self {
+        Self::new(Some(citation_id.into()), citation_items, 0)
+    }
+
+    pub fn note(
+        citation_id: impl Into<String>,
+        citation_items: Vec<CiteInput>,
+        note_index: u32,
+    ) -> Self {
+        Self::new(Some(citation_id.into()), citation_items, note_index)
+    }
+
+    fn to_cluster_mode(&self) -> Option<ClusterMode> {
+        match self.properties.mode {
+            Some(ClusterModeInput::AuthorOnly) => Some(ClusterMode::AuthorOnly),
+            Some(ClusterModeInput::SuppressAuthor) => {
+                Some(ClusterMode::SuppressAuthor { suppress_first: 1 })
+            }
+            Some(ClusterModeInput::Composite) => Some(ClusterMode::Composite {
+                infix: self.properties.infix.as_deref().map(Into::into),
+                suppress_first: 1,
+            }),
+            None => None,
+        }
+    }
+}
+
+/// Return value of [`Engine::process_citation_cluster`], matching `citeproc-js`'s
+/// `[{ bibchange }, [[index, text, id], ...]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClusterResult {
+    pub bib_change: bool,
+    /// `(cluster_index, rendered_text, citation_id)` sorted by `cluster_index`.
+    pub updates: Vec<(usize, String, String)>,
+}
+
+/// Filter value in a [`BibFilterCondition`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BibFilterValue {
+    Bool(bool),
+    Str(String),
+    List(Vec<String>),
+}
+
+/// Single `{ field, value }` condition inside a [`BibSectionFilter`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibFilterCondition {
+    pub field: String,
+    pub value: BibFilterValue,
+}
+
+impl BibFilterCondition {
+    pub fn eq_str(field: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            value: BibFilterValue::Str(value.into()),
+        }
+    }
+
+    pub fn present(field: impl Into<String>, expected: bool) -> Self {
+        Self {
+            field: field.into(),
+            value: BibFilterValue::Bool(expected),
+        }
+    }
+}
+
+/// Selective bibliography filter matching `citeproc-js`'s `bibsection` argument to
+/// `makeBibliography(bibsection)`:
+///
+/// - `include`: opt-in, OR-ed across conditions
+/// - `exclude`: opt-out, OR-ed across conditions (ignored if `include` is `Some`)
+/// - `select`: opt-in, AND-ed across conditions (ignored if `include` or `exclude` is `Some`)
+/// - `quash`: stop criteria, AND-ed across conditions (always applied after the above)
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BibSectionFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<Vec<BibFilterCondition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<Vec<BibFilterCondition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<Vec<BibFilterCondition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quash: Option<Vec<BibFilterCondition>>,
+}
+
+/// Bibliography formatting parameters returned by [`Engine::make_bibliography`],
+/// matching `citeproc-js`'s `params` object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibliographyParams {
+    pub bibstart: String,
+    pub bibend: String,
+    pub entry_ids: Vec<Vec<String>>,
+    pub hanging_indent: bool,
+    pub second_field_align: Option<SecondFieldAlign>,
+    pub line_spacing: u32,
+    pub entry_spacing: u32,
+    pub max_offset: usize,
+}
+
+/// Result returned by [`Engine::make_bibliography`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibliographyResult {
+    pub params: BibliographyParams,
+    pub entries: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+/// High-level `citeproc-js` (`CSL.Engine`)-compatible CSL processor.
+pub struct Engine {
+    processor: Processor,
+    format: OutputFormatKind,
+    format_options: FormatOptions,
+    suppress_trailing_punctuation: bool,
+    /// Current document cluster sequence as `(citation_id, note_index)`.
+    cluster_order: Vec<(String, u32)>,
+    /// Explicit uncited item list set by [`Engine::update_uncited_items`], if any.
+    explicit_uncited: Option<Vec<String>>,
+}
+
+impl Engine {
+    /// Creates a new `Engine` from a CSL style XML string.
+    ///
+    /// Locale precedence matches `citeproc-js`'s `new CSL.Engine(sys, style, lang, forceLang)`:
+    /// - When `force_lang` is `true` and `lang` is `Some`, `lang` overrides the style's `default-locale`.
+    /// - When `force_lang` is `false`, the style's `default-locale` takes precedence if present;
+    ///   otherwise `lang` is used, falling back to `en-US`.
+    /// - When `fetcher` is `None`, [`BundledLocaleFetcher`] is used.
+    pub fn new(
+        style_xml: &str,
+        lang: Option<&str>,
+        force_lang: bool,
+        fetcher: Option<Arc<dyn LocaleFetcher>>,
+    ) -> Result<Self, EngineError> {
+        let style = Style::parse_with_opts(
+            style_xml,
+            csl::ParseOptions {
+                allow_no_info: true,
+                ..Default::default()
+            },
+        )?;
+        Self::from_parsed_style(Arc::new(style), lang, force_lang, fetcher)
+    }
+
+    /// Creates a new `Engine` from an already-parsed `Arc<Style>`, skipping XML parsing.
+    pub fn from_parsed_style(
+        style: Arc<Style>,
+        lang: Option<&str>,
+        force_lang: bool,
+        fetcher: Option<Arc<dyn LocaleFetcher>>,
+    ) -> Result<Self, EngineError> {
+        let parsed_lang = match lang.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(l) => Some(parse_lang_lenient(l)?),
+            None => None,
+        };
+
+        let locale_override = if force_lang {
+            parsed_lang
+        } else if style.default_locale.is_some() {
+            None
+        } else {
+            parsed_lang
+        };
+
+        let format = OutputFormatKind::Html;
+        let format_options = FormatOptions::default();
+        let processor = Processor::from_parsed_style(
+            style,
+            locale_override,
+            fetcher,
+            format.into(),
+            format_options,
+            false,
+        );
+
+        Ok(Self {
+            processor,
+            format,
+            format_options,
+            suppress_trailing_punctuation: false,
+            cluster_order: Vec::new(),
+            explicit_uncited: None,
+        })
+    }
+
+    /// Returns the style class (`StyleClass::InText` or `StyleClass::Note`),
+    /// matching `citeproc-js`'s `engine.opt.xclass`.
+    pub fn xclass(&self) -> StyleClass {
+        self.processor.get_style().class
+    }
+
+    /// Returns the active output format.
+    pub fn output_format(&self) -> OutputFormatKind {
+        self.format
+    }
+
+    /// Sets the output format (`Html`, `Plain`, or `Rtf`).
+    pub fn set_output_format(&mut self, format: OutputFormatKind) {
+        self.format = format;
+        self.processor
+            .set_output_format(format.into(), self.format_options);
+    }
+
+    /// Updates markup formatting options (such as hyperlink anchor generation).
+    pub fn set_format_options(&mut self, options: FormatOptions) {
+        self.format_options = options;
+        self.processor
+            .set_output_format(self.format.into(), self.format_options);
+    }
+
+    /// Enables or disables stripping trailing punctuation from rendered citation clusters.
+    pub fn set_suppress_trailing_punctuation(&mut self, suppress: bool) {
+        self.suppress_trailing_punctuation = suppress;
+    }
+
+    /// Replaces the engine's known references with `items`.
+    ///
+    /// If no citation clusters have been processed and [`Self::update_uncited_items`] has not
+    /// been called, all loaded items are eligible for [`Self::make_bibliography`] (matching
+    /// `citeproc-js`'s `updateItems` + `makeBibliography` workflow).
+    pub fn update_items(&mut self, items: impl IntoIterator<Item = Reference>) {
+        let refs: Vec<Reference> = items.into_iter().collect();
+        self.processor.reset_references(refs);
+        self.sync_uncited();
+    }
+
+    /// Adds or updates references without removing previously loaded references.
+    pub fn extend_items(&mut self, items: impl IntoIterator<Item = Reference>) {
+        let refs: Vec<Reference> = items.into_iter().collect();
+        self.processor.extend_references(refs);
+        self.sync_uncited();
+    }
+
+    /// Sets the explicit list of uncited reference IDs to include in the bibliography
+    /// (passing an empty slice clears previously set uncited items).
+    pub fn update_uncited_items(&mut self, ids: &[String]) {
+        self.explicit_uncited = Some(ids.to_vec());
+        self.sync_uncited();
+    }
+
+    /// Processes a single citation cluster in document context (`pre` before it, `post` after it),
+    /// returning whether the bibliography changed and all updated `(index, text, citation_id)` triples.
+    ///
+    /// Matches `citeproc-js`'s forgiving note-index handling: out-of-order note indices emit a
+    /// warning and proceed rather than failing.
+    pub fn process_citation_cluster(
+        &mut self,
+        cluster: ClusterInput,
+        pre: &[(String, u32)],
+        post: &[(String, u32)],
+    ) -> Result<ClusterResult, EngineError> {
+        let citation_id = cluster
+            .citation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.processor.random_cluster_id_str().to_string());
+
+        let note_index = cluster.properties.note_index;
+        let mode = cluster.to_cluster_mode();
+        let cites: Vec<Cite<Markup>> = cluster
+            .citation_items
+            .iter()
+            .map(CiteInput::to_cite)
+            .collect();
+
+        let target_cid = self.processor.cluster_id(&citation_id);
+        self.processor
+            .insert_cluster(Cluster::new(target_cid, cites, mode));
+
+        let total = pre.len() + 1 + post.len();
+        let mut new_order = Vec::with_capacity(total);
+        let mut positions = Vec::with_capacity(total);
+        let mut index_by_cid = HashMap::with_capacity(total);
+
+        for (pre_id, pre_note) in pre {
+            let cid = self.processor.cluster_id(pre_id);
+            let idx = new_order.len();
+            index_by_cid.insert(cid, (idx, pre_id.clone()));
+            new_order.push((pre_id.clone(), *pre_note));
+            positions.push(make_cluster_position(cid, *pre_note));
+        }
+
+        let target_idx = new_order.len();
+        index_by_cid.insert(target_cid, (target_idx, citation_id.clone()));
+        new_order.push((citation_id.clone(), note_index));
+        positions.push(make_cluster_position(target_cid, note_index));
+
+        for (post_id, post_note) in post {
+            let cid = self.processor.cluster_id(post_id);
+            let idx = new_order.len();
+            index_by_cid.insert(cid, (idx, post_id.clone()));
+            new_order.push((post_id.clone(), *post_note));
+            positions.push(make_cluster_position(cid, *post_note));
+        }
+
+        self.processor
+            .set_cluster_order_forgiving(&positions)
+            .map_err(|err| self.map_reordering_error(err, &index_by_cid))?;
+
+        self.cluster_order = new_order;
+        self.sync_uncited();
+
+        let summary = self.processor.batched_updates();
+        let bib_change = summary.bibliography.is_some();
+
+        let mut updates: Vec<(usize, String, String)> = Vec::with_capacity(summary.clusters.len() + 1);
+        let mut saw_target = false;
+        for (cid, rendered) in summary.clusters {
+            if let Some((idx, str_id)) = index_by_cid.get(&cid) {
+                if *idx == target_idx {
+                    saw_target = true;
+                }
+                updates.push((
+                    *idx,
+                    self.postprocess_citation(&rendered),
+                    str_id.clone(),
+                ));
+            }
+        }
+
+        if !saw_target {
+            if let Some(rendered) = self.processor.get_cluster(target_cid) {
+                updates.push((
+                    target_idx,
+                    self.postprocess_citation(&rendered),
+                    citation_id,
+                ));
+            }
+        }
+
+        updates.sort_by_key(|(idx, _, _)| *idx);
+
+        Ok(ClusterResult {
+            bib_change,
+            updates,
+        })
+    }
+
+    /// Appends a citation cluster to the end of the current document order.
+    pub fn append_citation_cluster(
+        &mut self,
+        cluster: ClusterInput,
+    ) -> Result<Vec<(usize, String, String)>, EngineError> {
+        let pre = self.cluster_order.clone();
+        let res = self.process_citation_cluster(cluster, &pre, &[])?;
+        Ok(res.updates)
+    }
+
+    /// Previews a citation cluster at the given `(pre, post)` position without mutating
+    /// the engine's document state or active output format.
+    pub fn preview_citation_cluster(
+        &mut self,
+        cluster: ClusterInput,
+        pre: &[(String, u32)],
+        post: &[(String, u32)],
+        format: Option<OutputFormatKind>,
+    ) -> Result<String, EngineError> {
+        let mode = cluster.to_cluster_mode();
+        let cites: Vec<Cite<Markup>> = cluster
+            .citation_items
+            .iter()
+            .map(CiteInput::to_cite)
+            .collect();
+        let preview = PreviewCluster::new(cites, mode);
+
+        let mut positions = Vec::with_capacity(pre.len() + 1 + post.len());
+        let mut id_lookup = HashMap::with_capacity(pre.len() + post.len());
+
+        for (idx, (pre_id, pre_note)) in pre.iter().enumerate() {
+            let cid = self.processor.cluster_id(pre_id);
+            id_lookup.insert(cid, (idx, pre_id.clone()));
+            positions.push(make_cluster_position(cid, *pre_note));
+        }
+
+        let preview_note = cluster.properties.note_index;
+        positions.push(if preview_note == 0 {
+            ClusterPosition::preview_in_text()
+        } else {
+            ClusterPosition::preview_note(preview_note)
+        });
+
+        for (offset, (post_id, post_note)) in post.iter().enumerate() {
+            let cid = self.processor.cluster_id(post_id);
+            id_lookup.insert(cid, (pre.len() + 1 + offset, post_id.clone()));
+            positions.push(make_cluster_position(cid, *post_note));
+        }
+
+        let rendered = self
+            .processor
+            .preview_citation_cluster_forgiving(
+                preview,
+                PreviewPosition::MarkWithZero(&positions),
+                format.map(Into::into),
+            )
+            .map_err(|err| self.map_reordering_error(err, &id_lookup))?;
+
+        Ok(self.postprocess_citation(&rendered))
+    }
+
+    /// Formats a standalone citation cluster from `items` without modifying the document's
+    /// active citation list, matching `citeproc-js`'s `makeCitationCluster`.
+    pub fn make_citation_cluster(&mut self, items: Vec<CiteInput>) -> Result<String, EngineError> {
+        if items.is_empty() {
+            return Ok(String::new());
+        }
+        let note_index = if self.xclass() == StyleClass::Note {
+            1
+        } else {
+            0
+        };
+        let cluster = ClusterInput::new(None, items, note_index);
+        self.preview_citation_cluster(cluster, &[], &[], None)
+    }
+
+    /// Rebuilds the processor state from a complete ordered list of document clusters and
+    /// an optional list of uncited reference IDs, returning `(citation_id, note_index, rendered)`
+    /// triples in document order.
+    pub fn rebuild_processor_state(
+        &mut self,
+        clusters: Vec<ClusterInput>,
+        uncited: Option<&[String]>,
+    ) -> Result<Vec<(String, u32, String)>, EngineError> {
+        let mut internal_clusters = Vec::with_capacity(clusters.len());
+        let mut order = Vec::with_capacity(clusters.len());
+        let mut positions = Vec::with_capacity(clusters.len());
+
+        for c in clusters {
+            let citation_id = c
+                .citation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.processor.random_cluster_id_str().to_string());
+            let note_index = c.properties.note_index;
+            let mode = c.to_cluster_mode();
+            let cites: Vec<Cite<Markup>> = c.citation_items.iter().map(CiteInput::to_cite).collect();
+            let cid = self.processor.cluster_id(&citation_id);
+
+            internal_clusters.push(Cluster::new(cid, cites, mode));
+            order.push((citation_id, note_index));
+            positions.push(make_cluster_position(cid, note_index));
+        }
+
+        self.processor.init_clusters(internal_clusters);
+        self.processor.set_cluster_order_forgiving(&positions)?;
+        self.cluster_order = order;
+
+        if let Some(ids) = uncited {
+            self.explicit_uncited = Some(ids.to_vec());
+        }
+        self.sync_uncited();
+
+        // Synchronize Processor's cached last_clusters / last_bibliography for future diffs.
+        let _ = self.processor.batched_updates();
+
+        let mut out = Vec::with_capacity(self.cluster_order.len());
+        for (citation_id, note_index) in &self.cluster_order {
+            let rendered = self
+                .processor
+                .get_cluster_str(citation_id)
+                .map(|s| self.postprocess_citation(&s))
+                .unwrap_or_default();
+            out.push((citation_id.clone(), *note_index, rendered));
+        }
+
+        Ok(out)
+    }
+
+    /// Restores processor state from a saved list of clusters (deprecated in `citeproc-js`
+    /// in favor of [`Engine::rebuild_processor_state`]).
+    pub fn restore_processor_state(
+        &mut self,
+        clusters: Vec<ClusterInput>,
+    ) -> Result<Vec<(String, u32, String)>, EngineError> {
+        self.rebuild_processor_state(clusters, None)
+    }
+
+    /// Generates the formatted bibliography and its formatting metadata, optionally filtered
+    /// by a `citeproc-js`-compatible [`BibSectionFilter`].
+    ///
+    /// Returns `None` if the active style does not define a `<bibliography>` element.
+    pub fn make_bibliography(
+        &mut self,
+        filter: Option<&BibSectionFilter>,
+    ) -> Option<BibliographyResult> {
+        let style = self.processor.get_style();
+        let bib_spec = style.bibliography.as_ref()?;
+
+        self.sync_uncited();
+        let all_entries = self.processor.get_bibliography();
+
+        let mut kept_entries = Vec::with_capacity(all_entries.len());
+        for entry in all_entries {
+            if let Some(section) = filter {
+                let refr = self.processor.get_reference(entry.id.clone());
+                if !matches_bib_section(section, entry.id.as_ref(), refr.as_deref()) {
+                    continue;
+                }
+            }
+            kept_entries.push(entry);
+        }
+
+        let is_html = self.format == OutputFormatKind::Html;
+        let max_offset = compute_max_offset_for_entries(
+            kept_entries.iter().map(|e| e.value.as_str()),
+            bib_spec.second_field_align.as_ref(),
+            is_html,
+        );
+
+        let (bibstart, bibend) = match self.format {
+            OutputFormatKind::Html => ("<div class=\"csl-bib-body\">\n".to_owned(), "</div>".to_owned()),
+            OutputFormatKind::Plain => (String::new(), String::new()),
+            OutputFormatKind::Rtf => ("{\\rtf ".to_owned(), "}".to_owned()),
+        };
+
+        let mut entry_ids = Vec::with_capacity(kept_entries.len());
+        let mut entries = Vec::with_capacity(kept_entries.len());
+        for entry in kept_entries {
+            entry_ids.push(vec![entry.id.to_string()]);
+            let formatted = match self.format {
+                OutputFormatKind::Html => {
+                    format!("  <div class=\"csl-entry\">{}</div>\n", entry.value)
+                }
+                OutputFormatKind::Plain => format!("{}\n", entry.value),
+                OutputFormatKind::Rtf => entry.value.to_string(),
+            };
+            entries.push(formatted);
+        }
+
+        let second_field_align = bib_spec.second_field_align.as_ref().map(|s| match s {
+            csl::style::SecondFieldAlign::Flush => SecondFieldAlign::Flush,
+            csl::style::SecondFieldAlign::Margin => SecondFieldAlign::Margin,
+        });
+
+        Some(BibliographyResult {
+            params: BibliographyParams {
+                bibstart,
+                bibend,
+                entry_ids,
+                hanging_indent: bib_spec.hanging_indent,
+                second_field_align,
+                line_spacing: bib_spec.line_spacing,
+                entry_spacing: bib_spec.entry_spacing,
+                max_offset,
+            },
+            entries,
+        })
+    }
+
+    /// Provides read-only access to the underlying low-level [`Processor`].
+    pub fn processor(&self) -> &Processor {
+        &self.processor
+    }
+
+    /// Provides mutable access to the underlying low-level [`Processor`].
+    pub fn processor_mut(&mut self) -> &mut Processor {
+        &mut self.processor
+    }
+
+    fn sync_uncited(&mut self) {
+        if let Some(ref ids) = self.explicit_uncited {
+            if ids.is_empty() {
+                self.processor.include_uncited(IncludeUncited::None);
+            } else {
+                self.processor
+                    .include_uncited(IncludeUncited::Specific(ids.clone()));
+            }
+        } else if self.cluster_order.is_empty() {
+            // Standalone bibliography workflow: `update_items(...)` then `make_bibliography()`.
+            self.processor.include_uncited(IncludeUncited::All);
+        } else {
+            self.processor.include_uncited(IncludeUncited::None);
+        }
+    }
+
+    fn postprocess_citation(&self, rendered: &str) -> String {
+        if !self.suppress_trailing_punctuation {
+            return rendered.to_owned();
+        }
+        strip_trailing_punctuation(rendered, self.format)
+    }
+
+    fn map_reordering_error(
+        &self,
+        err: ReorderingError,
+        id_lookup: &HashMap<citeproc_db::ClusterId, (usize, String)>,
+    ) -> EngineError {
+        match err {
+            ReorderingError::NonExistentCluster(cid) => {
+                if let Some((_, name)) = id_lookup.get(&cid) {
+                    EngineError::NonExistentCluster(name.clone())
+                } else {
+                    EngineError::Reordering(err)
+                }
+            }
+            other => EngineError::Reordering(other),
+        }
+    }
+}
+
+fn make_cluster_position(cid: citeproc_db::ClusterId, note_index: u32) -> ClusterPosition {
+    if note_index == 0 {
+        ClusterPosition::in_text(cid)
+    } else {
+        ClusterPosition::note(cid, note_index)
+    }
+}
+
+/// Strips a single trailing sentence punctuation mark (`.`, `,`, `;`, `:`) from a rendered
+/// citation, preserving any closing HTML tags (`</i>`, `</span>`, etc.) or RTF closing braces.
+fn strip_trailing_punctuation(rendered: &str, format: OutputFormatKind) -> String {
+    let trimmed = rendered.trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    match format {
+        OutputFormatKind::Html => {
+            // Peel off any trailing closing tags like `</i>`, `</span>`, `</b>`, `</sup>`.
+            let mut end = trimmed.len();
+            loop {
+                let slice = &trimmed[..end];
+                if slice.ends_with('>') {
+                    if let Some(open_lt) = slice.rfind("</") {
+                        end = open_lt;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let prefix = &trimmed[..end];
+            let suffix = &trimmed[end..];
+            if let Some(last) = prefix.chars().next_back() {
+                if matches!(last, '.' | ',' | ';' | ':') {
+                    let cut = prefix.len() - last.len_utf8();
+                    let mut out = String::with_capacity(trimmed.len());
+                    out.push_str(&prefix[..cut]);
+                    out.push_str(suffix);
+                    return out;
+                }
+            }
+            trimmed.to_owned()
+        }
+        OutputFormatKind::Rtf => {
+            let mut end = trimmed.len();
+            while end > 0 && trimmed.as_bytes()[end - 1] == b'}' {
+                end -= 1;
+            }
+            let prefix = &trimmed[..end];
+            let suffix = &trimmed[end..];
+            if let Some(last) = prefix.chars().next_back() {
+                if matches!(last, '.' | ',' | ';' | ':') {
+                    let cut = prefix.len() - last.len_utf8();
+                    let mut out = String::with_capacity(trimmed.len());
+                    out.push_str(&prefix[..cut]);
+                    out.push_str(suffix);
+                    return out;
+                }
+            }
+            trimmed.to_owned()
+        }
+        OutputFormatKind::Plain => {
+            if let Some(last) = trimmed.chars().next_back() {
+                if matches!(last, '.' | ',' | ';' | ':') {
+                    return trimmed[..trimmed.len() - last.len_utf8()].to_owned();
+                }
+            }
+            trimmed.to_owned()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BibSectionFilter evaluation (exact citeproc-js semantics)
+// ---------------------------------------------------------------------------
+
+fn matches_bib_section(section: &BibSectionFilter, id: &str, refr: Option<&Reference>) -> bool {
+    let mut include = true;
+
+    if let Some(ref specs) = section.include {
+        // Opt-in: OR-ed across specs.
+        include = specs
+            .iter()
+            .any(|spec| eval_condition(spec, id, refr));
+    } else if let Some(ref specs) = section.exclude {
+        // Opt-out: OR-ed across specs.
+        if specs.iter().any(|spec| eval_condition(spec, id, refr)) {
+            include = false;
+        }
+    } else if let Some(ref specs) = section.select {
+        // Multi-condition opt-in: AND-ed across specs.
+        include = specs.iter().all(|spec| eval_condition(spec, id, refr));
+    }
+
+    if let Some(ref specs) = section.quash {
+        // Stop criteria: AND-ed across specs.
+        if !specs.is_empty() && specs.iter().all(|spec| eval_condition(spec, id, refr)) {
+            include = false;
+        }
+    }
+
+    include
+}
+
+fn eval_condition(spec: &BibFilterCondition, id: &str, refr: Option<&Reference>) -> bool {
+    let values = extract_field_values(&spec.field, id, refr);
+    match &spec.value {
+        BibFilterValue::Bool(expected) => {
+            let present = !values.is_empty();
+            if *expected {
+                present
+            } else {
+                !present
+            }
+        }
+        BibFilterValue::Str(s) => {
+            if s.is_empty() {
+                values.is_empty()
+            } else {
+                values.iter().any(|v| v == s)
+            }
+        }
+        BibFilterValue::List(list) => {
+            if list.is_empty() {
+                values.is_empty()
+            } else {
+                list.iter().any(|target| values.iter().any(|v| v == target))
+            }
+        }
+    }
+}
+
+fn extract_field_values(field: &str, id: &str, refr: Option<&Reference>) -> Vec<String> {
+    match field {
+        "id" => return vec![id.to_owned()],
+        "type" => {
+            return refr
+                .map(|r| vec![r.csl_type.as_ref().to_owned()])
+                .unwrap_or_default();
+        }
+        "language" => {
+            return refr
+                .and_then(|r| r.language.as_ref())
+                .map(|l| vec![l.to_string()])
+                .unwrap_or_default();
+        }
+        _ => {}
+    }
+
+    let refr = match refr {
+        Some(r) => r,
+        None => return Vec::new(),
+    };
+
+    let features = Features::default();
+    let var = match AnyVariable::get_attr(field, &features) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+
+    match var {
+        AnyVariable::Ordinary(v) => match refr.ordinary.get(&v) {
+            Some(val) if !val.is_empty() => vec![val.clone()],
+            _ => Vec::new(),
+        },
+        AnyVariable::Number(v) => match refr.number.get(&v) {
+            Some(NumberLike::Str(s)) if !s.is_empty() => vec![s.clone()],
+            Some(NumberLike::Num(n)) => vec![n.to_string()],
+            _ => Vec::new(),
+        },
+        AnyVariable::Name(v) => match refr.name.get(&v) {
+            Some(names) if !names.is_empty() => {
+                let mut out = Vec::with_capacity(names.len());
+                for name in names {
+                    match name {
+                        citeproc_io::Name::Literal { literal, .. } => {
+                            if !literal.is_empty() {
+                                out.push(literal.to_string());
+                            }
+                        }
+                        citeproc_io::Name::Person(p) => {
+                            if let Some(ref fam) = p.family {
+                                if !fam.is_empty() {
+                                    out.push(fam.to_string());
+                                }
+                            }
+                            if let Some(ref giv) = p.given {
+                                if !giv.is_empty() {
+                                    out.push(giv.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        },
+        AnyVariable::Date(v) => match refr.date.get(&v) {
+            Some(citeproc_io::DateOrRange::Literal { literal, .. }) if !literal.is_empty() => {
+                vec![literal.to_string()]
+            }
+            Some(citeproc_io::DateOrRange::Single(d)) => vec![d.year.to_string()],
+            Some(citeproc_io::DateOrRange::Range(start, _)) => vec![start.year.to_string()],
+            _ => Vec::new(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csl::{CslType, Variable};
+
+    const AUTHOR_DATE_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info>
+    <title>Test Author-Date</title>
+    <id>http://example.com/test-author-date</id>
+    <updated>2026-01-01T00:00:00Z</updated>
+  </info>
+  <citation>
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author">
+          <name form="short"/>
+        </names>
+        <date variable="issued">
+          <date-part name="year"/>
+        </date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography hanging-indent="true" entry-spacing="1" line-spacing="2">
+    <sort>
+      <key variable="title"/>
+    </sort>
+    <layout suffix=".">
+      <group delimiter=". ">
+        <names variable="author">
+          <name/>
+        </names>
+        <text variable="title" font-style="italic"/>
+        <date variable="issued">
+          <date-part name="year"/>
+        </date>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#;
+
+    const NUMERIC_FLUSH_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info>
+    <title>Test Numeric Flush</title>
+    <id>http://example.com/test-numeric-flush</id>
+    <updated>2026-01-01T00:00:00Z</updated>
+  </info>
+  <citation>
+    <layout prefix="[" suffix="]" delimiter=", ">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography second-field-align="flush" entry-spacing="0" line-spacing="1">
+    <layout>
+      <text variable="citation-number" suffix=". "/>
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+
+    const NOTE_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <info>
+    <title>Test Note</title>
+    <id>http://example.com/test-note</id>
+    <updated>2026-01-01T00:00:00Z</updated>
+  </info>
+  <citation>
+    <layout delimiter="; " suffix=".">
+      <choose>
+        <if position="ibid">
+          <text value="Ibid"/>
+        </if>
+        <else-if position="subsequent">
+          <group delimiter=", ">
+            <text variable="title"/>
+            <text value="subsequent"/>
+          </group>
+        </else-if>
+        <else>
+          <text variable="title"/>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>"#;
+
+    fn make_ref(id: &str, csl_type: CslType, family: &str, title: &str, year: i32) -> Reference {
+        let mut r = Reference::empty(Atom::from(id), csl_type);
+        r.ordinary.insert(Variable::Title, title.to_owned());
+        r.name.insert(
+            csl::NameVariable::Author,
+            vec![citeproc_io::Name::Person(citeproc_io::PersonName {
+                family: Some(family.into()),
+                given: Some("Alex".into()),
+                ..Default::default()
+            })],
+        );
+        r.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)),
+        );
+        r
+    }
+
+    #[test]
+    fn bundled_locale_fetcher_resolves_and_never_panics() {
+        let fetcher = BundledLocaleFetcher::new();
+        let en = fetcher.fetch_string(&Lang::en_us()).unwrap();
+        assert!(en.is_some());
+        assert!(Locale::parse(en.as_deref().unwrap()).is_ok());
+
+        let de = Lang::from_str("de-DE").unwrap();
+        let de_xml = fetcher.fetch_string(&de).unwrap();
+        #[cfg(feature = "bundled-locales")]
+        {
+            assert!(de_xml.is_some());
+            assert!(Locale::parse(de_xml.as_deref().unwrap()).is_ok());
+        }
+        #[cfg(not(feature = "bundled-locales"))]
+        {
+            assert!(de_xml.is_none());
+        }
+
+        // Unknown language returns Ok(None) cleanly
+        let unknown = Lang::klingon();
+        assert!(fetcher.fetch_string(&unknown).unwrap().is_none());
+    }
+
+    #[test]
+    fn chained_locale_fetcher_prefers_custom_then_bundled() {
+        let custom_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
+  <terms><term name="and">CUSTOM_AND</term></terms>
+</locale>"#;
+        let mut map = HashMap::new();
+        map.insert("en_US".to_owned(), custom_xml.to_owned());
+        let chained = ChainedLocaleFetcher::with_custom_map(map);
+
+        let fetched = chained.fetch_string(&Lang::en_us()).unwrap().unwrap();
+        assert!(fetched.contains("CUSTOM_AND"));
+    }
+
+    #[test]
+    fn engine_citation_clusters_and_bibliography_filters() {
+        let mut engine = Engine::new(AUTHOR_DATE_STYLE, Some("en-US"), false, None).unwrap();
+        assert_eq!(engine.xclass(), StyleClass::InText);
+
+        let r1 = make_ref("r1", CslType::Book, "Smith", "Alpha Book", 2020);
+        let r2 = make_ref("r2", CslType::ArticleJournal, "Jones", "Beta Article", 2021);
+        let r3 = make_ref("r3", CslType::Report, "Clark", "Gamma Report", 2022);
+        engine.update_items(vec![r1, r2, r3]);
+
+        // Process two clusters incrementally
+        let res1 = engine
+            .process_citation_cluster(
+                ClusterInput::in_text("c1", vec![CiteInput::new("r1")]),
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(res1.bib_change);
+        assert_eq!(res1.updates, vec![(0, "(Smith, 2020)".into(), "c1".into())]);
+
+        let appended = engine
+            .append_citation_cluster(ClusterInput::in_text("c2", vec![CiteInput::new("r2")]))
+            .unwrap();
+        assert_eq!(appended, vec![(1, "(Jones, 2021)".into(), "c2".into())]);
+
+        // Uncited r3 should NOT appear until added via update_uncited_items
+        let bib = engine.make_bibliography(None).unwrap();
+        assert_eq!(bib.entries.len(), 2);
+        assert_eq!(bib.params.entry_ids, vec![vec!["r1"], vec!["r2"]]);
+        assert!(bib.params.hanging_indent);
+        assert_eq!(bib.params.line_spacing, 2);
+        assert_eq!(bib.params.entry_spacing, 1);
+
+        // Add uncited r3
+        engine.update_uncited_items(&["r3".to_owned()]);
+        let bib_all = engine.make_bibliography(None).unwrap();
+        assert_eq!(bib_all.entries.len(), 3);
+
+        // Include filter (OR)
+        let filter_inc = BibSectionFilter {
+            include: Some(vec![BibFilterCondition::eq_str("type", "book")]),
+            ..Default::default()
+        };
+        let bib_inc = engine.make_bibliography(Some(&filter_inc)).unwrap();
+        assert_eq!(bib_inc.params.entry_ids, vec![vec!["r1"]]);
+
+        // Exclude filter (OR)
+        let filter_exc = BibSectionFilter {
+            exclude: Some(vec![BibFilterCondition::eq_str("type", "report")]),
+            ..Default::default()
+        };
+        let bib_exc = engine.make_bibliography(Some(&filter_exc)).unwrap();
+        assert_eq!(bib_exc.params.entry_ids, vec![vec!["r1"], vec!["r2"]]);
+
+        // Select (AND) + Quash (AND)
+        let filter_sel_quash = BibSectionFilter {
+            select: Some(vec![BibFilterCondition::present("title", true)]),
+            quash: Some(vec![
+                BibFilterCondition::eq_str("type", "article-journal"),
+                BibFilterCondition::eq_str("id", "r2"),
+            ]),
+            ..Default::default()
+        };
+        let bib_sq = engine.make_bibliography(Some(&filter_sel_quash)).unwrap();
+        assert_eq!(bib_sq.params.entry_ids, vec![vec!["r1"], vec!["r3"]]);
+    }
+
+    #[test]
+    fn engine_max_offset_computes_longest_left_margin() {
+        let mut engine = Engine::new(NUMERIC_FLUSH_STYLE, None, false, None).unwrap();
+        let refs: Vec<Reference> = (1..=12)
+            .map(|i| {
+                make_ref(
+                    &format!("r{i}"),
+                    CslType::Book,
+                    "Author",
+                    &format!("Title {i}"),
+                    2020,
+                )
+            })
+            .collect();
+        engine.update_items(refs);
+
+        // Standalone bibliography without explicit clusters works via update_items
+        let bib = engine.make_bibliography(None).unwrap();
+        assert_eq!(bib.entries.len(), 12);
+        assert_eq!(bib.params.second_field_align, Some(SecondFieldAlign::Flush));
+        // Longest left-margin is "12. " => 4 characters (vs "1. " => 3)
+        assert_eq!(bib.params.max_offset, 4);
+
+        // Also check Processor::get_bibliography_meta directly
+        let meta = engine.processor().get_bibliography_meta().unwrap();
+        assert_eq!(meta.max_offset, 4);
+    }
+
+    #[test]
+    fn engine_preview_is_non_mutating_and_supports_format_override() {
+        let mut engine = Engine::new(AUTHOR_DATE_STYLE, None, false, None).unwrap();
+        engine.update_items(vec![
+            make_ref("r1", CslType::Book, "Smith", "Alpha", 2020),
+            make_ref("r2", CslType::Book, "Jones", "Beta", 2021),
+        ]);
+        engine
+            .process_citation_cluster(
+                ClusterInput::in_text("c1", vec![CiteInput::new("r1")]),
+                &[],
+                &[],
+            )
+            .unwrap();
+
+        let preview = engine
+            .preview_citation_cluster(
+                ClusterInput::in_text("preview-tmp", vec![CiteInput::new("r2")]),
+                &[("c1".into(), 0)],
+                &[],
+                Some(OutputFormatKind::Plain),
+            )
+            .unwrap();
+        assert_eq!(preview, "(Jones, 2021)");
+        assert_eq!(engine.output_format(), OutputFormatKind::Html);
+
+        // Document state is untouched: bibliography still contains only r1
+        let bib = engine.make_bibliography(None).unwrap();
+        assert_eq!(bib.params.entry_ids, vec![vec!["r1"]]);
+    }
+
+    #[test]
+    fn engine_forgiving_out_of_order_notes_and_suppress_trailing_punc() {
+        let mut engine = Engine::new(NOTE_STYLE, None, false, None).unwrap();
+        assert_eq!(engine.xclass(), StyleClass::Note);
+        engine.update_items(vec![
+            make_ref("r1", CslType::Book, "Smith", "First Book", 2020),
+            make_ref("r2", CslType::Book, "Jones", "Second Book", 2021),
+        ]);
+
+        // Out-of-order note numbers [3, 1] should succeed in Engine (matching citeproc-js)
+        let _ = engine
+            .process_citation_cluster(
+                ClusterInput::note("n1", vec![CiteInput::new("r1")], 3),
+                &[],
+                &[],
+            )
+            .unwrap();
+        let res = engine
+            .process_citation_cluster(
+                ClusterInput::note("n2", vec![CiteInput::new("r2")], 1),
+                &[("n1".into(), 3)],
+                &[],
+            )
+            .unwrap();
+        assert!(res.updates.iter().any(|(_, txt, id)| id == "n2" && txt == "Second Book."));
+
+        // Suppress trailing punctuation
+        engine.set_suppress_trailing_punctuation(true);
+        let standalone = engine
+            .make_citation_cluster(vec![CiteInput::new("r1")])
+            .unwrap();
+        assert_eq!(standalone, "First Book");
+    }
+
+    #[test]
+    fn engine_rebuild_and_restore_processor_state() {
+        let mut engine = Engine::new(NOTE_STYLE, None, false, None).unwrap();
+        engine.update_items(vec![
+            make_ref("r1", CslType::Book, "Smith", "Alpha", 2020),
+            make_ref("r2", CslType::Book, "Jones", "Beta", 2021),
+        ]);
+
+        let rebuilt = engine
+            .rebuild_processor_state(
+                vec![
+                    ClusterInput::note("c1", vec![CiteInput::new("r1")], 1),
+                    ClusterInput::note("c2", vec![CiteInput::new("r1")], 2),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(rebuilt[0], ("c1".into(), 1, "Alpha.".into()));
+        assert_eq!(rebuilt[1], ("c2".into(), 2, "Ibid.".into()));
+
+        // Restore with empty resets cleanly
+        let restored = engine.restore_processor_state(vec![]).unwrap();
+        assert!(restored.is_empty());
+    }
+}
