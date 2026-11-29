@@ -15,9 +15,7 @@ impl<O: OutputFormat> IrTree<O> {
     pub fn capitalize_first_term_of_cluster(&mut self, fmt: &O) {
         if let Some(node) = self.tree_ref().find_term_rendered_first() {
             let trf = match self.arena.get_mut(node).unwrap().get_mut().0 {
-                IR::Rendered(Some(CiteEdgeData::Term(ref mut b)))
-                | IR::Rendered(Some(CiteEdgeData::LocatorLabel(ref mut b)))
-                | IR::Rendered(Some(CiteEdgeData::FrnnLabel(ref mut b))) => b,
+                IR::Rendered(Some(CiteEdgeData::Term(ref mut b))) => b,
                 _ => return,
             };
             fmt.apply_text_case(
@@ -32,13 +30,11 @@ impl<O: OutputFormat> IrTree<O> {
 }
 
 impl<O: OutputFormat> IrTreeRef<'_, O> {
-    // Gotta find a a CiteEdgeData::Term/LocatorLabel/FrnnLabel
-    // (the latter two are also terms, but a different kind for disambiguation).
+    // Only `<text term="..."/>` auto-capitalizes at the start of a note citation;
+    // `<label>` (LocatorLabel/FrnnLabel) does not auto-capitalize (citeproc-js node_label.js:29).
     fn find_term_rendered_first(&self) -> Option<NodeId> {
         match self.arena.get(self.node)?.get().0 {
-            IR::Rendered(Some(CiteEdgeData::Term(_)))
-            | IR::Rendered(Some(CiteEdgeData::LocatorLabel(_)))
-            | IR::Rendered(Some(CiteEdgeData::FrnnLabel(_))) => Some(self.node),
+            IR::Rendered(Some(CiteEdgeData::Term(_))) => Some(self.node),
             IR::ConditionalDisamb(_) | IR::Seq(_) | IR::Substitute => self
                 .node
                 .children(self.arena)
@@ -168,6 +164,19 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
         }
     }
 
+    /// Like [`first_names_block`], but also returns a leading `IR::Substitute` node
+    /// when a `<names>` element substituted a non-name variable (e.g. `title` or
+    /// `container-title`), for bibliography `subsequent-author-substitute`.
+    pub fn first_names_or_substitute_block(&self) -> Option<NodeId> {
+        match self.get_node()?.get().0 {
+            IR::Name(_) | IR::Substitute => Some(self.node),
+            IR::ConditionalDisamb(_) | IR::Seq(_) => self
+                .children()
+                .find_map(|child| child.first_names_or_substitute_block()),
+            _ => None,
+        }
+    }
+
     fn find_first_year(&self) -> Option<NodeId> {
         match &self.get_node()?.get().0 {
             IR::Rendered(Some(CiteEdgeData::Year(_b))) => Some(self.node),
@@ -258,6 +267,39 @@ impl<O: OutputFormat> IrTree<O> {
             return;
         }
         self.mutable().suppress_first_year(has_explicit);
+    }
+
+    /// Suppress any outer `<label variable="locator"/>` (`CiteEdgeData::LocatorLabel`)
+    /// nodes in the IR tree when the locator value itself carries a leading explicit
+    /// embedded label (e.g. `"vol. 1, fol. 186"`, `"art. 105-110"`).
+    pub fn suppress_locator_label(&mut self) -> bool {
+        fn suppress_rec<O: OutputFormat>(node: NodeId, arena: &mut IrArena<O>) -> bool {
+            let is_loc_label = matches!(
+                arena.get(node).map(|n| &n.get().0),
+                Some(IR::Rendered(Some(CiteEdgeData::LocatorLabel(_))))
+            );
+            if is_loc_label {
+                if let Some(n) = arena.get_mut(node) {
+                    n.get_mut().0 = IR::Rendered(None);
+                    n.get_mut().1 = GroupVars::new();
+                }
+                return true;
+            }
+            let children: Vec<NodeId> = node.children(arena).collect();
+            let mut changed = false;
+            for ch in children {
+                if suppress_rec(ch, arena) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+
+        let changed = suppress_rec(self.root, &mut self.arena);
+        if changed {
+            self.recompute_group_vars();
+        }
+        changed
     }
 }
 
@@ -776,6 +818,60 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
             }
         }
     }
+    false
+}
+
+/// Apply `subsequent-author-substitute` when either the previous or current leading
+/// author block may be an `IR::Substitute` (e.g. substituted `title` or `container-title`
+/// in `name_SubsequentAuthorSubstituteSingleField` and `name_SubstitutePartialEach`).
+pub fn subsequent_author_substitute_node<O: OutputFormat<Output = SmartString>>(
+    fmt: &O,
+    previous_tree: IrTreeRef<'_, O>,
+    current_id: NodeId,
+    arena: &mut IrArena<O>,
+    sas: &str,
+    sas_rule: SasRule,
+) -> bool {
+    let prev_node = match previous_tree.get_node() {
+        Some(n) => &n.get().0,
+        None => return false,
+    };
+    let cur_is_name = matches!(
+        arena.get(current_id).map(|n| &n.get().0),
+        Some(IR::Name(_))
+    );
+    if let (IR::Name(prev_nir), true) = (prev_node, cur_is_name) {
+        return subsequent_author_substitute(fmt, prev_nir, current_id, arena, sas, sas_rule);
+    }
+
+    // Both or either is a substituted non-name block (`IR::Substitute`): compare flattened output.
+    let prev_str = previous_tree
+        .flatten(fmt, None)
+        .map(|b| fmt.output(b, false))
+        .unwrap_or_default();
+    let cur_str = IrTreeRef::new(current_id, arena)
+        .flatten(fmt, None)
+        .map(|b| fmt.output(b, false))
+        .unwrap_or_default();
+
+    if !prev_str.is_empty() && prev_str == cur_str {
+        let children: Vec<_> = current_id.children(arena).collect();
+        for ch in children {
+            ch.remove_subtree(arena);
+        }
+        if sas.is_empty() {
+            let empty_node = arena.new_node((IR::Rendered(None), GroupVars::Important));
+            current_id.append(empty_node, arena);
+        } else {
+            let sas_ir = arena.new_node((
+                IR::Rendered(Some(CiteEdgeData::Output(fmt.plain(sas)))),
+                GroupVars::Important,
+            ));
+            current_id.append(sas_ir, arena);
+        }
+        return true;
+    }
+
     false
 }
 

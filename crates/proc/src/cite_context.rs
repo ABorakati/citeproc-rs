@@ -226,14 +226,103 @@ where
                 .get_number(num)
                 .map(|r| r.is_numeric())
                 .unwrap_or(false),
-
-            // TODO: this isn't very useful
+            AnyVariable::Ordinary(v) => self
+                .reference
+                .ordinary
+                .get(&v)
+                .map_or(false, |s| citeproc_parse::number::is_numeric(s)),
             _ => false,
         }
     }
 
+    fn is_multiple(&self, var: AnyVariable) -> bool {
+        match var {
+            AnyVariable::Number(num) => self
+                .get_number(num)
+                .map_or(false, |r| citeproc_parse::number::is_multiple(r.verbatim())),
+            AnyVariable::Ordinary(v) => self
+                .reference
+                .ordinary
+                .get(&v)
+                .map_or(false, |s| citeproc_parse::number::is_multiple(s)),
+            AnyVariable::Name(v) => self.get_name(v).map_or(false, |ns| ns.len() > 1),
+            AnyVariable::Date(d) => matches!(self.get_date(d), Some(DateOrRange::Range(_, _))),
+        }
+    }
+
+    fn is_plural(&self, var: NameVariable) -> bool {
+        self.get_name(var).map_or(false, |ns| ns.len() > 1)
+    }
+
+    fn context_matches(&self, ctx: Context) -> bool {
+        match ctx {
+            Context::Citation => !self.in_bibliography,
+            Context::Bibliography => self.in_bibliography,
+            Context::Alternative => false,
+        }
+    }
+
+    fn matches_jurisdiction(&self, j: &str) -> bool {
+        self.reference
+            .ordinary
+            .get(&Variable::Jurisdiction)
+            .map_or(false, |val| {
+                val.eq_ignore_ascii_case(j)
+                    || (val.len() > j.len()
+                        && val[..j.len()].eq_ignore_ascii_case(j)
+                        && val.as_bytes()[j.len()] == b':')
+            })
+    }
+
+    fn matches_country(&self, c: &str) -> bool {
+        self.reference
+            .ordinary
+            .get(&Variable::Country)
+            .map_or_else(
+                || self.matches_jurisdiction(c),
+                |val| val.eq_ignore_ascii_case(c),
+            )
+    }
+
+    fn matches_court_class(&self, cc: &str) -> bool {
+        self.reference
+            .ordinary
+            .get(&Variable::CourtClass)
+            .map_or(false, |val| val.eq_ignore_ascii_case(cc))
+    }
+
+    fn matches_locale(&self, loc: &str) -> bool {
+        let target = self
+            .cite_lang()
+            .or_else(|| self.locale.lang.as_ref())
+            .or_else(|| self.style.default_locale.as_ref());
+        target.map_or(false, |lang| {
+            let s = lang.to_string();
+            s.eq_ignore_ascii_case(loc)
+                || (s.len() > loc.len()
+                    && s[..loc.len()].eq_ignore_ascii_case(loc)
+                    && matches!(s.as_bytes()[loc.len()], b'-' | b'_'))
+        })
+    }
+
+    fn matches_number_cond(&self, n: &str) -> bool {
+        self.get_number(NumberVariable::Number)
+            .map_or(false, |v| v.verbatim() == n)
+    }
+
+    fn matches_page_cond(&self, p: &str) -> bool {
+        self.get_number(NumberVariable::Page)
+            .map_or(false, |v| v.verbatim() == p)
+    }
+
     fn csl_type(&self) -> CslType {
         self.reference.csl_type
+    }
+    fn custom_type(&self) -> Option<&str> {
+        self.reference.custom_type.as_deref()
+    }
+    fn get_custom_variable(&self, name: &str) -> Option<&str> {
+        self.reference.custom(name)
     }
     fn locator_type(&self) -> Option<LocatorType> {
         self.cite

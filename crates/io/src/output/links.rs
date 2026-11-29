@@ -63,6 +63,14 @@ pub fn try_link_affixed_opt(
     }
 }
 
+/// Returns `true` only for safe linkable URL schemes (`http`, `https`, `ftp`, `mailto`).
+pub fn is_safe_url_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ftp" | "mailto"
+    )
+}
+
 trait LinkId {
     const LOWER: &'static str;
     const UPPER: &'static str;
@@ -76,6 +84,9 @@ trait LinkId {
         let trimmed_id = Self::trim_start(s);
         let url = Url::parse(Self::CANONICAL_HTTPS)?;
         let url = url.join(trimmed_id)?;
+        if !is_safe_url_scheme(url.scheme()) {
+            return Err(url::ParseError::RelativeUrlWithoutBase);
+        }
 
         // If we do strip `https://...` out of the affixes, then something like this would break if
         // we turned off link_anchors:

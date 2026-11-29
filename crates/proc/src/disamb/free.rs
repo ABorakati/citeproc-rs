@@ -59,7 +59,7 @@ bitflags::bitflags! {
         const LT_PART_FALSE = 1 << 39;
         const LT_SECTION     = 1 << 40;
         const LT_SECTION_FALSE = 1 << 41;
-        const LT_SUBVERBO   = 1 << 41;
+        const LT_SUBVERBO   = 1 << 42;
         const LT_SUBVERBO_FALSE = 1 << 43;
         const LT_VERSE  = 1 << 44;
         const LT_VERSE_FALSE = 1 << 45;
@@ -138,7 +138,7 @@ macro_rules! match_fc {
             match ($pos) {
                 LT_BOOK       => LocatorType::Book,
                 LT_CHAPTER    => LocatorType::Chapter,
-                LT_COLUMN     => LocatorType::Chapter,
+                LT_COLUMN     => LocatorType::Column,
                 LT_FIGURE     => LocatorType::Figure,
                 LT_FOLIO      => LocatorType::Folio,
                 LT_ISSUE      => LocatorType::Issue,
@@ -171,7 +171,28 @@ fn test_free_to_loc_type() {
     assert_eq!(x.to_loc_type(), None);
 }
 
+/// Maximum number of distinct free-condition branch runs kept for a single reference or style.
+pub const MAX_BRANCH_RUNS: usize = 64;
+
 impl FreeCond {
+    /// Returns the semantic tuple that `RefContext::from_free_cond` actually observes.
+    pub fn to_semantic_key(self) -> (Option<LocatorType>, Position, bool) {
+        let pos = if self.contains(FreeCond::IBID_WITH_LOCATOR) {
+            Position::IbidWithLocator
+        } else if self.contains(FreeCond::IBID) {
+            Position::Ibid
+        } else if self.contains(FreeCond::NEAR_NOTE) {
+            Position::NearNote
+        } else if self.contains(FreeCond::FAR_NOTE) {
+            Position::FarNote
+        } else if self.contains(FreeCond::SUBSEQUENT) || self.contains(FreeCond::FIRST_FALSE) {
+            Position::Subsequent
+        } else {
+            Position::First
+        };
+        (self.to_loc_type(), pos, self.contains(FreeCond::YEAR_SUFFIX))
+    }
+
     pub fn to_loc_type(self) -> Option<LocatorType> {
         // the run doesn't use or check variable="locator", doesn't check locator="XXX", or
         // relies on FORALL XXX match="none" locator="XXX" (i.e. 'no locator type so no
@@ -302,6 +323,7 @@ fn cond_to_frees(c: &Cond) -> Option<(FreeCond, FreeCond)> {
             Position::Subsequent => (FreeCond::SUBSEQUENT, FreeCond::SUBSEQUENT_FALSE),
             Position::NearNote => (FreeCond::NEAR_NOTE, FreeCond::NEAR_NOTE_FALSE),
             Position::FarNote => (FreeCond::FAR_NOTE, FreeCond::FAR_NOTE_FALSE),
+            Position::ContainerSubsequent => return None,
         },
         Cond::IsNumeric(AnyVariable::Number(nv)) | Cond::Variable(AnyVariable::Number(nv)) => {
             match nv {
@@ -335,16 +357,8 @@ fn cond_to_frees(c: &Cond) -> Option<(FreeCond, FreeCond)> {
             LocatorType::SubVerbo => (FreeCond::LT_SUBVERBO, FreeCond::LT_SUBVERBO_FALSE),
             LocatorType::Verse => (FreeCond::LT_VERSE, FreeCond::LT_VERSE_FALSE),
             LocatorType::Volume => (FreeCond::LT_VOLUME, FreeCond::LT_VOLUME_FALSE),
-            _ => unimplemented!("CSL-M locator types")
-
-            // TODO(CSL-M) enable
-            // Article => (FreeCond::LT_LINE, FreeCond::LT_LINE_FALSE),
-            // Subparagraph => (FreeCond::LT_LINE, FreeCond::LT_LINE_FALSE),
-            // Rule => (FreeCond::LT_LINE, FreeCond::LT_LINE_FALSE),
-            // Subsection => (FreeCond::LT_LINE, FreeCond::LT_LINE_FALSE),
-            // Schedule => (FreeCond::LT_LINE, FreeCond::LT_LINE_FALSE),
-            // Title => (FreeCond::LT_LINE, FreeCond::LT_LINE_FALSE),
-            // Supplement => (FreeCond::LT_LINE, FreeCond::LT_LINE_FALSE),
+            // CSL-M / extended locator types: treat conservatively as unmodeled free conditions.
+            _ => return None,
         },
         _ => return None,
     };
@@ -394,17 +408,48 @@ impl FreeCondSets {
     pub fn keep_compatible(&mut self) {
         self.0.retain(|&x| !x.is_incompatible());
     }
+    /// Deterministically compacts `self` when its size exceeds `max_runs`:
+    /// first deduplicates bitmasks that map to the exact same `RefContext` semantics,
+    /// then truncates deterministically by bit order to `max_runs`.
+    pub fn cap_runs(&mut self, max_runs: usize) {
+        if self.0.len() <= max_runs {
+            return;
+        }
+        let mut sorted: Vec<FreeCond> = self.0.iter().copied().collect();
+        sorted.sort_unstable_by_key(|fc| fc.bits());
+        let mut seen_keys = fnv_set_with_cap(max_runs);
+        let mut compacted = fnv_set_with_cap(max_runs);
+        for fc in sorted {
+            if seen_keys.insert(fc.to_semantic_key()) {
+                compacted.insert(fc);
+                if compacted.len() >= max_runs {
+                    break;
+                }
+            }
+        }
+        self.0 = compacted;
+        self.at_least_1_ref();
+    }
+
     pub fn cross_product(&mut self, other: Self) {
-        let mut neu = fnv_set_with_cap(self.0.len());
-        for &oth in other.0.iter() {
+        self.cap_runs(MAX_BRANCH_RUNS);
+        let mut other = other;
+        other.cap_runs(MAX_BRANCH_RUNS);
+        let cap = (self.0.len().saturating_mul(other.0.len())).min(MAX_BRANCH_RUNS * 2);
+        let mut neu = fnv_set_with_cap(cap);
+        'outer: for &oth in other.0.iter() {
             for &set in self.0.iter() {
                 let x = (set | oth).imply();
                 if !x.is_incompatible() {
                     neu.insert(x);
+                    if neu.len() >= MAX_BRANCH_RUNS * 4 {
+                        break 'outer;
+                    }
                 }
             }
         }
         self.0 = neu;
+        self.cap_runs(MAX_BRANCH_RUNS);
         self.at_least_1_ref();
     }
     fn add_k_alone(neu: &mut FnvHashSet<FreeCond>, k: Cond, assumed_k_to_be: bool) {
@@ -424,7 +469,9 @@ impl FreeCondSets {
                 neu.insert(x);
             }
         }
-        FreeCondSets(neu).at_least_1()
+        let mut res = FreeCondSets(neu).at_least_1();
+        res.cap_runs(MAX_BRANCH_RUNS);
+        res
     }
     pub fn scalar_multiply_cond(&mut self, k: Cond, assumed_k_to_be: bool) {
         if let Some((a, neg_a)) = cond_to_frees(&k) {
@@ -445,6 +492,7 @@ impl FreeCondSets {
                 }
             }
             self.0 = neu;
+            self.cap_runs(MAX_BRANCH_RUNS);
             self.at_least_1_ref();
         }
     }
@@ -464,9 +512,11 @@ impl FreeCondSets {
                 outer = outer.scalar_multiply(*x);
             }
             all.0.extend(outer.0.drain());
+            all.cap_runs(MAX_BRANCH_RUNS);
             for x in negation.0 {
                 accumulator = accumulator.scalar_multiply(x);
             }
+            accumulator.cap_runs(MAX_BRANCH_RUNS);
         }
         if let Some(mut outer) = else_result {
             for x in &accumulator.0 {
@@ -475,6 +525,7 @@ impl FreeCondSets {
             all.0.extend(outer.0.drain());
         }
         all.0.extend(accumulator.0.drain());
+        all.cap_runs(MAX_BRANCH_RUNS);
         all.at_least_1()
     }
     pub fn insert_validated(&mut self, a: FreeCond) {
@@ -534,127 +585,104 @@ fn condset_to_frees(c: &CondSet, inner: FreeCondSets) -> (FreeCondSets, FreeCond
             none.insert_validated(all_false);
             (any, none.at_least_1())
         }
-        Match::Nand => unimplemented!(),
-        // // Completely Untested
-        // Match::Nand => {
-        //     // _exactly one_ of them is true
-        //     // So negate the rest, for each
-        //     let vec: Vec<_> = conds
-        //         .iter()
-        //         .filter_map(cond_to_frees)
-        //         .map(|(a, _neg_a)| a)
-        //         .collect();
-        //     let mut all = fnv_set_with_cap(inner.0.len());
-        //     for each in vec {
-        //         let rest: FreeCond = conds
-        //             .iter()
-        //             .filter_map(cond_to_frees)
-        //             .filter_map(|(a, neg_a)| if a != each { Some(neg_a) } else { None })
-        //             .collect();
-        //         all.extend(inner.scalar_multiply(rest | each).0.drain());
-        //     }
-        //     FreeCondSets(all)
-        // }
+        Match::Nand => {
+            let mut nand_outside = FreeCondSets::empty();
+            get_nand_outside(conds, &mut nand_outside.0);
+            let nand = if nand_outside.0.is_empty() {
+                inner
+            } else {
+                let mut res = inner;
+                res.cross_product(nand_outside);
+                res
+            };
+            let all: FreeCond = conds
+                .iter()
+                .filter_map(cond_to_frees)
+                .map(|(a, _neg_a)| a)
+                .collect();
+            let mut all_set = FreeCondSets::empty();
+            all_set.insert_validated(all);
+            (nand.at_least_1(), all_set.at_least_1())
+        }
     }
+}
+
+/// Enumerates compatible truth assignments to `pairs` where at least one entry takes its first
+/// bitmask (`primary`), pruning incompatible partial assignments immediately and stopping at `limit`.
+fn collect_at_least_one_compatible(
+    pairs: &[(FreeCond, FreeCond)],
+    limit: usize,
+    out: &mut FnvHashSet<FreeCond>,
+) {
+    fn dfs(
+        pairs: &[(FreeCond, FreeCond)],
+        idx: usize,
+        picked_any: bool,
+        acc: FreeCond,
+        limit: usize,
+        out: &mut FnvHashSet<FreeCond>,
+    ) {
+        if out.len() >= limit {
+            return;
+        }
+        if idx == pairs.len() {
+            if picked_any && !acc.is_incompatible() {
+                out.insert(acc);
+            }
+            return;
+        }
+        let (primary, fallback) = pairs[idx];
+        // Branch 1: pick primary
+        let with_primary = (acc | primary).imply();
+        if !with_primary.is_incompatible() {
+            dfs(pairs, idx + 1, true, with_primary, limit, out);
+        }
+        // Branch 2: pick fallback (only if we still have a chance to pick at least one primary)
+        if picked_any || idx + 1 < pairs.len() {
+            let with_fallback = (acc | fallback).imply();
+            if !with_fallback.is_incompatible() {
+                dfs(pairs, idx + 1, picked_any, with_fallback, limit, out);
+            }
+        }
+    }
+    dfs(pairs, 0, false, FreeCond::empty(), limit, out);
 }
 
 fn get_any_outside(conds: &FnvHashSet<Cond>, outside: &mut FnvHashSet<FreeCond>) {
-    use itertools::Itertools;
-    let vec: Vec<_> = conds
-        .iter()
-        .filter_map(cond_to_frees)
-        .map(|(a, _neg_a)| a)
-        .collect();
-    for i in 1..=vec.len() {
-        let iter = vec
-            .iter()
-            .cloned()
-            .combinations(i)
-            .map(|fc_vec| fc_vec.into_iter().collect::<FreeCond>())
-            .filter_map(|mut fc| {
-                for (a, neg_a) in conds.iter().filter_map(cond_to_frees) {
-                    if !fc.contains(a) {
-                        fc = (fc | neg_a).imply();
-                    }
-                }
-                if !fc.is_incompatible() {
-                    Some(fc)
-                } else {
-                    None
-                }
-            });
-        for x in iter {
-            outside.insert(x);
-        }
-    }
+    let mut pairs: Vec<(FreeCond, FreeCond)> = conds.iter().filter_map(cond_to_frees).collect();
+    pairs.sort_unstable_by_key(|(a, b)| (a.bits(), b.bits()));
+    collect_at_least_one_compatible(&pairs, MAX_BRANCH_RUNS, outside);
 }
 
 fn get_any_multiplied(conds: &FnvHashSet<Cond>, inner: &FreeCondSets) -> FnvHashSet<FreeCond> {
-    use itertools::Itertools;
-    let vec: Vec<_> = conds
-        .iter()
-        .filter_map(cond_to_frees)
-        .map(|(a, _neg_a)| a)
-        .collect();
-    if vec.is_empty() {
-        inner.0.clone()
-    } else {
-        let mut any = fnv_set_with_cap(inner.0.len());
-        for i in 1..=vec.len() {
-            vec.iter()
-                .cloned()
-                .combinations(i)
-                .map(|fc_vec| fc_vec.into_iter().collect::<FreeCond>())
-                .filter_map(|mut fc| {
-                    for (a, neg_a) in conds.iter().filter_map(cond_to_frees) {
-                        if !fc.contains(a) {
-                            fc = (fc | neg_a).imply();
-                        }
-                    }
-                    if !fc.is_incompatible() {
-                        Some(inner.scalar_multiply(fc))
-                    } else {
-                        None
-                    }
-                })
-                .fold(&mut any, |acc, mut x| {
-                    acc.extend(x.0.drain());
-                    acc
-                });
-        }
-        any
+    let mut pairs: Vec<(FreeCond, FreeCond)> = conds.iter().filter_map(cond_to_frees).collect();
+    if pairs.is_empty() {
+        return inner.0.clone();
     }
+    pairs.sort_unstable_by_key(|(a, b)| (a.bits(), b.bits()));
+    let mut cond_fcs = fnv_set_with_cap(pairs.len());
+    collect_at_least_one_compatible(&pairs, MAX_BRANCH_RUNS, &mut cond_fcs);
+    let mut any = fnv_set_with_cap(inner.0.len());
+    for fc in cond_fcs {
+        let mut mult = inner.scalar_multiply(fc);
+        any.extend(mult.0.drain());
+        if any.len() >= MAX_BRANCH_RUNS * 2 {
+            break;
+        }
+    }
+    let mut wrapped = FreeCondSets(any);
+    wrapped.cap_runs(MAX_BRANCH_RUNS);
+    wrapped.0
 }
 
 fn get_nand_outside(conds: &FnvHashSet<Cond>, outside: &mut FnvHashSet<FreeCond>) {
-    use itertools::Itertools;
-    let vec: Vec<_> = conds
+    let mut pairs: Vec<(FreeCond, FreeCond)> = conds
         .iter()
         .filter_map(cond_to_frees)
-        .map(|(_a, neg_a)| neg_a)
+        .map(|(a, neg_a)| (neg_a, a))
         .collect();
-    for i in 1..=vec.len() {
-        let iter = vec
-            .iter()
-            .cloned()
-            .combinations(i)
-            .map(|fc_vec| fc_vec.into_iter().collect::<FreeCond>())
-            .filter_map(|mut fc| {
-                for (a, neg_a) in conds.iter().filter_map(cond_to_frees) {
-                    if !fc.contains(neg_a) {
-                        fc = (fc | a).imply();
-                    }
-                }
-                if !fc.is_incompatible() {
-                    Some(fc)
-                } else {
-                    None
-                }
-            });
-        for x in iter {
-            outside.insert(x);
-        }
-    }
+    pairs.sort_unstable_by_key(|(a, b)| (a.bits(), b.bits()));
+    collect_at_least_one_compatible(&pairs, MAX_BRANCH_RUNS, outside);
 }
 
 #[test]

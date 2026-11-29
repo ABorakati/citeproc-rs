@@ -18,8 +18,10 @@ html5ever = { version = "0.25.1", optional = true }
 pandoc_types = { path = "../pandoc-types", optional = true }
 fnv = "1.0.7"
 # don't need lexical as it is only used to parse floats
-nom = { version = "6.1.2", default-features = false, features = ["std"] }
+nom = { version = "7.1.3", default-features = false, features = ["std"] }
 csl = { path = "../csl", features = ["serde1"] }
+citeproc-unicode = { path = "../unicode" }
+citeproc-parse = { path = "../parse" }
 serde = { version = "1.0.116", features = ["rc"] }
 serde_derive = "1.0.116"
 itertools = "0.9.0"
@@ -27,18 +29,14 @@ stringreader = "0.1.1"
 log = "0.4.11"
 unic-segment = "0.9.0"
 phf = { version = "0.8.0", features = ["macros"] }
-regex = "1.3.9"
 # stores short (<=23 byte) strings inline
 # a lot of our strings are tiny (", ")
-smartstring = { version = "0.2.5", features = ["serde" ] }
+smartstring = { version = "1.0.1", features = ["serde" ] }
 # smallstr = { version = "0.1.0", path = "../../smallstr", features = ["serde", "union"] }
 # a Cow that can hold a smartstring
 cervine = { version = "0.0.6", features = ["serde" ] }
-lazy-transform-str = "0.0.6"
 markup5ever_rcdom = "0.1.0"
 ucd-trie = "0.1.3"
-unic-ucd-category = "0.9.0"
-once_cell = "1.7.2"
 url = "2.2.2"
 percent-encoding = "2.1.0"
 

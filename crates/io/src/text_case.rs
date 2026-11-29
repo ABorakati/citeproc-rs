@@ -1,382 +1,240 @@
 use crate::output::markup::InlineElement;
 use crate::output::micro_html::MicroNode;
+use crate::output::FormatCmd;
 use crate::output::LocalizedQuotes;
 use crate::{lazy, IngestOptions, SmartCow, String};
+use citeproc_unicode::casemap::{
+    is_english_locale, transform_chunks, CaseChunk, TextCaseMode, TextCaseOptions,
+};
 use csl::{FontVariant, TextCase, VerticalAlignment};
-use unic_segment::{GraphemeIndices, WordBoundIndices, Words};
 
-// from the unic_segment example code
-fn has_alphanumeric(s: &&str) -> bool {
-    is_word(*s)
-}
-fn is_word(s: &str) -> bool {
-    s.chars().any(|ch| ch.is_alphanumeric())
+fn to_casemap_mode(tc: TextCase) -> Option<TextCaseMode> {
+    match tc {
+        TextCase::Lowercase => Some(TextCaseMode::Lowercase),
+        TextCase::Uppercase => Some(TextCaseMode::Uppercase),
+        TextCase::CapitalizeFirst => Some(TextCaseMode::CapitalizeFirst),
+        TextCase::CapitalizeAll => Some(TextCaseMode::CapitalizeAll),
+        TextCase::Sentence => Some(TextCaseMode::Sentence),
+        TextCase::Title => Some(TextCaseMode::Title),
+        TextCase::None => None,
+    }
 }
 
-fn transform_first_char_of_word<F, I>(word: &str, f: F) -> SmartCow
-where
-    F: Fn(char) -> I,
-    I: Iterator<Item = char> + Clone,
-{
-    // Naively capitalizes without a stopword filter
-    let mut chars = word.chars();
-    match chars.next() {
-        None => SmartCow::Borrowed(word),
-        Some(first) => {
-            let tx = f(first);
-            // Don't allocate for Already Capitalized Words
-            if tx.clone().count() == 1 && tx.clone().nth(0) == Some(first) {
-                return SmartCow::Borrowed(word);
+fn is_protected_formatting(formatting: &csl::Formatting) -> bool {
+    formatting.font_variant == Some(FontVariant::SmallCaps)
+        || formatting.vertical_alignment == Some(VerticalAlignment::Superscript)
+        || formatting.vertical_alignment == Some(VerticalAlignment::Subscript)
+}
+
+fn is_protected_micro_cmd(cmd: FormatCmd) -> bool {
+    matches!(
+        cmd,
+        FormatCmd::VerticalAlignmentSuperscript
+            | FormatCmd::VerticalAlignmentSubscript
+            | FormatCmd::FontVariantSmallCaps
+    )
+}
+
+fn collect_micro_chunks<'a>(
+    micros: &'a [MicroNode],
+    protected: bool,
+    quote_depth: usize,
+    chunks: &mut Vec<CaseChunk<'a>>,
+    writable: &mut Vec<bool>,
+) {
+    for micro in micros {
+        match micro {
+            MicroNode::Text(txt) => {
+                if protected {
+                    chunks.push(CaseChunk::Protected(txt.as_str()));
+                    writable.push(false);
+                } else {
+                    chunks.push(CaseChunk::Text(txt.as_str()));
+                    writable.push(true);
+                }
             }
-            let mut s = String::new();
-            s.extend(tx);
-            // Fast convert back from iterator which knows its own byte offset
-            s.push_str(chars.as_str());
-            SmartCow::Owned(s)
+            MicroNode::NoCase(children) | MicroNode::NoDecor(children) => {
+                collect_micro_chunks(children, true, quote_depth, chunks, writable);
+            }
+            MicroNode::Formatted(children, cmd) => {
+                let child_protected = protected || is_protected_micro_cmd(*cmd);
+                collect_micro_chunks(children, child_protected, quote_depth, chunks, writable);
+            }
+            MicroNode::Quoted { children, .. } => {
+                if protected {
+                    collect_micro_chunks(children, true, quote_depth, chunks, writable);
+                } else {
+                    let (open, close) = if quote_depth % 2 == 0 {
+                        ("\u{201C}", "\u{201D}")
+                    } else {
+                        ("\u{2018}", "\u{2019}")
+                    };
+                    chunks.push(CaseChunk::Text(open));
+                    writable.push(false);
+                    collect_micro_chunks(children, false, quote_depth + 1, chunks, writable);
+                    chunks.push(CaseChunk::Text(close));
+                    writable.push(false);
+                }
+            }
         }
     }
 }
 
-fn transform_uppercase_first(word: &str) -> SmartCow {
-    transform_first_char_of_word(word, |c| c.to_uppercase())
-}
-
-// use phf::phf_set;
-// static SPEC_STOPWORDS: phf::Set<&'static str> = phf_set! { "a", "an", "and", "as", "at", "but",
-// "by", "down", "for", "from", "in", "into", "nor", "of", "on", "onto", "or", "over", "so", "the",
-// "till", "to", "up", "via", "with", "yet", };
-
-static CITEPROC_JS_STOPWORD_REGEX: once_cell::sync::OnceCell<regex::Regex> =
-    once_cell::sync::OnceCell::new();
-fn stopword_regex() -> &'static regex::Regex {
-    let re = concat![
-        // Match case insensitive (regex crate's simple case folding is fine)
-        "(?i)",
-        // Match the start only
-        "^(?:",
-        // Sort lines by length so that longer matches are preferred
-        // vim: visual select, then, type !awk '{ print length(), $0 | "sort -n" }'
-        "notwithstanding|",
-        "regardless of|",
-        "according to|",
-        "rather than|",
-        "pursuant to|",
-        "vis-à-vis|",
-        "underneath|",
-        "throughout|",
-        "outside of|",
-        "instead of|",
-        "except for|",
-        "because of|",
-        "aside from|",
-        "as regards|",
-        "apart from|",
-        "inside of|",
-        "forenenst|",
-        "alongside|",
-        "where as|",
-        "prior to|",
-        "out from|",
-        "far from|",
-        "close to|",
-        "ahead of|",
-        "without|",
-        "towards|",
-        "thruout|",
-        "through|",
-        "that of|",
-        "such as|",
-        "next to|",
-        "near to|",
-        "despite|",
-        "between|",
-        "besides|",
-        "beneath|",
-        "barring|",
-        "back to|",
-        "athwart|",
-        "astride|",
-        "apropos|",
-        "amongst|",
-        "against|",
-        "within|",
-        "versus|",
-        "toward|",
-        "out of|",
-        "modulo|",
-        "inside|",
-        "except|",
-        "during|",
-        "due to|",
-        "beyond|",
-        "beside|",
-        "behind|",
-        "before|",
-        "as per|",
-        "as for|",
-        "around|",
-        "anenst|",
-        "amidst|",
-        "across|",
-        "up to|",
-        "until|",
-        "under|",
-        "since|",
-        "on to|",
-        "given|",
-        "circa|",
-        "below|",
-        "aside|",
-        "as of|",
-        "among|",
-        "along|",
-        "after|",
-        "afore|",
-        "above|",
-        "about|",
-        "with|",
-        "upon|",
-        "unto|",
-        "till|",
-        "thru|",
-        "than|",
-        "sans|",
-        "plus|",
-        "over|",
-        "onto|",
-        "next|",
-        "near|",
-        "like|",
-        "lest|",
-        "into|",
-        "from|",
-        "down|",
-        "atop|",
-        "apud|",
-        "amid|",
-        "yet|",
-        "vs.|",
-        "von|",
-        "via|",
-        "the|",
-        "qua|",
-        "pro|",
-        "per|",
-        "out|",
-        "off|",
-        "nor|",
-        "for|",
-        "but|",
-        "and|",
-        "vs|",
-        "van|",
-        "v.|",
-        "up|",
-        "to|",
-        "so|",
-        "or|",
-        "on|",
-        "of|",
-        "in|",
-        "et|",
-        "de|",
-        "ca|",
-        "by|",
-        "at|",
-        "as|",
-        "an|",
-        "al|",
-        "v|",
-        "c|",
-        "a",
-        // Skip the | on the last one
-        ")(?:\\s|$)",
-        // John d’Doe
-        "|^(?-i)d\u{2019}",
-        "|^(?-i)d'",
-        "|^(?-i)l\u{2019}",
-        "|^(?-i)l'",
-        "|^(?-i)of-"
-    ];
-
-    CITEPROC_JS_STOPWORD_REGEX.get_or_init(|| regex::Regex::new(re).unwrap())
-}
-
-#[test]
-fn stopwords() {
-    fn is_stopword(word_and_rest: &str) -> bool {
-        stopword_regex().is_match(word_and_rest)
-    }
-
-    assert!(is_stopword("and "));
-    assert!(!is_stopword("grandiloquent "));
-    assert!(is_stopword("l’Anglais "));
-    assert!(is_stopword("l’Égypte "));
-    assert!(!is_stopword("this word followed by l’Égypte "));
-}
-
-/// Returns the length of the matched word
-fn is_stopword(word_and_rest: &str) -> Option<usize> {
-    stopword_regex().find(word_and_rest).map(|mat| mat.end())
-}
-
-fn upper_word_to_title(word: &str) -> Option<String> {
-    let mut upper_gs = GraphemeIndices::new(word);
-    if let Some((_, first_g)) = upper_gs.next() {
-        let mut ret = String::new();
-        ret.push_str(first_g);
-        if let Some((rest_ix, _)) = upper_gs.next() {
-            let rest = &word[rest_ix..];
-            let rest_lower = lazy::lazy_lowercase(rest);
-            ret.push_str(rest_lower.as_ref());
-        }
-        return Some(ret);
-    }
-    None
-}
-
-fn transform_sentence_case(s: String, seen_one: bool, is_last: bool, is_uppercase: bool) -> String {
-    if is_uppercase {
-        transform_each_word(
-            &s,
-            seen_one,
-            is_last,
-            |word, _word_and_rest, is_first, _no_stop| {
-                if is_first {
-                    if let Some(upper) = upper_word_to_title(word) {
-                        return (SmartCow::Owned(upper), None);
+fn write_back_micro_chunks(
+    micros: &mut [MicroNode],
+    protected: bool,
+    iter: &mut impl Iterator<Item = std::string::String>,
+) -> bool {
+    let mut seen_word = false;
+    for micro in micros {
+        match micro {
+            MicroNode::Text(txt) => {
+                if !protected {
+                    if let Some(updated) = iter.next() {
+                        *txt = updated.into();
                     }
                 }
-                (lazy::lazy_lowercase(word), None)
-            },
-        )
-    } else {
-        transform_first_word(s, transform_uppercase_first)
+                seen_word = seen_word || string_contains_word(txt.as_str());
+            }
+            MicroNode::NoCase(children) | MicroNode::NoDecor(children) => {
+                seen_word = write_back_micro_chunks(children, true, iter) || seen_word;
+            }
+            MicroNode::Formatted(children, cmd) => {
+                let child_protected = protected || is_protected_micro_cmd(*cmd);
+                seen_word =
+                    write_back_micro_chunks(children, child_protected, iter) || seen_word;
+            }
+            MicroNode::Quoted { children, .. } => {
+                seen_word = write_back_micro_chunks(children, protected, iter) || seen_word;
+            }
+        }
     }
+    seen_word
 }
 
-fn title_case_word<'a>(
-    word: &'a str,
-    word_and_rest: &'a str,
-    entire_is_uppercase: bool,
-    no_stopword: bool,
-) -> (SmartCow<'a>, Option<usize>) {
-    if !no_stopword {
-        if let Some(mut match_len) = is_stopword(word_and_rest) {
-            // drop the trailing whitespace
-            let matched = &word_and_rest[..match_len];
-            let last_char = matched.chars().rev().nth(0).map_or(0, |c| {
-                if c == '-' || c.is_whitespace() {
-                    c.len_utf8()
+fn collect_inline_chunks<'a>(
+    inlines: &'a [InlineElement],
+    protected: bool,
+    quote_depth: usize,
+    chunks: &mut Vec<CaseChunk<'a>>,
+    writable: &mut Vec<bool>,
+) {
+    for inline in inlines {
+        match inline {
+            InlineElement::Text(txt) => {
+                if protected {
+                    chunks.push(CaseChunk::Protected(txt.as_str()));
+                    writable.push(false);
                 } else {
-                    0
+                    chunks.push(CaseChunk::Text(txt.as_str()));
+                    writable.push(true);
                 }
-            });
-            match_len = match_len - last_char;
-            let word_rest_upto_match = &word_and_rest[..match_len];
-            let lowered = lazy::lazy_lowercase(word_rest_upto_match);
-            return (lowered, Some(match_len));
-        }
-    }
-    if !word.chars().any(|c| c.is_ascii_alphabetic() || c == '.') {
-        // Entirely non-English
-        // e.g. "β" in "β-Carotine"
-        // Full stop is so A.D. doesn't become a.D.
-        return (SmartCow::Borrowed(word), None);
-    }
-    if entire_is_uppercase {
-        if let Some(ret) = upper_word_to_title(word) {
-            return (SmartCow::Owned(ret), None);
-        }
-    }
-    (
-        transform_first_char_of_word(word, |c| c.to_uppercase()),
-        None,
-    )
-}
-
-fn transform_title_case(s: &str, seen_one: bool, is_last: bool) -> String {
-    transform_each_word(
-        &s,
-        seen_one,
-        is_last,
-        |word, word_and_rest, _is_first, no_stop| {
-            title_case_word(word, word_and_rest, false, no_stop)
-        },
-    )
-}
-
-fn transform_each_word<'a, F>(mut s: &'a str, seen_one: bool, is_last: bool, transform: F) -> String
-where
-    F: Fn(&'a str, &'a str, bool, bool) -> (SmartCow<'a>, Option<usize>),
-{
-    let mut acc = String::new();
-    let mut is_first = !seen_one;
-    let mut bounds = WordBoundIndices::new(s);
-    while let Some((ix, substr)) = bounds.next() {
-        let immediate_before = &s[..ix].chars().rev().nth(0);
-        // 7.x; 7-x, do not title-case the x.
-        let wordy = is_word(substr)
-            && !(immediate_before.map_or(false, |b| b == '-' || b == '.') && substr.len() == 1)
-            // textcase_NoSpaceBeforeApostrophe.txt
-            // This is pretty iffy. Backticks are word boundaries. This is our big chance to force
-            // people to kick bad typographic habits, and we're blowing it.
-            && !(immediate_before.map_or(false, |b| b == '`') && {
-                let immediate_before_that = s[..ix].chars().rev().nth(1);
-                immediate_before_that
-                    .map_or(false, |bt| unic_ucd_category::GeneralCategory::of(bt).is_letter())
-               });
-        if wordy {
-            let before = &s[..ix].chars().rev().filter(|c| !c.is_whitespace()).nth(0);
-            let follows_colon = *before == Some(':')
-                || *before == Some('?')
-                || *before == Some('!')
-                || *before == Some('.');
-            let rest = &s[ix + substr.len()..];
-            let is_last = is_last && (rest.is_empty() || !is_word(rest));
-            let no_stopword = is_first || is_last || follows_colon;
-            let word = substr;
-            let (tx, fast_forward) = transform(word, &s[ix..], is_first, no_stopword);
-            acc.push_str(&tx);
-            if let Some(ff) = fast_forward {
-                s = &s[ix + ff..];
-                trace!("fast_forward to {}", s);
-                bounds = WordBoundIndices::new(s);
             }
-        } else {
-            acc.push_str(substr);
-        }
-        is_first = false;
-    }
-    acc
-}
-
-fn transform_first_word<'a>(s: String, transform: impl Fn(&str) -> SmartCow) -> String {
-    let mut bounds = WordBoundIndices::new(&s);
-    while let Some((ix, bound)) = bounds.next() {
-        if is_word(bound) {
-            let tx = transform(bound);
-            if tx.as_ref() != bound {
-                let mut ret = String::new();
-                ret.push_str(&s[..ix]);
-                ret.push_str(&tx);
-                if let Some((rest_ix, _)) = bounds.next() {
-                    ret.push_str(&s[rest_ix..]);
+            InlineElement::Micro(micros) => {
+                collect_micro_chunks(micros, protected, quote_depth, chunks, writable);
+            }
+            InlineElement::Div(_, content) => {
+                collect_inline_chunks(content, protected, quote_depth, chunks, writable);
+            }
+            InlineElement::Formatted(content, formatting) => {
+                let child_protected = protected || is_protected_formatting(formatting);
+                collect_inline_chunks(content, child_protected, quote_depth, chunks, writable);
+            }
+            InlineElement::Quoted { inlines: content, .. } => {
+                if protected {
+                    collect_inline_chunks(content, true, quote_depth, chunks, writable);
+                } else {
+                    let (open, close) = if quote_depth % 2 == 0 {
+                        ("\u{201C}", "\u{201D}")
+                    } else {
+                        ("\u{2018}", "\u{2019}")
+                    };
+                    chunks.push(CaseChunk::Text(open));
+                    writable.push(false);
+                    collect_inline_chunks(content, false, quote_depth + 1, chunks, writable);
+                    chunks.push(CaseChunk::Text(close));
+                    writable.push(false);
                 }
-                return ret;
-            } else {
-                return s;
+            }
+            InlineElement::Linked(_) => {
+                // Links are never case-transformed, and count as non-empty protected content.
+                chunks.push(CaseChunk::Protected("link"));
+                writable.push(false);
             }
         }
     }
-    s
+}
+
+fn write_back_inline_chunks(
+    inlines: &mut [InlineElement],
+    protected: bool,
+    iter: &mut impl Iterator<Item = std::string::String>,
+) -> bool {
+    let mut seen_word = false;
+    for inline in inlines {
+        match inline {
+            InlineElement::Text(txt) => {
+                if !protected {
+                    if let Some(updated) = iter.next() {
+                        *txt = updated.into();
+                    }
+                }
+                seen_word = seen_word || string_contains_word(txt.as_str());
+            }
+            InlineElement::Micro(micros) => {
+                seen_word = write_back_micro_chunks(micros, protected, iter) || seen_word;
+            }
+            InlineElement::Div(_, content) | InlineElement::Quoted { inlines: content, .. } => {
+                seen_word = write_back_inline_chunks(content, protected, iter) || seen_word;
+            }
+            InlineElement::Formatted(content, formatting) => {
+                let child_protected = protected || is_protected_formatting(formatting);
+                seen_word =
+                    write_back_inline_chunks(content, child_protected, iter) || seen_word;
+            }
+            InlineElement::Linked(_) => {}
+        }
+    }
+    seen_word
 }
 
 fn string_contains_word(s: &str) -> bool {
-    Words::new(s, has_alphanumeric).next().is_some()
+    s.chars().any(|ch| ch.is_alphanumeric())
 }
 
 impl IngestOptions {
+    fn effective_casemap_mode(&self) -> Option<TextCaseMode> {
+        let mode = to_casemap_mode(self.text_case)?;
+        match mode {
+            TextCaseMode::Title => {
+                let allowed = match self.locale.as_deref() {
+                    Some(loc) => is_english_locale(Some(loc)),
+                    None => self.is_english,
+                };
+                if allowed {
+                    Some(mode)
+                } else {
+                    None
+                }
+            }
+            TextCaseMode::Sentence => {
+                if let Some(loc) = self.locale.as_deref() {
+                    if !is_english_locale(Some(loc)) {
+                        return None;
+                    }
+                }
+                Some(mode)
+            }
+            _ => Some(mode),
+        }
+    }
+
+    fn casemap_options(&self) -> TextCaseOptions<'_> {
+        TextCaseOptions::new()
+            .with_optional_locale(self.locale.as_deref())
+            .with_gate_non_english(false)
+    }
+
     pub fn plain<'s>(&self, s: &'s str) -> SmartCow<'s> {
         if self.replace_hyphens && self.strip_periods {
             let cow = lazy::lazy_replace_char(s, '-', "\u{2013}");
@@ -391,54 +249,36 @@ impl IngestOptions {
             SmartCow::Borrowed(s)
         }
     }
+
     pub fn apply_text_case_inner(
         &self,
         inlines: &mut [InlineElement],
-        mut seen_one: bool,
-        is_uppercase: bool,
+        seen_one: bool,
+        _is_uppercase: bool,
     ) -> bool {
-        let len = inlines.len();
-        for (ix, inline) in inlines.iter_mut().enumerate() {
-            if seen_one && self.text_case == TextCase::CapitalizeFirst {
-                break;
+        let Some(mode) = self.effective_casemap_mode() else {
+            return seen_one || any_inlines(string_contains_word, false, inlines);
+        };
+        let opts = self.casemap_options();
+        let transformed = {
+            let mut chunks = Vec::new();
+            let mut writable = Vec::new();
+            if seen_one {
+                chunks.push(CaseChunk::Protected("x"));
+                writable.push(false);
             }
-            let is_last = ix == len - 1;
-            // order or short-circuits matters
-            match inline {
-                InlineElement::Text(txt) => {
-                    let text = std::mem::take(txt);
-                    *txt = self.transform_case(text, seen_one, is_last, is_uppercase);
-                    seen_one = string_contains_word(txt.as_ref()) || seen_one;
-                }
-                InlineElement::Micro(micros) => {
-                    seen_one =
-                        self.apply_text_case_micro_inner(micros.as_mut(), seen_one, is_uppercase)
-                            || seen_one;
-                }
-                InlineElement::Quoted {
-                    inlines: content, ..
-                }
-                | InlineElement::Div(_, content) => {
-                    seen_one = self.apply_text_case_inner(content.as_mut(), seen_one, is_uppercase)
-                        || seen_one;
-                }
-                InlineElement::Formatted(content, formatting)
-                    if formatting.font_variant != Some(FontVariant::SmallCaps)
-                        && formatting.vertical_alignment
-                            != Some(VerticalAlignment::Superscript)
-                        && formatting.vertical_alignment != Some(VerticalAlignment::Subscript) =>
-                {
-                    seen_one = self.apply_text_case_inner(content.as_mut(), seen_one, is_uppercase)
-                        || seen_one;
-                }
-                InlineElement::Formatted(content, _) => {
-                    seen_one = seen_one || self.contains_word(content.as_ref());
-                }
-                InlineElement::Linked(_) => {}
-            }
-        }
-        seen_one
+            collect_inline_chunks(inlines, false, 0, &mut chunks, &mut writable);
+            let out = transform_chunks(&chunks, mode, &opts);
+            out.into_iter()
+                .zip(writable.into_iter())
+                .filter_map(|(s, w)| if w { Some(s) } else { None })
+                .collect::<Vec<_>>()
+        };
+        let mut iter = transformed.into_iter();
+        let found_word = write_back_inline_chunks(inlines, false, &mut iter);
+        seen_one || found_word
     }
+
     pub fn apply_text_case_micro(&self, micros: &mut [MicroNode]) {
         if self.text_case == TextCase::None {
             return;
@@ -446,78 +286,70 @@ impl IngestOptions {
         let is_uppercase = self.is_uppercase_micro(micros);
         self.apply_text_case_micro_inner(micros, false, is_uppercase);
     }
+
     pub fn apply_text_case_micro_inner(
         &self,
         micros: &mut [MicroNode],
-        mut seen_one: bool,
-        is_uppercase: bool,
+        seen_one: bool,
+        _is_uppercase: bool,
     ) -> bool {
-        let len = micros.len();
-        for (ix, micro) in micros.iter_mut().enumerate() {
-            if seen_one && self.text_case == TextCase::CapitalizeFirst {
-                break;
+        let Some(mode) = self.effective_casemap_mode() else {
+            return seen_one || any_micros(string_contains_word, false, micros);
+        };
+        let opts = self.casemap_options();
+        let transformed = {
+            let mut chunks = Vec::new();
+            let mut writable = Vec::new();
+            if seen_one {
+                chunks.push(CaseChunk::Protected("x"));
+                writable.push(false);
             }
-            let is_last = ix == len - 1;
-            use crate::output::FormatCmd;
-            // order or short-circuits matters
-            match micro {
-                MicroNode::Text(ref mut txt) => {
-                    let text = std::mem::take(txt);
-                    *txt = self.transform_case(text, seen_one, is_last, is_uppercase);
-                    seen_one = string_contains_word(txt.as_ref()) || seen_one;
-                }
-                MicroNode::Formatted(children, FormatCmd::VerticalAlignmentSuperscript)
-                | MicroNode::Formatted(children, FormatCmd::FontVariantSmallCaps)
-                | MicroNode::Formatted(children, FormatCmd::VerticalAlignmentSubscript)
-                | MicroNode::NoDecor(children)
-                | MicroNode::NoCase(children) => {
-                    seen_one = seen_one || self.contains_word_micro(children.as_ref());
-                }
-                MicroNode::Formatted(children, _) | MicroNode::Quoted { children, .. } => {
-                    seen_one =
-                        self.apply_text_case_micro_inner(children.as_mut(), seen_one, is_uppercase)
-                            || seen_one;
-                }
-            }
-        }
-        seen_one
+            collect_micro_chunks(micros, false, 0, &mut chunks, &mut writable);
+            let out = transform_chunks(&chunks, mode, &opts);
+            out.into_iter()
+                .zip(writable.into_iter())
+                .filter_map(|(s, w)| if w { Some(s) } else { None })
+                .collect::<Vec<_>>()
+        };
+        let mut iter = transformed.into_iter();
+        let found_word = write_back_micro_chunks(micros, false, &mut iter);
+        seen_one || found_word
     }
-    fn contains_word(&self, micros: &[InlineElement]) -> bool {
-        any_inlines(string_contains_word, false, micros)
-    }
-    fn contains_word_micro(&self, micros: &[MicroNode]) -> bool {
-        any_micros(string_contains_word, false, micros)
-    }
+
     pub fn is_uppercase(&self, inlines: &[InlineElement]) -> bool {
         any_inlines(any_lowercase, true, inlines)
     }
+
     fn is_uppercase_micro(&self, micros: &[MicroNode]) -> bool {
         any_micros(any_lowercase, true, micros)
     }
+
     pub fn transform_case(
         &self,
         s: String,
         seen_one: bool,
         is_last: bool,
-        entire_is_uppercase: bool,
+        _entire_is_uppercase: bool,
     ) -> String {
-        match self.text_case {
-            TextCase::Lowercase => lazy::lazy_lowercase_owned(s),
-            TextCase::Uppercase => lazy::lazy_uppercase_owned(s),
-            TextCase::CapitalizeFirst => transform_first_word(s, transform_uppercase_first),
-            TextCase::Sentence if !seen_one => {
-                transform_sentence_case(s, seen_one, is_last, entire_is_uppercase)
-            }
-            // Fallback is nothing
-            TextCase::Title if self.is_english => transform_title_case(&s, seen_one, is_last),
-            TextCase::CapitalizeAll => {
-                transform_each_word(&s, seen_one, is_last, |word, _, _, _| {
-                    (transform_uppercase_first(word), None)
-                })
-            }
-            TextCase::None | _ => s,
+        let Some(mode) = self.effective_casemap_mode() else {
+            return s;
+        };
+        let opts = self.casemap_options();
+        let mut chunks = Vec::with_capacity(3);
+        let text_idx = if seen_one {
+            chunks.push(CaseChunk::Protected("x"));
+            1
+        } else {
+            0
+        };
+        chunks.push(CaseChunk::Text(s.as_str()));
+        if !is_last {
+            chunks.push(CaseChunk::Protected("x"));
         }
+        let mut out = transform_chunks(&chunks, mode, &opts);
+        out.swap_remove(text_idx).into()
     }
+
     pub fn default_with_quotes(quotes: LocalizedQuotes) -> Self {
         IngestOptions {
             quotes,
@@ -551,15 +383,100 @@ fn any_micros<F: Fn(&str) -> bool + Copy>(f: F, invert: bool, micros: &[MicroNod
     }) ^ invert
 }
 
-#[test]
-fn test_any_micros() {
-    fn parse(x: &str) -> Vec<MicroNode> {
-        MicroNode::parse(x, &Default::default())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::markup::Markup;
+    use crate::output::OutputFormat;
+
+    #[test]
+    fn test_any_micros() {
+        fn parse(x: &str) -> Vec<MicroNode> {
+            MicroNode::parse(x, &Default::default())
+        }
+        fn upper(x: &str) -> bool {
+            any_micros(any_lowercase, true, &parse(x))
+        }
+        assert_eq!(upper("Hello, <sup>superscript</sup>"), false);
+        assert_eq!(upper("HELLOSUPERSCRIPT"), true);
+        assert_eq!(upper("HELLO, <sup>SUPERSCRIPT</sup>"), true);
     }
-    fn upper(x: &str) -> bool {
-        any_micros(any_lowercase, true, &parse(x))
+
+    #[test]
+    fn test_title_case_with_quotes_and_nocase() {
+        let fmt = Markup::test_html();
+        let opts = IngestOptions {
+            text_case: TextCase::Title,
+            is_english: true,
+            ..Default::default()
+        };
+        let built = fmt.ingest(
+            "from \"distance\" to \"friction\": substituting metaphors and redirecting intercultural research for",
+            &opts,
+        );
+        assert_eq!(
+            fmt.output(built, false),
+            "From “Distance” to “Friction”: Substituting Metaphors and Redirecting Intercultural Research For"
+        );
+
+        let built_nocase = fmt.ingest(
+            "The <span class=\"nocase\">Mirror</span> of the <span class=\"nocase\">Universe</span>",
+            &opts,
+        );
+        assert_eq!(
+            fmt.output(built_nocase, false),
+            "The Mirror of the Universe"
+        );
     }
-    assert_eq!(upper("Hello, <sup>superscript</sup>"), false);
-    assert_eq!(upper("HELLOSUPERSCRIPT"), true);
-    assert_eq!(upper("HELLO, <sup>SUPERSCRIPT</sup>"), true);
+
+    #[test]
+    fn test_greek_and_locale_unicode_case() {
+        let opts_en = IngestOptions {
+            text_case: TextCase::Title,
+            is_english: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            opts_en.transform_case("β-carotine and α-tocopherol".into(), false, true, false),
+            "β-Carotine and α-Tocopherol"
+        );
+
+        let opts_tr_upper = IngestOptions {
+            text_case: TextCase::Uppercase,
+            locale: Some(csl::Atom::from("tr")),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts_tr_upper.transform_case("istanbul".into(), false, true, false),
+            "İSTANBUL"
+        );
+
+        let opts_tr_lower = IngestOptions {
+            text_case: TextCase::Lowercase,
+            locale: Some(csl::Atom::from("tr")),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts_tr_lower.transform_case("ISTANBUL".into(), false, true, false),
+            "ıstanbul"
+        );
+    }
+
+    #[test]
+    fn test_sentence_case_preserves_nocase() {
+        let fmt = Markup::test_html();
+        let opts = IngestOptions {
+            text_case: TextCase::Sentence,
+            is_english: true,
+            ..Default::default()
+        };
+        let built = fmt.ingest(
+            "This is a Pen that is a <span class=\"nocase\">Smith</span> Pencil",
+            &opts,
+        );
+        assert_eq!(
+            fmt.output(built, false),
+            "This is a pen that is a Smith pencil"
+        );
+    }
 }

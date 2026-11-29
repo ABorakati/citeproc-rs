@@ -6,9 +6,21 @@ use csl::{style::*, terms::*, variables::*, Atom};
 use fnv::FnvHashMap;
 use std::sync::Arc;
 
+use citeproc_unicode::{CollationOptions, CollationStrength, LocaleCollator};
+
+fn make_collator(lang: &str) -> LocaleCollator {
+    LocaleCollator::with_options(
+        lang,
+        CollationOptions {
+            numeric: true,
+            ignore_punctuation: false,
+            strength: CollationStrength::Secondary,
+        },
+    )
+}
+
 mod lexical;
 pub mod natural_sort;
-pub(crate) use lexical::Natural;
 mod output_format;
 pub(crate) use output_format::SortStringFormat;
 
@@ -112,41 +124,46 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
     let now_sorted = if db.bibliography_no_sort() {
         preordered
     } else if let Some(ref sort) = bib {
-        preordered.sort_by_cached_key(|a| {
-            let a_cnum = citation_numbers
-                .get(a)
-                .expect("must have an citation_number entry for every bibliography item")
-                .clone();
-            let refr_arc = db.reference(a.clone());
-            let demoting = with_bib_context(
-                db,
-                a.clone(),
-                refr_arc.as_deref(),
-                a_cnum.cited_only(),
-                None,
-                None,
-                |_, mut a_ctx| {
-                    Some(ctx_sort_items(
-                        db,
-                        CiteOrBib::Bibliography,
-                        &mut a_ctx,
-                        a_cnum,
-                        sort,
-                        max_cnum,
-                    ))
-                },
-                |_, _, _| None,
-            );
-            log::debug!("(Bibliography) sort items for {:?}: {:?}", a_cnum, demoting);
-            if let Some(Demoting {
-                fake_cnum: Some(_), ..
-            }) = &demoting
-            {
-                reverse = true;
-            }
-            demoting
-        });
-        preordered
+        let collator = make_collator(&db.default_lang().to_string());
+        let mut keyed: Vec<(Atom, Option<Demoting>)> = preordered
+            .into_iter()
+            .map(|a| {
+                let a_cnum = citation_numbers
+                    .get(&a)
+                    .expect("must have an citation_number entry for every bibliography item")
+                    .clone();
+                let refr_arc = db.reference(a.clone());
+                let demoting = with_bib_context(
+                    db,
+                    a.clone(),
+                    refr_arc.as_deref(),
+                    a_cnum.cited_only(),
+                    None,
+                    None,
+                    |_, mut a_ctx| {
+                        Some(ctx_sort_items(
+                            db,
+                            CiteOrBib::Bibliography,
+                            &mut a_ctx,
+                            a_cnum,
+                            sort,
+                            max_cnum,
+                        ))
+                    },
+                    |_, _, _| None,
+                );
+                log::debug!("(Bibliography) sort items for {:?}: {:?}", a_cnum, demoting);
+                if let Some(Demoting {
+                    fake_cnum: Some(_), ..
+                }) = &demoting
+                {
+                    reverse = true;
+                }
+                (a, demoting)
+            })
+            .collect();
+        keyed.sort_by(|(_, ka), (_, kb)| compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator));
+        keyed.into_iter().map(|(a, _)| a).collect()
     } else {
         // In the absence of cs:sort, cites and bibliographic entries appear in the order in which
         // they are cited. The uncited ones come last.
@@ -194,7 +211,7 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
         let style = db.style();
         let max_cnum = citation_numbers_by_id.len() as u32;
         if let Some(sort) = style.citation.sort.as_ref() {
-            let mut neu = (*cites).clone();
+            let collator = make_collator(&db.default_lang().to_string());
             let getter = |cite_id: &CiteId| -> Option<BibNumber> {
                 let cite = cite_id.lookup(db);
                 let cnum = db.reference(cite.ref_id.clone()).map(|refr| {
@@ -205,33 +222,50 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
                 });
                 cnum
             };
-            neu.sort_by_cached_key(|a| {
-                getter(a).map(|a_cnum| {
-                    let demoting = with_cite_context(
-                        db,
-                        a.clone(),
-                        a_cnum.cited_only(),
-                        // not set because this is per-sort-key, which we will set in
-                        // ctx_sort_items
-                        None,
-                        true,
-                        // Year suffix not available in sorting routines. Is that right?
-                        None,
-                        |mut a_ctx| {
-                            ctx_sort_items(
-                                db,
-                                CiteOrBib::Citation,
-                                &mut a_ctx,
-                                a_cnum,
-                                sort,
-                                max_cnum,
-                            )
-                        },
-                    );
-                    log::debug!("sort items for {:?}: {:?}", a_cnum, demoting);
-                    demoting
+            let mut keyed: Vec<(CiteId, Option<(Option<Demoting>, u32)>)> = (*cites)
+                .iter()
+                .copied()
+                .map(|a| {
+                    let key = getter(&a).map(|a_cnum| {
+                        let demoting = with_cite_context(
+                            db,
+                            a,
+                            a_cnum.cited_only(),
+                            // not set because this is per-sort-key, which we will set in
+                            // ctx_sort_items
+                            None,
+                            true,
+                            // Year suffix not available in sorting routines. Is that right?
+                            None,
+                            |mut a_ctx| {
+                                ctx_sort_items(
+                                    db,
+                                    CiteOrBib::Citation,
+                                    &mut a_ctx,
+                                    a_cnum,
+                                    sort,
+                                    max_cnum,
+                                )
+                            },
+                        );
+                        log::debug!("sort items for {:?}: {:?}", a_cnum, demoting);
+                        (demoting, a_cnum.get())
+                    });
+                    (a, key)
                 })
+                .collect();
+            keyed.sort_by(|(_, ka), (_, kb)| match (ka, kb) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some((da, seq_a)), Some((db_opt, seq_b))) => {
+                    // Match citeproc-js `Comparifier.compareKeys` (registry.js:708-713):
+                    // break ties across equal citation sort keys using bibliography sequence order.
+                    compare_opt_demoting(da.as_ref(), db_opt.as_ref(), &collator)
+                        .then_with(|| seq_a.cmp(seq_b))
+                }
             });
+            let neu: Vec<CiteId> = keyed.into_iter().map(|(id, _)| id).collect();
             cites = Arc::new(neu);
         }
         ClusterData { id, number, cites }
@@ -255,9 +289,9 @@ struct SortItem {
 enum SortValue {
     Macro(Option<NaturalCmp>),
     Cnum(Option<u32>),
-    OrdinaryVariable(Option<Natural<SmartString>>),
+    OrdinaryVariable(Option<SmartString>),
     Number(Option<citeproc_io::NumericValueOwned>),
-    Names(Option<Vec<Natural<SmartString>>>),
+    Names(Option<Vec<SmartString>>),
     Date(Option<DateOrRange>),
 }
 
@@ -270,42 +304,89 @@ enum Demoted {
 use natural_sort::NaturalCmp;
 
 /// This implements the part of the spec
-#[derive(Debug, Eq)]
+#[derive(Debug, Eq, PartialEq)]
 struct Demoting {
     fake_cnum: Option<u32>,
     items: Vec<SortItem>,
 }
 
-impl PartialEq for Demoting {
-    fn eq(&self, other: &Self) -> bool {
-        self.items == other.items
+fn compare_opt_demoting(
+    a: Option<&Demoting>,
+    b: Option<&Demoting>,
+    collator: &LocaleCollator,
+) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(da), Some(db)) => da.cmp_with(db, collator),
     }
 }
 
-impl PartialOrd for Demoting {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+fn compare_date_or_range(a: &DateOrRange, b: &DateOrRange, collator: &LocaleCollator) -> Ordering {
+    match (a, b) {
+        (DateOrRange::Single(a), DateOrRange::Single(b)) => a.cmp(b),
+        (DateOrRange::Single(a), DateOrRange::Range(b1, _b2)) => a.cmp(b1).then(Ordering::Less),
+        (DateOrRange::Range(a1, _a2), DateOrRange::Single(b)) => a1.cmp(b).then(Ordering::Greater),
+        (DateOrRange::Range(a1, a2), DateOrRange::Range(b1, b2)) => {
+            a1.cmp(b1).then_with(|| a2.cmp(b2))
+        }
+        (DateOrRange::Literal { literal: a, .. }, DateOrRange::Literal { literal: b, .. }) => {
+            collator.compare(a, b)
+        }
+        // Structured dates sort before literal date strings.
+        (DateOrRange::Literal { .. }, _) => Ordering::Greater,
+        (_, DateOrRange::Literal { .. }) => Ordering::Less,
     }
 }
 
-impl Ord for Demoting {
-    fn cmp(&self, other: &Self) -> Ordering {
-        assert_eq!(self.items.len(), other.items.len());
+fn compare_name_lists(a: &[SmartString], b: &[SmartString], collator: &LocaleCollator) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = collator.compare(x, y);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+impl Demoting {
+    fn cmp_with(&self, other: &Self, collator: &LocaleCollator) -> Ordering {
+        debug_assert_eq!(self.items.len(), other.items.len());
 
         let mut ord = Ordering::Equal;
-        for pair in self.items.iter().zip(other.items.iter()) {
-            let (aa, bb) = pair;
+        for (aa, bb) in self.items.iter().zip(other.items.iter()) {
             let dir = aa.direction;
-            assert_eq!(dir, bb.direction);
+            debug_assert_eq!(dir, bb.direction);
             use SortValue::*;
             let (ordering, demoted) = match (&aa.value, &bb.value) {
-                (Cnum(a), Cnum(b)) => compare_demoting_none(a.as_ref(), b.as_ref()),
-                (Macro(a), Macro(b)) => compare_demoting_none(a.as_ref(), b.as_ref()),
-                (OrdinaryVariable(a), OrdinaryVariable(b)) => compare_demoting_none(a.as_ref(), b.as_ref()),
-                (Number(a), Number(b)) => compare_demoting_none(a.as_ref(), b.as_ref()),
-                (Names(a), Names(b)) => compare_demoting_none(a.as_ref(), b.as_ref()),
-                (Date(a), Date(b)) => compare_demoting_none(a.as_ref(), b.as_ref()),
-                _ => unreachable!("SortItems should be constructed in the same order producing the exact same sequence"),
+                (Cnum(a), Cnum(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), Ord::cmp),
+                (Macro(a), Macro(b)) => {
+                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                        x.cmp_with(y, collator)
+                    })
+                }
+                (OrdinaryVariable(a), OrdinaryVariable(b)) => {
+                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                        collator.compare(x, y)
+                    })
+                }
+                (Number(a), Number(b)) => {
+                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                        x.partial_cmp(y).unwrap_or(Ordering::Equal)
+                    })
+                }
+                (Names(a), Names(b)) => {
+                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                        compare_name_lists(x, y, collator)
+                    })
+                }
+                (Date(a), Date(b)) => {
+                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                        compare_date_or_range(x, y, collator)
+                    })
+                }
+                _ => (Ordering::Equal, None),
             };
             ord = match (dir, demoted) {
                 // Wants to be reversed, but overridden by demotion
@@ -322,15 +403,16 @@ impl Ord for Demoting {
     }
 }
 
-fn compare_demoting_none<T: PartialOrd>(
+fn compare_demoting_none_with<T>(
     aa: Option<&T>,
     bb: Option<&T>,
+    cmp: impl FnOnce(&T, &T) -> Ordering,
 ) -> (Ordering, Option<Demoted>) {
     match (aa, bb) {
         (None, None) => (Ordering::Equal, None),
         (None, Some(_)) => (Ordering::Greater, Some(Demoted::Left)),
         (Some(_), None) => (Ordering::Less, Some(Demoted::Right)),
-        (Some(aaa), Some(bbb)) => (aaa.partial_cmp(bbb).unwrap_or(Ordering::Equal), None),
+        (Some(aaa), Some(bbb)) => (cmp(aaa, bbb), None),
     }
 }
 
@@ -406,8 +488,7 @@ fn ctx_sort_items(
                     }
                     let got = a_ctx
                         .get_ordinary(v, VariableForm::default())
-                        .map(strip_markup)
-                        .map(Natural::new);
+                        .map(strip_markup);
                     SortValue::OrdinaryVariable(got)
                 }
                 AnyVariable::Number(NumberVariable::CitationNumber) => {
@@ -424,12 +505,20 @@ fn ctx_sort_items(
                     );
                     SortValue::Names(a_strings)
                 }
-                // TODO: compare dates, using details from spec for ranges
                 AnyVariable::Date(v) => {
                     let a_date = a_ctx.reference.date.get(&v);
                     SortValue::Date(a_date.cloned())
                 }
             },
+            SortSource::CustomVariable(ref name) => {
+                use citeproc_io::micro_html_to_string;
+                let got = a_ctx
+                    .reference
+                    .custom(name.as_ref())
+                    .filter(|v| !v.is_empty())
+                    .map(|s| micro_html_to_string(s, &Default::default()));
+                SortValue::OrdinaryVariable(got)
+            }
         };
         let item = SortItem {
             direction: key.direction,
@@ -526,6 +615,18 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
         (val.unwrap_or_default(), GroupVars::new())
     }
 
+    fn text_custom_term(
+        &mut self,
+        text: &TextElement,
+        name: &Atom,
+        form: TermFormExtended,
+        plural: bool,
+    ) -> Self::Output {
+        let renderer = self.renderer();
+        let val = renderer.text_custom_term(text, name, form, plural);
+        (val.unwrap_or_default(), GroupVars::new())
+    }
+
     // TODO: reinstate variable suppression
     fn text_variable(
         &mut self,
@@ -547,6 +648,23 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
                 .get_ordinary(var, form)
                 .map(|val| renderer.text_variable(text, svar, &val)),
         };
+        let gv = GroupVars::rendered_if(res.is_some());
+        (res.unwrap_or_default(), gv)
+    }
+
+    fn text_custom_variable(
+        &mut self,
+        text: &TextElement,
+        name: &Atom,
+        _form: VariableForm,
+    ) -> Self::Output {
+        let renderer = self.renderer();
+        let res = self
+            .ctx
+            .reference
+            .custom(name.as_ref())
+            .filter(|v| !v.is_empty())
+            .map(|val| renderer.text_custom_variable(text, val));
         let gv = GroupVars::rendered_if(res.is_some());
         (res.unwrap_or_default(), gv)
     }
@@ -617,12 +735,14 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
     }
 
     fn text_macro(&mut self, text: &TextElement, name: &SmartString) -> Self::Output {
-        // TODO: same todos as in Proc
         let style = self.ctx.style;
-        let macro_elements = style
-            .macros
-            .get(name)
-            .expect("undefined macro should not be valid CSL");
+        let macro_elements = match style.macros.get(name) {
+            Some(els) => els,
+            None => {
+                log::warn!("undefined macro referenced in sort walker: {}", name);
+                return self.default();
+            }
+        };
 
         self.state.push_macro(name);
         let ret = self.fold(macro_elements, WalkerFoldType::Macro(text));
@@ -713,7 +833,9 @@ fn test_date_as_macro_strip_delims() {
             "indep".into(),
             SortKey::macro_named("indep")
         ),
-        Some(Arc::new("title\u{e000}2000_01/0000_00\u{e001}".into()))
+        Some(Arc::new(
+            "title\u{e000}P000002000_01/P000000000_00\u{e001}".into()
+        ))
     );
 
     assert_eq!(
@@ -723,7 +845,9 @@ fn test_date_as_macro_strip_delims() {
             "local".into(),
             SortKey::macro_named("local")
         ),
-        Some(Arc::new("\u{e000}2000_/0000_\u{e001}".into()))
+        Some(Arc::new(
+            "\u{e000}P000002000_/P000000000_\u{e001}".into()
+        ))
     );
 
     assert_eq!(
@@ -733,7 +857,9 @@ fn test_date_as_macro_strip_delims() {
             "year-date".into(),
             SortKey::macro_named("year-date")
         ),
-        Some(Arc::new("\u{e000}2000_/0000_\u{e001}".into()))
+        Some(Arc::new(
+            "\u{e000}P000002000_/P000000000_\u{e001}".into()
+        ))
     );
 
     assert_eq!(
@@ -743,7 +869,9 @@ fn test_date_as_macro_strip_delims() {
             "year-date-choose".into(),
             SortKey::macro_named("year-date-choose")
         ),
-        Some(Arc::new("\u{e000}2000_/0000_\u{e001}".into()))
+        Some(Arc::new(
+            "\u{e000}P000002000_/P000000000_\u{e001}".into()
+        ))
     );
 
     assert_eq!(
@@ -755,4 +883,224 @@ fn test_date_as_macro_strip_delims() {
         ),
         Some(Arc::new("anonymous".into()))
     );
+}
+
+#[cfg(test)]
+mod phase3_sort_tests {
+    use super::*;
+    use crate::test::MockProcessor;
+    use citeproc_io::{Cite, Name, PersonName, Reference};
+
+    fn cite_all(db: &mut MockProcessor, ids: &[&str]) {
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            ids.iter().map(|id| Cite::basic(*id)).collect(),
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+    }
+
+    fn person_with_ndp(family: &str, given: &str, ndp: Option<&str>) -> Name {
+        Name::Person(PersonName {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            non_dropping_particle: ndp.map(Into::into),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn harvard_sort_only_demotes_non_dropping_particles_in_macro_sort() {
+        let mut db = MockProcessor::new();
+        let make_ref = |id: &str, family: &str, given: &str, ndp: Option<&str>| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.name
+                .insert(NameVariable::Author, vec![person_with_ndp(family, given, ndp)]);
+            r
+        };
+        db.insert_references(vec![
+            make_ref("berg", "Berg", "Jan", Some("van der")),
+            make_ref("davis", "Davis", "Clara", None),
+            make_ref("cruz", "Cruz", "Maria", Some("de la")),
+            make_ref("alembert", "Alembert", "Jean", Some("d'")),
+            make_ref("anderson", "Anderson", "Bob", None),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   demote-non-dropping-particle="sort-only">
+              <macro name="author">
+                <names variable="author">
+                  <name and="text" initialize-with="." name-as-sort-order="all"/>
+                </names>
+              </macro>
+              <citation><layout><text macro="author"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="author"/>
+                </sort>
+                <layout><text macro="author"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["berg", "davis", "cruz", "alembert", "anderson"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["alembert", "anderson", "berg", "cruz", "davis"]);
+        // Also verify display preserves non-dropping particles in front of family name.
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&Atom::from("alembert")).unwrap().as_str(),
+            "d&#x27;Alembert, J."
+        );
+        assert_eq!(bib.get(&Atom::from("berg")).unwrap().as_str(), "van der Berg, J.");
+    }
+
+    #[test]
+    fn sort_leading_apostrophe_on_name_particle() {
+        let mut db = MockProcessor::new();
+        let make_ref = |id: &str, family: &str, given: &str, ndp: Option<&str>| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.name
+                .insert(NameVariable::Author, vec![person_with_ndp(family, given, ndp)]);
+            r
+        };
+        db.insert_references(vec![
+            make_ref("ITEM-1", "Horvath", "Peter A.A.", Some("'t")),
+            make_ref("ITEM-2", "Horvath", "Peter A.B.", Some("in 't")),
+            make_ref("ITEM-3", "Horvath", "Peter A.C.", Some("'t")),
+            make_ref("ITEM-4", "Horvath", "Peter A.D.", Some("in 't")),
+            make_ref("ITEM-5", "Frinkle", "Bevis", Some("de' ")),
+            make_ref("ITEM-6", "Klabdaggit", "Mizo", None),
+            make_ref("ITEM-7", "Vooz", "Bablican", None),
+            make_ref("ITEM-8", "Wander", "William", Some("d'")),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0"
+                   demote-non-dropping-particle="never">
+              <citation><layout><text value="x"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key variable="author"/>
+                </sort>
+                <layout>
+                  <names variable="author">
+                    <name initialize-with=" " initialize="true" name-as-sort-order="all"/>
+                  </names>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(
+            &mut db,
+            &[
+                "ITEM-1", "ITEM-2", "ITEM-3", "ITEM-4", "ITEM-5", "ITEM-6", "ITEM-7", "ITEM-8",
+            ],
+        );
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "ITEM-8", "ITEM-5", "ITEM-2", "ITEM-4", "ITEM-6", "ITEM-1", "ITEM-3", "ITEM-7"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_leading_a_danish_and_quotes() {
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("ITEM-1".into(), CslType::Book);
+        r1.name
+            .insert(NameVariable::Author, vec![person_with_ndp("Ab Delrahman", "Hussein", None)]);
+        let mut r2 = Reference::empty("ITEM-2".into(), CslType::Book);
+        r2.name
+            .insert(NameVariable::Author, vec![person_with_ndp("A Hansen", "Martin", None)]);
+        let mut r3 = Reference::empty("ITEM-3".into(), CslType::Book);
+        r3.name.insert(
+            NameVariable::Author,
+            vec![Name::Person(PersonName {
+                family: Some("A kasernes fællesvirke".into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        let mut r4 = Reference::empty("ITEM-4".into(), CslType::Book);
+        r4.name.insert(
+            NameVariable::Author,
+            vec![Name::Person(PersonName {
+                family: Some("B Gjengen".into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        let mut r6 = Reference::empty("ITEM-6".into(), CslType::Broadcast);
+        r6.ordinary
+            .insert(Variable::Title, "A er det første bogstav i alfabetet".into());
+        db.insert_references(vec![r1, r2, r3, r4, r6]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0"
+                   default-locale="da-DK">
+              <macro name="contributors-sort">
+                <names variable="author">
+                  <name name-as-sort-order="all" and="text" sort-separator=", " delimiter=", "/>
+                  <substitute>
+                    <text variable="title" quotes="true"/>
+                  </substitute>
+                </names>
+              </macro>
+              <citation><layout><text value="x"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="contributors-sort"/>
+                </sort>
+                <layout><text macro="contributors-sort"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["ITEM-1", "ITEM-2", "ITEM-3", "ITEM-4", "ITEM-6"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["ITEM-6", "ITEM-2", "ITEM-3", "ITEM-1", "ITEM-4"]);
+
+        // Also check sort_Quotes
+        let mut db2 = MockProcessor::new();
+        let mut q1 = Reference::empty("Q1".into(), CslType::Book);
+        q1.ordinary
+            .insert(Variable::Title, "Simple 'title' here C".into());
+        let mut q2 = Reference::empty("Q2".into(), CslType::Book);
+        q2.ordinary
+            .insert(Variable::Title, "Simple title, here A".into());
+        let mut q3 = Reference::empty("Q3".into(), CslType::ArticleJournal);
+        q3.ordinary
+            .insert(Variable::Title, "Simple title here B".into());
+        db2.insert_references(vec![q1, q2, q3]);
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+              <macro name="title">
+                <choose>
+                  <if type="article-journal">
+                    <text variable="title" quotes="true"/>
+                  </if>
+                  <else>
+                    <text variable="title"/>
+                  </else>
+                </choose>
+              </macro>
+              <citation><layout><text macro="title"/></layout></citation>
+              <bibliography>
+                <sort><key macro="title"/></sort>
+                <layout><text macro="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db2, &["Q1", "Q2", "Q3"]);
+        let sorted2 = db2.sorted_refs();
+        let ids2: Vec<&str> = sorted2.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids2, vec!["Q2", "Q3", "Q1"]);
+    }
 }

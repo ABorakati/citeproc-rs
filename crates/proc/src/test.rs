@@ -149,3 +149,300 @@ impl MockProcessor {
         self.set_cluster_cites(cluster_id, Arc::new(ids));
     }
 }
+
+#[cfg(test)]
+mod wave2b_tests {
+    use super::*;
+    use citeproc_db::IntraNote;
+    use citeproc_io::{Date, DateOrRange, Name, NumberLike, PersonName};
+    use csl::{Atom, CslType, DateVariable, NameVariable, NumberVariable, Variable};
+
+    fn make_person(family: &str, given: &str) -> Name {
+        Name::Person(PersonName {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn second_field_align_margin_splits_first_field() {
+        let mut db = MockProcessor::new();
+        let mut r = Reference::empty("r1".into(), CslType::Book);
+        r.ordinary.insert(Variable::Title, "Test Book".into());
+        db.insert_references(vec![r]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation><layout><text variable="citation-number"/></layout></citation>
+              <bibliography second-field-align="margin">
+                <layout>
+                  <text variable="citation-number" suffix="."/>
+                  <text variable="title"/>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib = db.get_bibliography_map();
+        let entry = bib.get(&Atom::from("r1")).unwrap();
+        assert!(
+            entry.contains("csl-left-margin") && entry.contains("csl-right-inline"),
+            "expected left-margin and right-inline divs, got: {}",
+            entry
+        );
+    }
+
+    #[test]
+    fn explicit_year_suffix_in_cite_suppresses_implicit_in_bib() {
+        let mut db = MockProcessor::new();
+        let make_ref = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.name
+                .insert(NameVariable::Author, vec![make_person("Smith", "Jane")]);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.date.insert(
+                DateVariable::Issued,
+                DateOrRange::Single(Date::new(2020, 0, 0)),
+            );
+            r
+        };
+        db.insert_references(vec![make_ref("r1", "Alpha"), make_ref("r2", "Beta")]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation disambiguate-add-year-suffix="true">
+                <layout delimiter="; ">
+                  <names variable="author"><name form="short"/></names>
+                  <date variable="issued" prefix=" "><date-part name="year"/></date>
+                  <text variable="year-suffix" prefix="-"/>
+                </layout>
+              </citation>
+              <bibliography>
+                <layout>
+                  <names variable="author"><name form="short"/></names>
+                  <date variable="issued" prefix=" "><date-part name="year"/></date>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let cite_out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(cite_out.as_str(), "Smith 2020-a; Smith 2020-b");
+        let bib = db.get_bibliography_map();
+        // Because citation uses explicit `<text variable="year-suffix"/>`, bibliography MUST NOT
+        // attach an implicit year-suffix to `<date-part name="year"/>`.
+        assert_eq!(bib.get(&Atom::from("r1")).unwrap().as_str(), "Smith 2020");
+        assert_eq!(bib.get(&Atom::from("r2")).unwrap().as_str(), "Smith 2020");
+    }
+
+    #[test]
+    fn cite_suffix_preserves_explicit_trailing_space() {
+        let mut db = MockProcessor::new();
+        let mut r = Reference::empty("vance".into(), CslType::Book);
+        r.name
+            .insert(NameVariable::Author, vec![make_person("Vance", "Leonard")]);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Single(Date::new(2009, 0, 0)),
+        );
+        db.insert_references(vec![r]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation>
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <names variable="author"><name form="short"/></names>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut c1 = Cite::basic("vance");
+        c1.prefix = Some("cf. ".into());
+        c1.suffix = Some("; ".into());
+
+        let mut c2 = Cite::basic("vance");
+        c2.suffix = Some(" is another.".into());
+
+        db.init_clusters(vec![
+            (ClusterId::new(1), ClusterNumber::InText(1), vec![c1]),
+            (ClusterId::new(2), ClusterNumber::InText(2), vec![c2]),
+        ]);
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(cf. Vance, 2009; )"
+        );
+        // Synthetic trailing space after '.' is still stripped at final position.
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "(Vance, 2009 is another.)"
+        );
+    }
+
+    #[test]
+    fn citation_sort_tiebreaks_by_bibliography_order() {
+        // Mirrors zinc/harvard-cite-them-right/citation:
+        // Sara Ahmed (2016) cited before Omar Ahmed (2016), citation sorts by author-short + year
+        // (both "Ahmed", "2016"), bibliography sorts by full author ("Ahmed, O." < "Ahmed, S.").
+        let mut db = MockProcessor::new();
+        let make_ahmed = |id: &str, given: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name
+                .insert(NameVariable::Author, vec![make_person("Ahmed", given)]);
+            r.date.insert(
+                DateVariable::Issued,
+                DateOrRange::Single(Date::new(2016, 0, 0)),
+            );
+            r
+        };
+        db.insert_references(vec![make_ahmed("sara", "Sara"), make_ahmed("omar", "Omar")]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <macro name="author-short">
+                <names variable="author"><name form="short" initialize-with=". "/></names>
+              </macro>
+              <macro name="author-bib">
+                <names variable="author"><name name-as-sort-order="all" initialize-with=". "/></names>
+              </macro>
+              <macro name="year-date">
+                <date variable="issued"><date-part name="year"/></date>
+              </macro>
+              <citation disambiguate-add-givenname="true" givenname-disambiguation-rule="by-cite">
+                <sort>
+                  <key macro="author-short"/>
+                  <key macro="year-date"/>
+                </sort>
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <text macro="author-short"/>
+                    <text macro="year-date"/>
+                  </group>
+                </layout>
+              </citation>
+              <bibliography>
+                <sort>
+                  <key macro="author-bib"/>
+                  <key macro="year-date"/>
+                </sort>
+                <layout>
+                  <text macro="author-bib"/>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("sara"), Cite::basic("omar")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(O. Ahmed, 2016; S. Ahmed, 2016)"
+        );
+    }
+
+    #[test]
+    fn custom_term_and_number_text_case_and_imperial_date() {
+        let mut db = MockProcessor::new();
+        let mut r = Reference::empty("r1".into(), CslType::Book);
+        r.number
+            .insert(NumberVariable::Volume, NumberLike::Str("3".into()));
+        r.number
+            .insert(NumberVariable::Edition, NumberLike::Str("1".into()));
+        r.number
+            .insert(NumberVariable::Page, NumberLike::Str("1496-1504".into()));
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Single(Date::new(2020, 5, 1)),
+        );
+        r.date.insert(
+            DateVariable::OriginalDate,
+            DateOrRange::Single(Date::new(-100, 0, 0)),
+        );
+        db.insert_references(vec![r]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0.2" class="in-text" page-range-format="chicago-16">
+              <locale xml:lang="en">
+                <terms>
+                  <term name="my-custom-term">custom label</term>
+                </terms>
+              </locale>
+              <citation>
+                <layout>
+                  <group delimiter=" | ">
+                    <text term="my-custom-term"/>
+                    <number variable="volume" form="roman" text-case="uppercase"/>
+                    <number variable="edition" form="long-ordinal" text-case="capitalize-first"/>
+                    <text variable="page"/>
+                    <date variable="issued"><date-part name="year" form="imperial"/></date>
+                    <date variable="original-date"><date-part name="year" text-case="lowercase"/></date>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1")],
+        )]);
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(
+            out.as_str(),
+            "custom label | III | First | 1496\u{2013}504 | 令和2 | 100bc"
+        );
+    }
+
+    #[test]
+    fn csl_m_conditions_and_nand_never_panic() {
+        let mut db = MockProcessor::new();
+        let mut r = Reference::empty("r1".into(), CslType::Book);
+        r.number
+            .insert(NumberVariable::Page, NumberLike::Str("10, 20".into()));
+        r.ordinary.insert(Variable::Title, "Multi".into());
+        db.insert_references(vec![r]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.1mlz1" class="note">
+              <citation>
+                <layout>
+                  <choose>
+                    <if is-multiple="page">
+                      <text value="multi"/>
+                    </if>
+                    <else-if match="nand" position="ibid subsequent">
+                      <text value="nand"/>
+                    </else-if>
+                    <else-if type="nonexistent-future-type">
+                      <text value="bad"/>
+                    </else-if>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::Note(IntraNote::Single(1)),
+            vec![Cite::basic("r1")],
+        )]);
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "multi");
+    }
+}

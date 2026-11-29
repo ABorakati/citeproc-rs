@@ -212,6 +212,8 @@ struct GenericDateBits<'a> {
     overall_affixes: Option<Affixes>,
     overall_delimiter: SmartString,
     overall_text_case: TextCase,
+    is_english: bool,
+    effective_locale: Option<csl::Atom>,
     display: Option<DisplayMode>,
     sorting: bool,
     locale: &'a Locale,
@@ -306,6 +308,8 @@ impl<'a, O: OutputFormat> PartBuilder<'a, O> {
                 );
                 let options = IngestOptions {
                     text_case: bits.overall_text_case,
+                    is_english: bits.is_english,
+                    locale: bits.effective_locale.clone(),
                     ..Default::default()
                 };
                 if bits.overall_text_case != TextCase::None {
@@ -325,6 +329,8 @@ impl<'a> GenericDateBits<'a> {
             overall_formatting: None,
             overall_affixes: Some(crate::sort::natural_sort::date_affixes()),
             overall_text_case: TextCase::None,
+            is_english: false,
+            effective_locale: None,
             display: None,
             sorting: true,
             locale,
@@ -342,8 +348,12 @@ where
     I: OutputFormat,
 {
     let locale = ctx.locale();
-    // TODO: handle missing
-    let locale_date: &LocaleDate = locale.dates.get(&local.form).unwrap();
+    let locale_date: &LocaleDate = locale.dates.get(&local.form)?;
+    let overall_text_case = if local.text_case != TextCase::None {
+        local.text_case
+    } else {
+        locale_date.text_case
+    };
     let gen_date = if ctx.sort_key().is_some() {
         GenericDateBits::sorting(locale)
     } else {
@@ -354,7 +364,9 @@ where
                 .unwrap_or_else(Default::default),
             overall_formatting: local.formatting,
             overall_affixes: local.affixes.clone(),
-            overall_text_case: local.text_case,
+            overall_text_case,
+            is_english: ctx.is_english(),
+            effective_locale: ctx.effective_locale(),
             display: if ctx.in_bibliography() {
                 local.display
             } else {
@@ -413,6 +425,8 @@ where
             overall_formatting: indep.formatting,
             overall_affixes: indep.affixes.clone(),
             overall_text_case: indep.text_case,
+            is_english: ctx.is_english(),
+            effective_locale: ctx.effective_locale(),
             display: if ctx.in_bibliography() {
                 indep.display
             } else {
@@ -442,7 +456,6 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
     parts: &[DatePart],
     selector: Option<DateParts>,
 ) -> Option<Either<O>> {
-    // TODO: text-case
     let fmt = ctx.format();
     let len_hint = parts.len();
     let mut val = ctx.reference().date.get(&var)?.clone();
@@ -531,6 +544,8 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
         DateOrRange::Literal { literal, circa: _ } => {
             let options = IngestOptions {
                 text_case: gen_date.overall_text_case,
+                is_english: gen_date.is_english,
+                locale: gen_date.effective_locale.clone(),
                 ..Default::default()
             };
             let b = fmt.ingest(&literal, &options);
@@ -572,17 +587,33 @@ impl WhichDelim {
             DatePartForm::Year(_) => WhichDelim::Year,
         }
     }
-    fn diff(parts: &[DatePart], first: &Date, second: &Date) -> Self {
-        // Find the biggest differing date part
+    fn diff(
+        parts: &[DatePart],
+        selector: Option<DateParts>,
+        sorting: bool,
+        first: &Date,
+        second: &Date,
+    ) -> Self {
+        // Find the biggest differing visible date part.
         let mut max_diff = WhichDelim::None;
         for part in parts {
+            let visible = selector.map_or(true, |sel| sorting || dp_matches(part, sel));
+            if !visible {
+                continue;
+            }
             use std::cmp::max;
             match part.form {
                 DatePartForm::Day(_) if first.day != second.day => {
                     max_diff = max(max_diff, WhichDelim::Day)
                 }
-                DatePartForm::Month(..) if first.month != second.month => {
-                    max_diff = max(max_diff, WhichDelim::Month)
+                DatePartForm::Month(form, _) => {
+                    let norm = |m: u32| match form {
+                        MonthForm::Numeric | MonthForm::NumericLeadingZeros if m > 12 => 0,
+                        _ => m,
+                    };
+                    if norm(first.month) != norm(second.month) {
+                        max_diff = max(max_diff, WhichDelim::Month)
+                    }
                 }
                 DatePartForm::Year(_) if first.year != second.year => {
                     max_diff = max(max_diff, WhichDelim::Year)
@@ -604,7 +635,7 @@ impl<'a> DateRangePartsIter<'a> {
     ) -> Self {
         let mut vec = Vec::with_capacity(parts.len() + 2);
 
-        let max_diff = WhichDelim::diff(parts, first, second);
+        let max_diff = WhichDelim::diff(parts, selector, sorting, first, second);
         let matches = |part: &DatePart| {
             if let Some(selector) = selector {
                 // Don't filter out if we're sorting -- just render zeroes later
@@ -614,10 +645,11 @@ impl<'a> DateRangePartsIter<'a> {
             }
         };
         for part in parts {
-            let is_max_diff = max_diff.matches_form(&part.form);
-            if matches(part) {
-                vec.push(DateToken::Part(first, part, is_max_diff));
+            if !matches(part) {
+                continue;
             }
+            let is_max_diff = max_diff.matches_form(&part.form);
+            vec.push(DateToken::Part(first, part, is_max_diff));
             if is_max_diff {
                 let delim = part
                     .range_delimiter
@@ -698,6 +730,79 @@ fn test_range_dp_sequence() {
             DateToken::Part(&first, &parts[2], false),
         ]
     );
+
+    // Same-year range with date-parts="year" must collapse to a single year without range delimiter.
+    let first = Date::new(2020, 3, 10);
+    let second = Date::new(2020, 3, 14);
+    let iter = DateRangePartsIter::new(false, &parts, Some(DateParts::Year), &first, &second);
+    assert_eq!(
+        iter.collect::<Vec<_>>(),
+        vec![DateToken::Part(&first, year, false)]
+    );
+
+    // Same-year, same-month range with date-parts="year-month" also collapses cleanly.
+    let iter = DateRangePartsIter::new(false, &parts, Some(DateParts::YearMonth), &first, &second);
+    assert_eq!(
+        iter.collect::<Vec<_>>(),
+        vec![
+            DateToken::Part(&first, month, false),
+            DateToken::Part(&first, year, false),
+        ]
+    );
+
+    // Same-year, different-month range with date-parts="year-month" keeps the month range delimiter.
+    let second_apr = Date::new(2020, 4, 14);
+    let iter = DateRangePartsIter::new(
+        false,
+        &parts,
+        Some(DateParts::YearMonth),
+        &first,
+        &second_apr,
+    );
+    assert_eq!(
+        iter.collect::<Vec<_>>(),
+        vec![
+            DateToken::Part(&first, month, true),
+            DateToken::RangeDelim("-"),
+            DateToken::Part(&second_apr, month, false),
+            DateToken::Part(&first, year, false),
+        ]
+    );
+}
+
+#[test]
+fn test_same_year_localized_range_collapses() {
+    use crate::test::MockProcessor;
+    use citeproc_db::{ClusterId, ClusterNumber};
+    use citeproc_io::{Cite, Reference};
+    use csl::CslType;
+    use std::sync::Arc;
+
+    let mut db = MockProcessor::new();
+    let mut refr = Reference::empty("zinc-range-1".into(), CslType::PaperConference);
+    refr.date.insert(
+        DateVariable::Issued,
+        DateOrRange::Range(Date::new(2020, 3, 10), Date::new(2020, 3, 14)),
+    );
+    db.insert_references(vec![refr]);
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation>
+            <layout>
+              <date variable="issued" form="text" date-parts="year"/>
+            </layout>
+          </citation>
+        </style>"#,
+    );
+    db.init_clusters(vec![(
+        ClusterId::new(1),
+        ClusterNumber::InText(1),
+        vec![Cite::basic("zinc-range-1")],
+    )]);
+    db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+    let out = db.built_cluster(ClusterId::new(1));
+    assert_eq!(out.as_str(), "2020");
 }
 
 fn dp_matches(part: &DatePart, selector: DateParts) -> bool {
@@ -731,12 +836,29 @@ fn dp_render_either<'c, O: OutputFormat, I: OutputFormat>(
                     aff.suffix = "".into();
                 }
             }
+            let part_text_case = part.text_case.unwrap_or_default();
+            let options = IngestOptions {
+                text_case: part_text_case,
+                is_english: ctx.is_english(),
+                locale: ctx.effective_locale(),
+                ..Default::default()
+            };
             if let DatePartForm::Year(_) = part.form {
                 if var == DateVariable::Accessed {
-                    let b = fmt.affixed_text(s, part.formatting, affixes.as_ref());
+                    let b = if part_text_case != TextCase::None {
+                        let b = fmt.ingest(&s, &options);
+                        let b = fmt.with_format(b, part.formatting);
+                        fmt.affixed(b, affixes.as_ref())
+                    } else {
+                        fmt.affixed_text(s, part.formatting, affixes.as_ref())
+                    };
                     Either::Build(Some(b))
                 } else {
-                    let b = fmt.plain(&s);
+                    let b = if part_text_case != TextCase::None {
+                        fmt.ingest(&s, &options)
+                    } else {
+                        fmt.plain(&s)
+                    };
                     let seq = arena.new_node((
                         IR::Seq(IrSeq {
                             affixes,
@@ -763,10 +885,6 @@ fn dp_render_either<'c, O: OutputFormat, I: OutputFormat>(
                     Either::Ir(seq)
                 }
             } else {
-                let options = IngestOptions {
-                    text_case: part.text_case.unwrap_or_default(),
-                    ..Default::default()
-                };
                 let b = fmt.ingest(&s, &options);
                 let b = fmt.with_format(b, part.formatting);
                 let b = fmt.affixed(b, affixes.as_ref());
@@ -783,7 +901,10 @@ fn dp_render_sort_string(
     is_filtered: bool,
 ) -> Option<SmartString> {
     match part.form {
-        DatePartForm::Year(_) => Some(smart_format!("{:04}_", date.year)),
+        DatePartForm::Year(_) => Some(smart_format!(
+            "{}_",
+            citeproc_unicode::encode_sort_year(date.year)
+        )),
         DatePartForm::Month(..) => {
             if is_filtered {
                 return None;
@@ -808,16 +929,55 @@ fn dp_render_sort_string(
     }
 }
 
-fn render_year(year: i32, form: YearForm, locale: &Locale) -> SmartString {
+fn render_imperial_year(date: &Date) -> Option<SmartString> {
+    if date.year <= 0 {
+        return None;
+    }
+    let m = if date.month >= 1 && date.month <= 12 {
+        date.month
+    } else {
+        1
+    };
+    let d = if date.day >= 1 && date.day <= 31 {
+        date.day
+    } else {
+        1
+    };
+    let ymd = (date.year as i64) * 10_000 + (m as i64) * 100 + (d as i64);
+    let (era, offset) = if ymd >= 2019_05_01 {
+        ("令和", 2018)
+    } else if ymd >= 1989_01_08 {
+        ("平成", 1988)
+    } else if ymd >= 1926_12_25 {
+        ("昭和", 1925)
+    } else if ymd >= 1912_07_30 {
+        ("大正", 1911)
+    } else if ymd >= 1868_09_08 {
+        ("明治", 1867)
+    } else {
+        return None;
+    };
+    Some(smart_format!("{}{}", era, date.year - offset))
+}
+
+fn render_year(date: &Date, form: YearForm, locale: &Locale) -> SmartString {
+    let year = date.year;
     let mut s = SmartString::new();
     if year == 0 {
         // Open year range
         return s;
     }
+    if form == YearForm::Imperial {
+        if let Some(imp) = render_imperial_year(date) {
+            return imp;
+        }
+    }
     // Only do short form ('07) for four-digit years
     match (form, year > 1000) {
-        (YearForm::Short, true) => write!(s, "{:02}", year.abs() % 100).unwrap(),
-        (YearForm::Long, _) | (YearForm::Short, false) => write!(s, "{}", year.abs()).unwrap(),
+        (YearForm::Short, true) => write!(s, "{:02}", year.unsigned_abs() % 100).unwrap(),
+        (YearForm::Long, _) | (YearForm::Short, false) | (YearForm::Imperial, _) => {
+            write!(s, "{}", year.unsigned_abs()).unwrap()
+        }
     }
     if year < 0 {
         let sel = SimpleTermSelector::Misc(MiscTerm::Bc, TermFormExtended::Long);
@@ -846,7 +1006,7 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
 ) -> Option<SmartString> {
     let locale = ctx.locale();
     match part.form {
-        DatePartForm::Year(form) => Some(render_year(date.year, form, ctx.locale())),
+        DatePartForm::Year(form) => Some(render_year(date, form, ctx.locale())),
         DatePartForm::Month(form, strip_periods) => match form {
             MonthForm::Numeric => {
                 if date.month == 0 || date.month > 12 {
@@ -874,7 +1034,11 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
                         } else {
                             MONTHS_LONG
                         };
-                        fallback[date.month as usize].into()
+                        fallback
+                            .get(date.month as usize)
+                            .copied()
+                            .unwrap_or("undefined")
+                            .into()
                     });
                 Some(if strip_periods {
                     lazy::lazy_replace_char_owned(string, '.', "")

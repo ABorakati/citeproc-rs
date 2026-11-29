@@ -67,6 +67,10 @@ pub trait IrDatabase:
 
     fn branch_runs(&self) -> Arc<FreeCondSets>;
 
+    /// Deduplicated `(NameVariable, Name)` configurations reachable from `<citation>`,
+    /// computed with macro memoization so large styles with deep macro DAGs do not blow up.
+    fn unique_name_configurations(&self) -> Arc<Vec<(csl::NameVariable, csl::Name)>>;
+
     /// For all refs, for all name configurations, for each name, produce one DisambNameData.
     fn all_person_names(&self) -> Arc<Vec<DisambNameData>>;
 
@@ -120,10 +124,86 @@ pub fn safe_default(db: &mut dyn IrDatabase) {
     db.set_bibliography_no_sort_with_durability(false, salsa::Durability::HIGH);
 }
 
+fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable, csl::Name)>> {
+    use csl::{Element, Name as NameEl, NameVariable, Style, TextElement, TextSource};
+    use fnv::FnvHashSet;
+
+    fn collect(
+        style: &Style,
+        base: &NameEl,
+        el: &Element,
+        visited_macros: &mut FnvHashSet<(SmartString, NameEl)>,
+        seen: &mut FnvHashSet<(NameVariable, NameEl)>,
+        out: &mut Vec<(NameVariable, NameEl)>,
+    ) {
+        match el {
+            Element::Names(n) => {
+                let effective = match &n.name {
+                    Some(name) => base.merge(name),
+                    None => base.clone(),
+                };
+                for &var in &n.variables {
+                    if seen.insert((var, effective.clone())) {
+                        out.push((var, effective.clone()));
+                    }
+                }
+                if let Some(subs) = &n.substitute {
+                    for e in &subs.0 {
+                        collect(style, &effective, e, visited_macros, seen, out);
+                    }
+                }
+            }
+            Element::Group(g) => {
+                for e in &g.elements {
+                    collect(style, base, e, visited_macros, seen, out);
+                }
+            }
+            Element::Choose(c) => {
+                let csl::style::Choose(ref iff, ref elseifs, ref elsee) = **c;
+                for e in &iff.1 {
+                    collect(style, base, e, visited_macros, seen, out);
+                }
+                for elseif in elseifs {
+                    for e in &elseif.1 {
+                        collect(style, base, e, visited_macros, seen, out);
+                    }
+                }
+                for e in &elsee.0 {
+                    collect(style, base, e, visited_macros, seen, out);
+                }
+            }
+            Element::Text(TextElement {
+                source: TextSource::Macro(m),
+                ..
+            }) => {
+                if !visited_macros.insert((m.clone(), base.clone())) {
+                    return;
+                }
+                if let Some(mac) = style.macros.get(m) {
+                    for e in mac {
+                        collect(style, base, e, visited_macros, seen, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let style = db.style();
+    let base = style.name_citation();
+    let mut visited_macros = FnvHashSet::default();
+    let mut seen = FnvHashSet::default();
+    let mut out = Vec::new();
+    for el in &style.citation.layout.elements {
+        collect(&style, &base, el, &mut visited_macros, &mut seen, &mut out);
+    }
+    Arc::new(out)
+}
+
 fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
     let style = db.style();
     let rule = style.citation.givenname_disambiguation_rule;
-    let name_configurations = db.name_configurations();
+    let name_configurations = db.unique_name_configurations();
     let refs = db.disamb_participants();
     let mut collector = Vec::new();
     // -> for each ref
@@ -262,7 +342,7 @@ fn year_suffixes(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, u32>> {
                         }
                         if let Some((_n, ref mut already)) = coalesce {
                             let g = mem::replace(group, FnvHashSet::default());
-                            *already = already.intersection(&g).cloned().collect();
+                            already.extend(g);
                         } else {
                             // Move it cheaply out of the iterator to add to it later
                             let g = mem::replace(group, FnvHashSet::default());
@@ -411,64 +491,51 @@ macro_rules! preamble {
     }};
 }
 
-macro_rules! cfg_par_iter {
-    ($expr:expr) => {{
-        #[cfg(feature = "rayon")]
-        {
-            use rayon::prelude::*;
-            ($expr).par_iter()
+
+/// Checks whether reference `ref_id` could have produced `edges`.
+/// Uses the cached bounded DFA in the fast path; when the DFA exceeded budget, falls back
+/// cleanly to direct single-context rendered-IR comparison against `cite_ctx`.
+fn ref_matches_cite_edges(
+    db: &dyn IrDatabase,
+    ref_id: &Atom,
+    edges: &[EdgeData],
+    cite_ctx: Option<&CiteContext<'_, Markup>>,
+) -> bool {
+    let Some(dfa) = db.ref_dfa(ref_id.clone()) else {
+        return false;
+    };
+    if dfa.accepts_data(edges) {
+        return true;
+    }
+    if dfa.exceeded_budget {
+        if let (Some(ctx), Some(other_ref)) = (cite_ctx, db.reference(ref_id.clone())) {
+            if crate::disamb::direct_ref_matches_edges(db, &other_ref, ctx, edges) {
+                return true;
+            }
         }
-        #[cfg(not(feature = "rayon"))]
-        {
-            ($expr).iter()
-        }
-    }};
+    }
+    false
 }
 
-macro_rules! cfg_rayon {
-    ($rayon:expr, $not:expr) => {{
-        #[cfg(feature = "rayon")]
-        {
-            $rayon
-        }
-        #[cfg(not(feature = "rayon"))]
-        {
-            $not
-        }
-    }};
-}
-
-fn is_unambiguous(db: &dyn IrDatabase, tree: IrTreeRef, self_id: &Atom) -> bool {
-    struct OtherRef;
-
+fn is_unambiguous(
+    db: &dyn IrDatabase,
+    tree: IrTreeRef,
+    self_id: &Atom,
+    cite_ctx: Option<&CiteContext<'_, Markup>>,
+) -> bool {
     let fmt = db.get_formatter();
     let edges = tree.to_edge_stream(&fmt);
+    let participants = db.disamb_participants();
 
-    // Participants could be 100 different references, each with quite a lot of CPU work to do.
-    // A possible improvement would be to check the ones that are likely to collide first, so
-    // that the short circuit can be quicker.
-
-    #[cfg(feature = "rayon")]
-    use rayon::prelude::*;
-
-    let ref_dfas = db.all_ref_dfas();
-
-    #[allow(unused_mut)]
-    let mut iter = cfg_par_iter!(ref_dfas);
-
-    // THe bool -> true means matched self
-    let res = iter.try_fold(cfg_rayon!(|| false, false), |accumulate: bool, (k, dfa)| {
-        let accepts = dfa.accepts_data(&edges);
-        if accepts && k == self_id {
-            Ok(true)
-        } else if accepts {
-            Err(OtherRef)
-        } else {
-            Ok(false || accumulate)
+    for k in participants.iter() {
+        if k == self_id {
+            continue;
         }
-    });
-    let res = cfg_rayon!(res.try_reduce(|| false, |a, b| Ok(a || b)), res);
-    res.is_ok()
+        if ref_matches_cite_edges(db, k, &edges, cite_ctx) {
+            return false;
+        }
+    }
+    true
 }
 
 fn edge_stream_matches_ref(db: &dyn IrDatabase, edges: Vec<EdgeData>, ref_id: Atom) -> bool {
@@ -486,21 +553,15 @@ fn refs_accepting_cite(
     cite_id: Option<CiteId>,
     ref_id: &Atom,
     disamb_pass: Option<DisambPass>,
+    cite_ctx: Option<&CiteContext<'_, Markup>>,
 ) -> Vec<Atom> {
-    // Out of ctx, we need:
-    // - cite_id
-    // - reference.id
-    // - disamb_pass (for debug)
     let edges = tree.to_edge_stream(&db.get_formatter());
     let participants = db.disamb_participants();
-    // #[cfg(feature = "rayon")]
-    // use rayon::prelude::*;
 
-    let iter = participants.iter();
-
-    let ret: Vec<Atom> = iter
+    let ret: Vec<Atom> = participants
+        .iter()
         .filter_map(|k| {
-            let acc = db.edge_stream_matches_ref(edges.clone(), k.clone());
+            let acc = ref_matches_cite_edges(db, k, &edges, cite_ctx);
             if log_enabled!(log::Level::Trace) && k != ref_id && acc {
                 trace!(
                     "{:?}: matched other reference {} during pass {:?}",
@@ -518,15 +579,16 @@ fn refs_accepting_cite(
         .collect();
 
     if !ret.contains(ref_id) {
-        let dfa = db.ref_dfa(ref_id.clone()).unwrap();
-        error!(
-            "{:?}: own reference {} did not match during pass {:?}:\n{}\n{:?}",
-            cite_id,
-            ref_id,
-            disamb_pass,
-            dfa.debug_graph(db),
-            edges
-        );
+        if let Some(dfa) = db.ref_dfa(ref_id.clone()) {
+            error!(
+                "{:?}: own reference {} did not match during pass {:?}:\n{}\n{:?}",
+                cite_id,
+                ref_id,
+                disamb_pass,
+                dfa.debug_graph(db),
+                edges
+            );
+        }
     }
     ret
 }
@@ -659,6 +721,7 @@ fn disambiguate_add_names(
         ctx.cite_id,
         &ctx.reference.id,
         ctx.disamb_pass,
+        Some(ctx),
     );
     let mut best = initial_refs.len() as u16;
     let name_refs = list_all_name_blocks(tree.tree_ref());
@@ -673,17 +736,34 @@ fn disambiguate_add_names(
             return true;
         }
         let mut dfas = Vec::with_capacity(best as usize);
+        let mut any_exceeded = false;
         for k in &initial_refs {
             let dfa = db
                 .ref_dfa(k.clone())
                 .expect("disamb_participants should all exist");
-            dfas.push(dfa);
+            if dfa.exceeded_budget {
+                any_exceeded = true;
+            }
+            dfas.push((k, dfa));
         }
 
-        let total_ambiguity_number = |tree: IrTreeRef<Markup>| -> u16 {
+        let total_ambiguity_number = |tree: IrTreeRef<Markup>, cite_ctx: &CiteContext<'_, Markup>| -> u16 {
             // unlock the nir briefly, so we can access it during to_edge_stream
             let edges = tree.to_edge_stream(fmt);
-            let count = dfas.iter().filter(|dfa| dfa.accepts_data(&edges)).count() as u16;
+            let count = dfas
+                .iter()
+                .filter(|(k, dfa)| {
+                    if dfa.accepts_data(&edges) {
+                        true
+                    } else if any_exceeded && dfa.exceeded_budget {
+                        db.reference((*k).clone()).map_or(false, |other_ref| {
+                            crate::disamb::direct_ref_matches_edges(db, &other_ref, cite_ctx, &edges)
+                        })
+                    } else {
+                        false
+                    }
+                })
+                .count() as u16;
             if count == 0 {
                 warn!("should not get to zero matching refs");
             }
@@ -738,7 +818,7 @@ fn disambiguate_add_names(
                 }
             }
             tree.recompute_group_vars();
-            let new_count = total_ambiguity_number(tree.tree_ref());
+            let new_count = total_ambiguity_number(tree.tree_ref(), ctx);
             get_nir_mut(nid, &mut tree.arena).achieved_count(new_count);
             best = std::cmp::min(best, new_count);
         }
@@ -754,7 +834,7 @@ fn disambiguate_add_names(
             tree.replace_single_child(nid, new_seq);
         }
         tree.recompute_group_vars();
-        best = total_ambiguity_number(tree.tree_ref());
+        best = total_ambiguity_number(tree.tree_ref(), ctx);
     }
     best <= 1
 }
@@ -859,6 +939,7 @@ fn disambiguate_add_givennames(
         ctx.cite_id,
         &ctx.reference.id,
         ctx.disamb_pass,
+        Some(ctx),
     );
     let name_refs = list_all_name_blocks(tree.tree_ref());
 
@@ -947,13 +1028,13 @@ fn disambiguate_true(
         "attempting to disambiguate {:?} ({}) with {:?}",
         ctx.cite_id, &ctx.reference.id, ctx.disamb_pass
     );
-    let un = is_unambiguous(db, tree.tree_ref(), &ctx.reference.id);
+    let un = is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx));
     if un {
         return;
     }
     let cond_refs = list_all_cond_disambs(tree.tree_ref());
     for cid in cond_refs.into_iter() {
-        if is_unambiguous(db, tree.tree_ref(), &ctx.reference.id) {
+        if is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx)) {
             debug!("successfully disambiguated with Cond");
             break;
         }
@@ -994,13 +1075,62 @@ fn ir_gen2_matching_refs(db: &dyn IrDatabase, id: CiteId) -> Arc<Vec<Atom>> {
     let gndr = style.citation.givenname_disambiguation_rule;
     let cite = id.lookup(db);
     let gen2 = db.ir_gen2_add_given_name(id);
-    let refs = refs_accepting_cite(
-        db,
-        gen2.tree_ref(),
-        Some(id),
-        &cite.ref_id,
-        Some(DisambPass::AddGivenName(gndr)),
-    );
+    let any_exceeded = db
+        .disamb_participants()
+        .iter()
+        .any(|k| db.ref_dfa(k.clone()).map_or(false, |d| d.exceeded_budget));
+    let refs = if any_exceeded {
+        let locale = db.default_locale();
+        let position = match db.lookup_cite(id) {
+            CiteData::RealCite { .. } => db.cite_position(id),
+            CiteData::BibliographyGhost { .. } => (Position::Subsequent, Some(1)),
+        };
+        if let Some(refr) = db.reference(cite.ref_id.clone()) {
+            let (names_delimiter, name_el) = db.name_info_citation();
+            let ctx = CiteContext {
+                reference: &refr,
+                format: db.get_formatter(),
+                cite_id: Some(id),
+                cite: &cite,
+                position,
+                disamb_pass: Some(DisambPass::AddGivenName(gndr)),
+                style: &style,
+                locale: &locale,
+                bib_number: db.bib_number(id).map(|x| x.get()),
+                in_bibliography: false,
+                names_delimiter,
+                name_citation: name_el,
+                sort_key: None,
+                year_suffix: None,
+            };
+            refs_accepting_cite(
+                db,
+                gen2.tree_ref(),
+                Some(id),
+                &cite.ref_id,
+                Some(DisambPass::AddGivenName(gndr)),
+                Some(&ctx),
+            )
+        } else {
+            refs_accepting_cite(
+                db,
+                gen2.tree_ref(),
+                Some(id),
+                &cite.ref_id,
+                Some(DisambPass::AddGivenName(gndr)),
+                None,
+            )
+        }
+    } else {
+        refs_accepting_cite(
+            db,
+            gen2.tree_ref(),
+            Some(id),
+            &cite.ref_id,
+            Some(DisambPass::AddGivenName(gndr)),
+            None,
+        )
+    };
     Arc::new(refs)
 }
 
@@ -1074,7 +1204,7 @@ impl IrGenCow {
 
     fn update_is_ambiguous(&mut self, db: &dyn IrDatabase, ctx: &CiteContext<Markup>) {
         let gen = self.arc.deref();
-        let unambiguous = is_unambiguous(db, gen.tree_ref(), &ctx.reference.id);
+        let unambiguous = is_unambiguous(db, gen.tree_ref(), &ctx.reference.id, Some(ctx));
         if unambiguous != self.disambiguation_finished {
             self.to_mut().disambiguation_finished = unambiguous;
         }
@@ -1373,10 +1503,10 @@ fn bib_item_gen0_acontextual(
             // Early-gen cites determine whether these exist -- but in the bibliography, we are already
             // aware of this, so they just need to be mirrored.
             //
-            // Can't apply them the first time round, because IR may contain many suffix hooks, and we
-            // need to only supply the first appearing explicit one, or the first appearing implicit one.
-            // TODO: comply with the spec where "hook in cite == explicit => no implicit in bib" and "vice
-            // versa"
+            // Explicit vs. implicit year-suffix rule: if the style explicitly uses
+            // `<text variable="year-suffix"/>` anywhere, `should_add_year_suffix_hook()`
+            // suppresses implicit `YearSuffixHook::Plain` hooks on date year parts across both
+            // citations and bibliography.
             log::debug!("bib_ir_gen0: {}", tree);
             if let Some(suffix) = db.year_suffix_for(ref_id.clone()) {
                 ctx.disamb_pass = Some(DisambPass::AddYearSuffix(suffix));
@@ -1390,7 +1520,7 @@ fn bib_item_gen0_acontextual(
                 log::debug!("bib_ir disambiguate_true: {}", tree);
             }
 
-            if bib.second_field_align == Some(csl::SecondFieldAlign::Flush) {
+            if bib.second_field_align.is_some() {
                 if let Some(new_root) = IR::split_first_field(tree.root, &mut tree.arena) {
                     tree.root = new_root;
                 }
@@ -1437,7 +1567,7 @@ fn bib_item_gen0_acontextual(
                 }
             };
 
-            if bib.second_field_align == Some(csl::SecondFieldAlign::Flush) {
+            if bib.second_field_align.is_some() {
                 if let Some(new_root) = IR::split_first_field(tree.root, &mut tree.arena) {
                     tree.root = new_root;
                 }
@@ -1476,24 +1606,19 @@ fn get_bibliography_map(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<MarkupO
         // TODO: put Nones in there so they can be updated
         if let Some(mut gen0) = db.bib_item_gen0(key.clone()) {
             // in a bibliography, we do the affixes etc inside Layout, so they're not here
-            let current = gen0.tree_ref().first_names_block();
+            let current = gen0.tree_ref().first_names_or_substitute_block();
             let sas = style.bibliography.as_ref().and_then(|bib| {
                 bib.subsequent_author_substitute
                     .as_ref()
                     .map(|x| (x.as_ref(), bib.subsequent_author_substitute_rule))
             });
-            if let (Some(prev_name_block), Some(current_name_block), Some((sas, sas_rule))) = (
-                prev.as_ref()
-                    .and_then(|(first_block, gen)| gen.tree.arena.get(*first_block)),
-                current,
-                sas,
-            ) {
+            if let (Some((prev_block, prev_gen)), Some(current_name_block), Some((sas, sas_rule))) =
+                (prev.as_ref(), current, sas)
+            {
                 let mutated = Arc::make_mut(&mut gen0);
-                let did = transforms::subsequent_author_substitute(
+                let did = transforms::subsequent_author_substitute_node(
                     &fmt,
-                    // In order to unwrap this here, you must only replace the NameIR node's
-                    // children, not the IR.
-                    prev_name_block.get().0.unwrap_name_ir(),
+                    prev_gen.tree_ref().with_node(*prev_block),
                     current_name_block,
                     &mut mutated.tree.arena,
                     sas,

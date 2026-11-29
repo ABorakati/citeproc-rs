@@ -103,26 +103,26 @@ macro_rules! test_equiv_all {
 }
 
 macro_rules! assert_key {
-    ($hashmap:expr, $a:expr, $b:expr) => {
-        let h = $hashmap;
+    ($hashmap:expr, $a:expr, $b:expr) => {{
+        let h = &$hashmap;
         let a = $a;
         let b = $b;
         let aval = h.get(&a);
         let bval = b.as_ref();
         assert_eq!(aval, bval);
-    };
+    }};
 }
 
 macro_rules! assert_key_deref {
-    ($hashmap:expr, $a:expr, $b:expr) => {
+    ($hashmap:expr, $a:expr, $b:expr) => {{
         use core::ops::Deref;
-        let h = $hashmap;
+        let h = &$hashmap;
         let a = $a;
         let b = $b;
         let aval = h.get(&a).map(|x| x.deref());
         let bval = b.as_deref();
         assert_eq!(aval, bval);
-    };
+    }};
 }
 
 const EMPTY: &'static str = r#"{"id": 1}"#;
@@ -181,8 +181,21 @@ test_equiv_all!(
 ]"#
 );
 
-test_equiv!(ignore_unknown_keys, r#" { "id": 1, "will_never_be_added_to_csl_unknown": "title" } "# => EMPTY);
-test_equiv!(ignore_unknown_weird_keys, r#" { "id": 1, "with\"quote": "title" } "# => EMPTY);
+test_parse!(
+    preserve_unknown_scalar_keys_in_custom,
+    r#" { "id": 1, "will_never_be_added_to_csl_unknown": "title", "custom_num": 42 } "#,
+    |r: Reference| {
+        assert_eq!(r.custom("will_never_be_added_to_csl_unknown"), Some("title"));
+        assert_eq!(r.custom("custom_num"), Some("42"));
+    }
+);
+test_parse!(
+    preserve_unknown_weird_keys_in_custom,
+    r#" { "id": 1, "with\"quote": "title" } "#,
+    |r: Reference| {
+        assert_eq!(r.custom("with\"quote"), Some("title"));
+    }
+);
 test_equiv!(ignore_unknown_keys_weird_data, r#" { "id": 1, "asdklfjhhjkl": { "completely": "unrecognizable" } } "# => EMPTY);
 test_equiv!(ignore_unknown_weird_keys_weird_data, r#" { "id": 1, "\"\"\"": { "completely": -0.9999 } } "# => EMPTY);
 
@@ -229,7 +242,9 @@ fn parse_schema_name_variables() {
 fn parse_schema_ordinary_variables() {
     setup();
     let vars = get_schema().string_variables();
-    let errors = parse_errors::<Variable>(&vars);
+    // Some schema string variables (division, call-number, section, version) are classified
+    // as NumberVariable in CSL 1.0.2 / citeproc-js, so validate against AnyVariable.
+    let errors = parse_errors::<csl::AnyVariable>(&vars);
     assert_eq!(&errors, &[] as &[&str]);
 }
 
@@ -485,10 +500,112 @@ fn test_date_combos() {
 }
 
 #[test]
-#[ignore = "EDTF dates not implemented yet"]
 fn test_edtf_date() {
     setup();
     let _edtf_schema = get_schema().named_schema(CslDataSchema::EDTF_DATATYPE);
     let doc = json!({ "id": 1, "issued": "199X" });
-    let _refr: Reference = serde_json::from_value(doc).unwrap();
+    let refr: Reference = serde_json::from_value(doc).unwrap();
+    assert!(refr.date.contains_key(&Issued));
+
+    let doc2 = json!({ "id": 2, "issued": { "edtf": "2004-21" } });
+    let refr2: Reference = serde_json::from_value(doc2).unwrap();
+    assert_eq!(
+        refr2.date.get(&Issued),
+        Some(&DateOrRange::Single(Date::new(2004, 13, 0)))
+    );
 }
+
+test_parse!(
+    empty_and_unknown_type_lenient,
+    r#" { "id": "ITEM-1", "type": "", "title": "Empty type" } "#,
+    |r: Reference| {
+        assert_eq!(r.csl_type, csl::CslType::Document);
+        assert_eq!(r.custom_type, Some(csl::Atom::from("")));
+    }
+);
+
+test_parse!(
+    unknown_type_preserved_in_custom_type,
+    r#" { "id": "ITEM-2", "type": "custom-report-type", "title": "Custom" } "#,
+    |r: Reference| {
+        assert_eq!(r.csl_type, csl::CslType::Document);
+        assert_eq!(r.custom_type, Some(csl::Atom::from("custom-report-type")));
+    }
+);
+
+test_parse!(
+    extra_note_field_hacks_and_precedence,
+    r#" {
+        "id": "ITEM-1",
+        "type": "book",
+        "DOI": "10.1000/existing",
+        "note": "illustrator: Smith || John C.\nauthor: Brown || Karl T.\nOriginal Date: 1964\nDOI: 10.1000/from-note\nPMID: 123456\nPMCID: PMC789\ntype: dataset\nTrailing plain note"
+    } "#,
+    |r: Reference| {
+        assert_eq!(r.csl_type, csl::CslType::Dataset);
+        assert_eq!(r.custom_type, None);
+        // Existing DOI in JSON must NOT be overwritten by note field hack
+        assert_key_deref!(r.ordinary, Variable::DOI, Some("10.1000/existing"));
+        assert_key_deref!(r.ordinary, Variable::PMID, Some("123456"));
+        assert_key_deref!(r.ordinary, Variable::PMCID, Some("PMC789"));
+        assert_key_deref!(r.ordinary, Variable::Note, Some("Trailing plain note"));
+        assert_key!(
+            r.date,
+            DateVariable::OriginalDate,
+            Some(DateOrRange::Single(Date::new(1964, 0, 0)))
+        );
+        assert_eq!(
+            r.name.get(&NameVariable::Illustrator),
+            Some(&vec![Name::Person(PersonName::from_family_given(
+                "Smith", "John C."
+            ))])
+        );
+        assert_eq!(
+            r.name.get(&NameVariable::Author),
+            Some(&vec![Name::Person(PersonName::from_family_given(
+                "Brown", "Karl T."
+            ))])
+        );
+    }
+);
+
+test_parse!(
+    auto_populate_page_first_from_page,
+    r#" { "id": "ITEM-1", "page": "S12-S15" } "#,
+    |r: Reference| {
+        assert_eq!(
+            r.number.get(&NumberVariable::Page),
+            Some(&NumberLike::Str("S12-S15".into()))
+        );
+        assert_eq!(
+            r.number.get(&NumberVariable::PageFirst),
+            Some(&NumberLike::Str("S12".into()))
+        );
+    }
+);
+
+test_parse!(
+    weird_json_types_never_error_or_panic,
+    r#" {
+        "id": 99,
+        "type": null,
+        "title": 1984,
+        "PMID": 34684596,
+        "volume": null,
+        "author": [],
+        "editor": null,
+        "issued": null,
+        "language": null,
+        "custom": { "extra-key": "extra-val", "count": 7 }
+    } "#,
+    |r: Reference| {
+        assert_eq!(r.id, csl::Atom::from("99"));
+        assert_eq!(r.csl_type, csl::CslType::Document);
+        assert_key_deref!(r.ordinary, Variable::Title, Some("1984"));
+        assert_key_deref!(r.ordinary, Variable::PMID, Some("34684596"));
+        assert!(!r.name.contains_key(&NameVariable::Author));
+        assert!(!r.date.contains_key(&Issued));
+        assert_eq!(r.custom("extra-key"), Some("extra-val"));
+        assert_eq!(r.custom("count"), Some("7"));
+    }
+);

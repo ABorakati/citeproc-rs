@@ -30,6 +30,10 @@ pub struct Reference {
     pub number: FnvHashMap<NumberVariable, NumberLike>,
     pub name: FnvHashMap<NameVariable, Vec<Name>>,
     pub date: FnvHashMap<DateVariable, DateOrRange>,
+    /// Unrecognized / custom CSL-JSON or `extra` string/number fields preserved for forward compatibility.
+    pub custom: FnvHashMap<Atom, String>,
+    /// Raw unknown or empty `type` string when `type` did not match a built-in `CslType`.
+    pub custom_type: Option<Atom>,
 }
 
 impl Reference {
@@ -42,6 +46,12 @@ impl Reference {
             number: FnvHashMap::default(),
             name: FnvHashMap::default(),
             date: FnvHashMap::default(),
+            custom: FnvHashMap::default(),
+            custom_type: None,
         }
+    }
+
+    pub fn custom(&self, key: &str) -> Option<&str> {
+        self.custom.get(&Atom::from(key)).map(String::as_str)
     }
 }

@@ -67,6 +67,9 @@ impl Disambiguation<Markup> for Names {
             let mut once = false;
             loop {
                 if once {
+                    if !style.citation.disambiguate_add_names {
+                        break;
+                    }
                     runner.bump_name_count += 1;
                 }
                 once = true;
@@ -486,23 +489,30 @@ fn add_expanded_name_to_graph(
     stack: Formatting,
 ) -> NodeIndex {
     let style = db.style();
-    let rule = style.citation.givenname_disambiguation_rule;
     let fmt = &db.get_formatter();
     let next_spot = nfa.graph.add_node(());
 
     // first, the original form
-    let edge = dn.single_name_edge(db, stack);
-    let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(edge)), spot, None);
+    let first_edge = dn.single_name_edge(db, stack);
+    let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(first_edge.clone())), spot, None);
     nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
 
-    // then all the expansions the name can have
+    if !style.citation.disambiguate_add_givenname {
+        return next_spot;
+    }
+
+    // then all distinct expansions the name can have
+    let rule = style.citation.givenname_disambiguation_rule;
+    let mut seen: SmallVec<[EdgeData; 4]> = SmallVec::new();
+    seen.push(first_edge);
     for pass in dn.disamb_iter(rule) {
         dn.apply_upto_pass(pass);
-        let first = nfa.graph.add_node(());
-        nfa.start.insert(first);
         let edge = dn.single_name_edge(db, stack);
-        let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(edge)), spot, None);
-        nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
+        if !seen.contains(&edge) {
+            seen.push(edge.clone());
+            let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(edge)), spot, None);
+            nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
+        }
     }
     next_spot
 }
@@ -591,25 +601,37 @@ pub fn disambiguated_person_names(
 
     let dns = db.all_person_names();
     let _fmt = &db.get_formatter();
-    let mut matchers = Vec::new();
+    let mut matchers = Vec::with_capacity(dns.len());
+    let mut edge_index: FnvHashMap<EdgeData, SmallVec<[usize; 4]>> =
+        FnvHashMap::with_capacity_and_hasher(dns.len() * 2, Default::default());
     let mut results = FnvHashMap::default();
 
-    // preamble: build all the names
+    // preamble: build all the names and index matchers by every edge they accept
     for dn in dns.iter().cloned() {
-        matchers.push(NameVariantMatcher::from_disamb_name(db, dn));
-    }
-    let is_ambiguous = |edge: &EdgeData, same: Option<&MatchKey>| -> bool {
-        let mut n = 0;
-        for m in &matchers {
-            let acc = m.accepts(edge, same);
-            if acc {
-                n += 1;
-            }
-            if n > 1 {
-                break;
+        let idx = matchers.len();
+        let matcher = NameVariantMatcher::from_disamb_name(db, dn);
+        for (i, edge) in matcher.edges.iter().enumerate() {
+            // Each matcher can match a given edge at most once
+            if !matcher.edges[..i].contains(edge) {
+                edge_index.entry(edge.clone()).or_default().push(idx);
             }
         }
-        n > 1
+        matchers.push(matcher);
+    }
+    let is_ambiguous = |edge: &EdgeData, same: Option<&MatchKey>| -> bool {
+        let Some(indices) = edge_index.get(edge) else {
+            return false;
+        };
+        let mut n = 0;
+        for &idx in indices {
+            if matchers[idx].accepts(edge, same) {
+                n += 1;
+                if n > 1 {
+                    return true;
+                }
+            }
+        }
+        false
     };
 
     for orig in dns.iter() {

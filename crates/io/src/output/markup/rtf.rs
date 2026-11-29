@@ -53,7 +53,7 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
     }
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
-        for cmd in stack.iter() {
+        for cmd in stack.iter().rev() {
             if *cmd == FormatCmd::DisplayRightInline {
                 let tlen = self.dest.trim_end_matches(' ').len();
                 self.dest.truncate(tlen);
@@ -310,6 +310,19 @@ mod test {
             &fmt_url(crunchy_valid_url, true),
             "https://google.com/%22hi%7B/%7D%22_?attr%5C=%5B%5D"
         )
+    }
+
+    #[test]
+    fn test_markup_rtf_stack_preorder_postorder() {
+        use crate::output::markup::Markup;
+        use crate::output::OutputFormat;
+        let fmt = Markup::rtf();
+        let stack = vec![FormatCmd::FontWeightBold, FormatCmd::FontStyleItalic];
+        let mut out = String::new();
+        fmt.stack_preorder(&mut out, &stack);
+        out.push_str("Hello");
+        fmt.stack_postorder(&mut out, &stack);
+        assert_eq!(&out, "{\\b {\\i Hello}}");
     }
 
     /// See the main citeproc/tests/suite.rs

@@ -10,23 +10,18 @@
 
 mod cow_str;
 
-use crate::names::Name;
+use crate::names::{Name, PersonName};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::de::{Error, IgnoredAny};
+use serde::de::IgnoredAny;
 use std::borrow::Cow;
 use std::fmt;
-use std::str::FromStr;
 
 // You have to know which variant we're using before parsing a reference.
 // Why? Because some variables are numbers in CSL-M, but standard vars in CSL. And other
 // differences.
 // It might be possible to go without this, by making anything that's a number in either variant
 // Definitely a number, and enforcing it on the proc phase.
-use csl::AnyVariable;
-use csl::CslType;
-use csl::Features;
-use csl::GetAttribute;
-use csl::Lang;
+use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Lang, NumberVariable, Variable};
 
 use super::date::{Date, DateOrRange};
 use super::reference::Reference;
@@ -36,21 +31,83 @@ use std::marker::PhantomData;
 struct LanguageVisitor;
 
 impl<'de> Visitor<'de> for LanguageVisitor {
-    type Value = Lang;
+    type Value = Option<Lang>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a valid language code")
+        formatter.write_str("a language code string")
     }
 
     fn visit_str<E>(self, key: &str) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        match Lang::parse(key) {
-            Ok(lang) => Ok(lang),
-            Err((_garbage, Some(half_parsed))) => Ok(half_parsed),
-            Err((_remain, _)) => Err(de::Error::invalid_value(de::Unexpected::Str(key), &self)),
+        if key.trim().is_empty() {
+            return Ok(None);
         }
+        match Lang::parse(key) {
+            Ok(lang) => Ok(Some(lang)),
+            Err((_garbage, Some(half_parsed))) => Ok(Some(half_parsed)),
+            // For non-English garbage parses, see locale_TitleCaseGarbageLangEmptyLocale
+            Err((_remain, None)) => Ok(Some(Lang::klingon())),
+        }
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_seq<V>(self, mut seq: V) -> Result<Self::Value, V::Error>
+    where
+        V: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
+    where
+        V: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
     }
 }
 
@@ -63,12 +120,9 @@ impl<'de> Deserialize<'de> for WrapLang {
     where
         D: Deserializer<'de>,
     {
-        Ok(deserializer
-            .deserialize_identifier(LanguageVisitor)
-            .map(Some)
+        deserializer
+            .deserialize_any(LanguageVisitor)
             .map(WrapLang)
-            // For non-English garbage parses, see locale_TitleCaseGarbageLangEmptyLocale
-            .unwrap_or(WrapLang(Some(Lang::klingon()))))
     }
 }
 
@@ -95,6 +149,7 @@ enum Field<'a> {
     Id,
     Type,
     Language,
+    Custom,
     // don't use plain `&'a str`, because that would fail when parsing from a serde::Value.
     #[serde(borrow, deserialize_with = "cow_str::deserialize_cow_str")]
     Any(Cow<'a, str>),
@@ -149,21 +204,350 @@ impl RelaxedBool {
     }
 }
 
-struct WrapType(CslType);
+struct LenientRelaxedBool(Option<bool>);
+
+impl<'de> Deserialize<'de> for LenientRelaxedBool {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientRelaxedBool;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a boolean, number, or string")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(LenientRelaxedBool(Some(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientRelaxedBool(Some(v != 0)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientRelaxedBool(Some(v != 0)))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(LenientRelaxedBool(Some(v != 0.0)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientRelaxedBool(Some(v == "true" || v == "1")))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientRelaxedBool(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientRelaxedBool(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientRelaxedBool(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientRelaxedBool(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientString(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientString;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a string or number")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v.to_string())))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v.to_string())))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v.to_string())))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientNumberLike(Option<NumberLike>);
+
+impl<'de> Deserialize<'de> for LenientNumberLike {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientNumberLike;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a number or string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientNumberLike(Some(NumberLike::Str(v.to_owned()))))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientNumberLike(Some(NumberLike::Str(v))))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                if v <= u64::from(u32::MAX) {
+                    Ok(LenientNumberLike(Some(NumberLike::Num(v as u32))))
+                } else {
+                    Ok(LenientNumberLike(Some(NumberLike::Str(v.to_string()))))
+                }
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                if v >= 0 && v <= i64::from(u32::MAX) {
+                    Ok(LenientNumberLike(Some(NumberLike::Num(v as u32))))
+                } else {
+                    Ok(LenientNumberLike(Some(NumberLike::Str(v.to_string()))))
+                }
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(LenientNumberLike(Some(NumberLike::Str(v.to_string()))))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientNumberLike(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientNumberLike(None))
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LenientNumberLike(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientNumberLike(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientNumberLike(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientNames(Option<Vec<Name>>);
+
+impl<'de> Deserialize<'de> for LenientNames {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientNames;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a sequence of names")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut names = Vec::new();
+                while let Some(elem) = seq.next_element::<Option<Name>>()? {
+                    if let Some(name) = elem {
+                        names.push(name);
+                    }
+                }
+                if names.is_empty() {
+                    Ok(LenientNames(None))
+                } else {
+                    Ok(LenientNames(Some(names)))
+                }
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientNames(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientNames(None))
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LenientNames(None))
+            }
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(LenientNames(None))
+            }
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(LenientNames(None))
+            }
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(LenientNames(None))
+            }
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(LenientNames(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientNames(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct CustomObject(Vec<(Atom, String)>);
+
+impl<'de> Deserialize<'de> for CustomObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CustomObject;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a custom fields object or scalar")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if let LenientString(Some(val)) = map.next_value::<LenientString>()? {
+                        entries.push((Atom::from(key), val));
+                    }
+                }
+                Ok(CustomObject(entries))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CustomObject(vec![(Atom::from("custom"), v.to_owned())]))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CustomObject(vec![(Atom::from("custom"), v)]))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(CustomObject(vec![(Atom::from("custom"), v.to_string())]))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(CustomObject(vec![(Atom::from("custom"), v.to_string())]))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(CustomObject(vec![(Atom::from("custom"), v.to_string())]))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(CustomObject(Vec::new()))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(CustomObject(Vec::new()))
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(CustomObject(Vec::new()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CustomObject(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct WrapType {
+    csl_type: CslType,
+    custom_type: Option<Atom>,
+}
+
+fn parse_csl_type_lenient(raw: &str) -> WrapType {
+    match CslType::get_attr(raw, &Features::new()) {
+        Ok(csl_type) => WrapType {
+            csl_type,
+            custom_type: None,
+        },
+        Err(_) => WrapType {
+            csl_type: CslType::Document,
+            custom_type: Some(Atom::from(raw)),
+        },
+    }
+}
 
 impl<'de> Deserialize<'de> for WrapType {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["a legal CSL type"];
-        deserializer
-            .deserialize_identifier(CslVariantVisitor(
-                Features::new(),
-                FIELDS,
-                Default::default(),
-            ))
-            .map(WrapType)
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WrapType;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a CSL item type string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(parse_csl_type_lenient(v))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(parse_csl_type_lenient(&v))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(WrapType {
+                    csl_type: CslType::Document,
+                    custom_type: None,
+                })
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(WrapType {
+                    csl_type: CslType::Document,
+                    custom_type: None,
+                })
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(WrapType {
+                    csl_type: CslType::Document,
+                    custom_type: None,
+                })
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(parse_csl_type_lenient(&v.to_string()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(parse_csl_type_lenient(&v.to_string()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(parse_csl_type_lenient(&v.to_string()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(WrapType {
+                    csl_type: CslType::Document,
+                    custom_type: None,
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(WrapType {
+                    csl_type: CslType::Document,
+                    custom_type: None,
+                })
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 
@@ -204,17 +588,20 @@ impl<'de> Deserialize<'de> for Reference {
             where
                 V: MapAccess<'de>,
             {
-                let mut id: Option<NumberLike> = None;
+                let mut id: Option<String> = None;
                 let mut csl_type: Option<WrapType> = None;
                 let mut language = None;
                 let mut ordinary = FnvHashMap::default();
                 let mut number = FnvHashMap::default();
                 let mut name = FnvHashMap::default();
                 let mut date = FnvHashMap::default();
+                let mut custom = FnvHashMap::default();
                 while let Some(key) = map.next_key()? {
                     match key {
                         Field::Id => {
-                            id = Some(map.next_value()?);
+                            if let LenientString(Some(s)) = map.next_value()? {
+                                id = Some(s);
+                            }
                         }
                         Field::Type => {
                             csl_type = Some(map.next_value()?);
@@ -223,22 +610,37 @@ impl<'de> Deserialize<'de> for Reference {
                             let wrap: WrapLang = map.next_value()?;
                             language = wrap.0;
                         }
+                        Field::Custom => {
+                            let CustomObject(entries) = map.next_value()?;
+                            for (k, v) in entries {
+                                custom.insert(k, v);
+                            }
+                        }
                         Field::Any(var_name) => {
                             match AnyVariable::get_attr(&var_name, &Features::default()) {
                                 Err(_unknown) => {
-                                    // Unknown variable. Let it slide.
-                                    log::warn!("reference had unknown variable `{}`", var_name);
-                                    let _: IgnoredAny = map.next_value()?;
+                                    // Preserve unrecognized string/number fields in `custom`
+                                    // instead of discarding them.
+                                    if let LenientString(Some(val)) = map.next_value()? {
+                                        custom.insert(Atom::from(var_name.as_ref()), val);
+                                    } else {
+                                        log::warn!("reference had unknown non-scalar variable `{}`", var_name);
+                                    }
                                 }
                                 Ok(AnyVariable::Ordinary(v)) => {
-                                    ordinary.insert(v, map.next_value()?);
+                                    if let LenientString(Some(val)) = map.next_value()? {
+                                        ordinary.insert(v, val);
+                                    }
                                 }
                                 Ok(AnyVariable::Number(v)) => {
-                                    number.insert(v, map.next_value()?);
+                                    if let LenientNumberLike(Some(val)) = map.next_value()? {
+                                        number.insert(v, val);
+                                    }
                                 }
                                 Ok(AnyVariable::Name(v)) => {
-                                    let names: Vec<Name> = map.next_value()?;
-                                    name.insert(v, names);
+                                    if let LenientNames(Some(names)) = map.next_value()? {
+                                        name.insert(v, names);
+                                    }
                                 }
                                 Ok(AnyVariable::Date(v)) => {
                                     if let MaybeDate(Some(d)) = map.next_value()? {
@@ -249,16 +651,112 @@ impl<'de> Deserialize<'de> for Reference {
                         }
                     }
                 }
+
+                let mut resolved_type = csl_type.unwrap_or(WrapType {
+                    csl_type: CslType::Article,
+                    custom_type: None,
+                });
+
+                // Run citeproc-js `parseNoteFieldHacks` on `note` (Zotero Extra / cheater syntax).
+                if let Some(note_str) = ordinary.get(&Variable::Note).cloned() {
+                    let parsed = crate::extra::parse_note_field_hacks(&note_str);
+                    if let Some(raw_type) = parsed.csl_type {
+                        resolved_type = parse_csl_type_lenient(&raw_type);
+                    }
+                    let features = Features::default();
+                    for (k, v) in parsed.ordinary {
+                        match AnyVariable::get_attr(&k, &features) {
+                            Ok(AnyVariable::Ordinary(var)) => {
+                                ordinary.entry(var).or_insert(v);
+                            }
+                            Ok(AnyVariable::Number(var)) => {
+                                number.entry(var).or_insert_with(|| NumberLike::Str(v));
+                            }
+                            Ok(AnyVariable::Date(var)) => {
+                                date.entry(var).or_insert_with(|| DateOrRange::parse_raw(&v));
+                            }
+                            Ok(AnyVariable::Name(var)) => {
+                                name.entry(var)
+                                    .or_insert_with(|| vec![Name::from_literal(v)]);
+                            }
+                            Err(_) => {
+                                custom.entry(Atom::from(k)).or_insert(v);
+                            }
+                        }
+                    }
+                    for (k, v) in parsed.dates {
+                        match AnyVariable::get_attr(&k, &features) {
+                            Ok(AnyVariable::Date(var)) => {
+                                date.entry(var).or_insert_with(|| DateOrRange::parse_raw(&v));
+                            }
+                            Ok(AnyVariable::Ordinary(var)) => {
+                                ordinary.entry(var).or_insert(v);
+                            }
+                            Ok(AnyVariable::Number(var)) => {
+                                number.entry(var).or_insert_with(|| NumberLike::Str(v));
+                            }
+                            _ => {
+                                custom.entry(Atom::from(k)).or_insert(v);
+                            }
+                        }
+                    }
+                    for (k, extra_names) in parsed.names {
+                        let converted: Vec<Name> = extra_names
+                            .into_iter()
+                            .map(|en| match en {
+                                crate::extra::ParsedExtraName::Literal(lit) => {
+                                    Name::from_literal(lit)
+                                }
+                                crate::extra::ParsedExtraName::Person { family, given } => {
+                                    Name::Person(PersonName::from_family_given(family, given))
+                                }
+                            })
+                            .collect();
+                        if !converted.is_empty() {
+                            if let Ok(AnyVariable::Name(var)) =
+                                AnyVariable::get_attr(&k, &features)
+                            {
+                                name.entry(var).or_insert(converted);
+                            }
+                        }
+                    }
+                    match parsed.remaining_note {
+                        Some(rem) => {
+                            ordinary.insert(Variable::Note, rem);
+                        }
+                        None => {
+                            ordinary.remove(&Variable::Note);
+                        }
+                    }
+                }
+
+                // Auto-populate `page-first` from `page` when not explicitly provided
+                // (matching `citeproc-js/src/build.js:619-626`).
+                if !number.contains_key(&NumberVariable::PageFirst) {
+                    let page_first = match number.get(&NumberVariable::Page) {
+                        Some(NumberLike::Str(page)) => {
+                            crate::extra::extract_page_first(page).map(NumberLike::Str)
+                        }
+                        Some(NumberLike::Num(n)) => Some(NumberLike::Num(*n)),
+                        None => None,
+                    };
+                    if let Some(pf) = page_first {
+                        number.insert(NumberVariable::PageFirst, pf);
+                    }
+                }
+
                 Ok(Reference {
                     id: id
-                        .map(|i| csl::Atom::from(i.into_string()))
+                        .map(Atom::from)
                         .ok_or_else(|| de::Error::missing_field("id"))?,
-                    csl_type: csl_type.unwrap_or(WrapType(CslType::Article)).0,
+                    csl_type: resolved_type.csl_type,
                     language,
                     ordinary,
                     number,
                     name,
                     date,
+                    custom,
+                    custom_type: resolved_type.custom_type,
                 })
             }
         }
@@ -297,14 +795,11 @@ impl<'de> Deserialize<'de> for DateInt {
             where
                 E: de::Error,
             {
-                if value.is_empty() {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
                     return Ok(DateInt(None));
                 }
-                value
-                    .parse::<i32>()
-                    .map_err(|_| de::Error::invalid_value(de::Unexpected::Str(value), &self))
-                    .map(Some)
-                    .map(DateInt)
+                Ok(DateInt(trimmed.parse::<i32>().ok()))
             }
 
             fn visit_i8<E>(self, value: i8) -> Result<Self::Value, E>
@@ -332,11 +827,10 @@ impl<'de> Deserialize<'de> for DateInt {
             where
                 E: de::Error,
             {
-                use std::i32;
                 if value >= i64::from(i32::MIN) && value <= i64::from(i32::MAX) {
                     Ok(DateInt(Some(value as i32)))
                 } else {
-                    Err(E::custom(format!("i32 out of range: {}", value)))
+                    Ok(DateInt(None))
                 }
             }
 
@@ -344,12 +838,37 @@ impl<'de> Deserialize<'de> for DateInt {
             where
                 E: de::Error,
             {
-                use std::u16;
-                if value >= u64::from(u16::MIN) && value <= u64::from(u16::MAX - 1) {
+                if value <= u64::from(i32::MAX as u32) {
                     Ok(DateInt(Some(value as i32)))
                 } else {
-                    Err(E::custom(format!("i32 out of range: {}", value)))
+                    Ok(DateInt(None))
                 }
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(DateInt(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DateInt(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(DateInt(None))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(DateInt(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(DateInt(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(DateInt(None))
             }
         }
         deserializer.deserialize_any(ParseIntVisitor)
@@ -401,12 +920,21 @@ impl<'de> Deserialize<'de> for OptDate {
                     let day = if day >= 1 && day <= 31 { day } else { 0 };
                     Ok(OptDate(Some(Date::new(year, month as u32, day as u32))))
                 } else {
+                    while let Some(_) = seq.next_element::<IgnoredAny>()? {}
                     Ok(OptDate(None))
                 }
             }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptDate(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptDate(None))
+            }
         }
 
-        deserializer.deserialize_seq(SingleDatePartVisitor)
+        deserializer.deserialize_any(SingleDatePartVisitor)
     }
 }
 
@@ -438,11 +966,20 @@ impl<'de> Deserialize<'de> for DateParts {
                     while let Some(_) = seq.next_element::<IgnoredAny>()? {}
                     result
                 } else {
+                    while let Some(_) = seq.next_element::<IgnoredAny>()? {}
                     Ok(DateParts(None))
                 }
             }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DateParts(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(DateParts(None))
+            }
         }
-        deserializer.deserialize_seq(DatePartsVisitor)
+        deserializer.deserialize_any(DatePartsVisitor)
     }
 }
 
@@ -478,28 +1015,63 @@ impl<'de> Deserialize<'de> for MaybeDate {
             where
                 E: de::Error,
             {
-                FromStr::from_str(value)
-                    .or_else(|_| {
-                        Ok(DateOrRange::Literal {
-                            literal: value.into(),
-                            circa: false,
-                        })
-                    })
-                    .map(|x| MaybeDate(Some(x)))
+                if value.trim().is_empty() {
+                    Ok(MaybeDate(None))
+                } else {
+                    Ok(MaybeDate(Some(DateOrRange::parse_raw(value))))
+                }
             }
 
             fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
             where
                 E: de::Error,
             {
-                FromStr::from_str(&value)
-                    .or_else(|_| {
-                        Ok(DateOrRange::Literal {
-                            literal: value.into(),
-                            circa: false,
-                        })
-                    })
-                    .map(|x| MaybeDate(Some(x)))
+                self.visit_str(&value)
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                if value >= i64::from(i32::MIN) && value <= i64::from(i32::MAX) {
+                    Ok(MaybeDate(Some(DateOrRange::Single(Date::new(
+                        value as i32,
+                        0,
+                        0,
+                    )))))
+                } else {
+                    Ok(MaybeDate(None))
+                }
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                if value <= u64::from(i32::MAX as u32) {
+                    Ok(MaybeDate(Some(DateOrRange::Single(Date::new(
+                        value as i32,
+                        0,
+                        0,
+                    )))))
+                } else {
+                    Ok(MaybeDate(None))
+                }
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(MaybeDate(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybeDate(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybeDate(None))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(MaybeDate(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeDate(None))
             }
 
             fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
@@ -512,21 +1084,19 @@ impl<'de> Deserialize<'de> for MaybeDate {
                 while let Some(key) = map.next_key()? {
                     match key {
                         DateType::Raw => {
-                            let v: Cow<'de, str> = map.next_value()?;
-                            if found.is_none() {
-                                found = Some(DateOrRange::from_str(&v).unwrap_or_else(|_| {
-                                    DateOrRange::Literal {
-                                        literal: v.as_ref().into(),
-                                        circa: false,
-                                    }
-                                }))
+                            if let LenientString(Some(v)) = map.next_value()? {
+                                if found.is_none() {
+                                    found = Some(DateOrRange::parse_raw(&v));
+                                }
                             }
                         }
                         DateType::Literal => {
-                            found = Some(DateOrRange::Literal {
-                                literal: map.next_value()?,
-                                circa: false,
-                            })
+                            if let LenientString(Some(v)) = map.next_value()? {
+                                found = Some(DateOrRange::Literal {
+                                    literal: v.into(),
+                                    circa: false,
+                                });
+                            }
                         }
                         DateType::DateParts => {
                             let dp: DateParts = match map.next_value() {
@@ -541,20 +1111,24 @@ impl<'de> Deserialize<'de> for MaybeDate {
                             }
                         }
                         DateType::Edtf => {
-                            log::warn!("unimplemented: edtf date support");
-                            let _: IgnoredAny = map.next_value()?;
-                            continue;
+                            if let LenientString(Some(v)) = map.next_value()? {
+                                if found.is_none() && !v.trim().is_empty() {
+                                    found = Some(DateOrRange::parse_raw(&v));
+                                }
+                            }
                         }
-                        DateType::Season => found_season = Some(map.next_value()?),
+                        DateType::Season => {
+                            if let LenientNumberLike(Some(s)) = map.next_value()? {
+                                found_season = Some(s);
+                            }
+                        }
                         DateType::Circa => {
-                            if let Ok(circa) = map.next_value::<RelaxedBool>() {
-                                found_circa = Some(circa.to_bool())
-                            } else {
-                                log::warn!("invalid value for circa");
+                            if let LenientRelaxedBool(Some(circa)) = map.next_value()? {
+                                found_circa = Some(circa);
                             }
                         }
                         DateType::Year => {
-                            if let Ok(year) = map.next_value() {
+                            if let DateInt(Some(year)) = map.next_value()? {
                                 let date = Date {
                                     year,
                                     month: 0,
@@ -571,51 +1145,33 @@ impl<'de> Deserialize<'de> for MaybeDate {
                     }
                 }
                 Ok(found
-                    .ok_or(())
-                    // .ok_or_else(|| de::Error::missing_field("raw|literal|etc"))
-                    .and_then(|mut found| {
+                    .map(|mut found| {
                         if let Some(season) = found_season {
                             if let DateOrRange::Single(ref mut date) = found {
                                 if !date.has_day() && !date.has_month() {
-                                    let season = season
-                                        .to_number()
-                                        .map_err(|e| {
-                                            V::Error::custom(format!(
-                                                "season {:?} was not an integer: {}",
-                                                season, e
-                                            ))
-                                        })
-                                        .and_then(|unsigned| {
-                                            if unsigned < 1 || unsigned > 4 {
-                                                Err(V::Error::custom(format!(
-                                                    "season {} was not in range [1, 4]",
-                                                    unsigned
-                                                )))
-                                            } else {
-                                                Ok(unsigned as u32)
-                                            }
-                                        });
-                                    if let Ok(mut season) = season {
-                                        if season > 20 {
-                                            // handle 21, 22, 23, 24
-                                            season -= 20;
+                                    if let Ok(unsigned) = season.to_number() {
+                                        let normalized_season = match unsigned {
+                                            1..=4 => Some(unsigned),
+                                            13..=16 => Some(unsigned - 12),
+                                            21..=24 => Some(unsigned - 20),
+                                            _ => None,
+                                        };
+                                        if let Some(s) = normalized_season {
+                                            date.month = s + 12;
                                         }
-                                        date.month = season + 12;
                                     }
                                 }
                             }
                         }
                         if let Some(circa) = found_circa {
-                            found.set_circa(circa)
+                            found.set_circa(circa);
                         }
-                        Ok(MaybeDate(Some(found)))
+                        MaybeDate(Some(found))
                     })
-                    .ok()
                     .unwrap_or(MaybeDate(None)))
             }
         }
 
-        const DATE_TYPES: &[&str] = &["date-parts", "season", "circa", "literal", "raw"];
-        deserializer.deserialize_struct("DateOrRange", DATE_TYPES, DateVisitor)
+        deserializer.deserialize_any(DateVisitor)
     }
 }

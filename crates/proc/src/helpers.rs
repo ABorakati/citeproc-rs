@@ -158,6 +158,84 @@ pub fn plain_text_element(v: Variable) -> TextElement {
     }
 }
 
+/// Returns `true` if any reachable element in the style's citation, intext, or bibliography
+/// layout explicitly renders `<text variable="year-suffix"/>`.
+///
+/// Per the CSL specification and `citeproc-js` (`state.opt.has_year_suffix`), when a style
+/// explicitly renders `year-suffix`, implicit year-suffix attachment on `<date>` year parts
+/// is disabled across the entire style (both citation and bibliography).
+pub(crate) fn style_uses_explicit_year_suffix(style: &csl::Style) -> bool {
+    fn elements_have_ys<'a>(
+        els: &'a [csl::Element],
+        style: &'a csl::Style,
+        visited: &mut FnvHashSet<&'a str>,
+    ) -> bool {
+        for el in els {
+            match el {
+                csl::Element::Text(t) => match &t.source {
+                    TextSource::Variable(StandardVariable::Ordinary(Variable::YearSuffix), _) => {
+                        return true;
+                    }
+                    TextSource::Macro(name) => {
+                        if visited.insert(name.as_str()) {
+                            if let Some(m) = style.macros.get(name) {
+                                if elements_have_ys(m, style, visited) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                csl::Element::Group(g) => {
+                    if elements_have_ys(&g.elements, style, visited) {
+                        return true;
+                    }
+                }
+                csl::Element::Choose(ch) => {
+                    let csl::Choose(ref head, ref rest, ref last) = **ch;
+                    if elements_have_ys(&head.1, style, visited) {
+                        return true;
+                    }
+                    for b in rest {
+                        if elements_have_ys(&b.1, style, visited) {
+                            return true;
+                        }
+                    }
+                    if elements_have_ys(&last.0, style, visited) {
+                        return true;
+                    }
+                }
+                csl::Element::Names(ns) => {
+                    if let Some(ref subst) = ns.substitute {
+                        if elements_have_ys(&subst.0, style, visited) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    let mut visited = FnvHashSet::default();
+    if elements_have_ys(&style.citation.layout.elements, style, &mut visited) {
+        return true;
+    }
+    if let Some(ref intext) = style.intext {
+        if elements_have_ys(&intext.layout.elements, style, &mut visited) {
+            return true;
+        }
+    }
+    if let Some(ref bib) = style.bibliography {
+        if elements_have_ys(&bib.layout.elements, style, &mut visited) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Unstable `#[feature(slice_group_by)]`: <https://github.com/rust-lang/rust/issues/80552>
 ///
 /// Used under the MIT license from the implementation PR by Kerollmops

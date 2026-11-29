@@ -101,7 +101,8 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
     }
     pub(crate) fn reverse_children<'b>(&'b self) -> impl Iterator<Item = IrTreeRef<'b, O>> + 'b {
         let Self { node, arena } = self;
-        node.reverse_children(arena)
+        node.children(arena)
+            .rev()
             .map(move |child| IrTreeRef { node: child, arena })
     }
     pub(crate) fn get_node(&self) -> Option<&'a indextree::Node<(IR<O>, GroupVars)>> {

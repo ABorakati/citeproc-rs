@@ -614,6 +614,27 @@ fn find_right_quote<'a>(
     // }
 }
 
+fn has_right_quote_inside(el: &InlineElement) -> bool {
+    match el {
+        InlineElement::Quoted { .. } => true,
+        InlineElement::Micro(micros) => micros.last().map_or(false, has_right_quote_inside_micro),
+        InlineElement::Div(_, inlines) | InlineElement::Formatted(inlines, _) => {
+            inlines.last().map_or(false, has_right_quote_inside)
+        }
+        _ => false,
+    }
+}
+
+fn has_right_quote_inside_micro(micro: &MicroNode) -> bool {
+    match micro {
+        MicroNode::Quoted { .. } => true,
+        MicroNode::NoDecor(nodes) | MicroNode::NoCase(nodes) | MicroNode::Formatted(nodes, _) => {
+            nodes.last().map_or(false, has_right_quote_inside_micro)
+        }
+        _ => false,
+    }
+}
+
 fn find_right_quote_inside<'a>(
     el: &'a mut InlineElement,
     next: &'a mut String,
@@ -621,15 +642,8 @@ fn find_right_quote_inside<'a>(
     match el {
         InlineElement::Quoted { inlines, .. } => {
             // prefer to dive deeper, and catch "'inner quotes,'" too.
-            // See below re unsafe
-            if !inlines.is_empty() {
-                let len = inlines.len();
-                let next = unsafe { &mut *(next as *mut String) };
-                let last_mut = unsafe { &mut (*((inlines) as *mut Vec<InlineElement>))[len - 1] };
-                let deeper = find_right_quote_inside(last_mut, next);
-                if deeper.is_some() {
-                    return deeper;
-                }
+            if inlines.last().map_or(false, has_right_quote_inside) {
+                return find_right_quote_inside(inlines.last_mut().unwrap(), next);
             }
             Some(RightQuoteInsertionPoint::InsideInline(inlines, next))
         }
@@ -650,23 +664,8 @@ fn find_right_quote_inside_micro<'b>(
     match micro {
         MicroNode::Quoted { children, .. } => {
             // prefer to dive deeper, and catch "'inner quotes,'" too.
-            // This is a limitation of NLL borrowck analysis at the moment, but will be
-            // solved with Polonius: https://users.rust-lang.org/t/solved-borrow-doesnt-drop-returning-this-value-requires-that/24182
-            //
-            // The unsafe is casting a vec to itself; it's safe.
-            //
-            // let deeper = children.last_mut().and_then(find_right_quote_inside_micro);
-            // if deeper.is_some() {
-            //     return deeper;
-            // }
-            if !children.is_empty() {
-                let len = children.len();
-                let next = unsafe { &mut *(next as *mut String) };
-                let last_mut = unsafe { &mut (*((children) as *mut Vec<MicroNode>))[len - 1] };
-                let deeper = find_right_quote_inside_micro(last_mut, next);
-                if deeper.is_some() {
-                    return deeper;
-                }
+            if children.last().map_or(false, has_right_quote_inside_micro) {
+                return find_right_quote_inside_micro(children.last_mut().unwrap(), next);
             }
             Some(RightQuoteInsertionPoint::InsideMicro(children, next))
         }

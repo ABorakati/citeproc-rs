@@ -26,7 +26,7 @@ mod plain;
 use self::plain::PlainWriter;
 
 mod flip_flop;
-use self::flip_flop::FlipFlopState;
+pub use self::flip_flop::{flip_flop_parens_inlines, FlipFlopState, ParenFlipFlopper};
 mod move_punctuation;
 use self::move_punctuation::move_punctuation;
 
@@ -240,7 +240,7 @@ impl OutputFormat for Markup {
     fn stack_preorder(&self, dest: &mut String, stack: &[FormatCmd]) {
         match *self {
             Markup::Html(options) => HtmlWriter::new(dest, options).stack_preorder(stack),
-            Markup::Rtf(options) => PlainWriter::new(dest, options).stack_preorder(stack),
+            Markup::Rtf(options) => RtfWriter::new(dest, options).stack_preorder(stack),
             Markup::Plain(options) => PlainWriter::new(dest, options).stack_preorder(stack),
         }
     }
@@ -249,7 +249,7 @@ impl OutputFormat for Markup {
     fn stack_postorder(&self, dest: &mut String, stack: &[FormatCmd]) {
         match *self {
             Markup::Html(options) => HtmlWriter::new(dest, options).stack_postorder(stack),
-            Markup::Rtf(options) => PlainWriter::new(dest, options).stack_postorder(stack),
+            Markup::Rtf(options) => RtfWriter::new(dest, options).stack_postorder(stack),
             Markup::Plain(options) => PlainWriter::new(dest, options).stack_postorder(stack),
         }
     }
@@ -257,6 +257,11 @@ impl OutputFormat for Markup {
     #[inline]
     fn tag_stack(&self, formatting: Formatting, display: Option<DisplayMode>) -> Vec<FormatCmd> {
         tag_stack(formatting, display)
+    }
+
+    #[inline]
+    fn flip_flop_parens(&self, build: &mut Self::Build) {
+        flip_flop_parens_inlines(build);
     }
 
     #[inline]
@@ -362,7 +367,7 @@ pub trait MarkupWriter {
                 );
                 self.write_url(&url, *trailing_slash, false);
             }
-            Link::Id { id, url } => {
+            Link::Id { id, url } if allow_url_scheme(url.scheme()) => {
                 if options.link_anchors {
                     self.write_raw(a_href);
                     self.write_url(url, false, true);
@@ -372,6 +377,14 @@ pub trait MarkupWriter {
                 } else {
                     self.write_escaped(id);
                 }
+            }
+            Link::Id { id, url } => {
+                warn!(
+                    "refusing to render id anchor for scheme {} on url {}",
+                    url.scheme(),
+                    url
+                );
+                self.write_escaped(id);
             }
         }
     }
@@ -504,11 +517,5 @@ fn write_url(
 }
 
 fn allow_url_scheme(scheme: &str) -> bool {
-    // see https://security.stackexchange.com/questions/148428/which-url-schemes-are-dangerous-xss-exploitable
-    // list from wordpress https://developer.wordpress.org/reference/functions/wp_allowed_protocols/
-    [
-        "https", "http", "ftp", "ftps", "mailto", "news", "irc", "irc6", "ircs", "gopher", "nntp",
-        "feed", "telnet", "mms", "rtsp", "sms", "svn", "tel", "fax", "xmpp", "webcal", "urn",
-    ]
-    .contains(&scheme)
+    super::links::is_safe_url_scheme(scheme)
 }

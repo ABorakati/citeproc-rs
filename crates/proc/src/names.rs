@@ -176,7 +176,6 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
         .map(get_name_ir)
 }
 
-use crate::sort::Natural;
 use crate::NameOverrider;
 use csl::SortKey;
 
@@ -186,7 +185,7 @@ pub(crate) fn sort_strings_for_names(
     var: NameVariable,
     sort_key: &SortKey,
     loc: CiteOrBib,
-) -> Option<Vec<Natural<SmartString>>> {
+) -> Option<Vec<SmartString>> {
     let style = db.style();
     let fmt = db.get_formatter();
     let (delim, arc_name_el) = match loc {
@@ -217,7 +216,7 @@ pub(crate) fn sort_strings_for_names(
                 }
                 Name::Literal { literal, .. } => {
                     if !literal.is_empty() {
-                        out.push(Natural::new(literal.clone()));
+                        out.push(literal.clone());
                     }
                 }
             }
@@ -242,6 +241,27 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
         &ctx.names_delimiter,
         names,
     );
+
+    // When `<names>` omits `<name>` and specifies `<label>` (e.g. AMA
+    // `<names variable="editor"><label form="short" prefix=", "/></names>`),
+    // CSL / citeproc-js (`addMissingNameNodes`) inserts an implicit `<name/>`
+    // before `<label>`, so the label renders AFTER the names rather than before.
+    if names.name.is_none() && names.label.is_some() {
+        if let Some(ref mut label) = names_inheritance.label {
+            label.after_name = true;
+        }
+    }
+    // When `<names>` inside `<substitute>` has explicit child elements (`<name>`,
+    // `<et-al>`, etc.) rather than being a shorthand `<names variable="..."/>`,
+    // citeproc-js (`node_names.js`) starts a fresh label scope and does NOT
+    // inherit `<label>` from the outer `<names>` (e.g. IEEE `<text macro="director"/>`).
+    let has_explicit_children = names.name.is_some()
+        || names.et_al.is_some()
+        || names.institution.is_some()
+        || names.with.is_some();
+    if has_explicit_children && names.label.is_none() {
+        names_inheritance.label = None;
+    }
 
     if let Some(key) = &ctx.sort_key {
         names_inheritance = names_inheritance.override_with(
@@ -278,6 +298,9 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
                         wrapper.append(node, arena);
                         *state = new_state;
                         return wrapper;
+                    }
+                    if substitute_element_blocks_when_empty(el) {
+                        break;
                     }
                 }
             }
@@ -357,6 +380,9 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
                     *state = new_state;
                     return wrapper;
                 }
+                if substitute_element_blocks_when_empty(el) {
+                    break;
+                }
             }
         }
         seq_node.remove_subtree(arena);
@@ -406,7 +432,7 @@ impl<'c, O: OutputFormat> NameIR<O> {
 
         let name_tokens = runner.name_tokens(
             position,
-            self.disamb_names.len(),
+            &self.disamb_names,
             ctx.sort_key.is_some(),
             self.etal_term.as_ref(),
         );
@@ -424,7 +450,7 @@ impl<'c, O: OutputFormat> NameIR<O> {
         let runner = self.one_name_var(&self.names_inheritance.name, fmt);
         let name_tokens = runner.name_tokens(
             Position::First, // All bib entries are First
-            self.disamb_names.len(),
+            &self.disamb_names,
             false, // not in sort key, we're transforming bib ir
             self.etal_term.as_ref(),
         );
@@ -508,8 +534,11 @@ impl<'c, O: OutputFormat> NameIR<O> {
                     }
                     DisambNameRatchet::Person(pn) => {
                         cloned_runner.name_el = &pn.data.el;
-                        let ret =
-                            cloned_runner.render_person_name(&pn.data.value, !pn.data.primary);
+                        let ret = cloned_runner.render_person_name_inner(
+                            &pn.data.value,
+                            !pn.data.primary,
+                            is_sort_key,
+                        );
                         cloned_runner.name_el = &self.names_inheritance.name;
                         Some(maybe_subst(ret)).filter(|x| !fmt.is_empty(&x))
                     }
@@ -648,16 +677,36 @@ fn pn_filter_part(pn: &PersonName, token: NamePartToken) -> bool {
     }
 }
 
-fn should_delimit_after<O: OutputFormat>(
+/// Match citeproc-js (`node_text.js:215, 438`): an unconditional `<text term="..."/>`
+/// or `<text value="..."/>` directly inside `<substitute>` blocks subsequent substitute
+/// branches even when the term or value evaluates to an empty string
+/// (`substitute_SubstituteOnlyOnceTermEmpty`).
+fn substitute_element_blocks_when_empty(el: &csl::Element) -> bool {
+    matches!(
+        el,
+        csl::Element::Text(t)
+            if matches!(
+                t.source,
+                csl::TextSource::Term(..)
+                    | csl::TextSource::CustomTerm(..)
+                    | csl::TextSource::Value(_)
+            )
+    )
+}
+
+fn should_delimit_after<O: OutputFormat, B>(
     prec: DelimiterPrecedes,
     name: &OneNameVar<'_, O>,
+    names_slice: &[DisambNameRatchet<B>],
     count_before_spot: usize,
 ) -> bool {
     match prec {
         DelimiterPrecedes::Contextual => count_before_spot >= 2,
-        // anticipate whether name_as_sort_order would kick in for the
-        // name just before the delimiter would go
-        DelimiterPrecedes::AfterInvertedName => name.naso(count_before_spot > 1),
+        // Only insert delimiter after a name that was actually rendered in inverted
+        // (sort) order — literal / institutional / family-only names are not inverted.
+        DelimiterPrecedes::AfterInvertedName => {
+            count_before_spot > 0 && name.is_name_inverted(names_slice, count_before_spot - 1)
+        }
         DelimiterPrecedes::Always => true,
         DelimiterPrecedes::Never => false,
     }
@@ -718,14 +767,35 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         use_first + self.bump_name_count as usize
     }
 
+    fn is_name_inverted<B>(&self, names_slice: &[DisambNameRatchet<B>], idx: usize) -> bool {
+        if !self.naso(idx > 0) {
+            return false;
+        }
+        match names_slice.get(idx) {
+            Some(DisambNameRatchet::Literal { .. }) => false,
+            Some(DisambNameRatchet::Person(pn)) => {
+                if pn.data.el.form == Some(NameForm::Short) {
+                    return false;
+                }
+                let val = &pn.data.value;
+                val.is_latin_cyrillic
+                    && val.family.as_ref().map_or(false, |s| !s.is_empty())
+                    && (val.given.as_ref().map_or(false, |s| !s.is_empty())
+                        || val.suffix.as_ref().map_or(false, |s| !s.is_empty()))
+            }
+            None => false,
+        }
+    }
+
     /// Any returned NameToken::Name(ix) will index into the names_slice.
-    fn name_tokens(
+    fn name_tokens<B>(
         &self,
         position: Position,
-        name_count: usize,
+        names_slice: &[DisambNameRatchet<B>],
         is_sort_key: bool,
         etal_term: Option<&(SmartString, Option<Formatting>)>,
     ) -> Vec<NameToken> {
+        let name_count = names_slice.len();
         let ea_min = self.ea_min(position);
         let ea_use_first = self.ea_use_first(position);
         if self.name_el.enable_et_al() && name_count >= ea_min {
@@ -755,7 +825,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                             .name_el
                             .delimiter_precedes_et_al
                             .unwrap_or(DelimiterPrecedes::Contextual);
-                        if should_delimit_after(dpea, self, ea_use_first) {
+                        if should_delimit_after(dpea, self, names_slice, ea_use_first) {
                             nms.push(NameToken::Delimiter);
                         } else {
                             nms.push(NameToken::Space);
@@ -777,7 +847,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                         .name_el
                         .delimiter_precedes_last
                         .unwrap_or(DelimiterPrecedes::Contextual);
-                    if should_delimit_after(dpl, self, name_count - 1) {
+                    if should_delimit_after(dpl, self, names_slice, name_count - 1) {
                         nms.insert(last_delim + 1, NameToken::And);
                     } else {
                         nms[last_delim] = NameToken::Space;
@@ -793,7 +863,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     pub(crate) fn person_name_sort_keys(
         &self,
         pn: &PersonName,
-        out: &mut Vec<Natural<SmartString>>,
+        out: &mut Vec<SmartString>,
     ) {
         let order = get_sort_order(
             pn.is_latin_cyrillic,
@@ -881,18 +951,19 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
             }
             if !s.is_empty() {
                 // UCD category is to catch \u{2019} etc.
+                // Preserve internal apostrophes (e.g. `d'Wander` vs `de' Frinkle` in
+                // `sort_LeadingApostropheOnNameParticle`), stripping only markup and
+                // leading punctuation (e.g. `'t Horvath` -> `t Horvath`).
                 let is_punc = |c| unic_ucd_category::GeneralCategory::of(c).is_punctuation();
                 let options = IngestOptions {
                     no_parse_quotes: true,
                     ..Default::default()
                 };
-                let fmt = crate::sort::SortStringFormat;
-                let strip_it = fmt.ingest(&s, &options);
-                let mut stripped = fmt.output(strip_it, false);
+                let mut stripped = citeproc_io::micro_html_to_string(&s, &options);
                 if stripped.starts_with(is_punc) {
                     stripped = SmartString::from(stripped.trim_start_matches(is_punc));
                 }
-                out.push(crate::sort::Natural::new(stripped));
+                out.push(stripped);
             }
         }
     }
@@ -924,13 +995,30 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     }
 
     pub(crate) fn render_person_name(&self, pn: &PersonName, seen_one: bool) -> O::Build {
+        self.render_person_name_inner(pn, seen_one, false)
+    }
+
+    fn render_person_name_inner(
+        &self,
+        pn: &PersonName,
+        seen_one: bool,
+        is_sort_key: bool,
+    ) -> O::Build {
         let fmt = self.fmt;
+        let demote = if is_sort_key
+            && self.demote_non_dropping_particle == DemoteNonDroppingParticle::SortOnly
+        {
+            DemoteNonDroppingParticle::DisplayAndSort
+        } else {
+            self.demote_non_dropping_particle
+        };
 
         let order = get_display_order(
             pn.is_latin_cyrillic,
             self.name_el.form == Some(NameForm::Long),
             self.naso(seen_one),
-            self.demote_non_dropping_particle,
+            demote,
+            is_sort_key,
         );
 
         let filtered_tokens = pn_filtered_parts(pn, order);
@@ -1081,7 +1169,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         etal_term: Option<&(SmartString, Option<Formatting>)>,
     ) -> Option<Vec<O::Build>> {
         if self.name_el.form == Some(NameForm::Count) {
-            let name_tokens = self.name_tokens(position, names_slice.len(), is_sort_key, etal_term);
+            let name_tokens = self.name_tokens(position, names_slice, is_sort_key, etal_term);
             let count: u32 = name_tokens.iter().fold(0, |acc, name| match name {
                 NameToken::Name(_) => acc + 1,
                 _ => acc,
@@ -1112,7 +1200,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         etal_term: Option<&(SmartString, Option<Formatting>)>,
     ) -> (impl Iterator<Item = NameTokenBuilt<O::Build>> + 'a, u16) {
         let fmt = self.fmt.clone();
-        let name_tokens = self.name_tokens(position, names_slice.len(), is_sort_key, etal_term);
+        let name_tokens = self.name_tokens(position, names_slice, is_sort_key, etal_term);
 
         let ntb_len = name_tokens.iter().fold(0, |acc, n| match n {
             NameToken::Name(_ratchet) => acc + 1,
@@ -1220,7 +1308,13 @@ mod ord {
 
     use self::NamePartToken::*;
 
-    pub fn get_display_order(latin: bool, long: bool, naso: bool, demote: DNDP) -> DisplayOrdering {
+    pub fn get_display_order(
+        latin: bool,
+        long: bool,
+        naso: bool,
+        demote: DNDP,
+        is_sort_key: bool,
+    ) -> DisplayOrdering {
         match (latin, long, naso, demote) {
             (false, long, ..) => {
                 if long {
@@ -1229,7 +1323,13 @@ mod ord {
                     NON_LATIN_SHORT
                 }
             }
-            (true, false, ..) => LATIN_SHORT,
+            (true, false, ..) => {
+                if is_sort_key && demote != DNDP::Never {
+                    LATIN_SHORT_DEMOTED
+                } else {
+                    LATIN_SHORT
+                }
+            }
             (true, true, false, _) => LATIN_LONG,
             (true, true, true, demote) => {
                 if demote == DNDP::DisplayAndSort {
@@ -1275,6 +1375,8 @@ mod ord {
         &[Family, SortSeparator, GivenAndBoth, SortSeparator, Suffix];
     /// [La] [Fontaine]
     static LATIN_SHORT: DisplayOrdering = &[FamilyDropped];
+    /// [Fontaine] (short-form sort key with demote-non-dropping-particle != never)
+    static LATIN_SHORT_DEMOTED: DisplayOrdering = &[Family];
 
     /// [La Fontaine] [de] [Jean] [III]
     static LATIN_SORT_NEVER: SortOrdering = &[
@@ -1319,4 +1421,204 @@ fn dp_should_append_space(s: &str) -> bool {
     !s.chars().rev().nth(0).map_or(true, |last| {
         matches!(last, '\u{2019}' | '\u{2018}' | '-' | '\'')
     })
+}
+
+#[cfg(test)]
+mod phase3_names_tests {
+    use crate::prelude::*;
+    use crate::test::MockProcessor;
+    use citeproc_db::{ClusterId, ClusterNumber};
+    use citeproc_io::{Cite, Name, PersonName, Reference};
+    use csl::{CslType, NameVariable};
+    use std::sync::Arc;
+
+    fn person(family: &str, given: &str) -> Name {
+        Name::Person(PersonName {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    }
+
+    fn literal_name(lit: &str) -> Name {
+        Name::Person(PersonName {
+            family: Some(lit.into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn ama_label_without_name_child_renders_after_names() {
+        let mut db = MockProcessor::new();
+        let mut book = Reference::empty("book1".into(), CslType::Book);
+        book.name.insert(
+            NameVariable::Editor,
+            vec![person("Feldman", "Ruth"), person("Osei", "Daniel")],
+        );
+        let mut chap = Reference::empty("chap1".into(), CslType::Chapter);
+        chap.name
+            .insert(NameVariable::Author, vec![person("Patel", "Nisha")]);
+        chap.name
+            .insert(NameVariable::Editor, vec![person("Carrow", "Tom")]);
+        db.insert_references(vec![book, chap]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   name-as-sort-order="all" sort-separator=" " initialize-with="">
+              <citation>
+                <layout delimiter="; ">
+                  <names variable="author">
+                    <label form="short" prefix=", "/>
+                    <substitute>
+                      <names variable="editor"/>
+                    </substitute>
+                  </names>
+                  <names variable="editor" prefix=" | In: ">
+                    <label form="short" prefix=", "/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("book1"), Cite::basic("chap1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(
+            out.as_str(),
+            "Feldman R, Osei D, eds.; Patel N | In: Carrow T, ed."
+        );
+    }
+
+    #[test]
+    fn ieee_substitute_explicit_names_does_not_inherit_outer_label() {
+        let mut db = MockProcessor::new();
+        let mut film = Reference::empty("film1".into(), CslType::MotionPicture);
+        film.name
+            .insert(NameVariable::Director, vec![person("Kovac", "Ana")]);
+        db.insert_references(vec![film]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="director">
+                <names variable="director">
+                  <name and="text" initialize-with=". "/>
+                  <et-al font-style="italic"/>
+                </names>
+              </macro>
+              <citation>
+                <layout>
+                  <names variable="author">
+                    <name and="text" initialize-with=". "/>
+                    <label form="short" prefix=", " text-case="capitalize-first"/>
+                    <substitute>
+                      <names variable="editor"/>
+                      <text macro="director"/>
+                    </substitute>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("film1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(out.as_str(), "A. Kovac");
+    }
+
+    #[test]
+    fn delimiter_precedes_last_after_inverted_name_skips_literal_names() {
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Report);
+        r1.name.insert(
+            NameVariable::Author,
+            vec![
+                literal_name("Australian Government Productivity Commission"),
+                literal_name("New Zealand Productivity Commission"),
+            ],
+        );
+        let mut r2 = Reference::empty("r2".into(), CslType::Chapter);
+        r2.name.insert(
+            NameVariable::Author,
+            vec![
+                person("Weinstock", "R."),
+                person("Leong", "G. B."),
+                person("Silva", "J. A."),
+            ],
+        );
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" ; ">
+                  <names variable="author">
+                    <name name-as-sort-order="all" and="symbol" sort-separator=", "
+                          initialize-with=". " delimiter=", "
+                          delimiter-precedes-last="after-inverted-name"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(
+            out.as_str(),
+            "Australian Government Productivity Commission &amp; New Zealand Productivity Commission ; Weinstock, R., Leong, G. B., &amp; Silva, J. A."
+        );
+    }
+
+    #[test]
+    fn substitute_only_once_when_term_is_empty() {
+        let mut db = MockProcessor::new();
+        let r1 = Reference::empty("ITEM-1".into(), CslType::Book);
+        db.insert_references(vec![r1]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+              <locale>
+                <terms>
+                  <term name="author">Author Term Value</term>
+                  <term name="editor"></term>
+                </terms>
+              </locale>
+              <citation>
+                <layout>
+                  <group delimiter=" ">
+                    <group><text value="Content:"/></group>
+                    <names variable="translator">
+                      <substitute>
+                        <text term="editor"/>
+                        <text term="author"/>
+                      </substitute>
+                    </names>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::Note(citeproc_db::IntraNote::Single(1)),
+            vec![Cite::basic("ITEM-1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(out.as_str(), "Content:");
+    }
 }

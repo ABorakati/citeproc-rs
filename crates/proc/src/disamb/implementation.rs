@@ -99,7 +99,7 @@ impl Disambiguation<Markup> for Element {
                             }
                         }
                         StandardVariable::Number(v @ NumberVariable::FirstReferenceNoteNumber) => {
-                            if ctx.position.matches(Position::Subsequent) {
+                            if ctx.has_frnn {
                                 let edge = state.maybe_suppress_num(v, |_| Some(EdgeData::Frnn));
                                 let gv = GroupVars::rendered_if(edge.is_some());
                                 return (RefIR::Edge(edge), gv);
@@ -185,8 +185,7 @@ impl Disambiguation<Markup> for Element {
                     let content = renderer
                         .text_term(text, term_selector, plural)
                         .map(|x| fmt.output_in_context(x, stack, None))
-                        .map(EdgeData::Output)
-                        .map(|label| label);
+                        .map(EdgeData::Output);
                     let gv = if term_selector == csl::MiscTerm::NoDate {
                         GroupVars::Important // Make this Important (same for element.rs) to have no-date act as a variable
                     } else {
@@ -194,12 +193,22 @@ impl Disambiguation<Markup> for Element {
                     };
                     (RefIR::Edge(content), gv)
                 }
+                TextSource::CustomTerm(ref name, form, plural) => {
+                    let content = renderer
+                        .text_custom_term(text, name, form, plural)
+                        .map(|x| fmt.output_in_context(x, stack, None))
+                        .map(EdgeData::Output);
+                    (RefIR::Edge(content), GroupVars::Plain)
+                }
+                TextSource::CustomVariable(_, _) => (RefIR::Edge(None), GroupVars::Missing),
                 TextSource::Macro(ref name) => {
-                    let macro_elements = ctx
-                        .style
-                        .macros
-                        .get(name)
-                        .expect("undefined macro should not be valid CSL");
+                    let macro_elements = match ctx.style.macros.get(name) {
+                        Some(els) => els,
+                        None => {
+                            log::warn!("undefined macro referenced in disamb: {}", name);
+                            return (RefIR::Edge(None), GroupVars::Plain);
+                        }
+                    };
                     state.push_macro(name);
                     let (seq, group_vars) = ref_sequence(
                         db,
@@ -225,9 +234,7 @@ impl Disambiguation<Markup> for Element {
                     NumberVariable::Locator if ctx.locator_type.is_some() => {
                         Some(EdgeData::LocatorLabel)
                     }
-                    NumberVariable::FirstReferenceNoteNumber
-                        if ctx.position == Position::Subsequent =>
-                    {
+                    NumberVariable::FirstReferenceNoteNumber if ctx.has_frnn => {
                         Some(EdgeData::FrnnLabel)
                     }
                     NumberVariable::CitationNumber if ctx.style.bibliography.is_some() => {

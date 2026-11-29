@@ -74,15 +74,16 @@ pub(crate) mod implementation;
 pub(crate) mod names;
 mod ref_context;
 
-pub use free::{FreeCond, FreeCondSets};
+pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
 pub use ref_context::RefContext;
 
-pub use finite_automata::{Dfa, EdgeData, Nfa, NfaEdge};
+pub use finite_automata::{Dfa, EdgeData, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES};
 
+use crate::choose::CondChecker;
 use csl::{
-    variables::*, BodyDate, Choose, Cond, Conditions, IfThen, IsIndependent, LabelElement, Match,
-    Names, NumberElement, Position, TextElement, VariableForm,
+    variables::*, BodyDate, Choose, Cond, CondSet, Conditions, IfThen, IsIndependent, LabelElement,
+    LocatorType, Match, Names, NumberElement, Position, TextElement, TextSource, VariableForm,
 };
 
 pub fn get_free_conds(db: &dyn IrDatabase) -> FreeCondSets {
@@ -93,6 +94,8 @@ pub fn get_free_conds(db: &dyn IrDatabase) -> FreeCondSets {
 struct FreeCondWalker<'a> {
     db: &'a dyn IrDatabase,
     state: IrState,
+    macro_cache: FnvHashMap<SmartString, FreeCondSets>,
+    active_macros: Vec<SmartString>,
 }
 
 impl<'a> FreeCondWalker<'a> {
@@ -100,6 +103,8 @@ impl<'a> FreeCondWalker<'a> {
         FreeCondWalker {
             db,
             state: IrState::new(),
+            macro_cache: FnvHashMap::default(),
+            active_macros: Vec::new(),
         }
     }
 }
@@ -126,16 +131,27 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
     }
 
     fn text_macro(&mut self, text: &TextElement, name: &SmartString) -> Self::Output {
-        // TODO: same todos as in Proc
+        if let Some(cached) = self.macro_cache.get(name) {
+            return cached.clone();
+        }
+        if self.active_macros.iter().any(|m| m == name) {
+            return self.default();
+        }
         let style = self.db.style();
-        let macro_elements = style
-            .macros
-            .get(name)
-            .expect("undefined macro should not be valid CSL");
+        let macro_elements = match style.macros.get(name) {
+            Some(els) => els,
+            None => {
+                log::warn!("undefined macro referenced in free cond walker: {}", name);
+                return self.default();
+            }
+        };
 
+        self.active_macros.push(name.clone());
         self.state.push_macro(name);
         let ret = self.fold(macro_elements, WalkerFoldType::Macro(text));
         self.state.pop_macro(name);
+        self.active_macros.pop();
+        self.macro_cache.insert(name.clone(), ret.clone());
         ret
     }
 
@@ -204,24 +220,34 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
     fn choose(&mut self, choose: &Choose) -> Self::Output {
         use std::iter;
         let Choose(ifthen, elseifs, else_) = choose;
-        let IfThen(if_conditions, if_els) = ifthen;
-        let Conditions(ifc_match, ifc_cond_set) = if_conditions;
-        // Other kinds (CSL-M) not yet supported
-        assert!(*ifc_match == Match::All);
-        assert!(ifc_cond_set.len() == 1);
-        let ifthen = (&ifc_cond_set[0], self.fold(if_els, WalkerFoldType::IfThen));
-        let first: Vec<_> = iter::once(ifthen)
-            .chain(elseifs.iter().map(|fi: &IfThen| {
-                let IfThen(if_conditions, if_els) = fi;
-                let Conditions(ifc_match, ifc_cond_set) = if_conditions;
-                // Other kinds (CSL-M) not yet supported
-                assert!(*ifc_match == Match::All);
-                assert!(ifc_cond_set.len() == 1);
-                (&ifc_cond_set[0], self.fold(if_els, WalkerFoldType::IfThen))
-            }))
+        let flatten_conditions = |conds: &Conditions| -> csl::CondSet {
+            let Conditions(ifc_match, ifc_cond_sets) = conds;
+            if ifc_cond_sets.len() == 1 && *ifc_match == Match::All {
+                ifc_cond_sets[0].clone()
+            } else {
+                // CSL-M multi-condition <conditions> or non-All outer matcher:
+                // flatten conservatively without panicking.
+                let mut merged = fnv_set_with_cap(ifc_cond_sets.len());
+                for cs in ifc_cond_sets {
+                    merged.extend(cs.conds.iter().cloned());
+                }
+                csl::CondSet {
+                    match_type: ifc_match.clone(),
+                    conds: merged,
+                }
+            }
+        };
+        let branches: Vec<(csl::CondSet, FreeCondSets)> = iter::once(ifthen)
+            .chain(elseifs.iter())
+            .map(|IfThen(if_conditions, if_els)| {
+                (
+                    flatten_conditions(if_conditions),
+                    self.fold(if_els, WalkerFoldType::IfThen),
+                )
+            })
             .collect();
         FreeCondSets::all_branches(
-            first.into_iter(),
+            branches.iter().map(|(cs, inner)| (cs, inner.clone())),
             if !else_.0.is_empty() {
                 Some(self.fold(&else_.0, WalkerFoldType::Else))
             } else {
@@ -229,6 +255,510 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
             },
         )
     }
+}
+
+const STANDARD_LOCATORS: [LocatorType; 16] = [
+    LocatorType::Page,
+    LocatorType::Book,
+    LocatorType::Chapter,
+    LocatorType::Column,
+    LocatorType::Figure,
+    LocatorType::Folio,
+    LocatorType::Issue,
+    LocatorType::Line,
+    LocatorType::Note,
+    LocatorType::Opus,
+    LocatorType::Paragraph,
+    LocatorType::Part,
+    LocatorType::Section,
+    LocatorType::SubVerbo,
+    LocatorType::Verse,
+    LocatorType::Volume,
+];
+
+fn locator_bit(lt: LocatorType) -> u32 {
+    match lt {
+        LocatorType::Page => 1 << 0,
+        LocatorType::Book => 1 << 1,
+        LocatorType::Chapter => 1 << 2,
+        LocatorType::Column => 1 << 3,
+        LocatorType::Figure => 1 << 4,
+        LocatorType::Folio => 1 << 5,
+        LocatorType::Issue => 1 << 6,
+        LocatorType::Line => 1 << 7,
+        LocatorType::Note => 1 << 8,
+        LocatorType::Opus => 1 << 9,
+        LocatorType::Paragraph => 1 << 10,
+        LocatorType::Part => 1 << 11,
+        LocatorType::Section => 1 << 12,
+        LocatorType::SubVerbo => 1 << 13,
+        LocatorType::Verse => 1 << 14,
+        LocatorType::Volume => 1 << 15,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefFreeVars {
+    pos_first: bool,
+    pos_subsequent: bool,
+    pos_ibid: bool,
+    pos_ibid_with_locator: bool,
+    pos_near_note: bool,
+    pos_far_note: bool,
+    uses_locator: bool,
+    uses_locator_is_numeric: bool,
+    tested_locators: u32,
+    uses_frnn: bool,
+    uses_year_suffix: bool,
+}
+
+impl RefFreeVars {
+    fn merge(&mut self, other: RefFreeVars) {
+        self.pos_first |= other.pos_first;
+        self.pos_subsequent |= other.pos_subsequent;
+        self.pos_ibid |= other.pos_ibid;
+        self.pos_ibid_with_locator |= other.pos_ibid_with_locator;
+        self.pos_near_note |= other.pos_near_note;
+        self.pos_far_note |= other.pos_far_note;
+        self.uses_locator |= other.uses_locator;
+        self.uses_locator_is_numeric |= other.uses_locator_is_numeric;
+        self.tested_locators |= other.tested_locators;
+        self.uses_frnn |= other.uses_frnn;
+        self.uses_year_suffix |= other.uses_year_suffix;
+    }
+
+    fn record_position(&mut self, p: Position) {
+        match p {
+            Position::First => self.pos_first = true,
+            Position::Subsequent => self.pos_subsequent = true,
+            Position::Ibid => self.pos_ibid = true,
+            Position::IbidNear => {
+                self.pos_ibid = true;
+                self.pos_near_note = true;
+            }
+            Position::IbidWithLocator => {
+                self.pos_ibid_with_locator = true;
+                self.uses_locator = true;
+            }
+            Position::IbidWithLocatorNear => {
+                self.pos_ibid_with_locator = true;
+                self.pos_near_note = true;
+                self.uses_locator = true;
+            }
+            Position::NearNote => self.pos_near_note = true,
+            Position::FarNote => self.pos_far_note = true,
+            Position::ContainerSubsequent => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tri {
+    Known(bool),
+    Dynamic,
+}
+
+struct RefFreeVarsWalker<'a> {
+    checker: &'a RefContext<'a, Markup>,
+    fixed_position: Option<Position>,
+    allow_year_suffix: bool,
+    macro_cache: FnvHashMap<SmartString, RefFreeVars>,
+    active_macros: Vec<SmartString>,
+}
+
+impl<'a> RefFreeVarsWalker<'a> {
+    fn new(checker: &'a RefContext<'a, Markup>, fixed_position: Option<Position>) -> Self {
+        RefFreeVarsWalker {
+            checker,
+            fixed_position,
+            allow_year_suffix: checker.style.citation.disambiguate_add_year_suffix,
+            macro_cache: FnvHashMap::default(),
+            active_macros: Vec::new(),
+        }
+    }
+
+    fn eval_cond_partial(&self, cond: &Cond, dyn_vars: &mut RefFreeVars) -> Option<Tri> {
+        let features = self.checker.features();
+        Some(match cond {
+            Cond::Position(pos) => {
+                if let Some(fixed) = self.fixed_position {
+                    Tri::Known(fixed.matches(*pos))
+                } else {
+                    dyn_vars.record_position(*pos);
+                    Tri::Dynamic
+                }
+            }
+            Cond::Locator(lt) => {
+                dyn_vars.uses_locator = true;
+                dyn_vars.tested_locators |= locator_bit(*lt);
+                Tri::Dynamic
+            }
+            Cond::Disambiguate(_) => Tri::Dynamic,
+            Cond::Variable(AnyVariable::Number(NumberVariable::Locator)) => {
+                dyn_vars.uses_locator = true;
+                Tri::Dynamic
+            }
+            Cond::IsNumeric(AnyVariable::Number(NumberVariable::Locator)) => {
+                dyn_vars.uses_locator = true;
+                dyn_vars.uses_locator_is_numeric = true;
+                Tri::Dynamic
+            }
+            Cond::IsMultiple(AnyVariable::Number(NumberVariable::Locator)) => {
+                dyn_vars.uses_locator = true;
+                Tri::Dynamic
+            }
+            Cond::Variable(AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber))
+            | Cond::IsNumeric(AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber)) => {
+                if self.fixed_position == Some(Position::First) {
+                    Tri::Known(false)
+                } else {
+                    dyn_vars.uses_frnn = true;
+                    dyn_vars.pos_subsequent = true;
+                    Tri::Dynamic
+                }
+            }
+            Cond::Variable(AnyVariable::Ordinary(Variable::YearSuffix))
+            | Cond::IsNumeric(AnyVariable::Ordinary(Variable::YearSuffix)) => {
+                if self.allow_year_suffix {
+                    dyn_vars.uses_year_suffix = true;
+                    Tri::Dynamic
+                } else {
+                    Tri::Known(false)
+                }
+            }
+            Cond::Variable(var) => Tri::Known(self.checker.has_variable(*var)),
+            Cond::IsNumeric(var) => Tri::Known(self.checker.is_numeric(*var)),
+            Cond::Type(typ) => {
+                Tri::Known(self.checker.custom_type().is_none() && self.checker.csl_type() == *typ)
+            }
+            Cond::IsUncertainDate(dvar) => Tri::Known(self.checker.is_uncertain_date(*dvar)),
+            Cond::HasYearOnly(_) | Cond::HasMonthOrSeason(_) | Cond::HasDay(_)
+                if !features.condition_date_parts =>
+            {
+                return None;
+            }
+            Cond::HasYearOnly(dvar) => Tri::Known(self.checker.has_year_only(*dvar)),
+            Cond::HasMonthOrSeason(dvar) => Tri::Known(self.checker.has_month_or_season(*dvar)),
+            Cond::HasDay(dvar) => Tri::Known(self.checker.has_day(*dvar)),
+            Cond::IsMultiple(var) => Tri::Known(self.checker.is_multiple(*var)),
+            Cond::IsPlural(nvar) => Tri::Known(self.checker.is_plural(*nvar)),
+            Cond::Context(ctx) => Tri::Known(self.checker.context_matches(*ctx)),
+            Cond::ContainerSubsequent(expected) => {
+                if let Some(fixed) = self.fixed_position {
+                    Tri::Known(*expected == fixed.matches(Position::ContainerSubsequent))
+                } else {
+                    Tri::Known(!*expected)
+                }
+            }
+            Cond::Jurisdiction(j) => Tri::Known(self.checker.matches_jurisdiction(j)),
+            Cond::Country(c) => Tri::Known(self.checker.matches_country(c)),
+            Cond::CourtClass(cc) => Tri::Known(self.checker.matches_court_class(cc)),
+            Cond::Locale(loc) => Tri::Known(self.checker.matches_locale(loc)),
+            Cond::Number(n) => Tri::Known(self.checker.matches_number_cond(n)),
+            Cond::Page(p) => Tri::Known(self.checker.matches_page_cond(p)),
+            Cond::CustomType(t) => Tri::Known(
+                self.checker
+                    .custom_type()
+                    .map_or(false, |ct| ct.eq_ignore_ascii_case(t.as_ref())),
+            ),
+            Cond::CustomVariable(v) => Tri::Known(
+                self.checker
+                    .get_custom_variable(v.as_ref())
+                    .map_or(false, |s| !s.is_empty()),
+            ),
+            Cond::CustomIsNumeric(v) => Tri::Known(
+                self.checker
+                    .get_custom_variable(v.as_ref())
+                    .map_or(false, |s| citeproc_parse::number::is_numeric(s)),
+            ),
+            Cond::CustomCondition(attr, val) if attr.as_ref() == "is-multiple" => Tri::Known(
+                self.checker
+                    .get_custom_variable(val.as_ref())
+                    .map_or(false, |s| citeproc_parse::number::is_multiple(s)),
+            ),
+            Cond::ContainerMultiple(expected) => Tri::Known(!*expected),
+            Cond::HasSubunit(expected) => Tri::Known(!*expected),
+            Cond::SubJurisdiction(_)
+            | Cond::CiteForm(_)
+            | Cond::CustomLocator(_)
+            | Cond::CustomPosition(_)
+            | Cond::CustomIsPlural(_)
+            | Cond::CustomCondition(_, _) => Tri::Known(false),
+        })
+    }
+
+    fn combine_tri(match_type: &Match, tris: impl Iterator<Item = Tri>) -> Tri {
+        let mut has_true = false;
+        let mut has_false = false;
+        let mut has_dynamic = false;
+        for t in tris {
+            match t {
+                Tri::Known(true) => has_true = true,
+                Tri::Known(false) => has_false = true,
+                Tri::Dynamic => has_dynamic = true,
+            }
+        }
+        match match_type {
+            Match::All => {
+                if has_false {
+                    Tri::Known(false)
+                } else if has_dynamic {
+                    Tri::Dynamic
+                } else {
+                    Tri::Known(true)
+                }
+            }
+            Match::Any => {
+                if has_true {
+                    Tri::Known(true)
+                } else if has_dynamic {
+                    Tri::Dynamic
+                } else {
+                    Tri::Known(false)
+                }
+            }
+            Match::None => {
+                if has_true {
+                    Tri::Known(false)
+                } else if has_dynamic {
+                    Tri::Dynamic
+                } else {
+                    Tri::Known(true)
+                }
+            }
+            Match::Nand => {
+                if has_false {
+                    Tri::Known(true)
+                } else if has_dynamic {
+                    Tri::Dynamic
+                } else {
+                    Tri::Known(false)
+                }
+            }
+        }
+    }
+
+    fn eval_condset_partial(&self, cs: &CondSet) -> (Tri, RefFreeVars) {
+        let mut dyn_vars = RefFreeVars::default();
+        let mut tris = Vec::with_capacity(cs.conds.len());
+        for cond in &cs.conds {
+            if let Some(t) = self.eval_cond_partial(cond, &mut dyn_vars) {
+                tris.push(t);
+            }
+        }
+        let tri = Self::combine_tri(&cs.match_type, tris.into_iter());
+        match tri {
+            Tri::Known(_) => (tri, RefFreeVars::default()),
+            Tri::Dynamic => (Tri::Dynamic, dyn_vars),
+        }
+    }
+
+    fn eval_conditions_partial(&self, conds: &Conditions) -> (Tri, RefFreeVars) {
+        let Conditions(match_type, cond_sets) = conds;
+        let mut dyn_vars = RefFreeVars::default();
+        let mut tris = Vec::with_capacity(cond_sets.len());
+        for cs in cond_sets {
+            let (t, dv) = self.eval_condset_partial(cs);
+            if t == Tri::Dynamic {
+                dyn_vars.merge(dv);
+            }
+            tris.push(t);
+        }
+        let tri = Self::combine_tri(match_type, tris.into_iter());
+        match tri {
+            Tri::Known(_) => (tri, RefFreeVars::default()),
+            Tri::Dynamic => (Tri::Dynamic, dyn_vars),
+        }
+    }
+
+    fn walk_elements(&mut self, elements: &[Element]) -> RefFreeVars {
+        let mut acc = RefFreeVars::default();
+        for el in elements {
+            acc.merge(self.walk_element(el));
+        }
+        acc
+    }
+
+    fn walk_element(&mut self, element: &Element) -> RefFreeVars {
+        match element {
+            Element::Group(g) => self.walk_elements(&g.elements),
+            Element::Choose(c) => {
+                let Choose(head, rest, last) = &**c;
+                let mut acc = RefFreeVars::default();
+                for IfThen(conds, body) in std::iter::once(head).chain(rest.iter()) {
+                    let (tri, dyn_vars) = self.eval_conditions_partial(conds);
+                    match tri {
+                        Tri::Known(false) => {
+                            // Statically unreachable for this reference (and fixed position)
+                            continue;
+                        }
+                        Tri::Known(true) => {
+                            // Statically always taken; remaining else-if/else are unreachable
+                            acc.merge(self.walk_elements(body));
+                            return acc;
+                        }
+                        Tri::Dynamic => {
+                            acc.merge(dyn_vars);
+                            acc.merge(self.walk_elements(body));
+                        }
+                    }
+                }
+                acc.merge(self.walk_elements(&last.0));
+                acc
+            }
+            Element::Text(text) => match &text.source {
+                TextSource::Macro(name) => {
+                    if let Some(&cached) = self.macro_cache.get(name) {
+                        return cached;
+                    }
+                    if self.active_macros.iter().any(|m| m == name) {
+                        return RefFreeVars::default();
+                    }
+                    let Some(macro_elements) = self.checker.style.macros.get(name) else {
+                        return RefFreeVars::default();
+                    };
+                    self.active_macros.push(name.clone());
+                    let res = self.walk_elements(macro_elements);
+                    self.active_macros.pop();
+                    self.macro_cache.insert(name.clone(), res);
+                    res
+                }
+                TextSource::Variable(sv, _) => {
+                    let mut v = RefFreeVars::default();
+                    match sv {
+                        StandardVariable::Number(NumberVariable::Locator) => {
+                            v.uses_locator = true;
+                        }
+                        StandardVariable::Number(NumberVariable::FirstReferenceNoteNumber) => {
+                            if self.fixed_position != Some(Position::First) {
+                                v.uses_frnn = true;
+                                v.pos_subsequent = true;
+                            }
+                        }
+                        StandardVariable::Ordinary(Variable::YearSuffix)
+                        | StandardVariable::Ordinary(Variable::CitationLabel) => {
+                            if self.allow_year_suffix {
+                                v.uses_year_suffix = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    v
+                }
+                _ => RefFreeVars::default(),
+            },
+            Element::Date(_) => {
+                let mut v = RefFreeVars::default();
+                if self.allow_year_suffix {
+                    v.uses_year_suffix = true;
+                }
+                v
+            }
+            Element::Number(num) => {
+                let mut v = RefFreeVars::default();
+                match num.variable {
+                    NumberVariable::Locator => v.uses_locator = true,
+                    NumberVariable::FirstReferenceNoteNumber => {
+                        if self.fixed_position != Some(Position::First) {
+                            v.uses_frnn = true;
+                            v.pos_subsequent = true;
+                        }
+                    }
+                    _ => {}
+                }
+                v
+            }
+            Element::Label(lab) => {
+                let mut v = RefFreeVars::default();
+                match lab.variable {
+                    NumberVariable::Locator => v.uses_locator = true,
+                    NumberVariable::FirstReferenceNoteNumber => {
+                        if self.fixed_position != Some(Position::First) {
+                            v.uses_frnn = true;
+                            v.pos_subsequent = true;
+                        }
+                    }
+                    _ => {}
+                }
+                v
+            }
+            Element::Names(names) => {
+                let mut v = RefFreeVars::default();
+                let has_subsequent_et_al = self.checker.name_el.et_al_subsequent_min.is_some()
+                    || self.checker.name_el.et_al_subsequent_use_first.is_some()
+                    || names.name.as_ref().map_or(false, |n| {
+                        n.et_al_subsequent_min.is_some() || n.et_al_subsequent_use_first.is_some()
+                    });
+                if has_subsequent_et_al {
+                    v.pos_first = true;
+                    v.pos_subsequent = true;
+                }
+                if let Some(subst) = &names.substitute {
+                    // Only walk substitute if this reference doesn't directly supply any of the
+                    // primary variables, OR if a style might suppress the primary variable earlier
+                    // (which is rare; checking if none are present prunes substitute macros in
+                    // giant styles while still handling fallback chains accurately).
+                    let any_present = names
+                        .variables
+                        .iter()
+                        .any(|nv| self.checker.reference.name.contains_key(nv));
+                    if !any_present {
+                        v.merge(self.walk_elements(&subst.0));
+                    }
+                }
+                v
+            }
+        }
+    }
+}
+
+fn run_spec_to_free_cond(
+    pos: Position,
+    loc: Option<LocatorType>,
+    year_suffix: bool,
+) -> FreeCond {
+    let mut fc = match pos {
+        Position::First => FreeCond::FIRST,
+        Position::Subsequent => FreeCond::SUBSEQUENT,
+        Position::Ibid => FreeCond::IBID,
+        Position::IbidNear => FreeCond::IBID | FreeCond::NEAR_NOTE,
+        Position::IbidWithLocator => FreeCond::IBID_WITH_LOCATOR,
+        Position::IbidWithLocatorNear => FreeCond::IBID_WITH_LOCATOR | FreeCond::NEAR_NOTE,
+        Position::NearNote => FreeCond::NEAR_NOTE,
+        Position::FarNote => FreeCond::FAR_NOTE,
+        Position::ContainerSubsequent => FreeCond::SUBSEQUENT,
+    };
+    if let Some(lt) = loc {
+        fc |= FreeCond::LOCATOR;
+        fc |= match lt {
+            LocatorType::Book => FreeCond::LT_BOOK,
+            LocatorType::Chapter => FreeCond::LT_CHAPTER,
+            LocatorType::Column => FreeCond::LT_COLUMN,
+            LocatorType::Figure => FreeCond::LT_FIGURE,
+            LocatorType::Folio => FreeCond::LT_FOLIO,
+            LocatorType::Issue => FreeCond::LT_ISSUE,
+            LocatorType::Line => FreeCond::LT_LINE,
+            LocatorType::Note => FreeCond::LT_NOTE,
+            LocatorType::Opus => FreeCond::LT_OPUS,
+            LocatorType::Page => FreeCond::LT_PAGE,
+            LocatorType::Paragraph => FreeCond::LT_PARAGRAPH,
+            LocatorType::Part => FreeCond::LT_PART,
+            LocatorType::Section => FreeCond::LT_SECTION,
+            LocatorType::SubVerbo => FreeCond::LT_SUBVERBO,
+            LocatorType::Verse => FreeCond::LT_VERSE,
+            LocatorType::Volume => FreeCond::LT_VOLUME,
+            _ => FreeCond::empty(),
+        };
+    } else {
+        fc |= FreeCond::LOCATOR_FALSE;
+    }
+    if year_suffix {
+        fc |= FreeCond::YEAR_SUFFIX;
+    } else {
+        fc |= FreeCond::YEAR_SUFFIX_FALSE;
+    }
+    fc
 }
 
 pub trait Disambiguation<O: OutputFormat = Markup> {
@@ -244,16 +774,27 @@ pub trait Disambiguation<O: OutputFormat = Markup> {
 /// Creates a Dfa that will match any cite that could have been made by a particular reference.
 /// A cite's output matching more than one reference's Dfa is our definition of "ambiguous".
 pub fn create_dfa<O: OutputFormat>(db: &dyn IrDatabase, refr: &Reference) -> Dfa {
-    let runs = create_ref_ir::<Markup>(db, refr);
+    let (runs, runs_exceeded) = create_ref_ir_pruned::<Markup>(db, refr);
     let mut nfa = Nfa::new();
     let fmt = db.get_formatter();
+    // Deduplicate identical RefIR trees before grafting into the NFA so Brzozowski minimization
+    // only processes distinct reachable citation shapes.
+    let mut unique_irs: Vec<RefIR> = Vec::with_capacity(runs.len());
     for (_fc, ir) in runs {
+        if !unique_irs.iter().any(|existing| existing == &ir) {
+            unique_irs.push(ir);
+        }
+    }
+    for ir in &unique_irs {
         let first = nfa.graph.add_node(());
         nfa.start.insert(first);
-        let last = add_to_graph(&fmt, &mut nfa, &ir, first, None);
+        let last = add_to_graph(&fmt, &mut nfa, ir, first, None);
         nfa.accepting.insert(last);
+        if nfa.graph.node_count() > MAX_NFA_NODES {
+            return Dfa::empty_exceeded();
+        }
     }
-    nfa.brzozowski_minimise()
+    nfa.brzozowski_minimise_capped(MAX_DFA_STATES, runs_exceeded)
 }
 
 pub fn create_single_ref_ir<O: OutputFormat>(db: &dyn IrDatabase, ctx: &RefContext) -> RefIR {
@@ -264,38 +805,226 @@ pub fn create_single_ref_ir<O: OutputFormat>(db: &dyn IrDatabase, ctx: &RefConte
     ir
 }
 
-/// Sorts the list so that it can be determined not to have changed by Salsa. Also emits a FreeCond
-/// so we don't have to re-allocate/collect the list after sorting to exclude it.
-pub fn create_ref_ir<O: OutputFormat>(
+/// Direct single-context fallback matcher: evaluates `other_ref` strictly at `cite_ctx`'s
+/// concrete `(position, locator_type, locator_is_numeric, has_frnn)` without building a
+/// full-style DFA, and checks if its single-context NFA accepts `edges`.
+pub fn direct_ref_matches_edges(
     db: &dyn IrDatabase,
-    refr: &Reference,
-) -> Vec<(FreeCond, RefIR)> {
-    let style = db.style();
-    let locale = db.default_locale();
+    other_ref: &Reference,
+    cite_ctx: &CiteContext<'_, Markup>,
+    edges: &[EdgeData],
+) -> bool {
+    let fmt = db.get_formatter();
     let ysh_explicit_edge = EdgeData::YearSuffixExplicit;
     let ysh_plain_edge = EdgeData::YearSuffixPlain;
     let ysh_edge = EdgeData::YearSuffix;
-    let fcs = db.branch_runs();
+
+    let base_ctx = RefContext::from_cite_context(other_ref, cite_ctx);
+    let year_suffix_opts: &[bool] = if cite_ctx.style.citation.disambiguate_add_year_suffix {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    let mut nfa = Nfa::new();
+    for &ys in year_suffix_opts {
+        let mut ctx = base_ctx.clone();
+        ctx.year_suffix = ys;
+        let max_c = ctx.disamb_count.min(4);
+        for c in 0..=max_c {
+            ctx.disamb_count = c;
+            let mut state = IrState::new();
+            let (mut ir, _gv) = Disambiguation::<Markup>::ref_ir(
+                cite_ctx.style,
+                db,
+                &ctx,
+                &mut state,
+                Formatting::default(),
+            );
+            ir.keep_first_ysh(
+                ysh_explicit_edge.clone(),
+                ysh_plain_edge.clone(),
+                ysh_edge.clone(),
+            );
+            let first = nfa.graph.add_node(());
+            nfa.start.insert(first);
+            let last = add_to_graph(&fmt, &mut nfa, &ir, first, None);
+            nfa.accepting.insert(last);
+        }
+    }
+    nfa.accepts_data(edges)
+}
+
+/// Computes per-reference statically-pruned `RefIR` runs capped at `MAX_BRANCH_RUNS`.
+/// Returns `(runs, runs_exceeded_budget)`.
+fn create_ref_ir_pruned<O: OutputFormat>(
+    db: &dyn IrDatabase,
+    refr: &Reference,
+) -> (Vec<(FreeCond, RefIR)>, bool) {
+    let style = db.style();
+    let locale = db.default_locale();
     let fmt = db.get_formatter();
-    let mut vec: Vec<(FreeCond, RefIR)> = fcs
-        .0
-        .iter()
-        .cloned()
-        .flat_map(|fc| {
-            // Now we construct one ctx for every different count of disambiguate="X" checks
-            let ctx =
-                RefContext::from_free_cond(fc, &fmt, &style, &locale, refr, CiteOrBib::Citation);
-            let count = ctx.disamb_count;
-            // 0 = none of them enabled
-            // 1 = first disambiguate="X" tests as true
-            // count = all of the (reachable) checks test as true
-            (0..=count).into_iter().map(move |c| {
-                let mut cloned = ctx.clone();
-                cloned.disamb_count = c;
-                (fc, cloned)
-            })
-        })
-        .map(|(fc, cloned)| {
+    let (names_delimiter, name_el) = db.name_info_citation();
+    let ysh_explicit_edge = EdgeData::YearSuffixExplicit;
+    let ysh_plain_edge = EdgeData::YearSuffixPlain;
+    let ysh_edge = EdgeData::YearSuffix;
+
+    // Static checker context for 3-valued partial evaluation of `<choose>` branches.
+    let static_ctx = RefContext {
+        format: &fmt,
+        style: &style,
+        locale: &locale,
+        reference: refr,
+        locator_type: None,
+        locator_is_numeric: false,
+        position: Position::First,
+        has_frnn: false,
+        year_suffix: false,
+        names_delimiter: names_delimiter.clone(),
+        name_el: name_el.clone(),
+        disamb_count: 0,
+    };
+
+    // Stage 1: discover which citation positions are actually reachable for this reference.
+    let stage1 = {
+        let mut walker = RefFreeVarsWalker::new(&static_ctx, None);
+        walker.walk_elements(&style.citation.layout.elements)
+    };
+
+    let mut positions: Vec<Position> = Vec::with_capacity(6);
+    positions.push(Position::First);
+    if stage1.pos_subsequent || stage1.pos_first {
+        positions.push(Position::Subsequent);
+    }
+    if stage1.pos_near_note {
+        positions.push(Position::NearNote);
+    }
+    if stage1.pos_far_note {
+        positions.push(Position::FarNote);
+    }
+    if stage1.pos_ibid {
+        positions.push(Position::Ibid);
+        if stage1.pos_near_note {
+            positions.push(Position::IbidNear);
+        }
+    }
+    if stage1.pos_ibid_with_locator {
+        positions.push(Position::IbidWithLocator);
+        if stage1.pos_near_note {
+            positions.push(Position::IbidWithLocatorNear);
+        }
+    }
+
+    // Stage 2: for each reachable position, prune `<choose>` branches further with that position
+    // fixed, then enumerate only the locators / frnn / year-suffix combinations reachable there.
+    let mut run_specs: Vec<(Position, Option<LocatorType>, bool, bool, bool)> = Vec::new();
+    let mut runs_exceeded = false;
+
+    for &pos in &positions {
+        let vars = {
+            let mut walker = RefFreeVarsWalker::new(&static_ctx, Some(pos));
+            walker.walk_elements(&style.citation.layout.elements)
+        };
+
+        let mut locators: Vec<Option<LocatorType>> = Vec::new();
+        if !matches!(
+            pos,
+            Position::IbidWithLocator | Position::IbidWithLocatorNear
+        ) {
+            locators.push(None);
+        }
+        for &lt in &STANDARD_LOCATORS {
+            if (vars.tested_locators & locator_bit(lt)) != 0 {
+                locators.push(Some(lt));
+            }
+        }
+        if vars.uses_locator
+            || vars.tested_locators != 0
+            || matches!(
+                pos,
+                Position::IbidWithLocator | Position::IbidWithLocatorNear
+            )
+        {
+            if let Some(&fallback_lt) = STANDARD_LOCATORS
+                .iter()
+                .find(|&&lt| (vars.tested_locators & locator_bit(lt)) == 0)
+            {
+                locators.push(Some(fallback_lt));
+            }
+        }
+
+        let year_suffix_opts: &[bool] =
+            if style.citation.disambiguate_add_year_suffix && vars.uses_year_suffix {
+                &[false, true]
+            } else {
+                &[false]
+            };
+
+        let frnn_opts: &[bool] = if pos == Position::First {
+            &[false]
+        } else if vars.uses_frnn {
+            &[true, false]
+        } else {
+            &[true]
+        };
+
+        for &ys in year_suffix_opts {
+            for &frnn in frnn_opts {
+                for &loc in &locators {
+                    let loc_num_opts: &[bool] = if loc.is_some() && vars.uses_locator_is_numeric {
+                        &[false, true]
+                    } else {
+                        &[false]
+                    };
+                    for &loc_num in loc_num_opts {
+                        if run_specs.len() >= MAX_BRANCH_RUNS {
+                            runs_exceeded = true;
+                            break;
+                        }
+                        run_specs.push((pos, loc, loc_num, frnn, ys));
+                    }
+                    if runs_exceeded {
+                        break;
+                    }
+                }
+                if runs_exceeded {
+                    break;
+                }
+            }
+            if runs_exceeded {
+                break;
+            }
+        }
+        if runs_exceeded {
+            break;
+        }
+    }
+
+    let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(run_specs.len());
+    'specs: for (pos, loc, loc_num, has_frnn, ys) in run_specs {
+        let fc = run_spec_to_free_cond(pos, loc, ys);
+        let ctx = RefContext::from_parts(
+            &fmt,
+            &style,
+            &locale,
+            refr,
+            pos,
+            loc,
+            loc_num,
+            has_frnn,
+            ys,
+            names_delimiter.clone(),
+            name_el.clone(),
+            CiteOrBib::Citation,
+        );
+        let count = ctx.disamb_count;
+        for c in 0..=count {
+            if vec.len() >= MAX_BRANCH_RUNS {
+                runs_exceeded = true;
+                break 'specs;
+            }
+            let mut cloned = ctx.clone();
+            cloned.disamb_count = c;
             let mut state = IrState::new();
             let (mut ir, _gv) = Disambiguation::<Markup>::ref_ir(
                 &*style,
@@ -309,11 +1038,21 @@ pub fn create_ref_ir<O: OutputFormat>(
                 ysh_plain_edge.clone(),
                 ysh_edge.clone(),
             );
-            (fc, ir)
-        })
-        .collect();
+            vec.push((fc, ir));
+        }
+    }
+
     vec.sort_by_key(|(fc, _)| fc.bits());
-    vec
+    (vec, runs_exceeded)
+}
+
+/// Sorts the list so that it can be determined not to have changed by Salsa. Also emits a FreeCond
+/// so we don't have to re-allocate/collect the list after sorting to exclude it.
+pub fn create_ref_ir<O: OutputFormat>(
+    db: &dyn IrDatabase,
+    refr: &Reference,
+) -> Vec<(FreeCond, RefIR)> {
+    create_ref_ir_pruned::<O>(db, refr).0
 }
 
 use petgraph::graph::NodeIndex;

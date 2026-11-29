@@ -66,12 +66,26 @@ pub trait StyleWalker {
             TextSource::Value(ref atom) => self.text_value(text, atom),
             TextSource::Term(sel, plural) => self.text_term(text, sel, plural),
             TextSource::Macro(ref name) => self.text_macro(text, name),
+            TextSource::CustomVariable(ref name, form) => {
+                self.text_custom_variable(text, name, form)
+            }
+            TextSource::CustomTerm(ref name, form, plural) => {
+                self.text_custom_term(text, name, form, plural)
+            }
         }
     }
     fn text_variable(
         &mut self,
         _text: &TextElement,
         _svar: StandardVariable,
+        _form: VariableForm,
+    ) -> Self::Output {
+        self.default()
+    }
+    fn text_custom_variable(
+        &mut self,
+        _text: &TextElement,
+        _name: &Atom,
         _form: VariableForm,
     ) -> Self::Output {
         self.default()
@@ -86,6 +100,15 @@ pub trait StyleWalker {
         &mut self,
         _source: &TextElement,
         _sel: TextTermSelector,
+        _plural: bool,
+    ) -> Self::Output {
+        self.default()
+    }
+    fn text_custom_term(
+        &mut self,
+        _source: &TextElement,
+        _name: &Atom,
+        _form: TermFormExtended,
         _plural: bool,
     ) -> Self::Output {
         self.default()

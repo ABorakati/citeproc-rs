@@ -228,4 +228,8 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
     fn stack_preorder(&self, s: &mut String, stack: &[FormatCmd]);
     fn stack_postorder(&self, s: &mut String, stack: &[FormatCmd]);
     fn tag_stack(&self, formatting: Formatting, display: Option<DisplayMode>) -> Vec<FormatCmd>;
+
+    /// Flip-flop nested parentheses `(...)` -> `[...]` across a built output tree
+    /// (used for `class="note"` styles matching `citeproc-js` `checkNestedBrace`).
+    fn flip_flop_parens(&self, _build: &mut Self::Build) {}
 }

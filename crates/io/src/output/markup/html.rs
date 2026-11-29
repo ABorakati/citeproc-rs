@@ -152,7 +152,7 @@ impl FormatCmd {
             FormatCmd::VerticalAlignmentSuperscript => ("sup", ""),
             FormatCmd::VerticalAlignmentSubscript => ("sub", ""),
             FormatCmd::VerticalAlignmentBaseline => {
-                ("span", r#" style="vertical-alignment:baseline;""#)
+                ("span", r#" style="baseline""#)
             }
         }
     }
@@ -228,4 +228,68 @@ fn escape_html_attribute(attr_inner: &str) -> HtmlAttrEscaper {
 
 fn escape_html(text: &str) -> HtmlEscaper {
     HtmlEscaper { text }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::output::links::{is_safe_url_scheme, try_link_affixed_opt};
+    use crate::output::markup::Markup;
+    use crate::output::OutputFormat;
+    use csl::{Affixes, Variable};
+
+    #[test]
+    fn test_no_double_encoded_angle_braces() {
+        let fmt = Markup::test_html();
+        let built = fmt.affixed(
+            fmt.plain("http://zotero.org/support/quick_start_guide"),
+            Some(&Affixes {
+                prefix: "[En ligne]. <".into(),
+                suffix: ">. ".into(),
+            }),
+        );
+        assert_eq!(
+            fmt.output(built, false),
+            "[En ligne]. &lt;http://zotero.org/support/quick_start_guide&gt;. "
+        );
+
+        // Pre-encoded entities in micro-HTML text are decoded by html5ever and
+        // encoded once on HTML output (never `&amp;lt;`).
+        let ingested = fmt.ingest("&lt;tag&gt; &amp; &#60;ok&#62;", &Default::default());
+        assert_eq!(
+            fmt.output(ingested, false),
+            "&lt;tag&gt; &amp; &lt;ok&gt;"
+        );
+    }
+
+    #[test]
+    fn test_safe_url_schemes_only() {
+        assert!(is_safe_url_scheme("http"));
+        assert!(is_safe_url_scheme("https"));
+        assert!(is_safe_url_scheme("ftp"));
+        assert!(is_safe_url_scheme("mailto"));
+        assert!(!is_safe_url_scheme("javascript"));
+        assert!(!is_safe_url_scheme("data"));
+        assert!(!is_safe_url_scheme("vbscript"));
+        assert!(!is_safe_url_scheme("gopher"));
+        assert!(!is_safe_url_scheme("tel"));
+
+        // Malicious DOI with javascript: scheme must be rejected
+        assert!(try_link_affixed_opt(Variable::DOI, "javascript:alert(1)", None).is_none());
+
+        // Safe URL gets wrapped in <a>, unsafe scheme renders as plain text
+        let fmt = Markup::html();
+        let (safe_link, _) =
+            try_link_affixed_opt(Variable::URL, "https://example.com", None).unwrap();
+        assert_eq!(
+            fmt.output(fmt.link(safe_link), false),
+            r#"<a href="https://example.com/">https://example.com</a>"#
+        );
+
+        let (unsafe_link, _) =
+            try_link_affixed_opt(Variable::URL, "gopher://example.com", None).unwrap();
+        assert_eq!(
+            fmt.output(fmt.link(unsafe_link), false),
+            "gopher://example.com"
+        );
+    }
 }

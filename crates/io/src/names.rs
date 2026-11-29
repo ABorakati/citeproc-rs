@@ -68,6 +68,35 @@ pub enum Name {
     // TODO: represent an institution in CSL-M?
 }
 
+impl PersonName {
+    /// Construct a `PersonName` from raw `family` and `given` strings, running
+    /// standard CSL particle/suffix parsing and script detection.
+    pub fn from_family_given(family: impl Into<String>, given: impl Into<String>) -> Self {
+        let family = family.into();
+        let given = given.into();
+        PersonNameInput {
+            family: if family.is_empty() {
+                None
+            } else {
+                Some(family)
+            },
+            given: if given.is_empty() { None } else { Some(given) },
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+impl Name {
+    /// Construct a literal `Name` matching CSL-JSON `{ "literal": ... }` normalization.
+    pub fn from_literal(literal: impl Into<String>) -> Self {
+        NameInput::Literal {
+            literal: literal.into(),
+        }
+        .into()
+    }
+}
+
 impl From<NameInput> for Name {
     fn from(input: NameInput) -> Self {
         match input {
@@ -86,93 +115,6 @@ impl From<NameInput> for Name {
             NameInput::Person(pn) => Name::Person(pn.into()),
         }
     }
-}
-
-// Now we implement From<PersonNameInput> for PersonName
-
-macro_rules! regex {
-    ($re:literal $(,)?) => {{
-        static RE: once_cell::sync::OnceCell<regex::Regex> = once_cell::sync::OnceCell::new();
-        RE.get_or_init(|| regex::Regex::new($re).unwrap())
-    }};
-}
-
-fn split_nondrop_family(family: &mut String) -> Option<String> {
-    // our last name might start with 1 or more of:
-    // - lowercase anycase* apostrophe, i.e. "d'", "d’", "dʻ" (backwards, but sure), some other things like "d-"
-    // - lowercase anycase* space, i.e. "d ", "von " etc.
-    // - lowercase anycase* apostrophe space, i.e. "d’ "
-    // - apostrophe lowercase anycase*...
-    //
-    // overall regex should be therefore have either an apostrophe and space*, or apostrophe* and
-    // space+. Then we will repeat the whole thing to catch any number of them, starting at ^ with
-    // some possible leading whitespace.
-    //
-    let re = regex!(r#"^\s*(?:['’ʻ\.-]?\p{Lowercase}\p{Alphabetic}*(?:['’ʻ\s\.-]|\b))+\s*"#);
-
-    let mut particles = String::new();
-    let mut remain = &family[..];
-    if let Some(found) = re.find(remain) {
-        let particle = found.as_str();
-        if found.end() != remain.len() {
-            particles.push_str(particle);
-            remain = &remain[found.end()..];
-            *family = replace_apostrophes(remain);
-        }
-    }
-    if particles.is_empty() {
-        replace_apostrophes_mut(family);
-        return None;
-    }
-    if particles.trim_end_in_place() != 0 {
-        // these particular particle-terminals can be forced to have a space after them.
-        // simply input { family: "d' Lastname" }. normally, having an apostrophe at the
-        // end of the ndparticles will cause the space between the particles and the last
-        // name to be suppressed, so adding one here means it ends up in the output. (see
-        // dp_should_append_space in proc/src/names.rs)
-        match particles.chars().rev().next() {
-            Some('\'') | Some('\u{2018}') | Some('\u{2019}') => particles.push_str(" "),
-            _ => {}
-        }
-    }
-    replace_apostrophes_mut(&mut particles);
-    Some(particles)
-}
-
-fn split_drop_given(given: &mut String) -> Option<String> {
-    let re = regex!(r#"\s+(?:['’ʻ\.-]?\p{Lowercase}\p{Alphabetic}*(?:['’ʻ\s\.-]|\b)\s*)+$"#);
-    let mut particles = String::new();
-    // find gives us the leftmost-starting match, and that's what we want.
-    if let Some(found) = re.find(given) {
-        if found.start() != 0 {
-            let all = found.as_str().trim_start();
-            particles = replace_apostrophes(all);
-            let start = found.start();
-            drop(found);
-            given.truncate(start);
-        }
-    }
-    replace_apostrophes_mut(given);
-    if particles.is_empty() {
-        return None;
-    }
-    Some(particles)
-}
-
-fn split_suffix(given: &mut String) -> Option<(String, bool)> {
-    let re = regex!(r#",!?\s+\S.*$"#);
-    if let Some(found) = re.find(given) {
-        let s = found.as_str().trim_start_matches(",");
-        let after_excl = s.strip_prefix("!").map(|x| (x, true));
-        let (spaced_suffix, force_comma) = after_excl.unwrap_or((s, false));
-        let suffix: String = spaced_suffix.trim().into();
-        let start = found.start();
-        drop(found);
-        given.truncate(start);
-        given.trim_end_in_place();
-        return Some((suffix, force_comma));
-    }
-    None
 }
 
 impl From<PersonNameInput> for PersonName {
@@ -200,48 +142,55 @@ impl From<PersonNameInput> for PersonName {
             is_latin_cyrillic,
         };
 
-        let PersonName {
-            family,
-            given,
-            non_dropping_particle,
-            dropping_particle,
-            suffix,
-            static_particles,
-            comma_suffix,
-            is_latin_cyrillic: _,
-        } = &mut pn;
-
-        // Don't parse if these are supplied
-        if *static_particles
-            || non_dropping_particle.is_some()
-            || dropping_particle.is_some()
-            || suffix.is_some()
-        {
-            family.as_mut().map(replace_apostrophes_mut);
-            given.as_mut().map(replace_apostrophes_mut);
-            non_dropping_particle.as_mut().map(replace_apostrophes_mut);
-            dropping_particle.as_mut().map(replace_apostrophes_mut);
+        if pn.static_particles {
+            pn.family.as_mut().map(replace_apostrophes_mut);
+            pn.given.as_mut().map(replace_apostrophes_mut);
+            pn.non_dropping_particle.as_mut().map(replace_apostrophes_mut);
+            pn.dropping_particle.as_mut().map(replace_apostrophes_mut);
             return pn;
         }
 
-        if let Some(family) = family {
-            if family.starts_with('"') && family.ends_with('"') {
-                replace_apostrophes_mut(family);
-            } else {
-                *non_dropping_particle = split_nondrop_family(family);
-            }
+        // Preserve outer-quoted `given` without particle/suffix extraction.
+        let given_is_quoted = pn
+            .given
+            .as_deref()
+            .is_some_and(|g| g.len() >= 2 && g.starts_with('"') && g.ends_with('"'));
+        let given_for_parse = if given_is_quoted {
+            None
+        } else {
+            pn.given.as_deref()
+        };
+
+        let had_family = pn.family.is_some();
+        let raw_family = pn
+            .family
+            .as_deref()
+            .map(str::trim_start)
+            .unwrap_or("");
+
+        let parsed = citeproc_parse::particles::parse_name_particles(
+            raw_family,
+            given_for_parse,
+            pn.dropping_particle.as_deref(),
+            pn.non_dropping_particle.as_deref(),
+            pn.suffix.as_deref(),
+        );
+
+        if had_family {
+            pn.family = Some(parsed.family.into());
         }
-        if let Some(given) = given {
-            if given.starts_with('"') && given.ends_with('"') {
-                replace_apostrophes_mut(given);
-                return pn;
-            }
-            if let Some((suff, force_comma)) = split_suffix(given) {
-                *suffix = Some(suff);
-                *comma_suffix = force_comma;
-            }
-            *dropping_particle = split_drop_given(given);
+        if !given_is_quoted {
+            pn.given = parsed.given.map(Into::into);
         }
+        pn.dropping_particle = parsed.dropping_particle.map(Into::into);
+        pn.non_dropping_particle = parsed.non_dropping_particle.map(Into::into);
+        pn.suffix = parsed.suffix.map(Into::into);
+        pn.comma_suffix = pn.comma_suffix || parsed.comma_suffix;
+
+        pn.family.as_mut().map(replace_apostrophes_mut);
+        pn.given.as_mut().map(replace_apostrophes_mut);
+        pn.non_dropping_particle.as_mut().map(replace_apostrophes_mut);
+        pn.dropping_particle.as_mut().map(replace_apostrophes_mut);
 
         pn
     }
@@ -462,12 +411,6 @@ fn replace_apostrophes_mut(s: &mut String) {
     *s = replaced.into_owned();
 }
 
-fn replace_apostrophes(s: impl AsRef<str>) -> String {
-    let s = s.as_ref();
-    let trim_quoted = s.trim_matches('\"');
-    lazy::lazy_replace_char(trim_quoted, '\'', "\u{2019}").into_owned()
-}
-
 use crate::unicode::is_latin_cyrillic;
 
 fn pn_is_latin_cyrillic(pn: &PersonNameInput) -> bool {
@@ -498,4 +441,27 @@ fn test_is_latin() {
         ..Default::default()
     };
     assert!(pn_is_latin_cyrillic(&pn));
+}
+
+#[test]
+fn test_particle_edge_cases() {
+    // Existing suffix should not suppress non-dropping particle parsing on family.
+    let pn: PersonName = PersonNameInput {
+        family: Some("van der Waals".into()),
+        given: Some("Johannes".into()),
+        suffix: Some("Jr.".into()),
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(pn.non_dropping_particle.as_deref(), Some("van der"));
+    assert_eq!(pn.family.as_deref(), Some("Waals"));
+    assert_eq!(pn.suffix.as_deref(), Some("Jr."));
+
+    // Comma-forced suffix `,!` and hyphenated Arabic particle `al-`
+    let pn2 = PersonName::from_family_given("al-Mansur", "Ahmad,! III");
+    assert_eq!(pn2.non_dropping_particle.as_deref(), Some("al-"));
+    assert_eq!(pn2.family.as_deref(), Some("Mansur"));
+    assert_eq!(pn2.given.as_deref(), Some("Ahmad"));
+    assert_eq!(pn2.suffix.as_deref(), Some("III"));
+    assert!(pn2.comma_suffix);
 }

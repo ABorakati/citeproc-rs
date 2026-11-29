@@ -7,6 +7,10 @@ use csl::{style::*, terms::*, variables::*, Features, Locale, Name as NameEl};
 use std::sync::Arc;
 
 use crate::disamb::FreeCond;
+use fnv::FnvHashMap;
+
+/// Maximum number of `disambiguate="true"` increments explored per branch run.
+pub const MAX_DISAMB_COUNT: u32 = 8;
 
 #[derive(Clone)]
 pub struct RefContext<'a, O: OutputFormat = Markup> {
@@ -15,7 +19,9 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub locale: &'a Locale,
     pub reference: &'a Reference,
     pub locator_type: Option<LocatorType>,
+    pub locator_is_numeric: bool,
     pub position: Position,
+    pub has_frnn: bool,
     pub year_suffix: bool,
     pub names_delimiter: Option<SmartString>,
     pub name_el: Arc<NameEl>,
@@ -47,8 +53,17 @@ where
     O: OutputFormat,
 {
     pub fn from_cite_context(refr: &'c Reference, ctx: &'c CiteContext<'c, O>) -> Self {
-        use citeproc_io::Locators;
-        let mut ctx = RefContext {
+        use citeproc_io::{Locator, Locators};
+        let and_term = ctx.locale.and_term(None).unwrap_or("and");
+        let locator_is_numeric = ctx
+            .cite
+            .locators
+            .as_ref()
+            .and_then(|ls| ls.single())
+            .map(Locator::value)
+            .map(NumericValue::from_localized(and_term))
+            .map_or(false, |v| v.is_numeric());
+        let mut ref_ctx = RefContext {
             format: &ctx.format,
             style: ctx.style,
             locale: ctx.locale,
@@ -58,7 +73,9 @@ where
                 // XXX
                 Locators::Multiple { .. } => None,
             }),
+            locator_is_numeric,
             position: ctx.position.0,
+            has_frnn: ctx.position.1.is_some(),
             // XXX: technically Cites need to know this during the Conditionals pass as well,
             // so it should be promoted beyond that single DisambPass::AddYearSuffix(ys) variant.
             year_suffix: false,
@@ -66,7 +83,40 @@ where
             name_el: ctx.name_citation.clone(),
             disamb_count: 0,
         };
-        ctx.count_disambiguate_branches(CiteOrBib::Citation);
+        ref_ctx.count_disambiguate_branches(CiteOrBib::Citation);
+        ref_ctx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        format: &'c O,
+        style: &'c Style,
+        locale: &'c Locale,
+        reference: &'c Reference,
+        position: Position,
+        locator_type: Option<LocatorType>,
+        locator_is_numeric: bool,
+        has_frnn: bool,
+        year_suffix: bool,
+        names_delimiter: Option<SmartString>,
+        name_el: Arc<NameEl>,
+        location: CiteOrBib,
+    ) -> Self {
+        let mut ctx = RefContext {
+            format,
+            style,
+            locale,
+            reference,
+            locator_type,
+            locator_is_numeric,
+            position,
+            has_frnn,
+            year_suffix,
+            names_delimiter,
+            name_el,
+            disamb_count: 0,
+        };
+        ctx.count_disambiguate_branches(location);
         ctx
     }
 
@@ -82,20 +132,22 @@ where
             CiteOrBib::Citation => style.name_info_citation(),
             CiteOrBib::Bibliography => style.name_info_bibliography(),
         };
-        let mut ctx = RefContext {
+        let position = Position::from(fc);
+        let has_frnn = position.matches(Position::Subsequent);
+        Self::from_parts(
             format,
             style,
             locale,
             reference,
-            locator_type: fc.to_loc_type(),
-            position: Position::from(fc),
-            year_suffix: fc.contains(FreeCond::YEAR_SUFFIX),
-            names_delimiter: name_info.0,
-            name_el: name_info.1,
-            disamb_count: 0,
-        };
-        ctx.count_disambiguate_branches(location);
-        ctx
+            position,
+            fc.to_loc_type(),
+            false,
+            has_frnn,
+            fc.contains(FreeCond::YEAR_SUFFIX),
+            name_info.0,
+            name_info.1,
+            location,
+        )
     }
 
     pub fn count_disambiguate_branches(&mut self, location: CiteOrBib) {
@@ -106,7 +158,7 @@ where
                 CiteOrBib::Bibliography => counter.walk_bibliography(self.style).unwrap_or(0),
             }
         };
-        self.disamb_count = count;
+        self.disamb_count = count.min(MAX_DISAMB_COUNT);
     }
 }
 
@@ -133,8 +185,10 @@ impl<'c, O: OutputFormat> RenderContext for RefContext<'c, O> {
 
             // Should never be accessed, handled without using the actual NumericValue
             NumberVariable::FirstReferenceNoteNumber
+            | NumberVariable::FirstContainerReferenceNoteNumber
             | NumberVariable::CitationNumber
-            | NumberVariable::Locator => None,
+            | NumberVariable::Locator
+            | NumberVariable::LocatorExtra => None,
 
             _ => get(var),
         }
@@ -152,17 +206,14 @@ where
                 NumberVariable::PageFirst => {
                     self.is_numeric(AnyVariable::Number(NumberVariable::Page))
                 }
-                NumberVariable::FirstReferenceNoteNumber => {
-                    self.position.matches(Position::Subsequent)
-                }
+                NumberVariable::FirstReferenceNoteNumber => self.has_frnn,
                 NumberVariable::CitationNumber => self.style.bibliography.is_some(),
                 _ => self.get_number(v).is_some(),
             },
             AnyVariable::Ordinary(v) => match v {
                 // Generated on demand
                 Variable::CitationLabel => true,
-                // TODO: make Hereinafter a FreeCond
-                Variable::Hereinafter => unimplemented!("Hereinafter as a FreeCond"),
+                Variable::Hereinafter => false,
                 Variable::YearSuffix => self.year_suffix,
                 _ => self.get_ordinary(v, VariableForm::Long).is_some(),
             },
@@ -174,11 +225,96 @@ where
 
     fn is_numeric(&self, var: AnyVariable) -> bool {
         match &var {
+            AnyVariable::Number(NumberVariable::Locator) => {
+                self.locator_type.is_some() && self.locator_is_numeric
+            }
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => self.has_frnn,
             AnyVariable::Number(num) => self.get_number(*num).map_or(false, |r| r.is_numeric()),
+            AnyVariable::Ordinary(v) => self
+                .reference
+                .ordinary
+                .get(v)
+                .map_or(false, |s| citeproc_parse::number::is_numeric(s)),
             _ => false,
-            // TODO: not very useful; implement for non-number variables (see CiteContext)
         }
     }
+
+    fn is_multiple(&self, var: AnyVariable) -> bool {
+        match var {
+            AnyVariable::Number(num) => self
+                .get_number(num)
+                .map_or(false, |r| citeproc_parse::number::is_multiple(r.verbatim())),
+            AnyVariable::Ordinary(v) => self
+                .reference
+                .ordinary
+                .get(&v)
+                .map_or(false, |s| citeproc_parse::number::is_multiple(s)),
+            AnyVariable::Name(v) => self.get_name(v).map_or(false, |ns| ns.len() > 1),
+            AnyVariable::Date(d) => matches!(self.get_date(d), Some(DateOrRange::Range(_, _))),
+        }
+    }
+
+    fn is_plural(&self, var: NameVariable) -> bool {
+        self.get_name(var).map_or(false, |ns| ns.len() > 1)
+    }
+
+    fn context_matches(&self, ctx: Context) -> bool {
+        matches!(ctx, Context::Citation)
+    }
+
+    fn matches_jurisdiction(&self, j: &str) -> bool {
+        self.reference
+            .ordinary
+            .get(&Variable::Jurisdiction)
+            .map_or(false, |val| {
+                val.eq_ignore_ascii_case(j)
+                    || (val.len() > j.len()
+                        && val[..j.len()].eq_ignore_ascii_case(j)
+                        && val.as_bytes()[j.len()] == b':')
+            })
+    }
+
+    fn matches_country(&self, c: &str) -> bool {
+        self.reference
+            .ordinary
+            .get(&Variable::Country)
+            .map_or_else(
+                || self.matches_jurisdiction(c),
+                |val| val.eq_ignore_ascii_case(c),
+            )
+    }
+
+    fn matches_court_class(&self, cc: &str) -> bool {
+        self.reference
+            .ordinary
+            .get(&Variable::CourtClass)
+            .map_or(false, |val| val.eq_ignore_ascii_case(cc))
+    }
+
+    fn matches_locale(&self, loc: &str) -> bool {
+        let target = self
+            .cite_lang()
+            .or_else(|| self.locale.lang.as_ref())
+            .or_else(|| self.style.default_locale.as_ref());
+        target.map_or(false, |lang| {
+            let s = lang.to_string();
+            s.eq_ignore_ascii_case(loc)
+                || (s.len() > loc.len()
+                    && s[..loc.len()].eq_ignore_ascii_case(loc)
+                    && matches!(s.as_bytes()[loc.len()], b'-' | b'_'))
+        })
+    }
+
+    fn matches_number_cond(&self, n: &str) -> bool {
+        self.get_number(NumberVariable::Number)
+            .map_or(false, |v| v.verbatim() == n)
+    }
+
+    fn matches_page_cond(&self, p: &str) -> bool {
+        self.get_number(NumberVariable::Page)
+            .map_or(false, |v| v.verbatim() == p)
+    }
+
     fn csl_type(&self) -> CslType {
         self.reference.csl_type
     }
@@ -211,11 +347,17 @@ where
 
 struct DisambCounter<'a, O: OutputFormat> {
     ctx: &'a RefContext<'a, O>,
+    macro_cache: FnvHashMap<SmartString, u32>,
+    active_macros: Vec<SmartString>,
 }
 
 impl<'a, O: OutputFormat> DisambCounter<'a, O> {
     fn new(ctx: &'a RefContext<'a, O>) -> Self {
-        DisambCounter { ctx }
+        DisambCounter {
+            ctx,
+            macro_cache: FnvHashMap::default(),
+            active_macros: Vec::new(),
+        }
     }
 }
 
@@ -228,7 +370,25 @@ impl<'a, O: OutputFormat> StyleWalker for DisambCounter<'a, O> {
         0
     }
     fn fold(&mut self, elements: &[Element], _fold_type: WalkerFoldType) -> Self::Output {
-        elements.iter().fold(0, |_acc, el| self.element(el))
+        elements
+            .iter()
+            .fold(0u32, |acc, el| acc.saturating_add(self.element(el)))
+    }
+    fn text_macro(&mut self, text: &TextElement, name: &SmartString) -> Self::Output {
+        if let Some(&cached) = self.macro_cache.get(name) {
+            return cached;
+        }
+        if self.active_macros.iter().any(|m| m == name) {
+            return 0;
+        }
+        let Some(macro_elements) = self.ctx.style.macros.get(name) else {
+            return 0;
+        };
+        self.active_macros.push(name.clone());
+        let count = self.fold(macro_elements, WalkerFoldType::Macro(text));
+        self.active_macros.pop();
+        self.macro_cache.insert(name.clone(), count);
+        count
     }
     fn choose(&mut self, choose: &Choose) -> Self::Output {
         let Choose(head, rest, last) = choose;
@@ -240,14 +400,14 @@ impl<'a, O: OutputFormat> StyleWalker for DisambCounter<'a, O> {
             let (eval_true, is_disambiguate) =
                 crate::choose::eval_conditions(&branch.0, self.ctx, std::u32::MAX);
             if is_disambiguate {
-                sum += 1;
+                sum = sum.saturating_add(1);
             }
             if eval_true {
                 let count = self.fold(&branch.1, WalkerFoldType::IfThen);
-                return sum + count;
+                return sum.saturating_add(count);
             }
         }
-        sum += self.fold(&last.0, WalkerFoldType::Else);
+        sum = sum.saturating_add(self.fold(&last.0, WalkerFoldType::Else));
         sum
     }
 }

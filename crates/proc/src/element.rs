@@ -101,16 +101,13 @@ where
             Element::Text(ref text) => {
                 match text.source {
                     TextSource::Macro(ref name) => {
-                        // TODO: be able to return errors
-                        let macro_elements = ctx
-                            .style
-                            .macros
-                            .get(name)
-                            .expect("undefined macro should not be valid CSL");
-                        // Technically, if re-running a style with a fresh IrState, you might
-                        // get an extra level of recursion before it panics. BUT, then it will
-                        // already have panicked when it was run the first time! So we're OK.
-                        // XXX: that's not quite true
+                        let macro_elements = match ctx.style.macros.get(name) {
+                            Some(els) => els,
+                            None => {
+                                log::warn!("undefined macro referenced: {}", name);
+                                return arena.new_node((IR::Rendered(None), GroupVars::Plain));
+                            }
+                        };
                         state.push_macro(name);
                         let ir_sum = sequence(
                             db,
@@ -203,6 +200,22 @@ where
                         } else {
                             GroupVars::Plain
                         };
+                        arena.new_node((IR::Rendered(content), gv))
+                    }
+                    TextSource::CustomTerm(ref name, form, plural) => {
+                        let content = renderer
+                            .text_custom_term(text, name, form, plural)
+                            .map(CiteEdgeData::Term);
+                        arena.new_node((IR::Rendered(content), GroupVars::Plain))
+                    }
+                    TextSource::CustomVariable(ref name, _form) => {
+                        let content = ctx
+                            .reference
+                            .custom(name.as_ref())
+                            .filter(|v| !v.is_empty())
+                            .map(|val| renderer.text_custom_variable(text, val))
+                            .map(CiteEdgeData::Output);
+                        let gv = GroupVars::rendered_if(content.is_some());
                         arena.new_node((IR::Rendered(content), gv))
                     }
                 }
@@ -359,9 +372,15 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
                     ..Default::default()
                 }),
             ),
-            WalkerFoldType::Substitute => {
-                todo!("use fold() to implement name element substitution")
-            }
+            WalkerFoldType::Substitute => sequence(
+                self.db,
+                &mut self.state,
+                self.ctx,
+                self.arena,
+                elements,
+                false,
+                None,
+            ),
         }
     }
 

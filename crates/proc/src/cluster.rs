@@ -45,8 +45,20 @@ pub fn built_cluster_before_output(
         })
         .collect();
 
+    for cite in &mut irs {
+        if let Some(loc) = cite.cite.locators.as_ref().and_then(|l| l.single()) {
+            if let citeproc_io::NumberLike::Str(ref s) = loc.locator {
+                if crate::number::locator_has_leading_explicit_label(s) {
+                    let gen_mut = Arc::make_mut(&mut cite.gen4);
+                    gen_mut.tree_mut().suppress_locator_label();
+                }
+            }
+        }
+    }
+
+    let should_reorder = style.citation.sort.is_some();
     if let Some(maybe_collapse) = style.citation.group_collapsing() {
-        group_by_name(&fmt, maybe_collapse, &mut irs);
+        group_by_name(&fmt, maybe_collapse, should_reorder, &mut irs);
     }
 
     // cluster mode has to be applied before group_and_collapse because it would otherwise be
@@ -88,10 +100,11 @@ pub fn built_cluster_before_output(
     }
 
     let default_locale = db.default_locale();
-    let citation_delims = layout::LayoutDelimiters::from_citation(&style.citation);
+    let citation_delims = layout::LayoutDelimiters::from_citation(&style.citation, style.class);
     let intext_delimiters = layout::LayoutDelimiters::from_intext(
         style.intext.as_ref(),
         &style.citation,
+        style.class,
         &default_locale,
     );
 
@@ -338,6 +351,7 @@ impl CiteInCluster<Markup> {
 pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
     fmt: &Markup,
     collapse: Option<Collapse>,
+    should_reorder: bool,
     cites: &mut Vec<CiteInCluster<O>>,
 ) {
     // Neat trick: same_names[None] tracks cites without a cs:names block, which helps with styles
@@ -364,6 +378,15 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
                 .and_modify(|(oix, seen_local, name_number)| {
                     // set the name number on all of them
                     cites[ix].unique_name_number = *name_number;
+
+                    // Per citeproc-js (api_cite.js:297-339), non-adjacent cites with the same
+                    // author are only reordered into a single group when `<citation><sort>` is
+                    // active. Without citation sort, preserve cite order and collapse contiguous
+                    // runs independently (e.g. `name_CiteGroupDelimiterWithYearSuffixCollapse2`).
+                    if !should_reorder {
+                        *oix = ix;
+                        return;
+                    }
 
                     // Keep cites separated by affixes together
                     // seen_local tracks whether we're the first to see this name since we reset
@@ -460,9 +483,12 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
         }
     }
 
-    fn suppress_names<O: OutputFormat>(cite: &mut CiteInCluster<O>) {
+    fn suppress_names<O: OutputFormat>(cite: &mut CiteInCluster<O>, fmt: &Markup) {
         let gen4 = Arc::make_mut(&mut cite.gen4);
-        gen4.tree_mut().suppress_names()
+        gen4.tree_mut().suppress_names();
+        if gen4.tree_ref().flatten(fmt, None).is_none() && !cite.cite.has_affix() {
+            cite.destination = WhichStream::Nowhere;
+        }
     }
 
     match collapse {
@@ -510,7 +536,12 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                 };
                 match name_run {
                     [] => log::warn!("run of same name should never be empty"),
-                    [_single] => {}
+                    [single] => {
+                        // Per citeproc-js (api_cite.js:1029): under `collapse="year"`,
+                        // `after-collapse-delimiter` separates even single-cite name runs
+                        // (falling back to `layout/@delimiter` when unset).
+                        single.own_delimiter = Some(DelimKind::AfterCollapse);
+                    }
                     [head, middle @ .., last] => {
                         head.own_delimiter = delim_for_cite(
                             head,
@@ -518,7 +549,7 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                         );
                         let mut middle_iter = middle.iter_mut().peekable();
                         while let Some(cite) = middle_iter.next() {
-                            suppress_names(cite);
+                            suppress_names(cite, fmt);
                             let next_affixed = middle_iter
                                 .peek()
                                 .map(|x| &**x)
@@ -526,7 +557,7 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                                 .map_or(false, |x| x.has_locator_or_affixes);
                             cite.own_delimiter = delim_for_cite(cite, next_affixed);
                         }
-                        suppress_names(last);
+                        suppress_names(last, fmt);
                     }
                 }
             }
@@ -539,8 +570,7 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                 let name_run_end_delim = name_run.last().and_then(|l| l.own_delimiter);
                 // suppress names in the tail.
                 for cite in &mut name_run[1..] {
-                    let gen4 = Arc::make_mut(&mut cite.gen4);
-                    gen4.tree_mut().suppress_names();
+                    suppress_names(cite, fmt);
                 }
                 let by_year = group_by_mut(name_run, |a, b| a.by_year() == b.by_year());
                 for year_run in by_year {

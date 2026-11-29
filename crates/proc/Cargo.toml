@@ -12,6 +12,8 @@ parallel = ["rayon"]
 [dependencies]
 csl = { path = "../csl" }
 citeproc-io = { path = "../io" }
+citeproc-unicode = { path = "../unicode" }
+citeproc-parse = { path = "../parse" }
 serde = "1.0.116"
 serde_derive = "1.0.116"
 fnv = "1.0.7"
@@ -26,13 +28,12 @@ lazy_static = "1.4.0"
 itertools = "0.9.0"
 smallvec = "1.4.2"
 # don't need lexical as it is only used to parse floats
-nom = { version = "6.1.2", default-features = false, features = ["std"] }
+nom = { version = "7.1.3", default-features = false, features = ["std"] }
 unic-segment = "0.9.0"
 unic-ucd-category = "0.9.0"
 indextree = "4.3.1"
 rayon = { version = "1.4.1", optional = true }
 string-interner = "0.12.0"
-lexical-sort = "0.3.1"
 
 [dev-dependencies]
 lazy_static = "1.4.0"

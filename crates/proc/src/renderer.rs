@@ -51,6 +51,15 @@ impl<'a, O: OutputFormat, I: OutputFormat> CondChecker for GenericContext<'a, O,
     forward_inner! {
         fn has_variable(&self, var: AnyVariable) -> bool;
         fn is_numeric(&self, var: AnyVariable) -> bool;
+        fn is_multiple(&self, var: AnyVariable) -> bool;
+        fn is_plural(&self, var: NameVariable) -> bool;
+        fn context_matches(&self, ctx: csl::Context) -> bool;
+        fn matches_jurisdiction(&self, j: &str) -> bool;
+        fn matches_country(&self, c: &str) -> bool;
+        fn matches_court_class(&self, cc: &str) -> bool;
+        fn matches_locale(&self, loc: &str) -> bool;
+        fn matches_number_cond(&self, n: &str) -> bool;
+        fn matches_page_cond(&self, p: &str) -> bool;
         fn is_disambiguate(&self, current_count: u32) -> bool;
         fn csl_type(&self) -> CslType;
         fn locator_type(&self) -> Option<LocatorType>;
@@ -60,6 +69,8 @@ impl<'a, O: OutputFormat, I: OutputFormat> CondChecker for GenericContext<'a, O,
         fn has_year_only(&self, dvar: DateVariable) -> bool;
         fn has_month_or_season(&self, dvar: DateVariable) -> bool;
         fn has_day(&self, dvar: DateVariable) -> bool;
+        fn custom_type(&self) -> Option<&str>;
+        fn get_custom_variable(&self, name: &str) -> Option<&str>;
     }
 }
 
@@ -81,6 +92,15 @@ impl<'a, O: OutputFormat, I: OutputFormat> GenericContext<'a, O, I> {
         cite.map_or(default_is_english, |l| l.is_english())
     }
 
+    /// Effective BCP-47 locale tag for locale-aware Unicode case conversion:
+    /// item `language` if present, else style `default-locale`, else active locale tag.
+    pub fn effective_locale(&self) -> Option<csl::Atom> {
+        self.cite_lang()
+            .or_else(|| self.style().default_locale.as_ref())
+            .or_else(|| self.locale().lang.as_ref())
+            .map(|l| csl::Atom::from(l.to_string()))
+    }
+
     /// For setting display="X" on elements, where this should only take effect in the
     /// bibliography.
     pub fn in_bibliography(&self) -> bool {
@@ -100,6 +120,9 @@ impl<'a, O: OutputFormat, I: OutputFormat> GenericContext<'a, O, I> {
     }
 
     pub fn should_add_year_suffix_hook(&self) -> bool {
+        if crate::helpers::style_uses_explicit_year_suffix(self.style()) {
+            return false;
+        }
         match self {
             GenericContext::Cit(ctx) => ctx.style.citation.disambiguate_add_year_suffix,
             GenericContext::Ref(ctx) => ctx.year_suffix,
@@ -190,20 +213,36 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         let locale = self.ctx.locale();
         debug!("number {:?}", val);
         let prf = self.page_range_format(number.variable);
-        let string = if let NumericValue::Tokens(_s, ts, true) = val {
+        let loc_type = if number.variable == NumberVariable::Locator {
+            self.ctx.locator_type().unwrap_or_default()
+        } else {
+            LocatorType::default()
+        };
+        let embedded = if matches!(
+            number.variable,
+            NumberVariable::Locator | NumberVariable::LocatorExtra
+        ) {
+            crate::number::format_embedded_locator(
+                val.verbatim(),
+                locale,
+                number.variable,
+                prf,
+                number.form,
+                loc_type,
+                csl::TermForm::Short,
+                true,
+            )
+        } else {
+            None
+        };
+        let string = if let Some(emb) = embedded {
+            emb
+        } else if let NumericValue::Tokens(_s, ts, true) = val {
             match number.form {
                 NumericForm::Roman if roman_representable(&val) => {
                     roman_lower(&ts, locale, number.variable, prf)
                 }
                 NumericForm::Ordinal | NumericForm::LongOrdinal => {
-                    let loc_type = if number.variable == NumberVariable::Locator {
-                        self.ctx
-                            .locator_type()
-                            .expect("already known that locator exists and therefore has a type")
-                    } else {
-                        // Not used
-                        LocatorType::default()
-                    };
                     let gender = locale.get_num_gender(number.variable, loc_type);
                     let long = number.form == NumericForm::LongOrdinal;
                     render_ordinal(&ts, locale, number.variable, prf, gender, long)
@@ -218,6 +257,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             text_case: number.text_case,
             quotes: self.quotes(),
             is_english: self.ctx.is_english(),
+            locale: self.ctx.effective_locale(),
             ..Default::default()
         };
         let b = fmt.ingest(&string, &options);
@@ -275,6 +315,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             quotes: self.quotes(),
             strip_periods: text.strip_periods,
             is_english: self.ctx.is_english(),
+            locale: self.ctx.effective_locale(),
             ..Default::default()
         };
         let hyper = match var {
@@ -282,6 +323,18 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             StandardVariable::Number(_) => None,
         };
         self.render_text_el(value, text, &options, hyper)
+    }
+
+    pub fn text_custom_variable(&self, text: &TextElement, value: &str) -> O::Build {
+        let options = IngestOptions {
+            text_case: text.text_case,
+            quotes: self.quotes(),
+            strip_periods: text.strip_periods,
+            is_english: self.ctx.is_english(),
+            locale: self.ctx.effective_locale(),
+            ..Default::default()
+        };
+        self.render_text_el(value, text, &options, None)
     }
 
     pub fn text_value(&self, text: &TextElement, value: &str) -> Option<O::Build> {
@@ -293,6 +346,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             quotes: self.quotes(),
             strip_periods: text.strip_periods,
             is_english: self.ctx.is_english(),
+            locale: self.ctx.effective_locale(),
             ..Default::default()
         };
         Some(self.render_text_el(value, text, &options, None))
@@ -314,6 +368,31 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     quotes: self.quotes(),
                     strip_periods: text.strip_periods,
                     is_english: self.ctx.is_english(),
+                    locale: self.ctx.effective_locale(),
+                    ..Default::default()
+                };
+                self.render_text_el(val, text, &options, None)
+            })
+    }
+
+    pub fn text_custom_term(
+        &self,
+        text: &TextElement,
+        name: &csl::Atom,
+        form: csl::TermFormExtended,
+        plural: bool,
+    ) -> Option<O::Build> {
+        let locale = self.ctx.locale();
+        locale
+            .get_custom_term(name, form, plural)
+            .filter(|x| !x.is_empty())
+            .map(|val| {
+                let options = IngestOptions {
+                    text_case: text.text_case,
+                    quotes: self.quotes(),
+                    strip_periods: text.strip_periods,
+                    is_english: self.ctx.is_english(),
+                    locale: self.ctx.effective_locale(),
                     ..Default::default()
                 };
                 self.render_text_el(val, text, &options, None)
@@ -392,6 +471,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                         strip_periods,
                         quotes: self.quotes(),
                         is_english: self.ctx.is_english(),
+                        locale: self.ctx.effective_locale(),
                         ..Default::default()
                     };
                     let b = fmt.ingest(term_text, &options);
@@ -407,21 +487,31 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         num_val: &NumericValue<'_>,
     ) -> Option<O::Build> {
         let fmt = self.fmt();
+        let (loc_type, embedded_plural) = if label.variable == NumberVariable::Locator {
+            match crate::number::embedded_locator_label_override(num_val.verbatim()) {
+                Some((ov_loc, ov_plural)) => (ov_loc.or(self.ctx.locator_type()), Some(ov_plural)),
+                None => (self.ctx.locator_type(), None),
+            }
+        } else {
+            (self.ctx.locator_type(), None)
+        };
         let selector = GenderedTermSelector::from_number_variable(
-            self.ctx.locator_type(),
+            loc_type,
             label.variable,
             label.form,
         );
         let plural = match label.plural {
-            Plural::Contextual => num_val.is_multiple(label.variable),
+            Plural::Contextual => embedded_plural.unwrap_or_else(|| num_val.is_multiple(label.variable)),
             Plural::Always => true,
             Plural::Never => false,
         };
         selector.and_then(|sel| {
             let options = IngestOptions {
                 text_case: label.text_case,
+                strip_periods: label.strip_periods,
                 quotes: self.quotes(),
                 is_english: self.ctx.is_english(),
+                locale: self.ctx.effective_locale(),
                 ..Default::default()
             };
             self.ctx

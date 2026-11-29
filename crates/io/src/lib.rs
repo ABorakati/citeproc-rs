@@ -25,6 +25,7 @@ mod cite;
 mod cluster;
 mod csl_json;
 mod date;
+pub mod extra;
 mod names;
 pub use names::TrimInPlace;
 mod numeric;
@@ -67,6 +68,8 @@ pub struct IngestOptions {
     pub quotes: LocalizedQuotes,
     pub strip_periods: bool,
     pub is_english: bool,
+    /// Optional effective BCP-47 locale tag for locale-aware Unicode case conversion.
+    pub locale: Option<csl::Atom>,
 
     /// For `flipflop_LeadingMarkupWithApostrophe.txt`
     ///

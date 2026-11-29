@@ -188,7 +188,7 @@ fn flip_flop_node(node: &MicroNode, state: &FlipFlopState) -> Result<MicroNode, 
                     flop.push_cmd(*cmd);
                     let inner = flop.font_weight;
                     if outer == inner && inner != FontWeight::Normal {
-                        flop.font_style = FontStyle::Normal;
+                        flop.font_weight = FontWeight::Normal;
                         let nodes = flip_flop_nodes(nodes, &flop);
                         Ok(MicroNode::Formatted(nodes, FormatCmd::FontWeightNormal))
                     } else if outer == inner {
@@ -257,5 +257,162 @@ fn flip_flop_node(node: &MicroNode, state: &FlipFlopState) -> Result<MicroNode, 
                 Err(out)
             }
         }
+    }
+}
+
+/// Stateful nested parenthesis flip-flopper matching `citeproc-js`
+/// `CSL.checkNestedBrace` (`src/load.js:250-280`).
+///
+/// Tracks open parenthesis nesting depth across sequential text segments
+/// (e.g. layout/citation/item affixes in `class="note"` styles) and alternates:
+/// - depth 0 -> `(`, depth 1 -> `[`, depth 2 -> `(`, ...
+/// - matching `)` closes `]` at even positive depth and `)` at odd depth.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParenFlipFlopper {
+    depth: usize,
+}
+
+impl ParenFlipFlopper {
+    pub fn new() -> Self {
+        Self { depth: 0 }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Flip-flop parentheses in `s` in-place based on current nesting depth,
+    /// updating `self.depth`.
+    pub fn update_in_place(&mut self, s: &mut crate::String) {
+        if !s.contains('(') && !s.contains(')') {
+            return;
+        }
+        let mut out = crate::String::new();
+        for ch in s.chars() {
+            match ch {
+                '(' => {
+                    if self.depth % 2 == 1 {
+                        out.push('[');
+                    } else {
+                        out.push('(');
+                    }
+                    self.depth += 1;
+                }
+                ')' => {
+                    if self.depth > 0 {
+                        if self.depth % 2 == 0 {
+                            out.push(']');
+                        } else {
+                            out.push(')');
+                        }
+                        self.depth -= 1;
+                    } else {
+                        out.push(')');
+                    }
+                }
+                _ => out.push(ch),
+            }
+        }
+        *s = out;
+    }
+
+    /// Return a new string with nested parentheses flip-flopped according to
+    /// current nesting depth, updating `self.depth`.
+    pub fn update(&mut self, s: &str) -> crate::String {
+        let mut out: crate::String = s.into();
+        self.update_in_place(&mut out);
+        out
+    }
+}
+
+fn flip_flop_parens_micros(micros: &mut [MicroNode], state: &mut ParenFlipFlopper) {
+    for micro in micros {
+        match micro {
+            MicroNode::Text(txt) => state.update_in_place(txt),
+            MicroNode::Formatted(children, _)
+            | MicroNode::Quoted { children, .. }
+            | MicroNode::NoCase(children)
+            | MicroNode::NoDecor(children) => flip_flop_parens_micros(children, state),
+        }
+    }
+}
+
+/// Flip-flop nested parentheses across an `InlineElement` tree, preserving
+/// links (`InlineElement::Linked`) untouched.
+pub fn flip_flop_parens_inlines(inlines: &mut [InlineElement]) {
+    let mut state = ParenFlipFlopper::new();
+    flip_flop_parens_inlines_with_state(inlines, &mut state);
+}
+
+fn flip_flop_parens_inlines_with_state(
+    inlines: &mut [InlineElement],
+    state: &mut ParenFlipFlopper,
+) {
+    for inline in inlines {
+        match inline {
+            InlineElement::Text(txt) => state.update_in_place(txt),
+            InlineElement::Micro(micros) => flip_flop_parens_micros(micros, state),
+            InlineElement::Formatted(children, _)
+            | InlineElement::Quoted {
+                inlines: children, ..
+            }
+            | InlineElement::Div(_, children) => {
+                flip_flop_parens_inlines_with_state(children, state)
+            }
+            InlineElement::Linked(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_paren_flipflop_note_citations() {
+        // From citeproc-js `affix_FlipflopParens.txt`
+        let mut ff = ParenFlipFlopper::new();
+        assert_eq!(
+            ff.update("Comment. (Inside parens Smith, Stephen’s Book (2000); and Jones, John’s Book (2001), ending parens)."),
+            "Comment. (Inside parens Smith, Stephen’s Book [2000]; and Jones, John’s Book [2001], ending parens)."
+        );
+        assert_eq!(ff.depth(), 0);
+
+        // Unclosed outer paren still flips inner parens
+        let mut ff2 = ParenFlipFlopper::new();
+        assert_eq!(
+            ff2.update("Comment. (Inside parens Smith, Stephen’s Book (2000); and Jones, John’s Book (2001), no ending parens."),
+            "Comment. (Inside parens Smith, Stephen’s Book [2000]; and Jones, John’s Book [2001], no ending parens."
+        );
+        assert_eq!(ff2.depth(), 1);
+    }
+
+    #[test]
+    fn test_paren_flipflop_three_levels_citation_affixes() {
+        // From citeproc-js `affix_CitationAffixes.txt`
+        let mut ff = ParenFlipFlopper::new();
+        assert_eq!(
+            ff.update("(BEFORE: Comment. (Inside parens (Smith), 2000; and (Jones), 2001, ending parens). AFTER)"),
+            "(BEFORE: Comment. [Inside parens (Smith), 2000; and (Jones), 2001, ending parens]. AFTER)"
+        );
+        assert_eq!(ff.depth(), 0);
+    }
+
+    #[test]
+    fn test_paren_flipflop_inlines_tree() {
+        let mut tree = vec![
+            InlineElement::Text("Comment. (Inside ".into()),
+            InlineElement::Micro(vec![MicroNode::Text("Book (2000)".into())]),
+            InlineElement::Text(" end).".into()),
+        ];
+        flip_flop_parens_inlines(&mut tree);
+        assert_eq!(
+            tree,
+            vec![
+                InlineElement::Text("Comment. (Inside ".into()),
+                InlineElement::Micro(vec![MicroNode::Text("Book [2000]".into())]),
+                InlineElement::Text(" end).".into()),
+            ]
+        );
     }
 }

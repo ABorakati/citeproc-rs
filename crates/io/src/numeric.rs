@@ -108,8 +108,13 @@ impl<'a> NumericValue<'a> {
     pub fn is_numeric(&self) -> bool {
         match *self {
             NumericValue::Tokens(_, _, is_numeric) => is_numeric,
-            NumericValue::Str(_) => false,
+            NumericValue::Str(ref s) => citeproc_parse::number::is_numeric(s),
         }
+    }
+    /// Determine whether the raw numeric string tests true for CSL-M `is-multiple`
+    /// (`citeproc-js` 1.4.56/1.4.58).
+    pub fn is_multiple_value(&self) -> bool {
+        citeproc_parse::number::is_multiple(self.verbatim())
     }
     pub fn is_multiple(&self, var: csl::NumberVariable) -> bool {
         match *self {
@@ -136,7 +141,7 @@ impl<'a> NumericValue<'a> {
                 }
             }
 
-            NumericValue::Str(_) => false,
+            NumericValue::Str(ref s) => citeproc_parse::number::is_plural_number(s),
         }
     }
     pub fn verbatim(&self) -> &str {
@@ -145,6 +150,27 @@ impl<'a> NumericValue<'a> {
             NumericValue::Str(s) => s,
         }
     }
+}
+
+/// Determine whether a string tests true for CSL-M `<if is-multiple="...">`,
+/// backed by `citeproc_parse::number::is_multiple` (`citeproc-js` 1.4.56/1.4.58).
+pub fn is_multiple_str(s: &str) -> bool {
+    citeproc_parse::number::is_multiple(s)
+}
+
+/// Determine whether a string tests true for CSL `<if is-numeric="...">`,
+/// backed by `citeproc_parse::number::is_numeric`.
+pub fn is_numeric_str(s: &str) -> bool {
+    citeproc_parse::number::is_numeric(s)
+}
+
+/// Parse embedded locator labels and segments from a locator string,
+/// backed by `citeproc_parse::number::parse_locator_labels`.
+pub fn parse_locator_labels(
+    input: &str,
+    default_label: Option<&str>,
+) -> Vec<citeproc_parse::LocatorSegment> {
+    citeproc_parse::number::parse_locator_labels(input, default_label)
 }
 
 // Parsing
@@ -228,7 +254,10 @@ fn sep<'a>(and_term: &'a str) -> impl Fn(&'a str) -> IResult<&'a str, NumericTok
 
 /// Parses and counts leading zeros
 fn from_digits(input: &str) -> IResult<&str, u32> {
-    nom::parse_to!(input, u32)
+    input
+        .parse::<u32>()
+        .map(|n| ("", n))
+        .map_err(|_| nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Digit)))
 }
 
 fn int(inp: &str) -> IResult<&str, NumericToken> {
@@ -318,7 +347,7 @@ fn num_alpha_num(inp: &str) -> IResult<&str, NumericToken> {
     // Split it into a sequence of numeric / non-numerics, and save the last numeric one
     let (rem, res) = fold_many1(
         alt((map(num_pre, Blk::alpha), map_parser(digit1, Blk::num))),
-        Acc::Len(0),
+        || Acc::Len(0),
         |acc, neu| match neu {
             Blk::Num(new_num_len, new_num) => match acc {
                 Acc::Len(prefix) => Acc::LenNum {
@@ -399,7 +428,7 @@ fn roman_numeral(inp: &str) -> IResult<&str, NumericToken> {
     }
     Err(nom::Err::Error(nom::error::Error::new(
         inp,
-        nom::error::ErrorKind::ParseTo,
+        nom::error::ErrorKind::Digit,
     )))
 }
 
@@ -535,4 +564,29 @@ fn test_page_first() {
         NumericValue::parse("2-5, 9").page_first().unwrap(),
         NumericValue::num(2)
     );
+}
+
+#[test]
+fn test_citeproc_parse_numeric_and_locator_helpers() {
+    assert!(is_multiple_str("1, 2"));
+    assert!(is_multiple_str("Smith & Jones"));
+    assert!(is_multiple_str("1 and 2"));
+    assert!(is_multiple_str("1 bis 5"));
+    assert!(!is_multiple_str("42"));
+
+    assert!(is_numeric_str("123/456/789"));
+    assert!(is_numeric_str("p. 5"));
+    assert!(!is_numeric_str("2nd edition"));
+
+    let nv = NumericValue::parse("pp. 12-15");
+    assert!(nv.is_numeric());
+    assert!(nv.is_multiple(csl::NumberVariable::Locator));
+
+    let segs = parse_locator_labels("sec. 4-5, p. 12", Some("page"));
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].label.as_deref(), Some("section"));
+    assert_eq!(segs[0].value, "4-5");
+    assert!(segs[0].is_plural);
+    assert_eq!(segs[1].label.as_deref(), Some("page"));
+    assert_eq!(segs[1].value, "12");
 }

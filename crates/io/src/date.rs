@@ -185,13 +185,74 @@ impl From<(Date, Date)> for DateOrRange {
     }
 }
 
+fn date_from_parsed_part(p: citeproc_parse::ParsedDatePart) -> Date {
+    let month = if let Some(m) = p.month {
+        u32::from(m)
+    } else if let Some(s) = p.season {
+        u32::from(s) + 12
+    } else {
+        0
+    };
+    let day = p.day.map(u32::from).unwrap_or(0);
+    Date {
+        year: p.year,
+        month,
+        day,
+        circa: p.circa,
+    }
+}
+
+fn date_or_range_from_parsed(parsed: citeproc_parse::ParsedDate) -> DateOrRange {
+    match parsed {
+        citeproc_parse::ParsedDate::Single(p) => DateOrRange::Single(date_from_parsed_part(p)),
+        citeproc_parse::ParsedDate::Range(p1, p2) => {
+            DateOrRange::Range(date_from_parsed_part(p1), date_from_parsed_part(p2))
+        }
+        citeproc_parse::ParsedDate::OpenRange(p) => {
+            DateOrRange::Range(date_from_parsed_part(p), Date::new(0, 0, 0))
+        }
+        citeproc_parse::ParsedDate::Literal { text, circa } => DateOrRange::Literal {
+            literal: text.into(),
+            circa,
+        },
+    }
+}
+
+impl DateOrRange {
+    /// Parse a raw/EDTF/natural-language/ISO date string using `citeproc-parse`,
+    /// gracefully falling back to [`DateOrRange::Literal`]. Never panics.
+    pub fn parse_raw(s: &str) -> Self {
+        date_or_range_from_parsed(citeproc_parse::date::parse_raw_date(s))
+    }
+}
+
 impl FromStr for DateOrRange {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Ok((_left_overs, parsed)) = range(s.as_bytes()) {
-            Ok(parsed)
-        } else {
-            Err(())
+        let nom_res = range(s.as_bytes()).ok();
+        if let Some((left_overs, parsed)) = nom_res.as_ref() {
+            if left_overs.is_empty() {
+                return Ok(parsed.clone());
+            }
+            // Preserve legacy ISO YYYY-13..18 invalid-month rejection in FromStr
+            // (EDTF seasons use 21..=24; CSL 13..=16 are internal date-parts codes).
+            if matches!(
+                *left_overs,
+                b"-13" | b"-14" | b"-15" | b"-16" | b"-17" | b"-18"
+            ) {
+                return Ok(parsed.clone());
+            }
+        }
+
+        match citeproc_parse::date::parse_raw_date(s) {
+            citeproc_parse::ParsedDate::Literal { .. } => {
+                if let Some((_left_overs, parsed)) = nom_res {
+                    Ok(parsed)
+                } else {
+                    Err(())
+                }
+            }
+            structured => Ok(date_or_range_from_parsed(structured)),
         }
     }
 }
@@ -265,6 +326,57 @@ fn test_range_parsing() {
             Date::new(1998, 0, 0),
             Date::new(2001, 0, 0)
         ))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn test_raw_and_edtf_date_parsing() {
+    // EDTF uncertainty & seasons
+    assert_eq!(
+        DateOrRange::from_str("1998?"),
+        Ok(DateOrRange::Single(Date::new_circa(1998, 0, 0)))
+    );
+    assert_eq!(
+        DateOrRange::from_str("2004-21"),
+        Ok(DateOrRange::new(2004, 13, 0))
+    );
+    assert_eq!(
+        DateOrRange::from_str("2004-24"),
+        Ok(DateOrRange::new(2004, 16, 0))
+    );
+    // Single-digit month/day & natural language
+    assert_eq!(
+        DateOrRange::from_str("2018-3-17"),
+        Ok(DateOrRange::new(2018, 3, 17))
+    );
+    assert_eq!(
+        DateOrRange::from_str("May 15, 2000"),
+        Ok(DateOrRange::new(2000, 5, 15))
+    );
+    assert_eq!(
+        DateOrRange::from_str("Spring 2005"),
+        Ok(DateOrRange::new(2005, 13, 0))
+    );
+    // BCE & open ranges
+    assert_eq!(
+        DateOrRange::from_str("44 BCE"),
+        Ok(DateOrRange::new(-44, 0, 0))
+    );
+    assert_eq!(
+        DateOrRange::from_str("2004/.."),
+        Ok(DateOrRange::Range(
+            Date::new(2004, 0, 0),
+            Date::new(0, 0, 0)
+        ))
+    );
+    // Literal fallback via parse_raw
+    assert_eq!(
+        DateOrRange::parse_raw("forthcoming"),
+        DateOrRange::Literal {
+            literal: "forthcoming".into(),
+            circa: false,
+        }
     );
 }
 

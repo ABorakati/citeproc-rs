@@ -24,7 +24,10 @@ impl Default for SortStringFormat {
 // We don't want these characters in a sort string
 fn remove_quotes(s: SmartString) -> SmartString {
     lazy::lazy_char_transform_owned(s, |c: char| {
-        if c == '\'' || c == '"' || c == ',' {
+        if matches!(
+            c,
+            '\'' | '"' | ',' | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}'
+        ) {
             None
         } else {
             Some(c)

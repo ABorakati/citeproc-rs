@@ -54,7 +54,12 @@ pub trait HtmlReader<T> {
         if tag.name == "html" || tag.name == "body" {
             // ignore <html> and <body> tags, but still parse their children
             tag.ignore_self();
-        } else if tag.name == "i" || tag.name == "b" || tag.name == "sup" || tag.name == "sub" {
+        } else if tag.name == "i"
+            || tag.name == "b"
+            || tag.name == "sc"
+            || tag.name == "sup"
+            || tag.name == "sub"
+        {
             // ok
         } else if tag.name == "span" {
             tag.allow_attribute("style");
@@ -62,6 +67,16 @@ pub trait HtmlReader<T> {
         } else {
             tag.ignore_self();
         }
+    }
+}
+
+fn is_small_caps_style(style: &str) -> bool {
+    let trimmed = style.trim().trim_end_matches(';').trim();
+    if let Some((prop, val)) = trimmed.split_once(':') {
+        prop.trim().eq_ignore_ascii_case("font-variant")
+            && val.trim().eq_ignore_ascii_case("small-caps")
+    } else {
+        false
     }
 }
 
@@ -91,17 +106,11 @@ struct PlainHtmlReader {
 impl HtmlReader<String> for PlainHtmlReader {
     fn constructor(&self, tag: &Tag, children: Vec<String>) -> Vec<String> {
         match tag.name {
-            "i" => children,
-            "b" => children,
-            "sup" => children,
-            "sub" => children,
+            "i" | "b" | "sc" | "sup" | "sub" => children,
             "span" => match tag.attrs {
-                // very specific!
-                [("style", "font-variant:small-caps;")]
-                | [("style", "font-variant: small-caps;")]
-                | [("class", "nocase")]
-                | [("class", "nodecor")] => children,
-                _ => return vec![],
+                [("style", style)] if is_small_caps_style(style) => children,
+                [("class", "nocase")] | [("class", "nodecor")] => children,
+                _ => children,
             },
             _ => return vec![],
         }
@@ -122,21 +131,17 @@ impl HtmlReader<MicroNode> for MicroHtmlReader<'_> {
         let single = match tag.name {
             "i" => MicroNode::Formatted(children, FormatCmd::FontStyleItalic),
             "b" => MicroNode::Formatted(children, FormatCmd::FontWeightBold),
+            "sc" => MicroNode::Formatted(children, FormatCmd::FontVariantSmallCaps),
             "sup" => MicroNode::Formatted(children, FormatCmd::VerticalAlignmentSuperscript),
             "sub" => MicroNode::Formatted(children, FormatCmd::VerticalAlignmentSubscript),
             "span" => match tag.attrs {
-                // very specific!
-                [("style", "font-variant:small-caps;")]
-                | [("style", "font-variant: small-caps;")] => {
+                [("style", style)] if is_small_caps_style(style) => {
                     MicroNode::Formatted(children, FormatCmd::FontVariantSmallCaps)
                 }
                 [("class", "nocase")] => MicroNode::NoCase(children),
                 [("class", "nodecor")] => MicroNode::NoDecor(children),
-                // TODO: do we really want <span class="unrecognised">Children</span> to be removed
-                // completely?
-                _ => return vec![],
+                _ => return children,
             },
-            // TODO: Same here
             _ => return vec![],
         };
         vec![single]
@@ -165,6 +170,30 @@ fn test_sanitize() {
             Text(" ".into()),
             Text(" ".into()),
             Formatted(vec![Text("Bold".into())], FontWeightBold)
+        ]
+    );
+}
+
+#[test]
+fn test_decorated_affix_tags() {
+    let external = IngestOptions {
+        is_external: true,
+        ..Default::default()
+    };
+    let parsed = MicroNode::parse("<sc>See</sc> <i>also</i> <b>note</b> <sup>1</sup><sub>a</sub>", &external);
+    use FormatCmd::*;
+    use MicroNode::*;
+    assert_eq!(
+        parsed,
+        &[
+            Formatted(vec![Text("See".into())], FontVariantSmallCaps),
+            Text(" ".into()),
+            Formatted(vec![Text("also".into())], FontStyleItalic),
+            Text(" ".into()),
+            Formatted(vec![Text("note".into())], FontWeightBold),
+            Text(" ".into()),
+            Formatted(vec![Text("1".into())], VerticalAlignmentSuperscript),
+            Formatted(vec![Text("a".into())], VerticalAlignmentSubscript),
         ]
     );
 }

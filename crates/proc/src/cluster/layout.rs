@@ -17,9 +17,17 @@ pub(crate) struct LayoutStream<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Chunk {
-    Cite { built: MarkupBuild },
+    Cite {
+        built: MarkupBuild,
+    },
     Prefix(SmartString),
-    Suffix(SmartString),
+    Suffix {
+        text: SmartString,
+        /// True when `flatten_with_affixes` appended a synthetic trailing space after
+        /// sentence/clause punctuation (`,`, `.`, `!`, `?`, `:`). Only that synthetic space
+        /// is removed in final position, preserving explicit user-supplied trailing spaces.
+        added_trailing_space: bool,
+    },
     Delim(DelimKind),
 }
 
@@ -36,9 +44,12 @@ impl Chunk {
             _ => None,
         }
     }
-    fn as_suffix_mut(&mut self) -> Option<&mut SmartString> {
+    fn as_suffix_mut(&mut self) -> Option<(&mut SmartString, bool)> {
         match self {
-            Chunk::Suffix(d) => Some(d),
+            Chunk::Suffix {
+                text,
+                added_trailing_space,
+            } => Some((text, *added_trailing_space)),
             _ => None,
         }
     }
@@ -73,13 +84,15 @@ impl<'a> LayoutStream<'a> {
     }
 
     pub(crate) fn trim_first_last_affixes(&mut self) {
-        if let Some(suffix_in_final_pos) = self
+        if let Some((suffix_in_final_pos, added_trailing_space)) = self
             .chunks
             .iter_mut()
             .nth_back(0)
             .and_then(Chunk::as_suffix_mut)
         {
-            suffix_in_final_pos.trim_end_in_place();
+            if added_trailing_space && suffix_in_final_pos.ends_with(' ') {
+                suffix_in_final_pos.pop();
+            }
         }
         if let Some(prefix_initial) = self.chunks.iter_mut().nth(0).and_then(Chunk::as_prefix_mut) {
             prefix_initial.trim_start_in_place();
@@ -102,7 +115,7 @@ impl<'a> LayoutStream<'a> {
         &mut self,
         prefix: Option<SmartString>,
         built: MarkupBuild,
-        suffix: Option<SmartString>,
+        suffix: Option<(SmartString, bool)>,
     ) {
         if let Some(pre) = prefix {
             // XXX: should also maybe rewrite a delimiter to be AfterCollapseDelimiter if it's CiteGroup
@@ -112,8 +125,11 @@ impl<'a> LayoutStream<'a> {
             self.chunks.push(Chunk::Prefix(pre))
         }
         self.chunks.push(Chunk::Cite { built });
-        if let Some(suf) = suffix {
-            self.chunks.push(Chunk::Suffix(suf))
+        if let Some((text, added_trailing_space)) = suffix {
+            self.chunks.push(Chunk::Suffix {
+                text,
+                added_trailing_space,
+            })
         }
     }
 
@@ -126,7 +142,7 @@ impl<'a> LayoutStream<'a> {
             return;
         };
         let push_chunk = match self.chunks.last_mut() {
-            Some(Chunk::Suffix(a)) => !ends_punc(&a),
+            Some(Chunk::Suffix { text, .. }) => !ends_punc(text),
             Some(Chunk::Prefix(_)) => true,
             Some(Chunk::Cite { .. }) => true,
             Some(Chunk::Delim(d)) => {
@@ -164,18 +180,27 @@ impl<'a> LayoutStream<'a> {
             is_external: true,
             ..Default::default()
         };
+        let has_cite_affix_parens = self.chunks.iter().any(|c| match c {
+            Chunk::Prefix(s) | Chunk::Suffix { text: s, .. } => {
+                s.contains('(') || s.contains(')')
+            }
+            _ => false,
+        });
         let seq = self.chunks.into_iter().filter_map(|x| match x {
             Chunk::Cite { built, .. } => Some(built),
             Chunk::Prefix(s) if !s.is_empty() => Some(fmt.ingest(&s, &external)),
-            Chunk::Suffix(s) if !s.is_empty() => Some(fmt.ingest(&s, &external)),
+            Chunk::Suffix { text: s, .. } if !s.is_empty() => Some(fmt.ingest(&s, &external)),
             Chunk::Delim(d) => delimiters.delim(d).map(|x| fmt.plain(x)),
             _ => None,
         });
-        Some(fmt.with_format(
+        let mut built = fmt.with_format(
             fmt.affixed(fmt.seq(seq), delimiters.affixes),
             delimiters.formatting,
-        ))
-        .filter(|x| !x.is_empty())
+        );
+        if delimiters.flip_flop_parens && has_cite_affix_parens {
+            fmt.flip_flop_parens(&mut built);
+        }
+        Some(built).filter(|x| !x.is_empty())
     }
 }
 
@@ -209,6 +234,7 @@ pub(crate) struct LayoutDelimiters<'a> {
     pub affixes: Option<&'a Affixes>,
     pub formatting: Option<Formatting>,
     pub and_last_delimiter: Option<SmartString>,
+    pub flip_flop_parens: bool,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -235,12 +261,30 @@ impl<'a> LayoutDelimiters<'a> {
         })
         .filter(|x| !x.is_empty())
     }
-    pub(crate) fn from_citation(citation: &'a csl::Citation) -> Self {
+    pub(crate) fn from_citation(
+        citation: &'a csl::Citation,
+        style_class: csl::StyleClass,
+    ) -> Self {
         let layout_opt = citation.layout.delimiter.as_opt_str();
-        let cite_group = citation.cite_group_delimiter.as_opt_str().unwrap_or(", ");
+        // Per citeproc-js (api_cite.js:1034-1039): explicit `cite-group-delimiter` takes
+        // precedence; otherwise in-text styles default to `", "` while note styles fall back
+        // to the layout delimiter.
+        let cite_group = citation
+            .cite_group_delimiter
+            .as_opt_str()
+            .unwrap_or_else(|| {
+                if style_class == csl::StyleClass::InText {
+                    ", "
+                } else {
+                    layout_opt.unwrap_or("")
+                }
+            });
+        // Per citeproc-js (node_datepart.js:287-293, node_text.js:115-148): `year-suffix-delimiter`
+        // falls back to explicit `cite-group-delimiter`, then to `layout/@delimiter`.
         let year_suffix = citation
             .year_suffix_delimiter
             .as_opt_str()
+            .or_else(|| citation.cite_group_delimiter.as_opt_str())
             .or(layout_opt)
             .unwrap_or("");
         let after_collapse = citation
@@ -259,16 +303,20 @@ impl<'a> LayoutDelimiters<'a> {
             affixes,
             formatting,
             and_last_delimiter: None,
+            // Per citeproc-js (load.js:251): parenthesis flip-flopping applies to note styles.
+            flip_flop_parens: style_class == csl::StyleClass::Note,
         }
     }
     pub(crate) fn from_intext(
         intext_el: Option<&'a csl::InText>,
         citation: &'a csl::Citation,
+        style_class: csl::StyleClass,
         merged_locale: &'a csl::Locale,
     ) -> Self {
-        let mut citation = LayoutDelimiters::from_citation(citation);
+        let mut citation = LayoutDelimiters::from_citation(citation, style_class);
         citation.formatting = None;
         citation.affixes = None;
+        citation.flip_flop_parens = false;
         if let Some(intext_el) = intext_el {
             let layout_opt = intext_el.layout.delimiter.as_opt_str();
             let cite_group = intext_el
@@ -300,6 +348,7 @@ impl<'a> LayoutDelimiters<'a> {
                 affixes,
                 formatting,
                 and_last_delimiter,
+                flip_flop_parens: false,
             }
         }
         citation
@@ -329,7 +378,7 @@ fn starts_punc(string: &str) -> bool {
 pub(crate) fn flatten_with_affixes(
     cite_in_cluster: &CiteInCluster<Markup>,
     fmt: &Markup,
-) -> (Option<SmartString>, MarkupBuild, Option<SmartString>) {
+) -> (Option<SmartString>, MarkupBuild, Option<(SmartString, bool)>) {
     let CiteInCluster { gen4, .. } = cite_in_cluster;
     let flattened = gen4.tree_ref().flatten_or_plain(&fmt, CSL_STYLE_ERROR);
 
@@ -337,13 +386,15 @@ pub(crate) fn flatten_with_affixes(
     // explosion for fmt.seq below. When they're empty they stay empty and don't allocate.
     //
     let mut pre = cite_in_cluster.prefix_str().map(SmartString::from);
-    let mut suf = cite_in_cluster.suffix_str().map(SmartString::from);
+    let mut suf = cite_in_cluster
+        .suffix_str()
+        .map(|s| (SmartString::from(s), false));
     if let Some(pre) = pre.as_mut() {
         if !pre.is_empty() && !pre.ends_with(' ') {
             pre.push(' ');
         }
     }
-    if let Some(suf) = suf.as_mut() {
+    if let Some((suf, added_trailing_space)) = suf.as_mut() {
         let suf_first = suf.chars().nth(0);
         if suf_first.map_or(false, |x| {
             x != ' ' && !citeproc_io::output::markup::is_punc(x)
@@ -353,9 +404,11 @@ pub(crate) fn flatten_with_affixes(
         let suf_last_punc = suf.chars().rev().nth(0).map_or(false, |x| {
             x == ',' || x == '.' || x == '!' || x == '?' || x == ':'
         });
-        // for a final position suffix, we clean up trailing whitespace later (trim_first_last_affixes)
+        // for a final position suffix, we clean up this synthetic trailing space later
+        // (trim_first_last_affixes), while preserving explicit user-supplied trailing spaces.
         if suf_last_punc {
             suf.push(' ');
+            *added_trailing_space = true;
         }
     }
     (pre, flattened, suf)
