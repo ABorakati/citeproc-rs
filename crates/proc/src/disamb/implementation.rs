@@ -10,6 +10,50 @@ use crate::prelude::*;
 use citeproc_io::output::markup::Markup;
 use csl::*;
 
+fn ref_sequence_with_stack<'c>(
+    db: &dyn IrDatabase,
+    state: &mut IrState,
+    ctx: &RefContext<'c, Markup>,
+    els: &[Element],
+    implicit_conditional: bool,
+    child_stack: Formatting,
+    own_formatting: Option<Formatting>,
+    seq_template: Option<&dyn Fn() -> RefIrSeq>,
+) -> (RefIR, GroupVars) {
+    let mut contents = Vec::with_capacity(els.len());
+    let mut overall_gv = GroupVars::new();
+
+    for el in els {
+        let (ch_ir, ch_gv) = el.ref_ir(db, ctx, state, child_stack);
+        // keep this in sync with helpers::ref_sequence and helpers::sequence
+        match &ch_ir {
+            RefIR::Edge(None) if !ch_gv.is_unresolved() => {}
+            _ => {
+                contents.push(ch_ir);
+            }
+        }
+        overall_gv = overall_gv.neighbour(ch_gv);
+    }
+
+    if !contents.iter().any(|x| !matches!(x, RefIR::Edge(None))) {
+        (RefIR::Edge(None), overall_gv)
+    } else {
+        let mut seq = if let Some(tmpl) = seq_template {
+            tmpl()
+        } else {
+            Default::default()
+        };
+        seq.contents = contents;
+        seq.formatting = own_formatting;
+        if implicit_conditional {
+            let is_empty = seq.contents.is_empty();
+            overall_gv.implicit_conditional(RefIR::Seq(seq), is_empty)
+        } else {
+            (RefIR::Seq(seq), overall_gv)
+        }
+    }
+}
+
 impl Disambiguation<Markup> for Style {
     fn ref_ir(
         &self,
@@ -19,7 +63,7 @@ impl Disambiguation<Markup> for Style {
         stack: Formatting,
     ) -> (RefIR, GroupVars) {
         let els = &self.citation.layout.elements;
-        ref_sequence(db, state, ctx, els, false, Some(stack), None)
+        ref_sequence_with_stack(db, state, ctx, els, false, stack, None, None)
     }
 }
 
@@ -32,16 +76,19 @@ impl Disambiguation<Markup> for Group {
         stack: Formatting,
     ) -> (RefIR, GroupVars) {
         // TODO: handle GroupVars
-        let stack = self.formatting.map(|mine| stack.override_with(mine));
+        let child_stack = self
+            .formatting
+            .map_or(stack, |mine| stack.override_with(mine));
         let els = &self.elements;
-        ref_sequence(
+        ref_sequence_with_stack(
             db,
             state,
             ctx,
             els,
             // implicit_conditional
             true,
-            stack,
+            child_stack,
+            self.formatting,
             Some(&|| RefIrSeq {
                 delimiter: self.delimiter.clone(),
                 affixes: self.affixes.clone(),
@@ -66,7 +113,18 @@ impl Disambiguation<Markup> for Element {
             // they are indeed free variables.
             Element::Group(g) => g.ref_ir(db, ctx, state, stack),
             Element::Names(n) => n.ref_ir(db, ctx, state, stack),
-            Element::Choose(c) => c.ref_ir(db, ctx, state, stack),
+            Element::Choose(c) => {
+                let (mut ir, gv) = c.ref_ir(db, ctx, state, stack);
+                // `Choose::ref_ir` passes `Some(stack)` through `helpers::ref_sequence` to
+                // propagate the outer formatting context to children, which also stamps
+                // `seq.formatting = Some(stack)` onto the `<choose>` RefIrSeq. `<choose>`
+                // has no XML formatting of its own (matching `IrSeq` in `choose.rs`), so
+                // clear `seq.formatting` to avoid emitting duplicate open/close tags.
+                if let RefIR::Seq(ref mut seq) = ir {
+                    seq.formatting = None;
+                }
+                (ir, gv)
+            }
             Element::Date(dt) => {
                 let var = dt.variable();
                 state.maybe_suppress_date(var, |state| dt.ref_ir(db, ctx, state, stack))
@@ -133,8 +191,11 @@ impl Disambiguation<Markup> for Element {
                                     )
                                 })
                             });
+                            let child_stack = text
+                                .formatting
+                                .map_or(stack, |mine| stack.override_with(mine));
                             return vario
-                                .map(|x| fmt.output_in_context(x, stack, None))
+                                .map(|x| fmt.output_in_context(x, child_stack, None))
                                 .map(EdgeData::Output)
                                 .map(|edge| {
                                     let label = RefIR::Edge(Some(edge));
@@ -209,13 +270,17 @@ impl Disambiguation<Markup> for Element {
                             return (RefIR::Edge(None), GroupVars::Plain);
                         }
                     };
+                    let child_stack = text
+                        .formatting
+                        .map_or(stack, |mine| stack.override_with(mine));
                     state.push_macro(name);
-                    let (seq, group_vars) = ref_sequence(
+                    let (seq, group_vars) = ref_sequence_with_stack(
                         db,
                         state,
                         ctx,
                         &macro_elements,
                         true,
+                        child_stack,
                         text.formatting,
                         Some(&|| RefIrSeq {
                             affixes: text.affixes.clone(),
@@ -249,15 +314,14 @@ impl Disambiguation<Markup> for Element {
                     _ => None,
                 };
                 if let Some(edge_data) = custom {
-                    return (RefIR::Edge(Some(edge_data)), GroupVars::Important);
+                    return (RefIR::Edge(Some(edge_data)), GroupVars::new());
                 }
                 let content = ctx
                     .get_number(var)
                     .and_then(|val| renderer.numeric_label(label, &val))
                     .map(|x| fmt.output_in_context(x, stack, None))
                     .map(EdgeData::Output);
-                let gv = GroupVars::rendered_if(content.is_some());
-                (RefIR::Edge(content), gv)
+                (RefIR::Edge(content), GroupVars::new())
             }
         }
     }

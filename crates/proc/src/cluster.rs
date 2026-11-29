@@ -81,7 +81,14 @@ pub fn built_cluster_before_output(
 
     let should_reorder = !use_grouped_sort && style.citation.sort.is_some();
     if let Some(maybe_collapse) = style.citation.group_collapsing() {
-        group_by_name(&fmt, maybe_collapse, should_reorder, &mut irs);
+        let has_citation_names = citation_has_names(&style);
+        group_by_name(
+            &fmt,
+            maybe_collapse,
+            should_reorder,
+            has_citation_names,
+            &mut irs,
+        );
     }
 
     // cluster mode has to be applied before group_and_collapse because it would otherwise be
@@ -376,16 +383,79 @@ impl CiteInCluster<Markup> {
 // Cite Grouping & Collapsing //
 ////////////////////////////////
 
+fn citation_has_names(style: &csl::Style) -> bool {
+    fn elements_have_names<'a>(
+        elements: &'a [csl::Element],
+        style: &'a csl::Style,
+        visited: &mut fnv::FnvHashSet<&'a str>,
+    ) -> bool {
+        for el in elements {
+            match el {
+                csl::Element::Names(_) => return true,
+                csl::Element::Group(g) => {
+                    if elements_have_names(&g.elements, style, visited) {
+                        return true;
+                    }
+                }
+                csl::Element::Choose(ch) => {
+                    if elements_have_names(&ch.0 .1, style, visited)
+                        || ch
+                            .1
+                            .iter()
+                            .any(|b| elements_have_names(&b.1, style, visited))
+                        || elements_have_names(&ch.2 .0, style, visited)
+                    {
+                        return true;
+                    }
+                }
+                csl::Element::Text(t) => {
+                    if let csl::TextSource::Macro(name) = &t.source {
+                        if visited.insert(name.as_str()) {
+                            if let Some(m) = style.macros.get(name) {
+                                if elements_have_names(m, style, visited) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                csl::Element::Label(_) | csl::Element::Number(_) | csl::Element::Date(_) => {}
+            }
+        }
+        false
+    }
+    let mut visited = fnv::FnvHashSet::default();
+    elements_have_names(&style.citation.layout.elements, style, &mut visited)
+}
+
+fn cite_has_non_name_collapse_blocker<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool {
+    let me = match tree.get_node() {
+        Some(node) => node.get(),
+        None => return false,
+    };
+    match &me.0 {
+        IR::Substitute => true,
+        IR::Rendered(Some(CiteEdgeData::Title(_) | CiteEdgeData::Output(_))) => true,
+        IR::Seq(_) | IR::ConditionalDisamb(_) => tree
+            .children()
+            .any(|ch| cite_has_non_name_collapse_blocker(ch)),
+        _ => false,
+    }
+}
+
 pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
     fmt: &Markup,
     collapse: Option<Collapse>,
     should_reorder: bool,
+    has_citation_names: bool,
     cites: &mut Vec<CiteInCluster<O>>,
 ) {
-    // Neat trick: same_names[None] tracks cites without a cs:names block, which helps with styles
-    // that only include a year. (What kind of style is that?
-    // magic_ImplicitYearSuffixExplicitDelimiter.txt, I guess that's the only possible reason, but
-    // ok.)
+    // `same_names[None]` is only used for nameless year-only citation styles (such as
+    // `magic_ImplicitYearSuffixExplicitDelimiter.txt`) that contain neither `<names>` nor
+    // non-locator text variables. In author-date styles, authorless cites (including cites
+    // that substituted a `<text variable="title"/>`) must keep `unique_name_number =
+    // Partial::Incomparable` so they never group or collapse with each other (matching
+    // citeproc-js `util_names_output.js:480-553` and `node_text.js:228-231`).
     let mut same_names: HashMap<Option<SmartString>, (usize, bool, Partial<u32>)> = HashMap::new();
 
     // First, group cites with the same name
@@ -400,7 +470,13 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
             let rendered = tree
                 .first_names_block()
                 .and_then(|node| tree.with_node(node).flatten(fmt, None))
-                .map(|flat| fmt.output(flat, false));
+                .map(|flat| fmt.output(flat, false))
+                .filter(|s| !s.is_empty());
+            if rendered.is_none()
+                && (has_citation_names || cite_has_non_name_collapse_blocker(tree))
+            {
+                continue;
+            }
             same_names
                 .entry(rendered)
                 .and_modify(|(oix, seen_local, name_number)| {
@@ -497,6 +573,22 @@ fn has_rendered_citation_number<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool
     }
 }
 
+fn cite_ends_with_bare_numeric<O: OutputFormat>(cite: &CiteInCluster<O>) -> bool {
+    if cite.cite.has_suffix() {
+        return false;
+    }
+    let plain_fmt = Markup::plain();
+    let Some(flat) = cite.gen4.tree_ref().flatten(&plain_fmt, None) else {
+        return false;
+    };
+    let s = plain_fmt.output(flat, false);
+    let last_tok = s
+        .rsplit(|c: char| c.is_whitespace() || c == '-' || c == '\u{2013}')
+        .next()
+        .unwrap_or("");
+    !last_tok.is_empty() && last_tok.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
     fmt: &Markup,
     collapse: Collapse,
@@ -586,7 +678,31 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                         for ignored in middle {
                             ignored.destination = WhichStream::Nowhere;
                         }
-                        last.own_delimiter = Some(DelimKind::AfterCollapse);
+                        last.own_delimiter = Some(DelimKind::Layout);
+                    }
+                }
+            }
+            // Per citeproc-js (`api_cite.js:1024-1033`, `queue.js:573-672`):
+            // Under `collapse="citation-number"` with an explicit `after-collapse-delimiter`:
+            // - Collapsed ranges and non-locator cites still join with `layout/@delimiter`
+            //   (since `have_collapsed` remains true for numeric cites).
+            // - A cite with a rendered locator uses `after-collapse-delimiter` unless it ends
+            //   with a bare numeric locator AND the following cite is a bare `citation-number`
+            //   (where citeproc-js's `NumericBlob.checkLast` promotes the next blob to
+            //   `CSL.SUCCESSOR`, emitting `layout/@delimiter`).
+            if has_explicit_after_collapse {
+                for i in 0..cites.len().saturating_sub(1) {
+                    if cites[i].destination == WhichStream::Nowhere || !cites[i].has_locator {
+                        continue;
+                    }
+                    let next_is_bare_cnum = cites[i + 1..]
+                        .iter()
+                        .find(|c| c.destination != WhichStream::Nowhere)
+                        .map_or(false, |next| {
+                            next.renders_citation_number && !next.has_locator_or_affixes
+                        });
+                    if !(next_is_bare_cnum && cite_ends_with_bare_numeric(&cites[i])) {
+                        cites[i].own_delimiter = Some(DelimKind::AfterCollapse);
                     }
                 }
             }
@@ -1350,5 +1466,257 @@ mod phase4_cluster_sort_tests {
             db.built_cluster(ClusterId::new(1)).as_str(),
             "<i>Aalto</i>, Book One This.<i>Álvarez</i>, Book Two"
         );
+    }
+
+    #[test]
+    fn authorless_substituted_cites_do_not_group_with_cite_group_delimiter() {
+        let mut db = MockProcessor::new();
+        let mut leg = Reference::empty("leg".into(), CslType::Legislation);
+        leg.ordinary
+            .insert(Variable::Title, "Data Protection Act 2018".into());
+        leg.date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2018, 0, 0)));
+
+        let mut lc = Reference::empty("lc".into(), CslType::LegalCase);
+        lc.ordinary.insert(Variable::Title, "Smith v Jones".into());
+        lc.date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2001, 0, 0)));
+
+        let mut leg_same_2020 = Reference::empty("leg2".into(), CslType::Legislation);
+        leg_same_2020
+            .ordinary
+            .insert(Variable::Title, "Data Protection Act 2018".into());
+        leg_same_2020
+            .date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2020, 0, 0)));
+
+        let mut ed1 = Reference::empty("ed1".into(), CslType::Book);
+        ed1.name
+            .insert(NameVariable::Editor, vec![person("Smith", "Alice")]);
+        ed1.ordinary.insert(Variable::Title, "Edited One".into());
+        ed1.date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2018, 0, 0)));
+
+        let mut ed2 = Reference::empty("ed2".into(), CslType::Book);
+        ed2.name
+            .insert(NameVariable::Editor, vec![person("Smith", "Alice")]);
+        ed2.ordinary.insert(Variable::Title, "Edited Two".into());
+        ed2.date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2020, 0, 0)));
+
+        db.insert_references(vec![leg, lc, leg_same_2020, ed1, ed2]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <macro name="author-short">
+                <names variable="author">
+                  <name form="short" and="symbol" delimiter=", "/>
+                  <substitute>
+                    <names variable="editor"/>
+                    <choose>
+                      <if type="legal_case legislation" match="any">
+                        <text variable="title" form="short" font-style="italic"/>
+                      </if>
+                      <else>
+                        <text variable="title" form="short" quotes="true"/>
+                      </else>
+                    </choose>
+                  </substitute>
+                </names>
+              </macro>
+              <macro name="issued-year">
+                <date variable="issued"><date-part name="year"/></date>
+              </macro>
+              <citation collapse="year" disambiguate-add-year-suffix="true">
+                <sort>
+                  <key macro="author-short"/>
+                  <key macro="issued-year"/>
+                </sort>
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <text macro="author-short"/>
+                    <text macro="issued-year"/>
+                  </group>
+                  <text variable="locator" prefix=": "/>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let c_leg = cite_with_page("leg", "5");
+        let c_lc = cite_with_page("lc", "4");
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![c_leg, c_lc],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::InText(2),
+                vec![Cite::basic("leg"), Cite::basic("leg2")],
+            ),
+            (
+                ClusterId::new(3),
+                ClusterNumber::InText(3),
+                vec![Cite::basic("ed1"), Cite::basic("ed2")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![
+            ClusterId::new(1),
+            ClusterId::new(2),
+            ClusterId::new(3),
+        ]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(<i>Data Protection Act 2018</i>, 2018: 5; <i>Smith v Jones</i>, 2001: 4)"
+        );
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "(<i>Data Protection Act 2018</i>, 2018; <i>Data Protection Act 2018</i>, 2020)"
+        );
+        assert_eq!(
+            db.built_cluster(ClusterId::new(3)).as_str(),
+            "(Smith, 2018, 2020)"
+        );
+
+        // Nameless year-only style (`magic_ImplicitYearSuffixExplicitDelimiter`) still collapses.
+        let mut db_year_only = MockProcessor::new();
+        db_year_only.insert_references(vec![
+            ref_item("y1", vec![person("Doe", "John")], 1965, "One"),
+            ref_item("y2", vec![person("Doe", "John")], 1965, "Two"),
+        ]);
+        db_year_only.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation year-suffix-delimiter="," disambiguate-add-year-suffix="true" collapse="year-suffix">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <date variable="issued"><date-part name="year"/></date>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db_year_only.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("y1"), Cite::basic("y2")],
+        )]);
+        db_year_only.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db_year_only.built_cluster(ClusterId::new(1)).as_str(),
+            "(1965a,b)"
+        );
+    }
+
+    #[test]
+    fn citation_number_after_collapse_delimiter_with_locators() {
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![
+            ref_item("n1", vec![person("One", "A.")], 2020, "T1"),
+            ref_item("n2", vec![person("Two", "B.")], 2020, "T2"),
+            ref_item("n3", vec![person("Three", "C.")], 2020, "T3"),
+            ref_item("n4", vec![person("Four", "D.")], 2020, "T4"),
+            ref_item("n5", vec![person("Five", "E.")], 2020, "T5"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation collapse="citation-number" after-collapse-delimiter="; ">
+                <sort><key variable="citation-number"/></sort>
+                <layout prefix="[" suffix="]" delimiter=", ">
+                  <text variable="citation-number"/>
+                  <group delimiter=" ">
+                    <label variable="locator" form="short" prefix=" "/>
+                    <text variable="locator"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let cite_loc = |id: &str, loc_type: LocatorType, val: &str| {
+            let mut c = Cite::basic(id);
+            c.locators = Some(Locators::Single(Locator {
+                locator: NumberLike::Str(val.into()),
+                loc_type,
+            }));
+            c
+        };
+        let mut n2_pre = Cite::basic("n2");
+        n2_pre.prefix = Some("see ".into());
+        db.init_clusters(vec![
+            // Register all 5 in order so citation-numbers are 1..5
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![
+                    Cite::basic("n1"),
+                    Cite::basic("n2"),
+                    Cite::basic("n3"),
+                    Cite::basic("n4"),
+                    Cite::basic("n5"),
+                ],
+            ),
+            // Two cites with locators -> after-collapse-delimiter ("; ")
+            (
+                ClusterId::new(2),
+                ClusterNumber::InText(2),
+                vec![
+                    cite_loc("n1", LocatorType::Paragraph, "4"),
+                    cite_loc("n2", LocatorType::Section, "5"),
+                ],
+            ),
+            // Collapsed range followed by non-adjacent cite -> layout delimiter (", ")
+            (
+                ClusterId::new(3),
+                ClusterNumber::InText(3),
+                vec![
+                    Cite::basic("n1"),
+                    Cite::basic("n2"),
+                    Cite::basic("n3"),
+                    Cite::basic("n5"),
+                ],
+            ),
+            // Bare numeric locator followed by bare citation-number -> layout delimiter (", ")
+            (
+                ClusterId::new(4),
+                ClusterNumber::InText(4),
+                vec![
+                    cite_loc("n1", LocatorType::Page, "2"),
+                    Cite::basic("n2"),
+                    Cite::basic("n3"),
+                ],
+            ),
+            // Non-numeric locator followed by bare citation-number -> after-collapse-delimiter ("; ")
+            (
+                ClusterId::new(5),
+                ClusterNumber::InText(5),
+                vec![
+                    cite_loc("n1", LocatorType::Paragraph, "4a"),
+                    Cite::basic("n2"),
+                ],
+            ),
+            // Locator followed by prefixed cite -> after-collapse-delimiter ("; ")
+            (
+                ClusterId::new(6),
+                ClusterNumber::InText(6),
+                vec![
+                    cite_loc("n1", LocatorType::Paragraph, "4"),
+                    n2_pre,
+                    Cite::basic("n3"),
+                ],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![
+            ClusterId::new(1),
+            ClusterId::new(2),
+            ClusterId::new(3),
+            ClusterId::new(4),
+            ClusterId::new(5),
+            ClusterId::new(6),
+        ]));
+        assert_eq!(db.built_cluster(ClusterId::new(2)).as_str(), "[1 para. 4; 2 sec. 5]");
+        assert_eq!(db.built_cluster(ClusterId::new(3)).as_str(), "[1\u{2013}3, 5]");
+        assert_eq!(db.built_cluster(ClusterId::new(4)).as_str(), "[1 p. 2, 2, 3]");
+        assert_eq!(db.built_cluster(ClusterId::new(5)).as_str(), "[1 para. 4a; 2]");
+        assert_eq!(db.built_cluster(ClusterId::new(6)).as_str(), "[1 para. 4; see 2, 3]");
     }
 }

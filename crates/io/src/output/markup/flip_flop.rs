@@ -81,36 +81,37 @@ fn flip_flop(
             Ok(InlineElement::Micro(nodes))
         }
         InlineElement::Formatted(ref ils, f) => {
+            // Match citeproc-js `normalDecorIsOrphan` (`src/util_processor.js:161-186`):
+            // Only suppress orphan `"normal"` declarations (`font-style="normal"`,
+            // `font-weight="normal"`, `font-variant="normal"`) when no enclosing style
+            // decoration is active. Nested non-normal CSL style attributes (e.g. `<b>`
+            // inside `<b>`, `<i>` inside `<i>`, `text-decoration="none"`) are preserved
+            // without deduplicating or flip-flopping; inline item-data `MicroNode` markup
+            // still flip-flops against `flop`.
             let mut flop = state.clone();
             let mut new_f = f;
             if let Some(fs) = f.font_style {
-                if fs == state.font_style {
+                if fs == FontStyle::Normal && state.font_style == FontStyle::Normal {
                     new_f.font_style = None;
                 }
                 flop.font_style = fs;
             }
             if let Some(fw) = f.font_weight {
-                if fw == state.font_weight {
+                if fw == FontWeight::Normal && state.font_weight == FontWeight::Normal {
                     new_f.font_weight = None;
                 }
                 flop.font_weight = fw;
             }
             if let Some(fv) = f.font_variant {
-                if fv == state.font_variant {
+                if fv == FontVariant::Normal && state.font_variant == FontVariant::Normal {
                     new_f.font_variant = None;
                 }
                 flop.font_variant = fv;
             }
             if let Some(td) = f.text_decoration {
-                if td == state.text_decoration {
-                    new_f.text_decoration = None;
-                }
                 flop.text_decoration = td;
             }
             if let Some(va) = f.vertical_alignment {
-                if va == state.vertical_alignment {
-                    new_f.vertical_alignment = None;
-                }
                 flop.vertical_alignment = va;
             }
             let nodes = flop.flip_flop_inlines(ils);
@@ -469,14 +470,19 @@ mod tests {
             )]
         );
 
-        // Nested CSL italic formatting deduplicates inner italic without flipping to normal
+        // Nested CSL italic/bold formatting is preserved (matching citeproc-js),
+        // without flipping to normal, while orphan `normal` is suppressed and inline
+        // MicroNode `<i>`/`<b>` still flip-flops against the enclosing CSL formatting.
         let italic = Formatting {
             font_style: Some(FontStyle::Italic),
             ..Default::default()
         };
         let nested = vec![InlineElement::Formatted(
             vec![InlineElement::Formatted(
-                vec![InlineElement::Text("bioRxiv".into())],
+                vec![InlineElement::Micro(vec![MicroNode::Formatted(
+                    vec![MicroNode::Text("bioRxiv".into())],
+                    FormatCmd::FontStyleItalic,
+                )])],
                 italic,
             )],
             italic,
@@ -486,11 +492,56 @@ mod tests {
             flipped_nested,
             vec![InlineElement::Formatted(
                 vec![InlineElement::Formatted(
-                    vec![InlineElement::Text("bioRxiv".into())],
-                    Formatting::default(),
+                    vec![InlineElement::Micro(vec![MicroNode::Formatted(
+                        vec![MicroNode::Text("bioRxiv".into())],
+                        FormatCmd::FontStyleNormal,
+                    )])],
+                    italic,
                 )],
                 italic,
             )]
         );
+
+        let bold = Formatting {
+            font_weight: Some(FontWeight::Bold),
+            ..Default::default()
+        };
+        let nested_bold = vec![InlineElement::Formatted(
+            vec![InlineElement::Formatted(
+                vec![InlineElement::Text("Adeyemi T".into())],
+                bold,
+            )],
+            bold,
+        )];
+        assert_eq!(state.flip_flop_inlines(&nested_bold), nested_bold);
+
+        // Orphan font-weight="normal" / font-style="normal" is stripped when no outer decoration
+        let orphan_normal = vec![InlineElement::Formatted(
+            vec![InlineElement::Text("plain".into())],
+            Formatting {
+                font_style: Some(FontStyle::Normal),
+                font_weight: Some(FontWeight::Normal),
+                font_variant: Some(FontVariant::Normal),
+                ..Default::default()
+            },
+        )];
+        assert_eq!(
+            state.flip_flop_inlines(&orphan_normal),
+            vec![InlineElement::Formatted(
+                vec![InlineElement::Text("plain".into())],
+                Formatting::default(),
+            )]
+        );
+
+        // Explicit text-decoration="none" is preserved (matches citeproc-js)
+        let td_none = Formatting {
+            text_decoration: Some(TextDecoration::None),
+            ..Default::default()
+        };
+        let td_tree = vec![InlineElement::Formatted(
+            vec![InlineElement::Text("10.1000/zinc.0001".into())],
+            td_none,
+        )];
+        assert_eq!(state.flip_flop_inlines(&td_tree), td_tree);
     }
 }

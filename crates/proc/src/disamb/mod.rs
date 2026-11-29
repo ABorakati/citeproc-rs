@@ -701,10 +701,13 @@ impl<'a> RefFreeVarsWalker<'a> {
                     // primary variables, OR if a style might suppress the primary variable earlier
                     // (which is rare; checking if none are present prunes substitute macros in
                     // giant styles while still handling fallback chains accurately).
-                    let any_present = names
-                        .variables
-                        .iter()
-                        .any(|nv| self.checker.reference.name.contains_key(nv));
+                    let any_present = names.variables.iter().any(|nv| {
+                        self.checker
+                            .reference
+                            .name
+                            .get(nv)
+                            .map_or(false, |v| !v.is_empty())
+                    });
                     if !any_present {
                         v.merge(self.walk_elements(&subst.0));
                     }
@@ -1381,28 +1384,35 @@ pub fn graph_with_stack(
             None
         })
     };
-    let mkedge_esc = |s: &str| {
+    let mkedge_affix = |s: &str| {
         RefIR::Edge(if !s.is_empty() {
-            Some(EdgeData::Output(
-                // TODO: fmt.ingest
-                fmt.output_in_context(fmt.plain(s), Default::default(), None),
-            ))
+            // Match `IrSeq::append_edges` (`ir.rs`), which pushes raw affix strings.
+            Some(EdgeData::Output(s.into()))
         } else {
             None
         })
     };
     let open_tags = &mkedge(open_tags);
     let close_tags = &mkedge(close_tags);
-    if let Some(pre) = affixes.as_ref().map(|a| mkedge_esc(&*a.prefix)) {
+    if let Some(pre) = affixes.as_ref().map(|a| mkedge_affix(&*a.prefix)) {
         spot = add_to_graph(fmt, nfa, &pre, spot, None);
     }
     spot = add_to_graph(fmt, nfa, open_tags, spot, None);
     spot = f(nfa, spot);
     spot = add_to_graph(fmt, nfa, close_tags, spot, None);
-    if let Some(suf) = affixes.as_ref().map(|a| mkedge_esc(&*a.suffix)) {
+    if let Some(suf) = affixes.as_ref().map(|a| mkedge_affix(&*a.suffix)) {
         spot = add_to_graph(fmt, nfa, &suf, spot, None);
     }
     spot
+}
+
+fn ref_ir_has_edges(ir: &RefIR) -> bool {
+    match ir {
+        RefIR::Edge(None) => false,
+        RefIR::Edge(Some(_)) => true,
+        RefIR::Name(_, nfa) => !nfa.is_empty(),
+        RefIR::Seq(seq) => seq.contents.iter().any(ref_ir_has_edges),
+    }
 }
 
 pub fn add_to_graph(
@@ -1420,6 +1430,9 @@ pub fn add_to_graph(
             to
         }
         RefIR::Seq(ref seq) => {
+            if !seq.contents.iter().any(ref_ir_has_edges) {
+                return spot;
+            }
             let RefIrSeq {
                 formatting,
                 ref contents,
@@ -1432,32 +1445,37 @@ pub fn add_to_graph(
             } = *seq;
             let affixes = affixes.as_ref();
             let mkedge = |s: &str| {
-                RefIR::Edge(if !s.is_empty() {
-                    Some(EdgeData::Output(fmt.output_in_context(
-                        fmt.plain(s),
-                        Default::default(),
-                        None,
-                    )))
-                } else {
-                    None
-                })
+                // Match `IrSeq::append_edges` (`ir.rs`), which emits an edge for every
+                // `Some(delimiter)` including `delimiter=""`.
+                RefIR::Edge(Some(EdgeData::Output(fmt.output_in_context(
+                    fmt.plain(s),
+                    Default::default(),
+                    None,
+                ))))
             };
-            let delim = override_delim
+            let effective_delim = override_delim
                 .filter(|_| should_inherit_delim)
-                .or(delimiter.as_opt_str())
-                .map(|d| mkedge(d));
-            graph_with_stack(fmt, nfa, formatting, affixes, spot, |nfa, mut spot| {
+                .or(delimiter.as_opt_str());
+            let delim = effective_delim.map(|d| mkedge(d));
+            // `<choose>` sequences (`should_inherit_delim == true`) have no own XML formatting.
+            let own_formatting = if should_inherit_delim {
+                None
+            } else {
+                formatting
+            };
+            graph_with_stack(fmt, nfa, own_formatting, affixes, spot, |nfa, mut spot| {
                 let mut seen = false;
                 for x in contents {
-                    if !matches!(x, RefIR::Edge(None)) {
-                        if seen {
-                            if let Some(d) = &delim {
-                                spot = add_to_graph(fmt, nfa, d, spot, None);
-                            }
-                        }
-                        seen = true;
+                    if !ref_ir_has_edges(x) {
+                        continue;
                     }
-                    spot = add_to_graph(fmt, nfa, x, spot, delimiter.as_opt_str());
+                    if seen {
+                        if let Some(d) = &delim {
+                            spot = add_to_graph(fmt, nfa, d, spot, None);
+                        }
+                    }
+                    seen = true;
+                    spot = add_to_graph(fmt, nfa, x, spot, effective_delim);
                 }
                 spot
             })

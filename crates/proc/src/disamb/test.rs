@@ -637,4 +637,176 @@ fn test_subsequent_author_substitute_substituted_names_and_anonymous() {
     );
 }
 
+#[test]
+fn test_formatted_macro_with_choose_preserves_year_suffix_and_givenname_disamb() {
+    // Regression test for `archeologicke-rozhledy` and ~75 styles where a formatted
+    // `<text macro="..." font-style="italic"/>` contains `<choose>` (previously
+    // `Choose::ref_ir` emitted duplicate `<i>` open/close tags in RefIR).
+    let mut db = MockProcessor::new();
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <macro name="author-short">
+    <names variable="author">
+      <name form="short" and="text" delimiter=", " initialize-with=". "/>
+    </names>
+  </macro>
+  <macro name="year-date">
+    <choose>
+      <if variable="issued">
+        <date variable="issued"><date-part name="year"/></date>
+        <text variable="year-suffix"/>
+      </if>
+      <else>
+        <text term="no date"/>
+        <text variable="year-suffix" prefix=" "/>
+      </else>
+    </choose>
+  </macro>
+  <citation disambiguate-add-year-suffix="true" disambiguate-add-names="true" disambiguate-add-givenname="true" collapse="year">
+    <layout delimiter=", " prefix="(" suffix=")">
+      <group delimiter=" ">
+        <text macro="author-short" font-style="italic"/>
+        <text macro="year-date" font-style="italic"/>
+      </group>
+    </layout>
+  </citation>
+  <bibliography>
+    <sort>
+      <key macro="author-short"/>
+      <key macro="year-date"/>
+      <key variable="title"/>
+    </sort>
+    <layout suffix=".">
+      <group font-style="italic" delimiter=" ">
+        <text macro="author-short"/>
+        <text macro="year-date"/>
+      </group>
+      <text variable="title" prefix=": "/>
+    </layout>
+  </bibliography>
+</style>"#,
+    );
+
+    let mk_ref = |id: &str, authors: &[(&str, &str)], year: i32, title: &str| {
+        let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+        r.ordinary.insert(Variable::Title, title.into());
+        r.name.insert(
+            csl::NameVariable::Author,
+            authors
+                .iter()
+                .map(|(f, g)| {
+                    citeproc_io::Name::Person(citeproc_io::PersonName {
+                        family: Some((*f).into()),
+                        given: Some((*g).into()),
+                        is_latin_cyrillic: true,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+        );
+        r.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)),
+        );
+        r
+    };
+
+    db.insert_references(vec![
+        mk_ref("b1", &[("Brandt", "Lars"), ("Ruiz", "Marisol")], 2018, "Cardiac"),
+        mk_ref("b2", &[("Brandt", "Lars"), ("Ruiz", "Marisol")], 2018, "Renal"),
+        mk_ref("a1", &[("Ahmed", "Omar")], 2016, "Screen"),
+        mk_ref("a2", &[("Ahmed", "Sara")], 2016, "Sleep"),
+    ]);
+
+    use citeproc_db::ClusterId;
+    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let c1 = interner.get_or_intern("c1");
+    let c2 = interner.get_or_intern("c2");
+    db.init_clusters(vec![
+        (
+            c1,
+            ClusterNumber::InText(1),
+            vec![Cite::basic("b1"), Cite::basic("b2")],
+        ),
+        (
+            c2,
+            ClusterNumber::InText(2),
+            vec![Cite::basic("a1"), Cite::basic("a2")],
+        ),
+    ]);
+    db.set_clusters_ordered(std::sync::Arc::new(vec![c1, c2]));
+
+    let out1 = db.built_cluster(c1);
+    assert!(
+        out1.contains("2018a") && out1.contains("2018b"),
+        "expected 2018a/2018b year suffixes, got: {}",
+        out1
+    );
+    let out2 = db.built_cluster(c2);
+    assert!(
+        out2.contains("O. Ahmed") && out2.contains("S. Ahmed"),
+        "expected given-name disambiguation, got: {}",
+        out2
+    );
+}
+
+#[test]
+fn test_empty_delimiter_group_preserves_year_suffix_dfa() {
+    // Regression test for styles using `<group delimiter="">` inside `<citation>`.
+    let mut db = MockProcessor::new();
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-year-suffix="true">
+    <layout delimiter="; " prefix="(" suffix=")">
+      <group delimiter="">
+        <names variable="author" suffix=" ">
+          <name form="short" and="text"/>
+        </names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+</style>"#,
+    );
+
+    let mk_ref = |id: &str, title: &str| {
+        let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+        r.ordinary.insert(Variable::Title, title.into());
+        r.name.insert(
+            csl::NameVariable::Author,
+            vec![citeproc_io::Name::Person(citeproc_io::PersonName {
+                family: Some("Brandt".into()),
+                given: Some("Lars".into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        r.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2018, 0, 0)),
+        );
+        r
+    };
+
+    db.insert_references(vec![mk_ref("r1", "A"), mk_ref("r2", "B")]);
+    use citeproc_db::ClusterId;
+    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let c1 = interner.get_or_intern("c1");
+    db.init_clusters(vec![(
+        c1,
+        ClusterNumber::InText(1),
+        vec![Cite::basic("r1"), Cite::basic("r2")],
+    )]);
+    db.set_clusters_ordered(std::sync::Arc::new(vec![c1]));
+
+    let out = db.built_cluster(c1);
+    assert!(
+        out.contains("2018a") && out.contains("2018b"),
+        "expected year suffixes with <group delimiter=\"\">, got: {}",
+        out
+    );
+}
+
 

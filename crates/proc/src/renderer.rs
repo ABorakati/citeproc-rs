@@ -442,8 +442,15 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 (Cow::Borrowed(string), None)
             };
         let eff_options = adjusted_options.as_ref().unwrap_or(options);
-        let (mut b, fixed_af) =
-            self.try_link(normalized_string.as_ref(), eff_options, hyper, affixes);
+        let has_inner_decor =
+            text.formatting.map_or(false, |f| f != Formatting::default()) || text.quotes;
+        let (mut b, fixed_af) = self.try_link(
+            normalized_string.as_ref(),
+            eff_options,
+            hyper,
+            affixes,
+            has_inner_decor,
+        );
         affixes = fixed_af.as_ref().or(affixes);
         b = fmt.with_format(b, text.formatting);
         b = fmt.affixed_quoted(b, affixes, self.quotes_if(text.quotes));
@@ -456,12 +463,61 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         options: &IngestOptions,
         hyper: Option<Variable>,
         affixes: Option<&Affixes>,
+        has_inner_decor: bool,
     ) -> (O::Build, Option<Affixes>) {
         let fmt = self.fmt();
         if let Some(var) = hyper {
             if let Some((link, fixed_af)) =
                 citeproc_io::output::links::try_link_affixed_opt(var, string, affixes)
             {
+                // When formatting or quotes apply to the variable (e.g.
+                // `<text variable="DOI" prefix="https://doi.org/" text-decoration="underline"/>`)
+                // and anchor wrapping (`link_anchors`) is disabled, CSL requires affixes to
+                // stay OUTSIDE formatting/quotes. `try_link_affixed_opt` folds a trailing
+                // `https://doi.org/` prefix into `Link::Id.id` for anchor generation; detect
+                // whether `fmt` renders `Link::Id` via `id` (anchors off) vs `url` (anchors on)
+                // and restore the canonical URL prefix to `affixes` when anchors are off.
+                if has_inner_decor {
+                    if let (
+                        citeproc_io::output::links::Link::Id { ref url, ref id },
+                        Some(mut restored_af),
+                    ) = (&link, fixed_af.clone())
+                    {
+                        let renders_id = fmt.output(
+                            fmt.link(citeproc_io::output::links::Link::Id {
+                                url: url.clone(),
+                                id: "a".into(),
+                            }),
+                            false,
+                        ) != fmt.output(
+                            fmt.link(citeproc_io::output::links::Link::Id {
+                                url: url.clone(),
+                                id: "b".into(),
+                            }),
+                            false,
+                        );
+                        if renders_id {
+                            if let Some((
+                                citeproc_io::output::links::Link::Id {
+                                    url: bare_url,
+                                    id: bare_id,
+                                },
+                                _,
+                            )) = citeproc_io::output::links::try_link_affixed_opt(var, string, None)
+                            {
+                                if id.ends_with(bare_id.as_str()) {
+                                    let canonical_prefix = &id[..id.len() - bare_id.len()];
+                                    restored_af.prefix.push_str(canonical_prefix);
+                                    let linked = fmt.link(citeproc_io::output::links::Link::Id {
+                                        url: bare_url,
+                                        id: bare_id,
+                                    });
+                                    return (linked, Some(restored_af));
+                                }
+                            }
+                        }
+                    }
+                }
                 let linked = fmt.link(link);
                 return (linked, fixed_af);
             }
@@ -757,6 +813,160 @@ mod phase4_renderer_tests {
             db.built_cluster(ClusterId::new(1)).as_str(),
             "His «\u{202f}Anonymous\u{202f}» Life"
         );
+    }
+
+    #[test]
+    fn doi_prefix_stays_outside_underline_when_link_anchors_disabled() {
+        // Reproduces BUG #5b from acta-hydrotechnica.csl:
+        // `<text variable="DOI" prefix="https://doi.org/" text-decoration="underline"/>`
+        let style_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <text variable="DOI" prefix="https://doi.org/" text-decoration="underline"/>
+                </layout>
+              </citation>
+            </style>"#;
+
+        // 1. With link_anchors=true (MockProcessor default), no duplicate `https://doi.org/`.
+        let mut db = MockProcessor::new();
+        let mut art = Reference::empty("a1".into(), CslType::ArticleJournal);
+        art.ordinary
+            .insert(Variable::DOI, "10.1101/zinc.2021.01.01.000001".into());
+        db.insert_references(vec![art.clone()]);
+        db.set_style_text(style_xml);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            r#"<span style="text-decoration:underline;"><a href="https://doi.org/10.1101/zinc.2021.01.01.000001">https://doi.org/10.1101/zinc.2021.01.01.000001</a></span>"#
+        );
+
+        // 2. With link_anchors=false (test suite / citeproc-js parity mode),
+        // `https://doi.org/` stays outside `<span style="text-decoration:underline;">`.
+        let fmt = Markup::Html(citeproc_io::output::markup::FormatOptions::test_suite());
+        let style = csl::Style::parse_for_test(style_xml, None).unwrap();
+        let locale = db.default_locale();
+        let ref_ctx = RefContext::from_parts(
+            &fmt,
+            &style,
+            &locale,
+            &art,
+            csl::Position::First,
+            None,
+            false,
+            false,
+            false,
+            None,
+            Arc::new(csl::Name::default()),
+            csl::CiteOrBib::Citation,
+        );
+        let renderer = Renderer::refr(&ref_ctx);
+        let text_el = match &style.citation.layout.elements[0] {
+            csl::Element::Text(t) => t,
+            _ => unreachable!(),
+        };
+        let built = renderer.text_variable(
+            text_el,
+            csl::StandardVariable::Ordinary(Variable::DOI),
+            "10.1101/zinc.2021.01.01.000001",
+        );
+        assert_eq!(
+            fmt.output(built, false).as_str(),
+            r#"https://doi.org/<span style="text-decoration:underline;">10.1101/zinc.2021.01.01.000001</span>"#
+        );
+    }
+
+    #[test]
+    fn duplicate_locator_suppressed_per_cite_while_chapter_and_trailing_label_render() {
+        // Reproduces BUG #5b from biens-symboliques-symbolic-goods.csl:
+        // `<else-if locator="page"><text variable="locator" prefix=": "/></else-if>`
+        // followed by `<text variable="locator" form="short" prefix=" "/>`.
+        let mut db = MockProcessor::new();
+        let mut book = Reference::empty("b1".into(), CslType::Book);
+        book.ordinary.insert(Variable::Title, "My Book".into());
+        db.insert_references(vec![book]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter="; ">
+                  <text variable="title"/>
+                  <group>
+                    <choose>
+                      <if locator="chapter">
+                        <label variable="locator" form="long" prefix=", "/>
+                      </if>
+                      <else-if locator="page">
+                        <text variable="locator" prefix=": "/>
+                      </else-if>
+                      <else>
+                        <label variable="locator" form="short" prefix=" "/>
+                      </else>
+                    </choose>
+                    <text variable="locator" form="short" prefix=" "/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut c_page = Cite::basic("b1");
+        c_page.locators = Some(citeproc_io::Locators::Single(citeproc_io::Locator {
+            locator: NumberLike::Str("45".into()),
+            loc_type: csl::LocatorType::Page,
+        }));
+        let mut c_chap = Cite::basic("b1");
+        c_chap.locators = Some(citeproc_io::Locators::Single(citeproc_io::Locator {
+            locator: NumberLike::Str("3".into()),
+            loc_type: csl::LocatorType::Chapter,
+        }));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![c_page, c_chap],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "My Book: 45; My Book, chapter 3"
+        );
+    }
+
+    #[test]
+    fn label_after_locator_still_renders() {
+        let mut db = MockProcessor::new();
+        let mut book = Reference::empty("b1".into(), CslType::Book);
+        book.ordinary.insert(Variable::Title, "My Book".into());
+        db.insert_references(vec![book]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <group delimiter=" ">
+                    <text variable="locator"/>
+                    <label variable="locator" form="short"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut c_page = Cite::basic("b1");
+        c_page.locators = Some(citeproc_io::Locators::Single(citeproc_io::Locator {
+            locator: NumberLike::Str("45".into()),
+            loc_type: csl::LocatorType::Page,
+        }));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![c_page],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "45 p.");
     }
 }
 

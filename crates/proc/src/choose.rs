@@ -89,6 +89,7 @@ where
                     ..Default::default()
                 }),
             );
+            flatten_nested_choose_ir(content, arena);
             maybe_leave_unresolved(disamb, content, arena)
         }
     }
@@ -103,48 +104,126 @@ impl Disambiguation<Markup> for Choose {
         stack: Formatting,
     ) -> (RefIR, GroupVars) {
         let Choose(head, rest, last) = self;
-        if let Some(els) = eval_ifthen_ref(head, ctx, &mut state.disamb_count).0 {
-            return ref_sequence(
-                db,
-                state,
-                ctx,
-                els,
-                false,
-                Some(stack),
-                Some(&|| RefIrSeq {
-                    should_inherit_delim: true,
-                    ..Default::default()
-                }),
-            );
-        }
-        for branch in rest {
-            if let Some(els) = eval_ifthen_ref(branch, ctx, &mut state.disamb_count).0 {
-                return ref_sequence(
-                    db,
-                    state,
-                    ctx,
-                    els,
-                    false,
-                    Some(stack),
-                    Some(&|| RefIrSeq {
-                        should_inherit_delim: true,
-                        ..Default::default()
-                    }),
-                );
-            }
-        }
-        ref_sequence(
+        let els = if let Some(els) = eval_ifthen_ref(head, ctx, &mut state.disamb_count).0 {
+            els
+        } else if let Some(els) = rest
+            .iter()
+            .find_map(|branch| eval_ifthen_ref(branch, ctx, &mut state.disamb_count).0)
+        {
+            els
+        } else {
+            &last.0
+        };
+        let (mut ir, gv) = ref_sequence(
             db,
             state,
             ctx,
-            &last.0,
+            els,
             false,
             Some(stack),
             Some(&|| RefIrSeq {
                 should_inherit_delim: true,
                 ..Default::default()
             }),
-        )
+        );
+        flatten_nested_choose_ref_ir(&mut ir);
+        (ir, gv)
+    }
+}
+
+/// Returns true if `seq` is a bare `<choose>` branch wrapper that carries no
+/// own formatting, affixes, delimiter, quotes, display, text-case, or implicit
+/// conditional state, and only exists to hold branch elements inheriting the
+/// enclosing group's delimiter.
+fn is_bare_choose_seq(seq: &IrSeq) -> bool {
+    seq.should_inherit_delim
+        && seq.delimiter.is_none()
+        && seq.formatting.is_none()
+        && seq.affixes.is_none()
+        && seq.quotes.is_none()
+        && seq.display.is_none()
+        && seq.text_case == TextCase::None
+        && seq.dropped_gv.is_none()
+        && !seq.is_layout
+}
+
+/// Splice direct child bare `<choose>` sequences into `node` so that nested
+/// `<choose>` elements inside `<group delimiter="...">` all sit directly under
+/// a single delimiter-inheriting sequence (matching `citeproc-js`, where
+/// `<choose>` never opens a new output group level).
+fn flatten_nested_choose_ir<O: OutputFormat>(node: NodeId, arena: &mut IrArena<O>) {
+    let is_choose_seq = match arena.get(node) {
+        Some(n) => matches!(&n.get().0, IR::Seq(seq) if seq.should_inherit_delim),
+        None => return,
+    };
+    if !is_choose_seq {
+        return;
+    }
+    let children: Vec<NodeId> = node.children(arena).collect();
+    for child in children {
+        let child_splice_gv = match arena.get(child) {
+            Some(n) => match &n.get().0 {
+                IR::Seq(seq) if is_bare_choose_seq(seq) => Some(n.get().1),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(child_gv) = child_splice_gv {
+            let grandchildren: Vec<NodeId> = child.children(arena).collect();
+            let grandchildren_gv = grandchildren.iter().fold(GroupVars::Plain, |acc, &gc| {
+                let gv = arena
+                    .get(gc)
+                    .map(|n| n.get().1)
+                    .unwrap_or(GroupVars::Plain);
+                acc.neighbour(gv)
+            });
+            for gc in grandchildren {
+                child.insert_before(gc, arena);
+            }
+            // If the inner `<choose>` dropped a Missing variable sibling during
+            // `sequence()`, preserve its Missing GroupVars so any later
+            // `overall_group_vars` recomputation still sees it.
+            if child_gv != grandchildren_gv {
+                let marker = arena.new_node((IR::Rendered(None), child_gv));
+                child.insert_before(marker, arena);
+            }
+            child.remove(arena);
+        }
+    }
+}
+
+fn is_bare_choose_ref_seq(seq: &RefIrSeq) -> bool {
+    seq.should_inherit_delim
+        && seq.delimiter.is_none()
+        && seq.formatting.is_none()
+        && seq.affixes.is_none()
+        && seq.quotes.is_none()
+        && seq.text_case == TextCase::None
+}
+
+fn flatten_nested_choose_ref_ir(ir: &mut RefIR) {
+    if let RefIR::Seq(ref mut seq) = ir {
+        if !seq.should_inherit_delim {
+            return;
+        }
+        let has_nested = seq
+            .contents
+            .iter()
+            .any(|c| matches!(c, RefIR::Seq(inner) if is_bare_choose_ref_seq(inner)));
+        if !has_nested {
+            return;
+        }
+        let old = std::mem::take(&mut seq.contents);
+        let mut flattened = Vec::with_capacity(old.len());
+        for item in old {
+            match item {
+                RefIR::Seq(inner) if is_bare_choose_ref_seq(&inner) => {
+                    flattened.extend(inner.contents);
+                }
+                other => flattened.push(other),
+            }
+        }
+        seq.contents = flattened;
     }
 }
 
@@ -168,7 +247,7 @@ where
     let IfThen(ref conditions, ref elements) = *branch;
     let (matched, disambiguate) = eval_conditions(conditions, ctx, /* phony, not used */ 0);
     let content = if matched {
-        Some(sequence(
+        let node = sequence(
             db,
             state,
             ctx,
@@ -180,7 +259,9 @@ where
                 should_inherit_delim: true,
                 ..Default::default()
             }),
-        ))
+        );
+        flatten_nested_choose_ir(node, arena);
+        Some(node)
     } else {
         None
     };
@@ -250,66 +331,95 @@ where
 {
     let features = checker.features();
 
-    let mut iter_all = cond_set.conds.iter().filter_map(|cond| {
-        Some(match cond {
-            Cond::Variable(var) => checker.has_variable(*var),
-            Cond::IsNumeric(var) => checker.is_numeric(*var),
-            Cond::Disambiguate(d) => *d == checker.is_disambiguate(current_count),
-            Cond::Type(typ) => checker.custom_type().is_none() && checker.csl_type() == *typ,
-            // None in a bibliography
-            Cond::Position(pos) => checker.position().map_or(false, |p| p.matches(*pos)),
-            Cond::Locator(typ) => checker.locator_type() == Some(*typ),
-            Cond::IsUncertainDate(dvar) => checker.is_uncertain_date(*dvar),
+    // Match citeproc-js (`attributes.js:182-202`, `517-537`): an item has at most
+    // one `type` and one `country`, so space-separated values within `@type` or
+    // `@country` are ALWAYS composed as a single `any` test before combining with
+    // the enclosing `match` (`all` / `any` / `none` / `nand`). This makes e.g.
+    // `<else-if type="post post-weblog webpage">` (default `match="all"`) work.
+    let mut type_match: Option<bool> = None;
+    let mut country_match: Option<bool> = None;
 
-            Cond::HasYearOnly(_) | Cond::HasMonthOrSeason(_) | Cond::HasDay(_)
-                if !features.condition_date_parts =>
-            {
-                return None;
+    for cond in &cond_set.conds {
+        match cond {
+            Cond::Type(typ) => {
+                let matched = checker.custom_type().is_none() && checker.csl_type() == *typ;
+                type_match = Some(type_match.unwrap_or(false) || matched);
             }
-            Cond::HasYearOnly(dvar) => checker.has_year_only(*dvar),
-            Cond::HasMonthOrSeason(dvar) => checker.has_month_or_season(*dvar),
-            Cond::HasDay(dvar) => checker.has_day(*dvar),
-            Cond::IsMultiple(var) => checker.is_multiple(*var),
-            Cond::IsPlural(nvar) => checker.is_plural(*nvar),
-            Cond::Context(ctx) => checker.context_matches(*ctx),
-            Cond::ContainerSubsequent(expected) => {
-                *expected
-                    == checker
-                        .position()
-                        .map_or(false, |p| p.matches(Position::ContainerSubsequent))
+            Cond::CustomType(t) => {
+                let matched = checker
+                    .custom_type()
+                    .map_or(false, |ct| ct.eq_ignore_ascii_case(t.as_ref()));
+                type_match = Some(type_match.unwrap_or(false) || matched);
             }
-            Cond::Jurisdiction(j) => checker.matches_jurisdiction(j),
-            Cond::Country(c) => checker.matches_country(c),
-            Cond::CourtClass(cc) => checker.matches_court_class(cc),
-            Cond::Locale(loc) => checker.matches_locale(loc),
-            Cond::Number(n) => checker.matches_number_cond(n),
-            Cond::Page(p) => checker.matches_page_cond(p),
+            Cond::Country(c) => {
+                let matched = checker.matches_country(c);
+                country_match = Some(country_match.unwrap_or(false) || matched);
+            }
+            _ => {}
+        }
+    }
 
-            Cond::CustomType(t) => checker
-                .custom_type()
-                .map_or(false, |ct| ct.eq_ignore_ascii_case(t.as_ref())),
-            Cond::CustomVariable(v) => checker
-                .get_custom_variable(v.as_ref())
-                .map_or(false, |s| !s.is_empty()),
-            Cond::CustomIsNumeric(v) => checker
-                .get_custom_variable(v.as_ref())
-                .map_or(false, |s| citeproc_parse::number::is_numeric(s)),
-            Cond::CustomCondition(attr, val) if attr.as_ref() == "is-multiple" => checker
-                .get_custom_variable(val.as_ref())
-                .map_or(false, |s| citeproc_parse::number::is_multiple(s)),
+    let mut iter_all = cond_set
+        .conds
+        .iter()
+        .filter_map(|cond| {
+            Some(match cond {
+                Cond::Type(_) | Cond::CustomType(_) | Cond::Country(_) => return None,
+                Cond::Variable(var) => checker.has_variable(*var),
+                Cond::IsNumeric(var) => checker.is_numeric(*var),
+                Cond::Disambiguate(d) => *d == checker.is_disambiguate(current_count),
+                // None in a bibliography
+                Cond::Position(pos) => checker.position().map_or(false, |p| p.matches(*pos)),
+                Cond::Locator(typ) => checker.locator_type() == Some(*typ),
+                Cond::IsUncertainDate(dvar) => checker.is_uncertain_date(*dvar),
 
-            // CSL-M and forward-compatible custom conditions not yet modeled on Reference/Cite:
-            // evaluate conservatively as false rather than panicking or vacuously matching.
-            Cond::ContainerMultiple(expected) => !*expected,
-            Cond::HasSubunit(expected) => !*expected,
-            Cond::SubJurisdiction(_)
-            | Cond::CiteForm(_)
-            | Cond::CustomLocator(_)
-            | Cond::CustomPosition(_)
-            | Cond::CustomIsPlural(_)
-            | Cond::CustomCondition(_, _) => false,
+                Cond::HasYearOnly(_) | Cond::HasMonthOrSeason(_) | Cond::HasDay(_)
+                    if !features.condition_date_parts =>
+                {
+                    return None;
+                }
+                Cond::HasYearOnly(dvar) => checker.has_year_only(*dvar),
+                Cond::HasMonthOrSeason(dvar) => checker.has_month_or_season(*dvar),
+                Cond::HasDay(dvar) => checker.has_day(*dvar),
+                Cond::IsMultiple(var) => checker.is_multiple(*var),
+                Cond::IsPlural(nvar) => checker.is_plural(*nvar),
+                Cond::Context(ctx) => checker.context_matches(*ctx),
+                Cond::ContainerSubsequent(expected) => {
+                    *expected
+                        == checker
+                            .position()
+                            .map_or(false, |p| p.matches(Position::ContainerSubsequent))
+                }
+                Cond::Jurisdiction(j) => checker.matches_jurisdiction(j),
+                Cond::CourtClass(cc) => checker.matches_court_class(cc),
+                Cond::Locale(loc) => checker.matches_locale(loc),
+                Cond::Number(n) => checker.matches_number_cond(n),
+                Cond::Page(p) => checker.matches_page_cond(p),
+
+                Cond::CustomVariable(v) => checker
+                    .get_custom_variable(v.as_ref())
+                    .map_or(false, |s| !s.is_empty()),
+                Cond::CustomIsNumeric(v) => checker
+                    .get_custom_variable(v.as_ref())
+                    .map_or(false, |s| citeproc_parse::number::is_numeric(s)),
+                Cond::CustomCondition(attr, val) if attr.as_ref() == "is-multiple" => checker
+                    .get_custom_variable(val.as_ref())
+                    .map_or(false, |s| citeproc_parse::number::is_multiple(s)),
+
+                // CSL-M and forward-compatible custom conditions not yet modeled on Reference/Cite:
+                // evaluate conservatively as false rather than panicking or vacuously matching.
+                Cond::ContainerMultiple(expected) => !*expected,
+                Cond::HasSubunit(expected) => !*expected,
+                Cond::SubJurisdiction(_)
+                | Cond::CiteForm(_)
+                | Cond::CustomLocator(_)
+                | Cond::CustomPosition(_)
+                | Cond::CustomIsPlural(_)
+                | Cond::CustomCondition(_, _) => false,
+            })
         })
-    });
+        .chain(type_match.into_iter())
+        .chain(country_match.into_iter());
 
     run_matcher(&mut iter_all, &cond_set.match_type)
 }
@@ -543,5 +653,123 @@ mod phase3_choose_and_locale_tests {
         let sorted = db.sorted_refs();
         let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids, vec!["r2", "r1"]);
+    }
+
+    #[test]
+    fn multi_type_condition_without_match_any_matches_any_type() {
+        // Reproduces BUG #2 from accident-analysis-and-prevention.csl & acta-paediatrica.csl:
+        // `<else-if type="post post-weblog webpage">` omits `match="any"` (defaults to `match="all"`).
+        let mut db = MockProcessor::new();
+        let mut web = Reference::empty("w1".into(), CslType::Webpage);
+        web.ordinary
+            .insert(Variable::Title, "Guidance on data sharing".into());
+        web.ordinary
+            .insert(Variable::URL, "https://example.org/guidance".into());
+
+        let mut book = Reference::empty("b1".into(), CslType::Book);
+        book.ordinary.insert(Variable::Title, "Some Book".into());
+        book.ordinary
+            .insert(Variable::URL, "https://example.org/book".into());
+
+        db.insert_references(vec![web, book]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <choose>
+                    <if type="post post-weblog webpage">
+                      <group delimiter=" ">
+                        <text value="URL"/>
+                        <text variable="URL"/>
+                      </group>
+                    </if>
+                    <else-if type="book chapter" variable="URL">
+                      <text value="BOOK-URL"/>
+                    </else-if>
+                  </choose>
+                  <choose>
+                    <if type="post webpage" match="none">
+                      <text value=" [not-web]"/>
+                    </if>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("w1"), Cite::basic("b1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(
+            out.as_str(),
+            "URL <a href=\"https://example.org/guidance\">https://example.org/guidance</a> | BOOK-URL [not-web]"
+        );
+    }
+
+    #[test]
+    fn nested_choose_inside_delimited_group_inherits_delimiter() {
+        // Reproduces BUG #5a from apa-fr-provost.csl (`legal_case` container-title macro):
+        // `<group delimiter=" " prefix=", "><choose><if ...><choose><else>...</else></choose></if></choose></group>`
+        let mut db = MockProcessor::new();
+        let mut case = Reference::empty("c1".into(), CslType::LegalCase);
+        case.ordinary
+            .insert(Variable::Title, "Smith v Jones".into());
+        case.ordinary
+            .insert(Variable::ContainerTitle, "Law Reports".into());
+        case.number.insert(
+            csl::NumberVariable::Volume,
+            citeproc_io::NumberLike::Str("1".into()),
+        );
+        case.number.insert(
+            csl::NumberVariable::Page,
+            citeproc_io::NumberLike::Str("45".into()),
+        );
+        db.insert_references(vec![case]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <text variable="title"/>
+                </layout>
+              </citation>
+              <bibliography>
+                <layout suffix=".">
+                  <text variable="title"/>
+                  <group delimiter=" " prefix=", ">
+                    <choose>
+                      <if variable="container-title">
+                        <choose>
+                          <if type="legislation"/>
+                          <else>
+                            <text variable="volume"/>
+                            <text variable="container-title"/>
+                            <group delimiter=" ">
+                              <text term="section" form="symbol"/>
+                              <text variable="section"/>
+                            </group>
+                            <text variable="page"/>
+                          </else>
+                        </choose>
+                      </if>
+                    </choose>
+                  </group>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("c1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib = db.get_bibliography_map();
+        let entry = bib.get(&Atom::from("c1")).unwrap();
+        assert_eq!(entry.as_str(), "Smith v Jones, 1 Law Reports 45.");
     }
 }

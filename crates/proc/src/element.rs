@@ -2,6 +2,18 @@ use crate::helpers::plain_text_element;
 use crate::prelude::*;
 use csl::{style::*, variables::*};
 
+/// Match citeproc-js (`node_text.js:299-302`, `node_number.js:110-114`):
+/// once `locator` or `locator-extra` has rendered in a cite, suppress any
+/// subsequent `<text>` or `<number>` rendering of the same variable in that cite.
+fn mark_locator_done(state: &mut IrState, var: NumberVariable) {
+    if matches!(var, NumberVariable::Locator | NumberVariable::LocatorExtra) {
+        let was_sub = state.name_override.in_substitute;
+        state.name_override.in_substitute = true;
+        let _: Option<()> = state.maybe_suppress_num(var, |_| None);
+        state.name_override.in_substitute = was_sub;
+    }
+}
+
 impl<'c, O, I> Proc<'c, O, I> for Citation
 where
     O: OutputFormat,
@@ -182,10 +194,16 @@ where
                                 ctx.get_ordinary(v, form)
                                     .map(|val| renderer.text_variable(text, var, &val))
                             }),
-                            StandardVariable::Number(v) => state.maybe_suppress_num(v, |_| {
-                                ctx.get_number(v)
-                                    .map(|val| renderer.text_number_variable(text, v, &val))
-                            }),
+                            StandardVariable::Number(v) => {
+                                let res = state.maybe_suppress_num(v, |_| {
+                                    ctx.get_number(v)
+                                        .map(|val| renderer.text_number_variable(text, v, &val))
+                                });
+                                if res.is_some() {
+                                    mark_locator_done(state, v);
+                                }
+                                res
+                            }
                         };
                         let content = content.map(CiteEdgeData::from_standard_variable(var, false));
                         let gv = GroupVars::rendered_if(content.is_some());
@@ -233,7 +251,17 @@ where
 
             Element::Label(ref label) => {
                 let var = label.variable;
-                let content = if state.is_suppressed_num(var) {
+                // Match citeproc-js (`attributes.js:211-240`): `<label>` does not
+                // check `done_vars` for `locator`/`locator-extra`, so `<text
+                // variable="locator"/><label variable="locator"/>` still renders
+                // its label, while a separate duplicate `<group><label
+                // variable="locator"/><text variable="locator"/></group>` is still
+                // suppressed because `<text variable="locator"/>` is Missing.
+                let content = if !matches!(
+                    var,
+                    NumberVariable::Locator | NumberVariable::LocatorExtra
+                ) && state.is_suppressed_num(var)
+                {
                     None
                 } else {
                     let num_val = ctx.get_number(var);
@@ -251,6 +279,9 @@ where
                         .map(|val| renderer.number(number, &val))
                         .map(CiteEdgeData::Output)
                 });
+                if content.is_some() {
+                    mark_locator_done(state, var);
+                }
                 let gv = GroupVars::rendered_if(content.is_some());
                 arena.new_node((IR::Rendered(content), gv))
             }
@@ -428,6 +459,9 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
                 .map(|val| renderer.number(number, &val))
                 .map(CiteEdgeData::Output)
         });
+        if content.is_some() {
+            mark_locator_done(state, var);
+        }
         let gv = GroupVars::rendered_if(content.is_some());
         arena.new_node((IR::Rendered(content), gv))
     }
