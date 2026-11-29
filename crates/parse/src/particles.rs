@@ -644,6 +644,27 @@ mod tests {
         assert_eq!(p.family, "Aubignac");
         assert_eq!(p.given.as_deref(), Some("François Hédelin"));
         assert_eq!(p.dropping_particle.as_deref(), Some("d'"));
+
+        // Hyphenated lowercase given names must NOT strip `-ho`/`-yeon`/`-de` into dropping_particle
+        let p = parse_name_particles("Lee", Some("Joon-ho"), None, None, None);
+        assert_eq!(p.family, "Lee");
+        assert_eq!(p.given.as_deref(), Some("Joon-ho"));
+        assert_eq!(p.dropping_particle, None);
+        assert_eq!(p.non_dropping_particle, None);
+
+        let p = parse_name_particles("Park", Some("Seo-yeon"), None, None, None);
+        assert_eq!(p.family, "Park");
+        assert_eq!(p.given.as_deref(), Some("Seo-yeon"));
+        assert_eq!(p.dropping_particle, None);
+
+        let p = parse_name_particles("Smith", Some("Jean-de"), None, None, None);
+        assert_eq!(p.given.as_deref(), Some("Jean-de"));
+        assert_eq!(p.dropping_particle, None);
+
+        // Space-delimited particle after a hyphenated given name IS extracted
+        let p = parse_name_particles("Doe", Some("Anne-Marie de"), None, None, None);
+        assert_eq!(p.given.as_deref(), Some("Anne-Marie"));
+        assert_eq!(p.dropping_particle.as_deref(), Some("de"));
     }
 
     #[test]

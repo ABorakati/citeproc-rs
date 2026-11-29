@@ -101,6 +101,18 @@ fn flip_flop(
                 }
                 flop.font_variant = fv;
             }
+            if let Some(td) = f.text_decoration {
+                if td == state.text_decoration {
+                    new_f.text_decoration = None;
+                }
+                flop.text_decoration = td;
+            }
+            if let Some(va) = f.vertical_alignment {
+                if va == state.vertical_alignment {
+                    new_f.vertical_alignment = None;
+                }
+                flop.vertical_alignment = va;
+            }
             let nodes = flop.flip_flop_inlines(ils);
             Ok(InlineElement::Formatted(nodes, new_f))
         }
@@ -207,6 +219,22 @@ fn flip_flop_node(node: &MicroNode, state: &FlipFlopState) -> Result<MicroNode, 
                         flop.font_variant = FontVariant::Normal;
                         let nodes = flip_flop_nodes(nodes, &flop);
                         Ok(MicroNode::Formatted(nodes, FormatCmd::FontVariantNormal))
+                    } else if outer == inner {
+                        let nodes = flip_flop_nodes(nodes, &flop);
+                        Err(nodes)
+                    } else {
+                        let nodes = flip_flop_nodes(nodes, &flop);
+                        Ok(MicroNode::Formatted(nodes, *cmd))
+                    }
+                }
+                FormatCmd::TextDecorationUnderline | FormatCmd::TextDecorationNone => {
+                    let outer = state.text_decoration;
+                    flop.push_cmd(*cmd);
+                    let inner = flop.text_decoration;
+                    if outer == inner && inner != TextDecoration::None {
+                        flop.text_decoration = TextDecoration::None;
+                        let nodes = flip_flop_nodes(nodes, &flop);
+                        Ok(MicroNode::Formatted(nodes, FormatCmd::TextDecorationNone))
                     } else if outer == inner {
                         let nodes = flip_flop_nodes(nodes, &flop);
                         Err(nodes)
@@ -413,6 +441,56 @@ mod tests {
                 InlineElement::Micro(vec![MicroNode::Text("Book [2000]".into())]),
                 InlineElement::Text(" end).".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn test_flip_flop_text_decoration_and_nested_formatting() {
+        let state = FlipFlopState::default();
+        let underline = Formatting {
+            text_decoration: Some(TextDecoration::Underline),
+            ..Default::default()
+        };
+        let tree = vec![InlineElement::Formatted(
+            vec![InlineElement::Micro(vec![MicroNode::NoDecor(vec![
+                MicroNode::Text("plain".into()),
+            ])])],
+            underline,
+        )];
+        let flipped = state.flip_flop_inlines(&tree);
+        assert_eq!(
+            flipped,
+            vec![InlineElement::Formatted(
+                vec![InlineElement::Micro(vec![MicroNode::Formatted(
+                    vec![MicroNode::Text("plain".into())],
+                    FormatCmd::TextDecorationNone
+                )])],
+                underline,
+            )]
+        );
+
+        // Nested CSL italic formatting deduplicates inner italic without flipping to normal
+        let italic = Formatting {
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        };
+        let nested = vec![InlineElement::Formatted(
+            vec![InlineElement::Formatted(
+                vec![InlineElement::Text("bioRxiv".into())],
+                italic,
+            )],
+            italic,
+        )];
+        let flipped_nested = state.flip_flop_inlines(&nested);
+        assert_eq!(
+            flipped_nested,
+            vec![InlineElement::Formatted(
+                vec![InlineElement::Formatted(
+                    vec![InlineElement::Text("bioRxiv".into())],
+                    Formatting::default(),
+                )],
+                italic,
+            )]
         );
     }
 }

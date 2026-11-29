@@ -926,7 +926,11 @@ static FULL_MONTY_PLAIN: phf::Map<&'static [u8], Option<&'static str>> = phf_map
 use unic_segment::Words;
 
 pub fn ends_with_full_stop(els: &[InlineElement], top: bool) -> bool {
-    let last = match els.last() {
+    let last = match els
+        .iter()
+        .rev()
+        .find(|e| !matches!(e, InlineElement::Text(t) if t.trim().is_empty()))
+    {
         Some(l) => l,
         None => return false,
     };
@@ -949,7 +953,11 @@ pub fn ends_with_full_stop(els: &[InlineElement], top: bool) -> bool {
             return micro_ends_fs(micros, top);
 
             fn micro_ends_fs(micros: &[MicroNode], top: bool) -> bool {
-                let mlast = match micros.last() {
+                let mlast = match micros
+                    .iter()
+                    .rev()
+                    .find(|n| !matches!(n, MicroNode::Text(t) if t.trim().is_empty()))
+                {
                     Some(l) => l,
                     None => return false,
                 };

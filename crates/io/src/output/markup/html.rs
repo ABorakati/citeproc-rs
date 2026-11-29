@@ -43,7 +43,10 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter().rev() {
-            if *cmd == FormatCmd::DisplayRightInline {
+            if matches!(
+                *cmd,
+                FormatCmd::DisplayRightInline | FormatCmd::DisplayBlock | FormatCmd::DisplayIndent
+            ) {
                 let tlen = self.dest.trim_end_matches(' ').len();
                 self.dest.truncate(tlen)
             }
@@ -290,6 +293,37 @@ mod tests {
         assert_eq!(
             fmt.output(fmt.link(unsafe_link), false),
             "gopher://example.com"
+        );
+    }
+
+    #[test]
+    fn test_display_block_trims_trailing_space() {
+        use csl::DisplayMode;
+        let fmt = Markup::test_html();
+
+        let block = fmt.with_display(fmt.plain("DOI 10.1000/zinc.0025. "), Some(DisplayMode::Block), true);
+        assert_eq!(
+            fmt.output(block, false),
+            r#"<div class="csl-block">DOI 10.1000/zinc.0025.</div>"#
+        );
+
+        let indent = fmt.with_display(fmt.plain("Note text. "), Some(DisplayMode::Indent), true);
+        assert_eq!(
+            fmt.output(indent, false),
+            r#"<div class="csl-indent">Note text.</div>"#
+        );
+
+        let right = fmt.with_display(fmt.plain("Right text. "), Some(DisplayMode::RightInline), true);
+        assert_eq!(
+            fmt.output(right, false),
+            r#"<div class="csl-right-inline">Right text.</div>"#
+        );
+
+        // `csl-left-margin` preserves trailing space (e.g. `1. `)
+        let left = fmt.with_display(fmt.plain("1. "), Some(DisplayMode::LeftMargin), true);
+        assert_eq!(
+            fmt.output(left, false),
+            r#"<div class="csl-left-margin">1. </div>"#
         );
     }
 }

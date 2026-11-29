@@ -97,13 +97,17 @@ impl<'a> NumericValue<'a> {
         NumericValue::Tokens(format!("{}", i).into(), vec![Num(i)], true)
     }
     pub fn page_first(&self) -> Option<Self> {
-        self.first_num().map(NumericValue::num)
-    }
-    fn first_num(&self) -> Option<u32> {
-        match *self {
-            NumericValue::Tokens(_, ref ts, _) => ts.get(0).and_then(|token| token.get_num()),
-            NumericValue::Str(_) => None,
+        let first = crate::extra::extract_page_first(self.verbatim().trim())?;
+        if first.is_empty() {
+            return None;
         }
+        let parsed = match NumericValue::parse_full(&first, "and") {
+            NumericValue::Tokens(_, ts, is_num) => {
+                NumericValue::Tokens(Cow::Owned(first), ts, is_num)
+            }
+            NumericValue::Str(_) => NumericValue::Str(Cow::Owned(first)),
+        };
+        Some(parsed)
     }
     pub fn is_numeric(&self) -> bool {
         match *self {
@@ -564,6 +568,35 @@ fn test_page_first() {
         NumericValue::parse("2-5, 9").page_first().unwrap(),
         NumericValue::num(2)
     );
+    assert_eq!(
+        NumericValue::parse("e418-e427").page_first().unwrap(),
+        NumericValue::Tokens("e418".into(), vec![afxd("e", 418, "")], true)
+    );
+    assert_eq!(
+        NumericValue::parse("e123").page_first().unwrap(),
+        NumericValue::Tokens("e123".into(), vec![afxd("e", 123, "")], true)
+    );
+    assert_eq!(
+        NumericValue::parse("e000145").page_first().unwrap(),
+        NumericValue::Tokens("e000145".into(), vec![afxd("e000", 145, "")], true)
+    );
+    assert_eq!(
+        NumericValue::parse("S12-S15").page_first().unwrap(),
+        NumericValue::Tokens("S12".into(), vec![afxd("S", 12, "")], true)
+    );
+    assert_eq!(
+        NumericValue::parse("xiv-xx").page_first().unwrap(),
+        NumericValue::Tokens("xiv".into(), vec![Roman(14, false)], true)
+    );
+    assert_eq!(
+        NumericValue::parse("A-B").page_first().unwrap(),
+        NumericValue::Str("A".into())
+    );
+    assert_eq!(
+        NumericValue::parse("54\\-57").page_first().unwrap(),
+        NumericValue::Tokens("54\\-57".into(), vec![afxd("54-", 57, "")], true)
+    );
+    assert_eq!(NumericValue::parse("").page_first(), None);
 }
 
 #[test]

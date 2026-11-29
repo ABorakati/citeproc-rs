@@ -222,11 +222,11 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
                 });
                 cnum
             };
-            let mut keyed: Vec<(CiteId, Option<(Option<Demoting>, u32)>)> = (*cites)
+            let mut keyed: Vec<(CiteId, Option<Demoting>)> = (*cites)
                 .iter()
                 .copied()
                 .map(|a| {
-                    let key = getter(&a).map(|a_cnum| {
+                    let key = getter(&a).and_then(|a_cnum| {
                         let demoting = with_cite_context(
                             db,
                             a,
@@ -249,27 +249,175 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
                             },
                         );
                         log::debug!("sort items for {:?}: {:?}", a_cnum, demoting);
-                        (demoting, a_cnum.get())
+                        demoting
                     });
                     (a, key)
                 })
                 .collect();
-            keyed.sort_by(|(_, ka), (_, kb)| match (ka, kb) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Less,
-                (Some(_), None) => Ordering::Greater,
-                (Some((da, seq_a)), Some((db_opt, seq_b))) => {
-                    // Match citeproc-js `Comparifier.compareKeys` (registry.js:708-713):
-                    // break ties across equal citation sort keys using bibliography sequence order.
-                    compare_opt_demoting(da.as_ref(), db_opt.as_ref(), &collator)
-                        .then_with(|| seq_a.cmp(seq_b))
-                }
+            // Match citeproc-js `Comparifier.compareCompositeKeys` (registry.js:708-718):
+            // `compareCompositeKeys(a, b)` invokes `compareKeys(a[1], b[1])` where `a[1]` is the
+            // cite item object whose `.seq` is `undefined`. Equal citation sort keys therefore
+            // compare Equal, and stable sorting preserves citation input order.
+            keyed.sort_by(|(_, ka), (_, kb)| {
+                compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
             });
             let neu: Vec<CiteId> = keyed.into_iter().map(|(id, _)| id).collect();
             cites = Arc::new(neu);
         }
         ClusterData { id, number, cites }
     })
+}
+
+/// Performs citeproc-js grouped citation sorting (`node_citation.js:45-62`, `api_cite.js:306-346`)
+/// using the disambiguated rendered first-names `authorstring` of each cite.
+///
+/// In `citeproc-js`, when `grouped_sort` is active (in-text style with `collapse` or non-note
+/// non-numeric style with `cite-group-delimiter`, plus non-empty `<citation><sort>`):
+/// 1. Compute normal `<citation><sort>` keys `[k1, k2, ...]` for each cite.
+/// 2. Prepend the disambiguated `authorstring` (plain text of the first `<names>` block) as key 0
+///    with direction copied from `k1`, and stably sort by `[authorstring, k1, k2, ...]`.
+/// 3. Walk the sorted cites `i = 0..len`; for each contiguous run of equal `authorstring`, record
+///    `anchor_idx` = index of the first cite in that run, and replace key 0 with `(k1[anchor_idx], i)`.
+/// 4. Stably sort by `[(k1[anchor_idx], i), k1, k2, ...]` with key 0's direction copied from `k1`.
+pub(crate) fn grouped_sort_cluster(
+    db: &dyn IrDatabase,
+    irs: &mut Vec<crate::cluster::CiteInCluster<Markup>>,
+) {
+    let style = db.style();
+    let sort = match style.citation.sort.as_ref() {
+        Some(s) if !s.keys.is_empty() && irs.len() > 1 => s,
+        _ => return,
+    };
+    let sorted_refs_arc = db.sorted_refs();
+    let (_keys, citation_numbers_by_id) = &*sorted_refs_arc;
+    let max_cnum = citation_numbers_by_id.len() as u32;
+    let lang = db.default_lang().to_string();
+    let key_collator = make_collator(&lang);
+    // citeproc-js `getSortCompare` (sort.js:9-13) uses `ignorePunctuation: true, numeric: true`
+    // for authorstring comparison (e.g. `disambiguate_ByCiteIncremental2`).
+    let author_collator = LocaleCollator::new(&lang);
+    let plain_fmt = Markup::plain();
+
+    let dir0 = sort.keys[0].direction;
+    let is_desc0 = dir0 == Some(SortDirection::Descending);
+
+    struct Entry {
+        orig_idx: usize,
+        authorstring: SmartString,
+        demoting: Option<Demoting>,
+        anchor_step1_idx: usize,
+        step1_pos: usize,
+    }
+
+    let mut entries: Vec<Entry> = irs
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, cite_in_cluster)| {
+            let tree = cite_in_cluster.gen4.tree_ref();
+            let authorstring = tree
+                .first_names_block()
+                .and_then(|node| tree.with_node(node).flatten(&plain_fmt, None))
+                .map(|flat| plain_fmt.output(flat, false))
+                .unwrap_or_default();
+            let cite_id = cite_in_cluster.cite_id;
+            let demoting = db
+                .reference(cite_in_cluster.cite.ref_id.clone())
+                .and_then(|refr| citation_numbers_by_id.get(&refr.id).cloned())
+                .and_then(|a_cnum| {
+                    with_cite_context(
+                        db,
+                        cite_id,
+                        a_cnum.cited_only(),
+                        None,
+                        true,
+                        None,
+                        |mut a_ctx| {
+                            ctx_sort_items(
+                                db,
+                                CiteOrBib::Citation,
+                                &mut a_ctx,
+                                a_cnum,
+                                sort,
+                                max_cnum,
+                            )
+                        },
+                    )
+                });
+            Entry {
+                orig_idx,
+                authorstring,
+                demoting,
+                anchor_step1_idx: 0,
+                step1_pos: 0,
+            }
+        })
+        .collect();
+
+    // Pass 1: stably sort by [authorstring (dir0), ...citation sort keys]
+    entries.sort_by(|a, b| {
+        let auth_ord = author_collator.compare(&a.authorstring, &b.authorstring);
+        let auth_ord = if is_desc0 {
+            auth_ord.reverse()
+        } else {
+            auth_ord
+        };
+        auth_ord.then_with(|| {
+            compare_opt_demoting(a.demoting.as_ref(), b.demoting.as_ref(), &key_collator)
+        })
+    });
+
+    // Rewrite key 0 for each contiguous authorstring group to (first_key_of_group_head, i)
+    let mut group_head = 0usize;
+    for i in 0..entries.len() {
+        if i == 0 || entries[i].authorstring != entries[group_head].authorstring {
+            group_head = i;
+        }
+        entries[i].anchor_step1_idx = group_head;
+        entries[i].step1_pos = i;
+    }
+
+    // Pass 2: stably sort indices by [(first_key[anchor], step1_pos) (dir0), ...citation sort keys]
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&ia, &ib| {
+        let ea = &entries[ia];
+        let eb = &entries[ib];
+        let anchor_a = entries[ea.anchor_step1_idx]
+            .demoting
+            .as_ref()
+            .and_then(|d| d.items.first());
+        let anchor_b = entries[eb.anchor_step1_idx]
+            .demoting
+            .as_ref()
+            .and_then(|d| d.items.first());
+        let key0_ord = match (anchor_a, anchor_b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(ka), Some(kb)) => Demoting::cmp_item(ka, kb, &key_collator),
+        };
+        key0_ord
+            .then_with(|| {
+                let pos_ord = ea.step1_pos.cmp(&eb.step1_pos);
+                if is_desc0 {
+                    pos_ord.reverse()
+                } else {
+                    pos_ord
+                }
+            })
+            .then_with(|| {
+                compare_opt_demoting(ea.demoting.as_ref(), eb.demoting.as_ref(), &key_collator)
+            })
+    });
+
+    // Reorder `irs` in-place via indexed extraction
+    let mut slots: Vec<Option<crate::cluster::CiteInCluster<Markup>>> =
+        irs.drain(..).map(Some).collect();
+    for idx in order {
+        let orig = entries[idx].orig_idx;
+        if let Some(cite) = slots[orig].take() {
+            irs.push(cite);
+        }
+    }
 }
 
 /// May be None if the cite's reference does not exist.
@@ -351,50 +499,44 @@ fn compare_name_lists(a: &[SmartString], b: &[SmartString], collator: &LocaleCol
 }
 
 impl Demoting {
+    fn cmp_item(aa: &SortItem, bb: &SortItem, collator: &LocaleCollator) -> Ordering {
+        let dir = aa.direction;
+        debug_assert_eq!(dir, bb.direction);
+        use SortValue::*;
+        let (ordering, demoted) = match (&aa.value, &bb.value) {
+            (Cnum(a), Cnum(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), Ord::cmp),
+            (Macro(a), Macro(b)) => {
+                compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| x.cmp_with(y, collator))
+            }
+            (OrdinaryVariable(a), OrdinaryVariable(b)) => {
+                compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| collator.compare(x, y))
+            }
+            (Number(a), Number(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                x.partial_cmp(y).unwrap_or(Ordering::Equal)
+            }),
+            (Names(a), Names(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                compare_name_lists(x, y, collator)
+            }),
+            (Date(a), Date(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                compare_date_or_range(x, y, collator)
+            }),
+            _ => (Ordering::Equal, None),
+        };
+        match (dir, demoted) {
+            // Wants to be reversed, but overridden by demotion
+            (_, Some(Demoted::Left)) => Ordering::Greater,
+            (_, Some(Demoted::Right)) => Ordering::Less,
+            (Some(SortDirection::Descending), _) => ordering.reverse(),
+            _ => ordering,
+        }
+    }
+
     fn cmp_with(&self, other: &Self, collator: &LocaleCollator) -> Ordering {
         debug_assert_eq!(self.items.len(), other.items.len());
 
         let mut ord = Ordering::Equal;
         for (aa, bb) in self.items.iter().zip(other.items.iter()) {
-            let dir = aa.direction;
-            debug_assert_eq!(dir, bb.direction);
-            use SortValue::*;
-            let (ordering, demoted) = match (&aa.value, &bb.value) {
-                (Cnum(a), Cnum(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), Ord::cmp),
-                (Macro(a), Macro(b)) => {
-                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
-                        x.cmp_with(y, collator)
-                    })
-                }
-                (OrdinaryVariable(a), OrdinaryVariable(b)) => {
-                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
-                        collator.compare(x, y)
-                    })
-                }
-                (Number(a), Number(b)) => {
-                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
-                        x.partial_cmp(y).unwrap_or(Ordering::Equal)
-                    })
-                }
-                (Names(a), Names(b)) => {
-                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
-                        compare_name_lists(x, y, collator)
-                    })
-                }
-                (Date(a), Date(b)) => {
-                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
-                        compare_date_or_range(x, y, collator)
-                    })
-                }
-                _ => (Ordering::Equal, None),
-            };
-            ord = match (dir, demoted) {
-                // Wants to be reversed, but overridden by demotion
-                (_, Some(Demoted::Left)) => Ordering::Greater,
-                (_, Some(Demoted::Right)) => Ordering::Less,
-                (Some(SortDirection::Descending), _) => ordering.reverse(),
-                _ => ordering,
-            };
+            ord = Self::cmp_item(aa, bb, collator);
             if ord != Ordering::Equal {
                 break;
             }

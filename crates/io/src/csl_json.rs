@@ -910,15 +910,9 @@ impl<'de> Deserialize<'de> for OptDate {
                     // ignore any additional entries in the array
                     while let Some(_) = seq.next_element::<IgnoredAny>()? {}
 
-                    let month = if month >= 1 && month <= 16 {
-                        month
-                    } else if month >= 21 && month <= 24 {
-                        month - 8
-                    } else {
-                        0
-                    };
-                    let day = if day >= 1 && day <= 31 { day } else { 0 };
-                    Ok(OptDate(Some(Date::new(year, month as u32, day as u32))))
+                    let month = Date::normalize_month_part(month);
+                    let day = if day >= 1 && day <= 31 { day as u32 } else { 0 };
+                    Ok(OptDate(Some(Date::new(year, month, day))))
                 } else {
                     while let Some(_) = seq.next_element::<IgnoredAny>()? {}
                     Ok(OptDate(None))
@@ -1153,6 +1147,7 @@ impl<'de> Deserialize<'de> for MaybeDate {
                                         let normalized_season = match unsigned {
                                             1..=4 => Some(unsigned),
                                             13..=16 => Some(unsigned - 12),
+                                            17..=20 => Some(unsigned - 16),
                                             21..=24 => Some(unsigned - 20),
                                             _ => None,
                                         };

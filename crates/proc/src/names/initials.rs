@@ -18,7 +18,34 @@ enum GivenNameToken<'n> {
     Other(&'n str),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TaggedToken<'n> {
+    open: &'n str,
+    token: GivenNameToken<'n>,
+    close: &'n str,
+}
+
 use self::GivenNameToken::*;
+
+/// Emit an initialized token's text with `with` (e.g. `". "`) while placing any
+/// non-whitespace prefix of `with` inside `close` tags and trailing whitespace
+/// outside `close` tags, matching `citeproc-js` (`CSL.Util.Names.mergetag`):
+/// `("<b>", "J", "</b>", ". ")` => `"<b>J.</b> "`.
+fn push_initialized_with_tags(
+    build: &mut String,
+    open: &str,
+    write_init: impl FnOnce(&mut String),
+    close: &str,
+    with: &str,
+) {
+    let non_ws = with.trim_end();
+    let ws = &with[non_ws.len()..];
+    build.push_str(open);
+    write_init(build);
+    build.push_str(non_ws);
+    build.push_str(close);
+    build.push_str(ws);
+}
 
 pub fn initialize<'n>(
     given_name: &'n str,
@@ -37,7 +64,8 @@ pub fn initialize<'n>(
         let mut state = State::Start;
         let mut build = String::with_capacity(given_name.len());
 
-        let mut process_token = |token: GivenNameToken| {
+        let mut process_token = |tagged: TaggedToken| {
+            let TaggedToken { open, token, close } = tagged;
             state = match token {
                 Name(ref n) => {
                     if initialize {
@@ -46,35 +74,44 @@ pub fn initialize<'n>(
                             build.truncate(build.trim_end().len());
                             build.push(' ');
                         }
-                        // name_LongAbbreviation.txt i.e. GIven => Gi.
-                        if n.chars().any(|c| c.is_lowercase()) {
-                            let mut iter = n.chars();
-                            let mut seen_one = false;
-                            while let Some(c) = iter.next() {
-                                let upper = c.is_uppercase();
-                                if upper && seen_one {
-                                    build.extend(c.to_lowercase());
-                                    continue;
-                                } else if upper {
-                                    build.push(c);
-                                    seen_one = true;
-                                    continue;
-                                } else if !seen_one {
-                                    build.push(c);
+                        push_initialized_with_tags(
+                            &mut build,
+                            open,
+                            |build| {
+                                // name_LongAbbreviation.txt i.e. GIven => Gi.
+                                if n.chars().any(|c| c.is_lowercase()) {
+                                    let mut iter = n.chars();
+                                    let mut seen_one = false;
+                                    while let Some(c) = iter.next() {
+                                        let upper = c.is_uppercase();
+                                        if upper && seen_one {
+                                            build.extend(c.to_lowercase());
+                                            continue;
+                                        } else if upper {
+                                            build.push(c);
+                                            seen_one = true;
+                                            continue;
+                                        } else if !seen_one {
+                                            build.push(c);
+                                        }
+                                        break;
+                                    }
+                                } else if let Some(first) = n.chars().next() {
+                                    build.push(first);
                                 }
-                                break;
-                            }
-                        } else {
-                            build.push(n.chars().nth(0).unwrap());
-                        }
-                        build.push_str(with);
+                            },
+                            close,
+                            with,
+                        );
                         State::AfterInitial
                     } else {
                         if state != State::Start {
                             build.truncate(build.trim_end().len());
                             build.push(' ');
                         }
+                        build.push_str(open);
                         build.push_str(n);
+                        build.push_str(close);
                         State::AfterName
                     }
                 }
@@ -84,13 +121,45 @@ pub fn initialize<'n>(
                         build.truncate(build.trim_end().len());
                         build.push(' ');
                     }
-                    build.push_str(n);
-                    build.push_str(with);
+                    push_initialized_with_tags(
+                        &mut build,
+                        open,
+                        |build| build.push_str(n),
+                        close,
+                        with,
+                    );
                     State::AfterInitial
                 }
                 HyphenSegment(ref n) => {
-                    if n.chars().nth(0).map_or(true, |c| c.is_lowercase()) {
-                        state
+                    let starts_lowercase = n.chars().next().map_or(true, |c| c.is_lowercase());
+                    if starts_lowercase {
+                        if !initialize {
+                            if initialize_with_hyphens {
+                                build.truncate(build.trim_end().len());
+                                build.push('-');
+                            } else if state != State::Start {
+                                build.truncate(build.trim_end().len());
+                                build.push(' ');
+                            }
+                            build.push_str(open);
+                            build.push_str(n);
+                            build.push_str(close);
+                            State::AfterName
+                        } else if !initialize_with_hyphens {
+                            // citeproc-js replaces '-' with ' ' before initializing when
+                            // initialize-with-hyphen="false", so "Joon-ho" becomes "J ho".
+                            if state != State::Start {
+                                build.truncate(build.trim_end().len());
+                                build.push(' ');
+                            }
+                            build.push_str(open);
+                            build.push_str(n);
+                            build.push_str(close);
+                            State::AfterName
+                        } else {
+                            // name_LowercaseSurnameSuffix.txt: "Guo-ping" => "G"
+                            state
+                        }
                     } else if initialize {
                         if initialize_with_hyphens {
                             // Trim trailing whitespace from the previous with, as you don't want
@@ -98,12 +167,28 @@ pub fn initialize<'n>(
                             build.truncate(build.trim_end().len());
                             build.push('-');
                         }
-                        build.push(n.chars().nth(0).unwrap());
-                        build.push_str(with);
+                        push_initialized_with_tags(
+                            &mut build,
+                            open,
+                            |build| {
+                                if let Some(first) = n.chars().next() {
+                                    build.push(first);
+                                }
+                            },
+                            close,
+                            with,
+                        );
                         State::AfterInitial
                     } else {
-                        build.push('-');
+                        if initialize_with_hyphens {
+                            build.push('-');
+                        } else if state != State::Start {
+                            build.truncate(build.trim_end().len());
+                            build.push(' ');
+                        }
+                        build.push_str(open);
                         build.push_str(n);
+                        build.push_str(close);
                         State::AfterName
                     }
                 }
@@ -113,7 +198,9 @@ pub fn initialize<'n>(
                         build.truncate(build.trim_end().len());
                         build.push(' ');
                     }
+                    build.push_str(open);
                     build.push_str(n);
+                    build.push_str(close);
                     State::AfterName
                 }
             }
@@ -134,7 +221,7 @@ use nom::{
     bytes::complete::{take_while, take_while1, take_while_m_n},
     character::complete::char as nom_char,
     combinator::{map, opt, recognize, rest},
-    sequence::{preceded, terminated, tuple},
+    sequence::{terminated, tuple},
     IResult,
 };
 
@@ -146,8 +233,44 @@ use nom::{
 // Ma   => [Name("Ma")]
 // aa   => [Other("aa")]
 
+/// Parse zero or more leading opening/inline HTML tags (`<b>`, `<i>`, `<span ...>`, etc.)
+/// or closing tags (`</b>`, `</span>`, etc.).
+fn html_tag(inp: &str) -> IResult<&str, &str> {
+    recognize(tuple((
+        nom_char('<'),
+        take_while1(|c: char| c != '>' && c != '<'),
+        nom_char('>'),
+    )))(inp)
+}
+
+fn leading_html_tags(inp: &str) -> (&str, &str) {
+    let mut rem = inp;
+    while let Ok((next, _)) = html_tag(rem) {
+        rem = next;
+    }
+    let consumed = inp.len() - rem.len();
+    (&inp[..consumed], rem)
+}
+
+fn trailing_close_tags(inp: &str) -> (&str, &str) {
+    let mut rem = inp;
+    while rem.starts_with("</") {
+        if let Ok((next, _)) = html_tag(rem) {
+            rem = next;
+        } else {
+            break;
+        }
+    }
+    let consumed = inp.len() - rem.len();
+    (&inp[..consumed], rem)
+}
+
 fn uppercase_char(inp: &str) -> IResult<&str, &str> {
     take_while_m_n(1, 1, |c: char| c.is_uppercase())(inp)
+}
+
+fn normal(c: char) -> bool {
+    !(c == '.' || c == '-' || c == '<' || c == '>')
 }
 
 // Don't need to be certain there's a dot on the end, as the whole-string-no-dots case is
@@ -156,7 +279,7 @@ fn uppercase_char(inp: &str) -> IResult<&str, &str> {
 // "Ph."  => ["Ph"]
 fn without_dot(inp: &str) -> IResult<&str, &str> {
     alt((
-        recognize(tuple((uppercase_char, take_while(|c: char| c != '.')))),
+        recognize(tuple((uppercase_char, take_while(normal)))),
         uppercase_char,
     ))(inp)
 }
@@ -171,10 +294,9 @@ fn initial_maybe_dot(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     )(inp)
 }
 
-// "P" => "P"
-// "Ph" => "Ph"
+// "P." => "P"
 // "Ph." => "Ph"
-// "PA" => "P" with remaining "A"
+// "PA." => "PA"
 fn initial_with_dot(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     map(
         terminated(without_dot, nom_char('.')),
@@ -182,11 +304,7 @@ fn initial_with_dot(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     )(inp)
 }
 
-fn normal(c: char) -> bool {
-    !(c == '.' || c == '-')
-}
-
-// Anything starting with uppercase and no dots in it.
+// Anything starting with uppercase and no dots/hyphens/tags in it.
 fn name(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     map(
         recognize(tuple((uppercase_char, take_while1(normal)))),
@@ -194,11 +312,20 @@ fn name(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     )(inp)
 }
 
-fn hyphen(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
-    map(
-        preceded(nom_char('-'), take_while1(normal)),
-        GivenNameToken::HyphenSegment,
-    )(inp)
+fn hyphen(inp: &str) -> IResult<&str, TaggedToken<'_>> {
+    let (after_dash, _) = nom_char('-')(inp)?;
+    let (open, after_open) = leading_html_tags(after_dash);
+    let (after_seg, seg) = take_while1(normal)(after_open)?;
+    let (after_dot, _) = opt(nom_char('.'))(after_seg)?;
+    let (close, rem) = trailing_close_tags(after_dot);
+    Ok((
+        rem,
+        TaggedToken {
+            open,
+            token: GivenNameToken::HyphenSegment(seg),
+            close,
+        },
+    ))
 }
 
 // E.g. "de"
@@ -206,11 +333,39 @@ fn other(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     map(rest, GivenNameToken::Other)(inp)
 }
 
-fn token(inp: &str, state: IterState) -> IResult<&str, GivenNameToken<'_>> {
-    match state {
-        IterState::Start => alt((hyphen, initial_with_dot, name, initial_maybe_dot, other))(inp),
-        IterState::TriedFull => alt((hyphen, initial_maybe_dot, other))(inp),
+fn tagged_token(inp: &str, state: IterState) -> IResult<&str, TaggedToken<'_>> {
+    if let Ok(res) = hyphen(inp) {
+        return Ok(res);
     }
+    let (open, after_open) = leading_html_tags(inp);
+    if after_open.is_empty() {
+        // Standalone tags with no text after them: preserve as Other
+        return Ok((
+            "",
+            TaggedToken {
+                open: "",
+                token: GivenNameToken::Other(inp),
+                close: "",
+            },
+        ));
+    }
+    let (after_tok, tok) = match state {
+        IterState::Start => alt((initial_with_dot, name, initial_maybe_dot, other))(after_open)?,
+        IterState::TriedFull => alt((initial_maybe_dot, other))(after_open)?,
+    };
+    let (close, mut rem) = trailing_close_tags(after_tok);
+    // Handle a trailing dot placed immediately after a closing tag, e.g. `<b>J</b>.`
+    if matches!(tok, GivenNameToken::Initial(_)) && rem.starts_with('.') {
+        rem = &rem[1..];
+    }
+    Ok((
+        rem,
+        TaggedToken {
+            open,
+            token: tok,
+            close,
+        },
+    ))
 }
 
 #[derive(Copy, Clone)]
@@ -219,18 +374,53 @@ enum IterState {
     TriedFull,
 }
 
-fn tokenize<'a>(given_name: &'a str) -> impl Iterator<Item = GivenNameToken<'a>> {
+/// Split `given_name` on ASCII spaces outside `<...>` HTML tags so attributes
+/// such as `<span style="font-variant: small-caps;">John</span>` are never split.
+fn split_words_preserving_tags(given_name: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut in_tag = false;
+    let mut start = 0;
+    for (idx, ch) in given_name.char_indices() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            ' ' if !in_tag => {
+                if start < idx {
+                    words.push(&given_name[start..idx]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < given_name.len() {
+        words.push(&given_name[start..]);
+    }
+    words
+}
+
+fn tokenize<'a>(given_name: &'a str) -> impl Iterator<Item = TaggedToken<'a>> {
     struct TokenIter<'a> {
         state: IterState,
         remain: &'a str,
     }
 
     impl<'a> Iterator for TokenIter<'a> {
-        type Item = GivenNameToken<'a>;
+        type Item = TaggedToken<'a>;
         fn next(&mut self) -> Option<Self::Item> {
             if self.remain.is_empty() {
                 None
-            } else if let Ok((remainder, token)) = token(self.remain, self.state) {
+            } else if let Ok((remainder, token)) = tagged_token(self.remain, self.state) {
+                if remainder.len() >= self.remain.len() {
+                    // Guard against zero-progress loops on malformed input
+                    let fallback = self.remain;
+                    self.remain = "";
+                    return Some(TaggedToken {
+                        open: "",
+                        token: GivenNameToken::Other(fallback),
+                        close: "",
+                    });
+                }
                 self.state = IterState::TriedFull;
                 self.remain = remainder;
                 Some(token)
@@ -240,9 +430,8 @@ fn tokenize<'a>(given_name: &'a str) -> impl Iterator<Item = GivenNameToken<'a>>
         }
     }
 
-    given_name
-        .split(' ')
-        .filter(|x| !x.is_empty())
+    split_words_preserving_tags(given_name)
+        .into_iter()
         .flat_map(|word| TokenIter {
             state: IterState::Start,
             remain: word,
@@ -252,7 +441,7 @@ fn tokenize<'a>(given_name: &'a str) -> impl Iterator<Item = GivenNameToken<'a>>
 #[test]
 fn test_tokenize() {
     fn tok(inp: &str) -> Vec<GivenNameToken<'_>> {
-        tokenize(inp).collect()
+        tokenize(inp).map(|t| t.token).collect()
     }
     assert_eq!(
         &tok("Ph. M.E.")[..],
@@ -355,3 +544,60 @@ fn test_initialize_false_period_space() {
     assert_eq!(init("好 好"), "好 好");
     assert_eq!(init("Immel, Ph. M.E."), "Immel, Ph. M. E.")
 }
+
+#[test]
+fn test_in_text_markup_initialize_and_normalize() {
+    assert_eq!(
+        initialize("<b>John</b> Quiggly", true, Some(". "), true),
+        "<b>J.</b> Q."
+    );
+    assert_eq!(
+        initialize("<b>John</b>-Quiggly", true, Some(". "), true),
+        "<b>J.</b>-Q."
+    );
+    assert_eq!(
+        initialize("<b>J</b> Q", true, Some(". "), true),
+        "<b>J.</b> Q."
+    );
+    assert_eq!(
+        initialize("<b>J</b>-Q", true, Some(". "), true),
+        "<b>J.</b>-Q."
+    );
+    assert_eq!(
+        initialize("<b>J</b> Q", false, Some(". "), true),
+        "<b>J.</b> Q."
+    );
+    assert_eq!(
+        initialize("<b>John</b> Q", false, Some(". "), true),
+        "<b>John</b> Q."
+    );
+    assert_eq!(
+        initialize("<i><b>John</b></i>-<i>Quiggly</i>", true, Some(". "), true),
+        "<i><b>J.</b></i>-<i>Q.</i>"
+    );
+    assert_eq!(
+        initialize(
+            r#"<span style="font-variant: small-caps;">John</span> Q"#,
+            true,
+            Some(". "),
+            true
+        ),
+        r#"<span style="font-variant: small-caps;">J.</span> Q."#
+    );
+}
+
+#[test]
+fn test_lowercase_hyphenated_given_names() {
+    // MLA 9 / Chicago Notes / OSCOLA: initialize="false" preserves lowercase hyphen segments
+    assert_eq!(initialize("Joon-ho", false, Some(". "), true), "Joon-ho");
+    assert_eq!(initialize("Joon-ho", false, Some(""), true), "Joon-ho");
+    assert_eq!(initialize("Seo-yeon", false, Some(". "), true), "Seo-yeon");
+    // AMA / GB/T 7714: initialize="true", initialize-with-hyphen="false" replaces '-' with ' '
+    assert_eq!(initialize("Joon-ho", true, Some(""), false), "J ho");
+    assert_eq!(initialize("Seo-yeon", true, Some(""), false), "S yeon");
+    assert_eq!(initialize("Joon-ho", true, Some(". "), false), "J. ho");
+    // name_LowercaseSurnameSuffix.txt: initialize="true", initialize-with-hyphen="true"
+    assert_eq!(initialize("Guo-ping", true, Some(""), true), "G");
+    assert_eq!(initialize("Joon-ho", true, Some(""), true), "J");
+}
+

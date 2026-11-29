@@ -238,9 +238,7 @@ where
         match var {
             AnyVariable::Number(v) => match v {
                 NumberVariable::Locator => self.locator_type.is_some(),
-                NumberVariable::PageFirst => {
-                    self.is_numeric(AnyVariable::Number(NumberVariable::Page))
-                }
+                NumberVariable::PageFirst => self.get_number(NumberVariable::PageFirst).is_some(),
                 NumberVariable::FirstReferenceNoteNumber => self.has_frnn,
                 NumberVariable::CitationNumber => self.style.bibliography.is_some(),
                 _ => self.get_number(v).is_some(),

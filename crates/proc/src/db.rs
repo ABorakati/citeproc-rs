@@ -221,24 +221,29 @@ fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
     //    for each <names var="v" />
     //    for each name in ref["v"]
     //    .. push a DisambNameData
+    let primary_only =
+        rule == GNDR::PrimaryName || rule == GNDR::PrimaryNameWithInitials;
     for ref_id in refs.iter() {
         if let Some(refr) = db.reference(ref_id.clone()) {
             for (var, el) in name_configurations.iter() {
                 if let Some(names) = refr.name.get(&var) {
                     let mut seen_one = false;
                     // fullstyles_APA.txt
-                    let all_same_family_name = (rule == GNDR::PrimaryName
-                        || rule == GNDR::PrimaryNameWithInitials)
+                    let all_same_family_name = primary_only
                         && el.form == Some(csl::NameForm::Short)
                         && crate::disamb::names::all_same_family_name(names);
                     for name in names {
+                        let primary = !seen_one;
+                        if primary_only && !primary {
+                            break;
+                        }
                         if let Name::Person(val) = name {
                             collector.push(DisambNameData {
                                 ref_id: ref_id.clone(),
                                 var: *var,
                                 el: el.clone(),
                                 value: val.clone(),
-                                primary: !seen_one,
+                                primary,
                                 all_same_family_name,
                             })
                         }

@@ -192,9 +192,14 @@ where
                         arena.new_node((IR::Rendered(content), gv))
                     }
                     TextSource::Term(term_selector, plural) => {
+                        let edge = if text.text_case != TextCase::None {
+                            CiteEdgeData::Output
+                        } else {
+                            CiteEdgeData::Term
+                        };
                         let content = renderer
                             .text_term(text, term_selector, plural)
-                            .map(CiteEdgeData::Term);
+                            .map(edge);
                         let gv = if term_selector == csl::MiscTerm::NoDate {
                             GroupVars::Important
                         } else {
@@ -203,9 +208,14 @@ where
                         arena.new_node((IR::Rendered(content), gv))
                     }
                     TextSource::CustomTerm(ref name, form, plural) => {
+                        let edge = if text.text_case != TextCase::None {
+                            CiteEdgeData::Output
+                        } else {
+                            CiteEdgeData::Term
+                        };
                         let content = renderer
                             .text_custom_term(text, name, form, plural)
-                            .map(CiteEdgeData::Term);
+                            .map(edge);
                         arena.new_node((IR::Rendered(content), GroupVars::Plain))
                     }
                     TextSource::CustomVariable(ref name, _form) => {
@@ -226,8 +236,9 @@ where
                 let content = if state.is_suppressed_num(var) {
                     None
                 } else {
-                    ctx.get_number(var)
-                        .and_then(|val| renderer.numeric_label(label, &val))
+                    let num_val = ctx.get_number(var);
+                    renderer
+                        .numeric_label_opt(label, num_val.as_ref())
                         .map(CiteEdgeData::from_number_variable(var, true))
                 };
                 arena.new_node((IR::Rendered(content), GroupVars::new()))

@@ -90,12 +90,30 @@ impl Date {
             circa: false,
         }
     }
+    /// Normalize a CSL `date-parts` month integer into `0..=16`, matching
+    /// `citeproc-js` `CSL.Util.Dates.normalizeMonth`:
+    /// - `1..=12`: calendar months
+    /// - `13..=16`: seasons 1..=4
+    /// - `17..=20`: Down Under season ranging (`m - 4` -> `13..=16`)
+    /// - `21..=24`: EDTF seasons (`m - 8` -> `13..=16`)
+    /// - anything else: `0` (absent / invalid)
+    pub fn normalize_month_part(m: i32) -> u32 {
+        if !(1..=24).contains(&m) {
+            0
+        } else if m <= 16 {
+            m as u32
+        } else if m <= 20 {
+            (m - 4) as u32
+        } else {
+            (m - 8) as u32
+        }
+    }
     pub fn from_parts(parts: &[i32]) -> Option<Self> {
         let m = *parts.get(1).unwrap_or(&0);
         let d = *parts.get(2).unwrap_or(&0);
         Some(Date {
             year: *parts.get(0)?,
-            month: if m >= 1 && m <= 16 { m as u32 } else { 0 },
+            month: Self::normalize_month_part(m),
             day: if d >= 1 && d <= 31 { d as u32 } else { 0 },
             circa: false,
         })
@@ -423,6 +441,25 @@ fn test_from_parts() {
             Date::new(2001, 0, 0)
         ))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn test_various_invalid_dates_month_normalization() {
+    // Mirrors `csl-suite/date_VariousInvalidDates`:
+    // ITEM-1: [1965, -1, 1] -> invalid month (0)
+    assert_eq!(Date::from_parts(&[1965, -1, 1]), Some(Date::new(1965, 0, 1)));
+    // ITEM-2: [1965, 13, 1] -> season 1 (Spring -> 13)
+    assert_eq!(Date::from_parts(&[1965, 13, 1]), Some(Date::new(1965, 13, 1)));
+    // ITEM-3: [1965, 17, 1] -> Down Under season 1 (Spring -> 13)
+    assert_eq!(Date::from_parts(&[1965, 17, 1]), Some(Date::new(1965, 13, 1)));
+    assert_eq!(Date::from_parts(&[1965, 18, 1]), Some(Date::new(1965, 14, 1)));
+    assert_eq!(Date::from_parts(&[1965, 19, 1]), Some(Date::new(1965, 15, 1)));
+    assert_eq!(Date::from_parts(&[1965, 20, 1]), Some(Date::new(1965, 16, 1)));
+    // ITEM-4: [1965, 60, 1] -> invalid month (0)
+    assert_eq!(Date::from_parts(&[1965, 60, 1]), Some(Date::new(1965, 0, 1)));
+    // ITEM-5: [1965, 24, 0] -> EDTF season 4 (Winter -> 16)
+    assert_eq!(Date::from_parts(&[1965, 24, 0]), Some(Date::new(1965, 16, 0)));
 }
 
 // substantial portions of the following copied from

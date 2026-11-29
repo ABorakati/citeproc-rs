@@ -167,13 +167,86 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
     /// Like [`first_names_block`], but also returns a leading `IR::Substitute` node
     /// when a `<names>` element substituted a non-name variable (e.g. `title` or
     /// `container-title`), for bibliography `subsequent-author-substitute`.
+    ///
+    /// - If `<substitute>` resolved to another `<names>` element (e.g. `editor` or
+    ///   `translator`), unwraps to that inner `IR::Name` so SAS compares names
+    ///   without role labels (`sort_DropNameLabelInSort`) and preserves role labels
+    ///   on the substituted entry (`sort_SeparateAuthorsAndOthers`).
+    /// - If `<substitute>` resolved to a non-variable term or literal value (e.g.
+    ///   `<text term="anonymous"/>`), returns `None` (matching citeproc-js
+    ///   `attributes.js` / `util_substitute.js`) and blocks scanning further into
+    ///   secondary `<names>` blocks later in the entry.
     pub fn first_names_or_substitute_block(&self) -> Option<NodeId> {
-        match self.get_node()?.get().0 {
-            IR::Name(_) | IR::Substitute => Some(self.node),
-            IR::ConditionalDisamb(_) | IR::Seq(_) => self
-                .children()
-                .find_map(|child| child.first_names_or_substitute_block()),
-            _ => None,
+        #[derive(Copy, Clone)]
+        enum SasSearch {
+            Found(NodeId),
+            Blocked,
+            Continue,
+        }
+
+        fn search<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> SasSearch {
+            let Some(node) = tree.get_node() else {
+                return SasSearch::Continue;
+            };
+            match &node.get().0 {
+                IR::Name(_) => SasSearch::Found(tree.node),
+                IR::Substitute => {
+                    if let Some(name_id) = tree.first_names_block() {
+                        SasSearch::Found(name_id)
+                    } else if tree.has_rendered_variable() {
+                        SasSearch::Found(tree.node)
+                    } else {
+                        SasSearch::Blocked
+                    }
+                }
+                IR::Seq(seq) if seq.display == Some(DisplayMode::LeftMargin) => {
+                    SasSearch::Continue
+                }
+                IR::ConditionalDisamb(_) | IR::Seq(_) => {
+                    for child in tree.children() {
+                        match search(child) {
+                            SasSearch::Continue => {}
+                            res => return res,
+                        }
+                    }
+                    SasSearch::Continue
+                }
+                IR::Rendered(None) => SasSearch::Continue,
+                IR::Rendered(Some(CiteEdgeData::CitationNumber(_))) => SasSearch::Continue,
+                IR::Rendered(Some(_)) => SasSearch::Blocked,
+                IR::YearSuffix(_) | IR::NameCounter(_) => {
+                    if tree.is_empty() {
+                        SasSearch::Continue
+                    } else {
+                        SasSearch::Blocked
+                    }
+                }
+            }
+        }
+
+        match search(*self) {
+            SasSearch::Found(id) => Some(id),
+            SasSearch::Blocked | SasSearch::Continue => None,
+        }
+    }
+
+    /// Returns true if this subtree rendered at least one real item variable
+    /// (as opposed to only localized terms like `anonymous` or literal `<text value="..."/>`).
+    fn has_rendered_variable(&self) -> bool {
+        let Some(node) = self.get_node() else {
+            return false;
+        };
+        let (ir, gv) = node.get();
+        match ir {
+            IR::Name(_) => true,
+            IR::Rendered(Some(edge)) => {
+                !matches!(edge, CiteEdgeData::Term(_))
+                    && matches!(gv, GroupVars::Important | GroupVars::UnresolvedImportant)
+            }
+            IR::Seq(_) | IR::ConditionalDisamb(_) | IR::Substitute => {
+                self.children().any(|child| child.has_rendered_variable())
+            }
+            _ => false,
         }
     }
 

@@ -1,5 +1,141 @@
 use citeproc_io::{Name, PersonName, Reference};
-use csl::{DateVariable, NameVariable};
+use csl::{DateVariable, NameVariable, Variable};
+
+/// Name variable lookup order matching `CSL.NAME_VARIABLES` in citeproc-js (`load.js`).
+const NAME_VARIABLES: &[NameVariable] = &[
+    NameVariable::Author,
+    NameVariable::Chair,
+    NameVariable::CollectionEditor,
+    NameVariable::Compiler,
+    NameVariable::Composer,
+    NameVariable::ContainerAuthor,
+    NameVariable::Contributor,
+    NameVariable::Curator,
+    NameVariable::Director,
+    NameVariable::Editor,
+    NameVariable::EditorTranslator,
+    NameVariable::EditorialDirector,
+    NameVariable::ExecutiveProducer,
+    NameVariable::Guest,
+    NameVariable::Host,
+    NameVariable::Illustrator,
+    NameVariable::Interviewer,
+    NameVariable::Narrator,
+    NameVariable::Organizer,
+    NameVariable::OriginalAuthor,
+    NameVariable::Performer,
+    NameVariable::Producer,
+    NameVariable::Recipient,
+    NameVariable::ReviewedAuthor,
+    NameVariable::ScriptWriter,
+    NameVariable::SeriesCreator,
+    NameVariable::Translator,
+    NameVariable::Commenter,
+];
+
+/// Default skip-words list matching `CSL.SKIP_WORDS` in citeproc-js (`load.js`).
+const SKIP_WORDS: &[&str] = &[
+    "about", "above", "across", "afore", "after", "against", "al", "along", "alongside",
+    "amid", "amidst", "among", "amongst", "anenst", "apropos", "apud", "around", "as",
+    "aside", "astride", "at", "athwart", "atop", "barring", "before", "behind", "below",
+    "beneath", "beside", "besides", "between", "beyond", "but", "by", "circa", "despite",
+    "down", "during", "et", "except", "for", "forenenst", "from", "given", "in", "inside",
+    "into", "lest", "like", "modulo", "near", "next", "notwithstanding", "of", "off", "on",
+    "onto", "out", "over", "per", "plus", "pro", "qua", "sans", "since", "than", "through",
+    " thru", "throughout", "thruout", "till", "to", "toward", "towards", "under",
+    "underneath", "until", "unto", "up", "upon", "versus", "vs.", "v.", "vs", "v", "via",
+    "vis-à-vis", "with", "within", "without", "or", "yet", "so", "and", "nor", "a", "an",
+    "the", "de", "d'", "von", "van", "c", "ca",
+];
+
+/// Matches the negated character class of `CSL.ROMANESQUE_NOT_REGEXP` in citeproc-js (`load.js`).
+fn is_romanesque(c: char) -> bool {
+    matches!(
+        c,
+        'a'..='z'
+            | 'A'..='Z'
+            | '\u{00c0}'..='\u{017f}'
+            | '\u{0218}'..='\u{021b}'
+            | '\u{0370}'..='\u{03ff}'
+            | '\u{0400}'..='\u{052f}'
+            | '\u{0590}'..='\u{05d4}'
+            | '\u{05d6}'..='\u{05ff}'
+            | '\u{0600}'..='\u{06ff}'
+            | '\u{0e01}'..='\u{0e5b}'
+            | '\u{1f00}'..='\u{1fff}'
+            | '\u{200c}'..='\u{200e}'
+            | '\u{202a}'..='\u{202e}'
+    )
+}
+
+/// Strip a leading lowercase particle prefix matching `/^([ '\u2019a-z]+\s+)/`.
+fn strip_lowercase_particle_prefix(s: &str) -> &str {
+    let mut saw_particle_char = false;
+    let mut last_ws_end = 0usize;
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        let next_idx = idx + c.len_utf8();
+        if c == ' ' || c == '\'' || c == '\u{2019}' || c.is_ascii_lowercase() {
+            if c.is_whitespace() && saw_particle_char {
+                last_ws_end = next_idx;
+            }
+            saw_particle_char = true;
+        } else if c.is_whitespace() && saw_particle_char {
+            last_ws_end = next_idx;
+            // After non-space whitespace (e.g. tab/newline), stop once whitespace run ends
+            while let Some(&(widx, wc)) = chars.peek() {
+                if wc.is_whitespace() {
+                    last_ws_end = widx + wc.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    if last_ws_end > 0 {
+        &s[last_ws_end..]
+    } else {
+        s
+    }
+}
+
+/// Strip leading English article matching `/^(a\s+|the\s+|an\s+)/i`.
+fn strip_leading_article(s: &str) -> &str {
+    for prefix in ["the", "an", "a"] {
+        if s.len() > prefix.len()
+            && s.is_char_boundary(prefix.len())
+            && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = &s[prefix.len()..];
+            let trimmed = rest.trim_start();
+            if trimmed.len() < rest.len() {
+                return trimmed;
+            }
+        }
+    }
+    s
+}
+
+/// Take up to `max_chars` characters, capitalizing the first and lowercasing the rest.
+fn slice_and_capitalize(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().take(max_chars).enumerate() {
+        if i == 0 {
+            for uc in c.to_uppercase() {
+                out.push(uc);
+            }
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Trigraph(Vec<Vec<ConfigCell>>);
@@ -16,60 +152,94 @@ impl Trigraph {
                 }
             })
     }
+
     pub fn make_label(&self, refr: &Reference) -> String {
-        let mut string = String::with_capacity(6);
-        let authors = refr.name.get(&NameVariable::Author);
-        let issued = refr.date.get(&DateVariable::Issued);
-        if self.0.len() == 0 {
-            return string;
+        let mut label = String::with_capacity(6);
+        if self.0.is_empty() {
+            return label;
         }
-        use std::fmt::Write;
-        use unic_segment::Graphemes;
-        if let Some(authors) = authors {
-            let count = authors.len();
-            let ix = std::cmp::min(count, self.0.len()) - 1;
-            if count > 0 {
-                let mut prog = 0usize;
-                for author_printer in self.0[ix].iter().filter_map(|cell| match cell {
-                    ConfigCell::Author { first_n_letters } => Some(*first_n_letters),
-                    _ => None,
-                }) {
-                    let name_to_write = match &authors[prog] {
-                        Name::Literal { literal, .. } => literal,
-                        Name::Person(PersonName {
-                            family: Some(family),
-                            ..
-                        }) => family,
-                        Name::Person(PersonName {
-                            family: None,
-                            given: Some(given),
-                            ..
-                        }) => given,
-                        _ => {
-                            prog += 1;
-                            continue;
-                        }
-                    };
-                    let len = Graphemes::new(name_to_write)
-                        .take(author_printer as usize)
-                        .fold(0, |acc, x| acc + x.len());
-                    write!(string, "{}", &name_to_write[..len]).unwrap();
-                    prog += 1;
-                }
-            }
-            if let Some(issued) = issued {
-                if let Some(single) = issued.single_or_first() {
-                    for year_digits in self.0[ix].iter().filter_map(|cell| match cell {
-                        ConfigCell::Year { last_n_digits } => Some(*last_n_digits),
+
+        let mut config_ix = 0usize;
+
+        // 1. Find the first populated name variable in `CSL.NAME_VARIABLES` order.
+        for var in NAME_VARIABLES {
+            if let Some(names) = refr.name.get(var) {
+                if !names.is_empty() {
+                    let count = names.len();
+                    config_ix = std::cmp::min(count, self.0.len()) - 1;
+                    let author_lens = self.0[config_ix].iter().filter_map(|cell| match cell {
+                        ConfigCell::Author { first_n_letters } => Some(*first_n_letters as usize),
                         _ => None,
-                    }) {
-                        // Probably behaves weirdly for BC dates
-                        write!(string, "{:02}", single.year % (10i32.pow(year_digits))).unwrap();
+                    });
+                    for (name, max_letters) in names.iter().zip(author_lens) {
+                        let raw: &str = match name {
+                            Name::Person(PersonName {
+                                family: Some(family),
+                                ..
+                            }) => strip_lowercase_particle_prefix(family),
+                            Name::Literal { literal, .. } => literal,
+                            Name::Person(PersonName {
+                                family: None,
+                                given: Some(given),
+                                ..
+                            }) => given,
+                            _ => continue,
+                        };
+                        let no_art = strip_leading_article(raw);
+                        let romanesque: String =
+                            no_art.chars().filter(|&c| is_romanesque(c)).collect();
+                        if romanesque.is_empty() {
+                            break;
+                        }
+                        label.push_str(&slice_and_capitalize(&romanesque, max_letters));
                     }
+                    break;
                 }
             }
         }
-        string
+
+        // 2. Fallback to title (filtering skip-words) when no Romanesque name label was built.
+        if label.is_empty() {
+            if let Some(title) = refr.ordinary.get(&Variable::Title) {
+                let first_author_len = self.0[0]
+                    .iter()
+                    .find_map(|cell| match cell {
+                        ConfigCell::Author { first_n_letters } => Some(*first_n_letters as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(4);
+                let joined: String = title
+                    .split_whitespace()
+                    .filter(|word| !SKIP_WORDS.contains(word))
+                    .collect();
+                label = slice_and_capitalize(&joined, first_author_len);
+            }
+        }
+
+        // 3. Append year digits (defaulting to "0000" when issued year is absent, matching citeproc-js).
+        let year_str = refr
+            .date
+            .get(&DateVariable::Issued)
+            .and_then(|d| d.single_or_first())
+            .filter(|d| d.year != 0)
+            .map(|d| d.year.to_string())
+            .unwrap_or_else(|| "0000".to_string());
+
+        for year_digits in self.0[config_ix].iter().filter_map(|cell| match cell {
+            ConfigCell::Year { last_n_digits } => Some(*last_n_digits as usize),
+            _ => None,
+        }) {
+            if year_digits == 0 {
+                continue;
+            }
+            let char_count = year_str.chars().count();
+            let skip = char_count.saturating_sub(year_digits);
+            for c in year_str.chars().skip(skip) {
+                label.push(c);
+            }
+        }
+
+        label
     }
 }
 
@@ -112,6 +282,73 @@ fn test_write_label() {
         ],
     );
     assert_eq!(trigraph.make_label(&refr), "BoJo95".to_owned());
+}
+
+#[test]
+fn test_citation_label_editor_legal_and_cjk() {
+    use citeproc_io::{Date, DateOrRange};
+    use csl::CslType;
+    let trigraph = Trigraph::default();
+
+    // Editor-only book -> [FeOs15]
+    let mut editor_book = Reference::empty("ed".into(), CslType::Book);
+    editor_book.name.insert(
+        NameVariable::Editor,
+        vec![
+            Name::Person(PersonName {
+                family: Some("Feynman".into()),
+                given: Some("Richard".into()),
+                ..Default::default()
+            }),
+            Name::Person(PersonName {
+                family: Some("Osborn".into()),
+                given: Some("Alex".into()),
+                ..Default::default()
+            }),
+        ],
+    );
+    editor_book.date.insert(
+        DateVariable::Issued,
+        DateOrRange::Single(Date::new(2015, 0, 0)),
+    );
+    assert_eq!(trigraph.make_label(&editor_book), "FeOs15");
+
+    // Authorless legal case -> [Smit01]
+    let mut legal = Reference::empty("leg".into(), CslType::LegalCase);
+    legal.ordinary.insert(Variable::Title, "Smith v Jones".into());
+    legal.date.insert(
+        DateVariable::Issued,
+        DateOrRange::Single(Date::new(2001, 0, 0)),
+    );
+    assert_eq!(trigraph.make_label(&legal), "Smit01");
+
+    // Authorless legislation -> [Data18]
+    let mut stat = Reference::empty("stat".into(), CslType::Legislation);
+    stat.ordinary
+        .insert(Variable::Title, "Data Protection Act 2018".into());
+    stat.date.insert(
+        DateVariable::Issued,
+        DateOrRange::Single(Date::new(2018, 0, 0)),
+    );
+    assert_eq!(trigraph.make_label(&stat), "Data18");
+
+    // CJK author with Latin title -> falls back to title [Tele16]
+    let mut cjk = Reference::empty("cjk".into(), CslType::ArticleJournal);
+    cjk.name.insert(
+        NameVariable::Author,
+        vec![Name::Person(PersonName {
+            family: Some("王".into()),
+            given: Some("明".into()),
+            ..Default::default()
+        })],
+    );
+    cjk.ordinary
+        .insert(Variable::Title, "Telemetry in practice".into());
+    cjk.date.insert(
+        DateVariable::Issued,
+        DateOrRange::Single(Date::new(2016, 0, 0)),
+    );
+    assert_eq!(trigraph.make_label(&cjk), "Tele16");
 }
 
 #[test]

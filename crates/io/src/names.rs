@@ -464,4 +464,16 @@ fn test_particle_edge_cases() {
     assert_eq!(pn2.given.as_deref(), Some("Ahmad"));
     assert_eq!(pn2.suffix.as_deref(), Some("III"));
     assert!(pn2.comma_suffix);
+
+    // Hyphenated lowercase given names must remain intact (not split into dropping_particle)
+    let pn3 = PersonName::from_family_given("Lee", "Joon-ho");
+    assert_eq!(pn3.family.as_deref(), Some("Lee"));
+    assert_eq!(pn3.given.as_deref(), Some("Joon-ho"));
+    assert_eq!(pn3.dropping_particle, None);
+    assert_eq!(pn3.non_dropping_particle, None);
+
+    let pn4 = PersonName::from_family_given("Park", "Seo-yeon");
+    assert_eq!(pn4.family.as_deref(), Some("Park"));
+    assert_eq!(pn4.given.as_deref(), Some("Seo-yeon"));
+    assert_eq!(pn4.dropping_particle, None);
 }

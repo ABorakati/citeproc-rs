@@ -22,9 +22,6 @@ impl Disambiguation<Markup> for Names {
         state: &mut IrState,
         stack: Formatting,
     ) -> (RefIR, GroupVars) {
-        let child_stack = self
-            .formatting
-            .map_or(stack, |mine| stack.override_with(mine));
         let fmt = ctx.format;
         let style = ctx.style;
         let locale = ctx.locale;
@@ -32,6 +29,9 @@ impl Disambiguation<Markup> for Names {
             state
                 .name_override
                 .inherited_names_options(&ctx.name_el, &ctx.names_delimiter, &self);
+        let child_stack = names_inheritance
+            .formatting
+            .map_or(stack, |mine| stack.override_with(mine));
 
         // TODO: resolve which parts of name_el's Formatting are irrelevant due to 'stack'
         // and get a reduced formatting to work with
@@ -48,8 +48,8 @@ impl Disambiguation<Markup> for Names {
 
         let mut seq = RefIrSeq {
             contents: Vec::with_capacity(self.variables.len()),
-            formatting: self.formatting,
-            affixes: self.affixes.clone(),
+            formatting: names_inheritance.formatting,
+            affixes: names_inheritance.affixes.clone(),
             delimiter: names_inheritance.delimiter.clone(),
             ..Default::default()
         };
@@ -94,11 +94,14 @@ impl Disambiguation<Markup> for Names {
                     break;
                 }
 
+                // `runner.name_el.formatting` and `runner.name_el.affixes` are already applied
+                // per-person inside `single_name_edge` / `render_person_name_inner`, and
+                // `NameIR::rendered_ntbs_to_node` wraps children in a plain `IrSeq::default()`.
                 let one_run = graph_with_stack(
                     fmt,
                     &mut nfa,
-                    runner.name_el.formatting,
-                    runner.name_el.affixes.as_ref(),
+                    None,
+                    None,
                     start,
                     |nfa, mut spot| {
                         // Generally, here we must match the behaviour of NameIR::rendered_ntbs_to_node
@@ -352,8 +355,12 @@ pub struct SingleNameDisambIter {
     /// If this is None, the iterator won't produce anything. Essentially the null object
     /// pattern.
     method: SingleNameDisambMethod,
-    /// Whether to use part 1 or part 2 of the name expansion steps (confusing, because you are
-    /// never running both in sequence, it's a choice)
+    /// Whether `initialize-with` is present (even if `initialize="false"`, as in
+    /// `apa-no-initials`, where `*-with-initials` still expands from `form="short"` to
+    /// `form="long"` while respecting `initialize="false"`).
+    has_initialize_with: bool,
+    /// Whether full given names are actively initialized (`initialize-with` set AND
+    /// `initialize="true"`), meaning there are two distinct expansion steps.
     initialize_with: bool,
     name_form: NameForm,
     state: NameDisambState,
@@ -368,9 +375,11 @@ enum NameDisambState {
 
 impl SingleNameDisambIter {
     fn new(method: SingleNameDisambMethod, name_el: &NameEl) -> Self {
+        let has_initialize_with = name_el.initialize_with.is_some();
         SingleNameDisambIter {
             method,
-            initialize_with: name_el.initialize_with.is_some() && name_el.initialize == Some(true),
+            has_initialize_with,
+            initialize_with: has_initialize_with && name_el.initialize == Some(true),
             name_form: name_el.form.unwrap_or(NameForm::Long),
             state: NameDisambState::Original,
         }
@@ -383,7 +392,7 @@ impl Iterator for SingleNameDisambIter {
         match self.method {
             SingleNameDisambMethod::None => None,
             SingleNameDisambMethod::AddInitials => {
-                if self.initialize_with {
+                if self.has_initialize_with {
                     match self.state {
                         NameDisambState::Original => {
                             if self.name_form == NameForm::Short {
@@ -600,59 +609,72 @@ pub fn disambiguated_person_names(
     }
 
     let dns = db.all_person_names();
-    let _fmt = &db.get_formatter();
-    let mut matchers = Vec::with_capacity(dns.len());
-    let mut edge_index: FnvHashMap<EdgeData, SmallVec<[usize; 4]>> =
-        FnvHashMap::with_capacity_and_hasher(dns.len() * 2, Default::default());
     let mut results = FnvHashMap::default();
 
-    // preamble: build all the names and index matchers by every edge they accept
-    for dn in dns.iter().cloned() {
-        let idx = matchers.len();
-        let matcher = NameVariantMatcher::from_disamb_name(db, dn);
-        for (i, edge) in matcher.edges.iter().enumerate() {
-            // Each matcher can match a given edge at most once
-            if !matcher.edges[..i].contains(edge) {
-                edge_index.entry(edge.clone()).or_default().push(idx);
-            }
-        }
-        matchers.push(matcher);
+    // Group `DisambNameData` by rendering configuration (`NameEl`) so that a person
+    // appearing under multiple distinct `<name>` configurations in the style (e.g.
+    // `form="short" initialize="true"` vs `form="short" initialize="false"` in Chicago 18th)
+    // never collides with another configuration. Within each configuration, only distinct
+    // `PersonName` values can collide with each other (a person never collides with themself
+    // across references or positions).
+    let mut groups: FnvHashMap<&NameEl, Vec<&DisambNameData>> = FnvHashMap::default();
+    for dn in dns.iter() {
+        groups.entry(&dn.el).or_default().push(dn);
     }
-    let is_ambiguous = |edge: &EdgeData, same: Option<&MatchKey>| -> bool {
-        let Some(indices) = edge_index.get(edge) else {
-            return false;
-        };
-        let mut n = 0;
-        for &idx in indices {
-            if matchers[idx].accepts(edge, same) {
-                n += 1;
-                if n > 1 {
+
+    for group_dns in groups.into_values() {
+        let mut matchers: Vec<(NameVariantMatcher, &PersonName)> =
+            Vec::with_capacity(group_dns.len());
+        let mut edge_index: FnvHashMap<EdgeData, SmallVec<[usize; 4]>> =
+            FnvHashMap::with_capacity_and_hasher(group_dns.len() * 2, Default::default());
+
+        for &dn in &group_dns {
+            let idx = matchers.len();
+            let matcher = NameVariantMatcher::from_disamb_name(db, dn.clone());
+            for (i, edge) in matcher.edges.iter().enumerate() {
+                if !matcher.edges[..i].contains(edge) {
+                    edge_index.entry(edge.clone()).or_default().push(idx);
+                }
+            }
+            matchers.push((matcher, &dn.value));
+        }
+
+        let is_ambiguous = |edge: &EdgeData,
+                            self_person: &PersonName,
+                            same: Option<&MatchKey>|
+         -> bool {
+            let Some(indices) = edge_index.get(edge) else {
+                return false;
+            };
+            for &idx in indices {
+                let (ref matcher, person) = matchers[idx];
+                if person != self_person && matcher.accepts(edge, same) {
                     return true;
                 }
             }
-        }
-        false
-    };
+            false
+        };
 
-    for orig in dns.iter() {
-        let dn_id = db.disamb_name(orig.clone());
-        let mut dn = orig.clone();
-        let mut edge = dn.single_name_edge(db, Formatting::default());
-        let mut iter = dn.disamb_iter(rule);
-        let key = dn.family_match_key();
-        let mut max_pass = NameDisambPass::Initial;
-        while is_ambiguous(&edge, key.as_ref()) {
-            if let Some(pass) = iter.next() {
-                dn.apply_upto_pass(pass);
-                max_pass = pass;
-                edge = dn.single_name_edge(db, Formatting::default());
-            } else {
-                max_pass = NameDisambPass::Initial;
-                break;
+        for &orig in &group_dns {
+            let dn_id = db.disamb_name(orig.clone());
+            let mut dn = orig.clone();
+            let mut edge = dn.single_name_edge(db, Formatting::default());
+            let mut iter = dn.disamb_iter(rule);
+            let key = dn.family_match_key();
+            let mut max_pass = NameDisambPass::Initial;
+            while is_ambiguous(&edge, &orig.value, key.as_ref()) {
+                if let Some(pass) = iter.next() {
+                    dn.apply_upto_pass(pass);
+                    max_pass = pass;
+                    edge = dn.single_name_edge(db, Formatting::default());
+                } else {
+                    max_pass = NameDisambPass::Initial;
+                    break;
+                }
             }
-        }
-        if max_pass > NameDisambPass::Initial {
-            results.insert(dn_id, max_pass);
+            if max_pass > NameDisambPass::Initial {
+                results.insert(dn_id, max_pass);
+            }
         }
     }
     Arc::new(results)

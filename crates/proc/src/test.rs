@@ -322,7 +322,7 @@ mod wave2b_tests {
               <macro name="year-date">
                 <date variable="issued"><date-part name="year"/></date>
               </macro>
-              <citation disambiguate-add-givenname="true" givenname-disambiguation-rule="by-cite">
+              <citation disambiguate-add-givenname="true" givenname-disambiguation-rule="by-cite" collapse="year">
                 <sort>
                   <key macro="author-short"/>
                   <key macro="year-date"/>

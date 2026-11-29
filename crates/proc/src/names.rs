@@ -1323,9 +1323,11 @@ mod ord {
                     NON_LATIN_SHORT
                 }
             }
-            (true, false, ..) => {
+            (true, false, naso, demote) => {
                 if is_sort_key && demote != DNDP::Never {
                     LATIN_SHORT_DEMOTED
+                } else if !is_sort_key && naso && demote == DNDP::DisplayAndSort {
+                    LATIN_SHORT_NASO_DEMOTED
                 } else {
                     LATIN_SHORT
                 }
@@ -1375,6 +1377,9 @@ mod ord {
         &[Family, SortSeparator, GivenAndBoth, SortSeparator, Suffix];
     /// [La] [Fontaine]
     static LATIN_SHORT: DisplayOrdering = &[FamilyDropped];
+    /// [Fontaine], [La] (short-form with name-as-sort-order and demote-non-dropping-particle="display-and-sort")
+    static LATIN_SHORT_NASO_DEMOTED: DisplayOrdering =
+        &[Family, SortSeparator, NonDroppingParticle];
     /// [Fontaine] (short-form sort key with demote-non-dropping-particle != never)
     static LATIN_SHORT_DEMOTED: DisplayOrdering = &[Family];
 
@@ -1621,4 +1626,169 @@ mod phase3_names_tests {
         let out = db.built_cluster(ClusterId::new(1));
         assert_eq!(out.as_str(), "Content:");
     }
+
+    #[test]
+    fn short_form_demote_non_dropping_particle_only_when_inverted() {
+        let make_refs = || {
+            let mut r1 = Reference::empty("r1".into(), CslType::ArticleJournal);
+            r1.name.insert(
+                NameVariable::Author,
+                vec![Name::Person(PersonName {
+                    family: Some("Berg".into()),
+                    given: Some("Jan".into()),
+                    non_dropping_particle: Some("van der".into()),
+                    is_latin_cyrillic: true,
+                    ..Default::default()
+                })],
+            );
+            let mut r2 = Reference::empty("r2".into(), CslType::Book);
+            r2.name.insert(
+                NameVariable::Author,
+                vec![Name::Person(PersonName {
+                    family: Some("Alembert".into()),
+                    given: Some("Jean".into()),
+                    non_dropping_particle: Some("d’".into()),
+                    is_latin_cyrillic: true,
+                    ..Default::default()
+                })],
+            );
+            vec![r1, r2]
+        };
+
+        // form="short" + name-as-sort-order="all" + demote="display-and-sort" => demoted
+        let mut db = MockProcessor::new();
+        db.insert_references(make_refs());
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   demote-non-dropping-particle="display-and-sort">
+              <citation>
+                <layout delimiter="; ">
+                  <names variable="author">
+                    <name form="short" name-as-sort-order="all"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "Berg, van der; Alembert, d’"
+        );
+
+        // form="short" WITHOUT name-as-sort-order + demote="display-and-sort" => NOT demoted
+        let mut db2 = MockProcessor::new();
+        db2.insert_references(make_refs());
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   demote-non-dropping-particle="display-and-sort">
+              <citation>
+                <layout delimiter="; ">
+                  <names variable="author">
+                    <name form="short"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db2.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db2.built_cluster(ClusterId::new(1)).as_str(),
+            "van der Berg; d’Alembert"
+        );
+
+        // form="short" + name-as-sort-order="all" + demote="never" => NOT demoted
+        let mut db3 = MockProcessor::new();
+        db3.insert_references(make_refs());
+        db3.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   demote-non-dropping-particle="never">
+              <citation>
+                <layout delimiter="; ">
+                  <names variable="author">
+                    <name form="short" name-as-sort-order="all"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db3.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db3.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db3.built_cluster(ClusterId::new(1)).as_str(),
+            "van der Berg; d’Alembert"
+        );
+    }
+
+    #[test]
+    fn in_text_markup_initialize_and_normalize_end_to_end() {
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("ITEM-1".into(), CslType::Book);
+        r1.name.insert(
+            NameVariable::Author,
+            vec![person("<b>Doe</b>", "<b>John</b> Quiggly")],
+        );
+        let mut r2 = Reference::empty("ITEM-2".into(), CslType::Book);
+        r2.name.insert(
+            NameVariable::Author,
+            vec![person("<b>Doe</b>", "<b>John</b>-Quiggly")],
+        );
+        let mut r3 = Reference::empty("ITEM-3".into(), CslType::Book);
+        r3.name.insert(
+            NameVariable::Author,
+            vec![person("<b>Doe</b>", "<b>J</b> Q")],
+        );
+        let mut r4 = Reference::empty("ITEM-4".into(), CslType::Book);
+        r4.name.insert(
+            NameVariable::Author,
+            vec![person("<b>Doe</b>", "<b>J</b>-Q")],
+        );
+        db.insert_references(vec![r1, r2, r3, r4]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <names variable="author">
+                    <name name-as-sort-order="all" and="symbol" sort-separator=", "
+                          initialize-with=". " delimiter=", " delimiter-precedes-last="always"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("ITEM-1"),
+                Cite::basic("ITEM-2"),
+                Cite::basic("ITEM-3"),
+                Cite::basic("ITEM-4"),
+            ],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "<b>Doe</b>, <b>J.</b> Q. | <b>Doe</b>, <b>J.</b>-Q. | <b>Doe</b>, <b>J.</b> Q. | <b>Doe</b>, <b>J.</b>-Q."
+        );
+    }
 }
+

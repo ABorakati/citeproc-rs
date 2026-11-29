@@ -331,4 +331,310 @@ fn test_chicago_and_large_styles_bounded_fast() {
     }
 }
 
+#[test]
+fn test_chicago_no_over_disambiguation_across_name_configs_and_secondary_authors() {
+    let mut db = MockProcessor::new();
+    // Mirrors Chicago 18th author-date: multiple `<name>` configs for `author`
+    // (`form="short" initialize="true"`, `form="short" initialize="false"`, and `form="long" initialize="false"`)
+    // plus `givenname-disambiguation-rule="primary-name"`.
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" initialize-with=". ">
+  <macro name="author-inline">
+    <choose>
+      <if type="interview">
+        <names variable="author">
+          <name and="text" initialize="false"/>
+        </names>
+      </if>
+      <else-if type="personal_communication">
+        <names variable="author">
+          <name and="text" form="short" initialize="false"/>
+        </names>
+      </else-if>
+      <else>
+        <names variable="author">
+          <name and="text" form="short" initialize="true"/>
+        </names>
+      </else>
+    </choose>
+  </macro>
+  <citation disambiguate-add-givenname="true" givenname-disambiguation-rule="primary-name" et-al-min="3" et-al-use-first="1">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=" ">
+        <text macro="author-inline"/>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+</style>"#,
+    );
+
+    let person = |family: &str, given: &str| {
+        citeproc_io::Name::Person(citeproc_io::PersonName {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    };
+    let mk_ref = |id: &str, authors: Vec<citeproc_io::Name>, year: i32| {
+        let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+        r.name.insert(csl::NameVariable::Author, authors);
+        r.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)),
+        );
+        r
+    };
+
+    // Unique primary author `Chen` with secondary author `David R. Patel`,
+    // plus unique primary author `Priya Patel` (must NOT collide with secondary `David R. Patel`),
+    // plus colliding primary authors `Omar Ahmed` and `Samira Ahmed`.
+    db.insert_references(vec![
+        mk_ref(
+            "chen",
+            vec![
+                person("Chen", "Mei-Ling"),
+                person("Patel", "David R."),
+                person("Lindqvist", "Lukas"),
+            ],
+            2023,
+        ),
+        mk_ref("patel", vec![person("Patel", "Priya"), person("Silva", "Mateo")], 2024),
+        mk_ref("ahmed1", vec![person("Ahmed", "Omar")], 2021),
+        mk_ref("ahmed2", vec![person("Ahmed", "Samira")], 2021),
+    ]);
+
+    use citeproc_db::ClusterId;
+    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let c1 = interner.get_or_intern("c1");
+    let c2 = interner.get_or_intern("c2");
+    let c3 = interner.get_or_intern("c3");
+    db.init_clusters(vec![
+        (c1, ClusterNumber::InText(1), vec![Cite::basic("chen")]),
+        (c2, ClusterNumber::InText(2), vec![Cite::basic("patel")]),
+        (
+            c3,
+            ClusterNumber::InText(3),
+            vec![Cite::basic("ahmed1"), Cite::basic("ahmed2")],
+        ),
+    ]);
+    db.set_clusters_ordered(std::sync::Arc::new(vec![c1, c2, c3]));
+
+    assert_eq!(db.built_cluster(c1).as_str(), "(Chen et al. 2023)");
+    assert_eq!(db.built_cluster(c2).as_str(), "(Patel and Silva 2024)");
+    assert_eq!(
+        db.built_cluster(c3).as_str(),
+        "(O. Ahmed 2021; S. Ahmed 2021)"
+    );
+}
+
+#[test]
+fn test_apa_no_initials_disambiguates_givenname_without_year_suffix() {
+    let mut db = MockProcessor::new();
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" initialize="false" initialize-with=". ">
+  <citation disambiguate-add-givenname="true" disambiguate-add-year-suffix="true" givenname-disambiguation-rule="primary-name-with-initials">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author"><name form="short" and="symbol"/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout>
+      <group delimiter=" ">
+        <names variable="author"><name name-as-sort-order="all"/></names>
+        <date variable="issued" prefix="(" suffix=")"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#,
+    );
+
+    let mk_ref = |id: &str, given: &str| {
+        let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+        r.name.insert(
+            csl::NameVariable::Author,
+            vec![citeproc_io::Name::Person(citeproc_io::PersonName {
+                family: Some("Ahmed".into()),
+                given: Some(given.into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        r.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2016, 0, 0)),
+        );
+        r
+    };
+
+    db.insert_references(vec![mk_ref("r1", "Omar"), mk_ref("r2", "Sara")]);
+    use citeproc_db::ClusterId;
+    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let c1 = interner.get_or_intern("c1");
+    db.init_clusters(vec![(
+        c1,
+        ClusterNumber::InText(1),
+        vec![Cite::basic("r1"), Cite::basic("r2")],
+    )]);
+    db.set_clusters_ordered(std::sync::Arc::new(vec![c1]));
+
+    assert_eq!(
+        db.built_cluster(c1).as_str(),
+        "(Omar Ahmed, 2016; Sara Ahmed, 2016)"
+    );
+    assert!(db.year_suffixes().is_empty());
+}
+
+#[test]
+fn test_name_element_formatting_does_not_break_year_suffix_dfa() {
+    let mut db = MockProcessor::new();
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <citation disambiguate-add-year-suffix="true">
+    <layout delimiter=" ; ">
+      <group delimiter=" ">
+        <names variable="author">
+          <name form="short" font-variant="normal" and="text">
+            <name-part name="family" font-variant="small-caps"/>
+          </name>
+        </names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+</style>"#,
+    );
+
+    let mk_ref = |id: &str, title: &str| {
+        let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+        r.ordinary.insert(Variable::Title, title.into());
+        r.name.insert(
+            csl::NameVariable::Author,
+            vec![citeproc_io::Name::Person(citeproc_io::PersonName {
+                family: Some("Ahmed".into()),
+                given: Some("Omar".into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        r.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2016, 0, 0)),
+        );
+        r
+    };
+
+    db.insert_references(vec![mk_ref("r1", "A"), mk_ref("r2", "B")]);
+    use citeproc_db::ClusterId;
+    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let c1 = interner.get_or_intern("c1");
+    db.init_clusters(vec![(
+        c1,
+        ClusterNumber::InText(1),
+        vec![Cite::basic("r1"), Cite::basic("r2")],
+    )]);
+    db.set_clusters_ordered(std::sync::Arc::new(vec![c1]));
+
+    let out = db.built_cluster(c1);
+    assert!(
+        out.contains("2016a") && out.contains("2016b"),
+        "expected year suffixes when <name> has font-variant=\"normal\", got: {}",
+        out
+    );
+}
+
+#[test]
+fn test_subsequent_author_substitute_substituted_names_and_anonymous() {
+    let mut db = MockProcessor::new();
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <macro name="author">
+    <names variable="author">
+      <name name-as-sort-order="first" sort-separator=", "/>
+      <label form="short" prefix=" " strip-periods="true"/>
+      <substitute>
+        <names variable="editor"/>
+        <text term="anonymous" form="short" text-case="capitalize-first"/>
+      </substitute>
+    </names>
+  </macro>
+  <citation>
+    <layout><text macro="author"/></layout>
+  </citation>
+  <bibliography subsequent-author-substitute="---">
+    <layout suffix=".">
+      <group delimiter=". ">
+        <text macro="author"/>
+        <text variable="title"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#,
+    );
+
+    let doe = citeproc_io::Name::Person(citeproc_io::PersonName {
+        family: Some("Doe".into()),
+        given: Some("John".into()),
+        is_latin_cyrillic: true,
+        ..Default::default()
+    });
+    let mut r_ed = Reference::empty("r_ed".into(), CslType::Book);
+    r_ed.name.insert(csl::NameVariable::Editor, vec![doe.clone()]);
+    r_ed.ordinary.insert(Variable::Title, "Edited".into());
+
+    let mut r_au = Reference::empty("r_au".into(), CslType::Book);
+    r_au.name.insert(csl::NameVariable::Author, vec![doe.clone()]);
+    r_au.ordinary.insert(Variable::Title, "Authored".into());
+
+    let mut r_ed2 = Reference::empty("r_ed2".into(), CslType::Book);
+    r_ed2.name.insert(csl::NameVariable::Editor, vec![doe]);
+    r_ed2.ordinary.insert(Variable::Title, "Edited 2".into());
+
+    let mut r_anon1 = Reference::empty("r_anon1".into(), CslType::LegalCase);
+    r_anon1.ordinary.insert(Variable::Title, "Smith v Jones".into());
+
+    let mut r_anon2 = Reference::empty("r_anon2".into(), CslType::Legislation);
+    r_anon2
+        .ordinary
+        .insert(Variable::Title, "Data Protection Act 2018".into());
+
+    db.insert_references(vec![r_ed, r_au, r_ed2, r_anon1, r_anon2]);
+    use citeproc_db::ClusterId;
+    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let c1 = interner.get_or_intern("c1");
+    db.init_clusters(vec![(
+        c1,
+        ClusterNumber::InText(1),
+        vec![
+            Cite::basic("r_ed"),
+            Cite::basic("r_au"),
+            Cite::basic("r_ed2"),
+            Cite::basic("r_anon1"),
+            Cite::basic("r_anon2"),
+        ],
+    )]);
+    db.set_clusters_ordered(std::sync::Arc::new(vec![c1]));
+
+    let bib = db.get_bibliography_map();
+    assert_eq!(bib[&csl::Atom::from("r_ed")].as_str(), "Doe, John ed. Edited.");
+    // Author following same-name Editor -> substitutes without label
+    assert_eq!(bib[&csl::Atom::from("r_au")].as_str(), "---. Authored.");
+    // Editor following same-name Author -> substitutes and preserves `ed` label
+    assert_eq!(bib[&csl::Atom::from("r_ed2")].as_str(), "--- ed. Edited 2.");
+    // Consecutive authorless items substituting `<text term="anonymous"/>` must NOT become `---`
+    assert_eq!(bib[&csl::Atom::from("r_anon1")].as_str(), "Anon. Smith v Jones.");
+    assert_eq!(
+        bib[&csl::Atom::from("r_anon2")].as_str(),
+        "Anon. Data Protection Act 2018."
+    );
+}
+
 

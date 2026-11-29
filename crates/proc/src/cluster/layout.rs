@@ -17,17 +17,9 @@ pub(crate) struct LayoutStream<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Chunk {
-    Cite {
-        built: MarkupBuild,
-    },
+    Cite { built: MarkupBuild },
     Prefix(SmartString),
-    Suffix {
-        text: SmartString,
-        /// True when `flatten_with_affixes` appended a synthetic trailing space after
-        /// sentence/clause punctuation (`,`, `.`, `!`, `?`, `:`). Only that synthetic space
-        /// is removed in final position, preserving explicit user-supplied trailing spaces.
-        added_trailing_space: bool,
-    },
+    Suffix(SmartString),
     Delim(DelimKind),
 }
 
@@ -41,15 +33,6 @@ impl Chunk {
     fn as_prefix_mut(&mut self) -> Option<&mut SmartString> {
         match self {
             Chunk::Prefix(d) => Some(d),
-            _ => None,
-        }
-    }
-    fn as_suffix_mut(&mut self) -> Option<(&mut SmartString, bool)> {
-        match self {
-            Chunk::Suffix {
-                text,
-                added_trailing_space,
-            } => Some((text, *added_trailing_space)),
             _ => None,
         }
     }
@@ -84,16 +67,6 @@ impl<'a> LayoutStream<'a> {
     }
 
     pub(crate) fn trim_first_last_affixes(&mut self) {
-        if let Some((suffix_in_final_pos, added_trailing_space)) = self
-            .chunks
-            .iter_mut()
-            .nth_back(0)
-            .and_then(Chunk::as_suffix_mut)
-        {
-            if added_trailing_space && suffix_in_final_pos.ends_with(' ') {
-                suffix_in_final_pos.pop();
-            }
-        }
         if let Some(prefix_initial) = self.chunks.iter_mut().nth(0).and_then(Chunk::as_prefix_mut) {
             prefix_initial.trim_start_in_place();
         }
@@ -115,21 +88,19 @@ impl<'a> LayoutStream<'a> {
         &mut self,
         prefix: Option<SmartString>,
         built: MarkupBuild,
-        suffix: Option<(SmartString, bool)>,
+        suffix: Option<SmartString>,
     ) {
         if let Some(pre) = prefix {
-            // XXX: should also maybe rewrite a delimiter to be AfterCollapseDelimiter if it's CiteGroup
+            // Per citeproc-js (api_cite.js:1257-1264): when the preceding cite has no suffix and
+            // this prefix starts with ';', '.', or ',', suppress the inter-cite delimiter.
             if starts_punc(pre.as_ref()) {
                 self.pop_delim();
             }
             self.chunks.push(Chunk::Prefix(pre))
         }
         self.chunks.push(Chunk::Cite { built });
-        if let Some((text, added_trailing_space)) = suffix {
-            self.chunks.push(Chunk::Suffix {
-                text,
-                added_trailing_space,
-            })
+        if let Some(text) = suffix {
+            self.chunks.push(Chunk::Suffix(text))
         }
     }
 
@@ -142,7 +113,7 @@ impl<'a> LayoutStream<'a> {
             return;
         };
         let push_chunk = match self.chunks.last_mut() {
-            Some(Chunk::Suffix { text, .. }) => !ends_punc(text),
+            Some(Chunk::Suffix(_)) => true,
             Some(Chunk::Prefix(_)) => true,
             Some(Chunk::Cite { .. }) => true,
             Some(Chunk::Delim(d)) => {
@@ -181,17 +152,45 @@ impl<'a> LayoutStream<'a> {
             ..Default::default()
         };
         let has_cite_affix_parens = self.chunks.iter().any(|c| match c {
-            Chunk::Prefix(s) | Chunk::Suffix { text: s, .. } => {
-                s.contains('(') || s.contains(')')
-            }
+            Chunk::Prefix(s) | Chunk::Suffix(s) => s.contains('(') || s.contains(')'),
             _ => false,
         });
+        let mut prev_suffix_ends_delim_punc = false;
         let seq = self.chunks.into_iter().filter_map(|x| match x {
-            Chunk::Cite { built, .. } => Some(built),
-            Chunk::Prefix(s) if !s.is_empty() => Some(fmt.ingest(&s, &external)),
-            Chunk::Suffix { text: s, .. } if !s.is_empty() => Some(fmt.ingest(&s, &external)),
-            Chunk::Delim(d) => delimiters.delim(d).map(|x| fmt.plain(x)),
-            _ => None,
+            Chunk::Cite { built, .. } => {
+                prev_suffix_ends_delim_punc = false;
+                Some(built)
+            }
+            Chunk::Prefix(s) => {
+                prev_suffix_ends_delim_punc = false;
+                if !s.is_empty() {
+                    Some(fmt.ingest(&s, &external))
+                } else {
+                    None
+                }
+            }
+            Chunk::Suffix(s) => {
+                prev_suffix_ends_delim_punc = ends_delim_punc(&s);
+                if !s.is_empty() {
+                    Some(fmt.ingest(&s, &external))
+                } else {
+                    None
+                }
+            }
+            Chunk::Delim(d) => {
+                let trim_to_space = prev_suffix_ends_delim_punc;
+                prev_suffix_ends_delim_punc = false;
+                delimiters.delim(d).and_then(|delim_str| {
+                    if trim_to_space {
+                        // Per citeproc-js (api_cite.js:1256-1265): when the preceding suffix ends
+                        // with ';', '.', or ',', keep only from the first space in the delimiter
+                        // (e.g. "; " -> " ", "," -> "", "" -> "").
+                        delim_str.find(' ').map(|idx| fmt.plain(&delim_str[idx..]))
+                    } else {
+                        Some(fmt.plain(delim_str))
+                    }
+                })
+            }
         });
         let mut built = fmt.with_format(
             fmt.affixed(fmt.seq(seq), delimiters.affixes),
@@ -355,30 +354,26 @@ impl<'a> LayoutDelimiters<'a> {
     }
 }
 
-fn is_no_delim_punc(c: char) -> bool {
-    c == ',' || c == '.' || c == '?' || c == '!'
+fn is_delim_suppress_punc(c: char) -> bool {
+    c == ';' || c == '.' || c == ','
 }
-fn ends_punc(string: &str) -> bool {
-    // got to trim spaces first, people might input a suffix like "hello; "
-    string
-        .trim_end()
-        .chars()
-        .rev()
-        .nth(0)
-        .map_or(false, is_no_delim_punc)
+fn ends_delim_punc(string: &str) -> bool {
+    // Match citeproc-js (api_cite.js:1256): check the actual final character (without trimming
+    // trailing spaces, so an explicit trailing space like " This. " keeps the delimiter).
+    string.chars().next_back().map_or(false, is_delim_suppress_punc)
 }
 fn starts_punc(string: &str) -> bool {
     string
         .trim_start()
         .chars()
-        .nth(0)
-        .map_or(false, is_no_delim_punc)
+        .next()
+        .map_or(false, is_delim_suppress_punc)
 }
 
 pub(crate) fn flatten_with_affixes(
     cite_in_cluster: &CiteInCluster<Markup>,
     fmt: &Markup,
-) -> (Option<SmartString>, MarkupBuild, Option<(SmartString, bool)>) {
+) -> (Option<SmartString>, MarkupBuild, Option<SmartString>) {
     let CiteInCluster { gen4, .. } = cite_in_cluster;
     let flattened = gen4.tree_ref().flatten_or_plain(&fmt, CSL_STYLE_ERROR);
 
@@ -386,29 +381,18 @@ pub(crate) fn flatten_with_affixes(
     // explosion for fmt.seq below. When they're empty they stay empty and don't allocate.
     //
     let mut pre = cite_in_cluster.prefix_str().map(SmartString::from);
-    let mut suf = cite_in_cluster
-        .suffix_str()
-        .map(|s| (SmartString::from(s), false));
+    let mut suf = cite_in_cluster.suffix_str().map(SmartString::from);
     if let Some(pre) = pre.as_mut() {
         if !pre.is_empty() && !pre.ends_with(' ') {
             pre.push(' ');
         }
     }
-    if let Some((suf, added_trailing_space)) = suf.as_mut() {
-        let suf_first = suf.chars().nth(0);
+    if let Some(suf) = suf.as_mut() {
+        let suf_first = suf.chars().next();
         if suf_first.map_or(false, |x| {
             x != ' ' && !citeproc_io::output::markup::is_punc(x)
         }) {
             suf.insert_str(0, " ");
-        }
-        let suf_last_punc = suf.chars().rev().nth(0).map_or(false, |x| {
-            x == ',' || x == '.' || x == '!' || x == '?' || x == ':'
-        });
-        // for a final position suffix, we clean up this synthetic trailing space later
-        // (trim_first_last_affixes), while preserving explicit user-supplied trailing spaces.
-        if suf_last_punc {
-            suf.push(' ');
-            *added_trailing_space = true;
         }
     }
     (pre, flattened, suf)

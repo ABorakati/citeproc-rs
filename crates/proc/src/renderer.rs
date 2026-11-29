@@ -253,17 +253,29 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             arabic_number(val, locale, number.variable, prf)
         };
         let fmt = self.fmt();
+        let (is_english, locale) = self.non_variable_case_locale(number.text_case);
         let options = IngestOptions {
             text_case: number.text_case,
             quotes: self.quotes(),
-            is_english: self.ctx.is_english(),
-            locale: self.ctx.effective_locale(),
+            is_english,
+            locale,
             ..Default::default()
         };
         let b = fmt.ingest(&string, &options);
         let b = fmt.with_format(b, number.formatting);
         let b = fmt.affixed(b, number.affixes.as_ref());
         fmt.with_display(b, number.display, self.ctx.in_bibliography())
+    }
+
+    /// `text-case="title"` and `"sentence"` are only gated on English for item variables
+    /// (matching `citeproc-js` `util_transform.js:602`). Terms, labels, literal values,
+    /// and numbers always apply `title`/`sentence` casing regardless of locale.
+    fn non_variable_case_locale(&self, text_case: TextCase) -> (bool, Option<csl::Atom>) {
+        if matches!(text_case, TextCase::Title | TextCase::Sentence) {
+            (true, None)
+        } else {
+            (self.ctx.is_english(), self.ctx.effective_locale())
+        }
     }
     pub fn quotes(&self) -> LocalizedQuotes {
         LocalizedQuotes::from_locale(self.ctx.locale())
@@ -341,12 +353,13 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         if value.is_empty() {
             return None;
         }
+        let (is_english, locale) = self.non_variable_case_locale(text.text_case);
         let options = IngestOptions {
             text_case: text.text_case,
             quotes: self.quotes(),
             strip_periods: text.strip_periods,
-            is_english: self.ctx.is_english(),
-            locale: self.ctx.effective_locale(),
+            is_english,
+            locale,
             ..Default::default()
         };
         Some(self.render_text_el(value, text, &options, None))
@@ -363,12 +376,13 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             .get_text_term(term_selector, plural)
             .filter(|x| !x.is_empty())
             .map(|val| {
+                let (is_english, eff_locale) = self.non_variable_case_locale(text.text_case);
                 let options = IngestOptions {
                     text_case: text.text_case,
                     quotes: self.quotes(),
                     strip_periods: text.strip_periods,
-                    is_english: self.ctx.is_english(),
-                    locale: self.ctx.effective_locale(),
+                    is_english,
+                    locale: eff_locale,
                     ..Default::default()
                 };
                 self.render_text_el(val, text, &options, None)
@@ -387,12 +401,13 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             .get_custom_term(name, form, plural)
             .filter(|x| !x.is_empty())
             .map(|val| {
+                let (is_english, eff_locale) = self.non_variable_case_locale(text.text_case);
                 let options = IngestOptions {
                     text_case: text.text_case,
                     quotes: self.quotes(),
                     strip_periods: text.strip_periods,
-                    is_english: self.ctx.is_english(),
-                    locale: self.ctx.effective_locale(),
+                    is_english,
+                    locale: eff_locale,
                     ..Default::default()
                 };
                 self.render_text_el(val, text, &options, None)
@@ -408,7 +423,27 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
     ) -> O::Build {
         let fmt = self.fmt();
         let mut affixes = text.affixes.as_ref();
-        let (mut b, fixed_af) = self.try_link(string, options, hyper, affixes);
+        // Match citeproc-js (`queue.js:225`) French guillemet orthography: replace
+        // spaces inside `« ... »` with narrow no-break space (U+202F) and preserve
+        // literal guillemets rather than converting them to non-French locale quotes.
+        let (normalized_string, adjusted_options): (Cow<'_, str>, Option<IngestOptions>) =
+            if string.contains("« ") || string.contains(" »") {
+                let replaced = string
+                    .replace("« ", "«\u{202f}")
+                    .replace(" »", "\u{202f}»");
+                let mut opts = options.clone();
+                if !replaced.contains(['"', '\'', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}']) {
+                    opts.no_parse_quotes = true;
+                } else if !replaced.contains(['"', '\u{201C}', '\u{201D}']) {
+                    opts.quotes.outer = ("«\u{202f}".into(), "\u{202f}»".into());
+                }
+                (Cow::Owned(replaced), Some(opts))
+            } else {
+                (Cow::Borrowed(string), None)
+            };
+        let eff_options = adjusted_options.as_ref().unwrap_or(options);
+        let (mut b, fixed_af) =
+            self.try_link(normalized_string.as_ref(), eff_options, hyper, affixes);
         affixes = fixed_af.as_ref().or(affixes);
         b = fmt.with_format(b, text.formatting);
         b = fmt.affixed_quoted(b, affixes, self.quotes_if(text.quotes));
@@ -466,12 +501,13 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 .get_text_term(TextTermSelector::Role(sel), plural)
                 .filter(|x| !x.is_empty())
                 .map(|term_text| {
+                    let (is_english, locale) = self.non_variable_case_locale(text_case);
                     let options = IngestOptions {
                         text_case,
                         strip_periods,
                         quotes: self.quotes(),
-                        is_english: self.ctx.is_english(),
-                        locale: self.ctx.effective_locale(),
+                        is_english,
+                        locale,
                         ..Default::default()
                     };
                     let b = fmt.ingest(term_text, &options);
@@ -486,11 +522,25 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         label: &LabelElement,
         num_val: &NumericValue<'_>,
     ) -> Option<O::Build> {
+        self.numeric_label_opt(label, Some(num_val))
+    }
+
+    pub fn numeric_label_opt(
+        &self,
+        label: &LabelElement,
+        num_val: Option<&NumericValue<'_>>,
+    ) -> Option<O::Build> {
         let fmt = self.fmt();
         let (loc_type, embedded_plural) = if label.variable == NumberVariable::Locator {
-            match crate::number::embedded_locator_label_override(num_val.verbatim()) {
-                Some((ov_loc, ov_plural)) => (ov_loc.or(self.ctx.locator_type()), Some(ov_plural)),
-                None => (self.ctx.locator_type(), None),
+            match num_val.and_then(|v| crate::number::embedded_locator_label_override(v.verbatim()))
+            {
+                Some((ov_loc, ov_plural)) => (
+                    ov_loc
+                        .or_else(|| self.ctx.locator_type())
+                        .or(Some(LocatorType::Page)),
+                    Some(ov_plural),
+                ),
+                None => (self.ctx.locator_type().or(Some(LocatorType::Page)), None),
             }
         } else {
             (self.ctx.locator_type(), None)
@@ -501,17 +551,19 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             label.form,
         );
         let plural = match label.plural {
-            Plural::Contextual => embedded_plural.unwrap_or_else(|| num_val.is_multiple(label.variable)),
+            Plural::Contextual => embedded_plural
+                .unwrap_or_else(|| num_val.map_or(false, |v| v.is_multiple(label.variable))),
             Plural::Always => true,
             Plural::Never => false,
         };
         selector.and_then(|sel| {
+            let (is_english, locale) = self.non_variable_case_locale(label.text_case);
             let options = IngestOptions {
                 text_case: label.text_case,
                 strip_periods: label.strip_periods,
                 quotes: self.quotes(),
-                is_english: self.ctx.is_english(),
-                locale: self.ctx.effective_locale(),
+                is_english,
+                locale,
                 ..Default::default()
             };
             self.ctx
@@ -526,3 +578,185 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         })
     }
 }
+
+#[cfg(test)]
+mod phase4_renderer_tests {
+    use crate::prelude::*;
+    use crate::test::MockProcessor;
+    use citeproc_db::{ClusterId, ClusterNumber, IntraNote};
+    use citeproc_io::{Cite, Name, NumberLike, PersonName, Reference};
+    use csl::{CslType, NameVariable, NumberVariable, Variable};
+    use std::sync::Arc;
+
+    #[test]
+    fn label_locator_in_page_group_renders_default_page_term() {
+        let mut db = MockProcessor::new();
+        let mut art = Reference::empty("a1".into(), CslType::ArticleJournal);
+        art.number
+            .insert(NumberVariable::Page, NumberLike::Str("86-93".into()));
+        db.insert_references(vec![art]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <group delimiter=" ">
+                    <label variable="locator" form="short"/>
+                    <text variable="page"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "p. 86–93");
+    }
+
+    #[test]
+    fn label_locator_in_empty_locator_group_still_suppresses() {
+        let mut db = MockProcessor::new();
+        let mut book = Reference::empty("b1".into(), CslType::Book);
+        book.ordinary.insert(Variable::Title, "My Book".into());
+        db.insert_references(vec![book]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=", ">
+                  <text variable="title"/>
+                  <group delimiter=" ">
+                    <label variable="locator" form="short"/>
+                    <text variable="locator"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("b1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "My Book");
+    }
+
+    #[test]
+    fn name_label_title_case_applies_in_non_english_locale() {
+        let mut db = MockProcessor::new();
+        let mut chap = Reference::empty("c1".into(), CslType::Chapter);
+        chap.name.insert(
+            NameVariable::Editor,
+            vec![Name::Person(PersonName {
+                family: Some("Carrow".into()),
+                given: Some("Tom".into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        db.insert_references(vec![chap]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   default-locale="fr-CA">
+              <locale xml:lang="fr">
+                <terms>
+                  <term name="editor" form="short">éd.</term>
+                </terms>
+              </locale>
+              <citation>
+                <layout>
+                  <names variable="editor">
+                    <name initialize-with=". "/>
+                    <label form="short" prefix=" (" text-case="title" suffix=")"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("c1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "T. Carrow (Éd.)"
+        );
+    }
+
+    #[test]
+    fn oscola_ibid_lowercase_not_overridden_at_note_start() {
+        let mut db = MockProcessor::new();
+        let mut book = Reference::empty("b1".into(), CslType::Book);
+        book.ordinary.insert(Variable::Title, "Book A".into());
+        db.insert_references(vec![book]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+              <citation>
+                <layout suffix=".">
+                  <choose>
+                    <if position="ibid">
+                      <text strip-periods="true" term="ibid" text-case="lowercase"/>
+                    </if>
+                    <else>
+                      <text variable="title"/>
+                    </else>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![Cite::basic("b1")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![Cite::basic("b1")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(db.built_cluster(ClusterId::new(2)).as_str(), "ibid.");
+    }
+
+    #[test]
+    fn french_orthography_preserves_guillemets_with_narrow_nbsp() {
+        let mut db = MockProcessor::new();
+        let mut book = Reference::empty("b1".into(), CslType::Book);
+        book.ordinary
+            .insert(Variable::Title, "His « Anonymous » Life".into());
+        db.insert_references(vec![book]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+              <citation>
+                <layout>
+                  <text variable="title"/>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::Note(IntraNote::Single(1)),
+            vec![Cite::basic("b1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "His «\u{202f}Anonymous\u{202f}» Life"
+        );
+    }
+}
+
