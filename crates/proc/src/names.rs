@@ -1197,7 +1197,10 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                 } = *part;
                 options.text_case = text_case;
                 let b = fmt.ingest(s.as_ref(), &options);
-                fmt.with_format(b, formatting)
+                fmt.with_format(
+                    b,
+                    crate::renderer::strip_non_romanesque_font_style(s.as_ref(), formatting),
+                )
             }
         }
     }
@@ -1487,7 +1490,9 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                         return None;
                     }
                     let romanesque = starts_with_romanesque(&text);
-                    NameTokenBuilt::Built(fmt.text_node(text, formatting), romanesque)
+                    let eff_fmt =
+                        crate::renderer::strip_non_romanesque_font_style(&text, formatting);
+                    NameTokenBuilt::Built(fmt.text_node(text, eff_fmt), romanesque)
                 }
                 NameToken::Ellipsis => NameTokenBuilt::Built(fmt.plain("…"), true),
                 NameToken::Space => NameTokenBuilt::Space,

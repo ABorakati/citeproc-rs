@@ -1339,14 +1339,16 @@ fn dp_render_either<'c, O: OutputFormat, I: OutputFormat>(
                 locale: ctx.effective_locale(),
                 ..Default::default()
             };
+            let eff_part_formatting =
+                crate::renderer::strip_non_romanesque_font_style(&s, part.formatting);
             if let DatePartForm::Year(_) = part.form {
                 if var == DateVariable::Accessed {
                     let b = if part_text_case != TextCase::None {
                         let b = fmt.ingest(&s, &options);
-                        let b = fmt.with_format(b, part.formatting);
+                        let b = fmt.with_format(b, eff_part_formatting);
                         fmt.affixed(b, affixes.as_ref())
                     } else {
-                        fmt.affixed_text(s, part.formatting, affixes.as_ref())
+                        fmt.affixed_text(s, eff_part_formatting, affixes.as_ref())
                     };
                     Either::Build(Some(b))
                 } else {
@@ -1358,7 +1360,7 @@ fn dp_render_either<'c, O: OutputFormat, I: OutputFormat>(
                     let seq = arena.new_node((
                         IR::Seq(IrSeq {
                             affixes,
-                            formatting: part.formatting,
+                            formatting: eff_part_formatting,
                             ..Default::default()
                         }),
                         GroupVars::Important,
@@ -1382,7 +1384,7 @@ fn dp_render_either<'c, O: OutputFormat, I: OutputFormat>(
                 }
             } else {
                 let b = fmt.ingest(&s, &options);
-                let b = fmt.with_format(b, part.formatting);
+                let b = fmt.with_format(b, eff_part_formatting);
                 let b = fmt.affixed(b, affixes.as_ref());
                 Either::Build(Some(b))
             }

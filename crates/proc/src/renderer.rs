@@ -292,7 +292,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             ..Default::default()
         };
         let b = fmt.ingest(&string, &options);
-        let b = fmt.with_format(b, number.formatting);
+        let b = fmt.with_format(b, strip_non_romanesque_font_style(&string, number.formatting));
         let decoded_af = decode_affixes(number.affixes.as_ref());
         let b = fmt.affixed_quoted(b, decoded_af.as_deref(), self.quotes_if(quotes));
         fmt.with_display(b, number.display, self.ctx.in_bibliography())
@@ -529,8 +529,10 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 (Cow::Borrowed(string), None)
             };
         let eff_options = adjusted_options.as_ref().unwrap_or(options);
+        let eff_formatting =
+            strip_non_romanesque_font_style(normalized_string.as_ref(), text.formatting);
         let has_inner_decor =
-            text.formatting.map_or(false, |f| f != Formatting::default()) || text.quotes;
+            eff_formatting.map_or(false, |f| f != Formatting::default()) || text.quotes;
         let (mut b, fixed_af) = self.try_link(
             normalized_string.as_ref(),
             eff_options,
@@ -539,7 +541,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             has_inner_decor,
         );
         affixes = fixed_af.as_ref().or(affixes);
-        b = fmt.with_format(b, text.formatting);
+        b = fmt.with_format(b, eff_formatting);
         b = fmt.affixed_quoted(b, affixes, self.quotes_if(text.quotes));
         fmt.with_display(b, text.display, self.ctx.in_bibliography())
     }
@@ -718,12 +720,56 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 .map(|val| {
                     let decoded = decode_xml_numeric_entities(val);
                     let b = fmt.ingest(decoded.as_ref(), &options);
-                    let b = fmt.with_format(b, label.formatting);
+                    let b = fmt.with_format(
+                        b,
+                        strip_non_romanesque_font_style(decoded.as_ref(), label.formatting),
+                    );
                     let decoded_af = decode_affixes(label.affixes.as_ref());
                     fmt.affixed(b, decoded_af.as_deref())
                 })
         })
     }
+}
+
+/// Match citeproc-js `CSL.ROMANESQUE_REGEXP` (`load.js:683`):
+/// `[-0-9a-zA-Z\u0e01-\u0e5b\u00c0-\u017f\u0370-\u03ff\u0400-\u052f\u0590-\u05d4\u05d6-\u05ff\u1f00-\u1fff\u0600-\u06ff\u200c\u200d\u200e\u0218\u0219\u021a\u021b\u202a-\u202e]`.
+pub(crate) fn has_romanesque_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '-' | '0'..='9'
+                | 'a'..='z'
+                | 'A'..='Z'
+                | '\u{00c0}'..='\u{017f}'
+                | '\u{0218}'..='\u{021b}'
+                | '\u{0370}'..='\u{03ff}'
+                | '\u{0400}'..='\u{052f}'
+                | '\u{0590}'..='\u{05d4}'
+                | '\u{05d6}'..='\u{05ff}'
+                | '\u{0600}'..='\u{06ff}'
+                | '\u{0e01}'..='\u{0e5b}'
+                | '\u{1f00}'..='\u{1fff}'
+                | '\u{200c}'..='\u{200e}'
+                | '\u{202a}'..='\u{202e}'
+        )
+    })
+}
+
+/// Match citeproc-js (`queue.js:297-301`): strip `@font-style` (e.g. `italic`/`oblique`)
+/// on leaf text blobs containing no Romanesque characters (e.g. pure CJK titles/journals
+/// or non-Romanesque symbols). Container elements (`<group>`, `<text macro>`) are unaffected.
+pub(crate) fn strip_non_romanesque_font_style(
+    s: &str,
+    formatting: Option<Formatting>,
+) -> Option<Formatting> {
+    let mut f = formatting?;
+    if f.font_style.is_some() && !has_romanesque_char(s) {
+        f.font_style = None;
+        if f == Formatting::default() {
+            return None;
+        }
+    }
+    Some(f)
 }
 
 /// Decode double-escaped numeric XML character references (`&#160;`, `&#x00A0;`,
@@ -1201,6 +1247,47 @@ mod phase4_renderer_tests {
         assert_eq!(
             bib.get(&csl::Atom::from("r1")).unwrap().as_str(),
             "Anon. (2021)\u{00a0}: Guidance on data sharing"
+        );
+    }
+
+    #[test]
+    fn non_romanesque_cjk_leaf_italic_suppression() {
+        let mut db = MockProcessor::new();
+        let mut ja = Reference::empty("ja1".into(), CslType::ArticleJournal);
+        ja.ordinary
+            .insert(Variable::ContainerTitle, "日本公衆衛生雑誌".into());
+        ja.ordinary
+            .insert(Variable::Title, "COVID-19 日本語研究".into());
+        db.insert_references(vec![ja]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <group delimiter=" | ">
+                    <text variable="container-title" font-style="italic"/>
+                    <text variable="title" font-style="italic"/>
+                    <group font-style="italic">
+                      <text variable="container-title"/>
+                    </group>
+                    <text value="§" font-style="italic"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("ja1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        // Pure CJK leaf & non-Romanesque symbol strip `font-style="italic"` (`queue.js:297`);
+        // mixed Latin+CJK leaf and `<group font-style="italic">` container preserve `<i>`.
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "日本公衆衛生雑誌 | <i>COVID-19 日本語研究</i> | <i>日本公衆衛生雑誌</i> | §"
         );
     }
 }
