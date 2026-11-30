@@ -17,6 +17,8 @@ pub struct HtmlWriter<'a> {
     dest: &'a mut String,
     options: FormatOptions,
     after_block: bool,
+    depth: usize,
+    trim_trailing_div_space: bool,
 }
 
 impl<'a> HtmlWriter<'a> {
@@ -25,6 +27,8 @@ impl<'a> HtmlWriter<'a> {
             dest,
             options,
             after_block: false,
+            depth: 0,
+            trim_trailing_div_space: false,
         }
     }
 
@@ -84,10 +88,10 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter().rev() {
-            if matches!(
-                *cmd,
-                FormatCmd::DisplayRightInline | FormatCmd::DisplayBlock | FormatCmd::DisplayIndent
-            ) {
+            if *cmd == FormatCmd::DisplayRightInline
+                || (self.trim_trailing_div_space
+                    && matches!(*cmd, FormatCmd::DisplayBlock | FormatCmd::DisplayIndent))
+            {
                 let tlen = self.dest.trim_end_matches(' ').len();
                 self.dest.truncate(tlen)
             }
@@ -133,6 +137,21 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         }
     }
 
+    fn write_inlines(&mut self, inlines: &[InlineElement], trim_start: bool) {
+        let is_top = self.depth == 0;
+        self.depth += 1;
+        let len = inlines.len();
+        for (idx, inline) in inlines.iter().enumerate() {
+            let prev_trim_end = self.trim_trailing_div_space;
+            if is_top {
+                self.trim_trailing_div_space = idx + 1 == len;
+            }
+            self.write_inline(inline, trim_start && idx == 0);
+            self.trim_trailing_div_space = prev_trim_end;
+        }
+        self.depth -= 1;
+    }
+
     fn write_inline(&mut self, inline: &InlineElement, trim_start: bool) {
         use super::InlineElement::*;
         match inline {
@@ -140,7 +159,24 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
                 self.write_escaped(text.trim_start_if(trim_start));
             }
             Div(display, inlines) => {
-                self.stack_formats(inlines, Formatting::default(), Some(*display));
+                // Match citeproc-js `upward()` (`src/queue.js:978-982`):
+                // At the very start of an entry, a leading space inside a first-position
+                // `csl-block` or `csl-indent` migrates upward out of the div.
+                let trim_div_start = *display == csl::DisplayMode::LeftMargin
+                    || (self.dest.is_empty()
+                        && matches!(
+                            *display,
+                            csl::DisplayMode::Block | csl::DisplayMode::Indent
+                        ));
+                let cmd = match *display {
+                    csl::DisplayMode::Block => FormatCmd::DisplayBlock,
+                    csl::DisplayMode::Indent => FormatCmd::DisplayIndent,
+                    csl::DisplayMode::LeftMargin => FormatCmd::DisplayLeftMargin,
+                    csl::DisplayMode::RightInline => FormatCmd::DisplayRightInline,
+                };
+                self.stack_preorder(&[cmd]);
+                self.write_inlines(inlines, trim_div_start);
+                self.stack_postorder(&[cmd]);
             }
             Micro(micros) => {
                 self.write_micros(micros, trim_start);
@@ -490,6 +526,41 @@ mod tests {
         assert_eq!(
             fmt.output(fmt.seq([fmt.plain("(2020)."), trailing_block]), false),
             "(2020).\n<div class=\"csl-block\">http://doi:10.1/x</div>"
+        );
+    }
+
+    #[test]
+    fn test_display_div_position_dependent_spaces() {
+        use csl::DisplayMode;
+
+        let fmt = Markup::test_html();
+
+        // First-position csl-block / csl-indent trims leading space (citeproc-js `upward()`)
+        let first_block = fmt.with_display(fmt.plain(" 2001"), Some(DisplayMode::Block), true);
+        assert_eq!(
+            fmt.output(fmt.seq([first_block, fmt.plain("Title.")]), false),
+            "<div class=\"csl-block\">2001</div>\nTitle."
+        );
+        let first_indent = fmt.with_display(fmt.plain(" 2018(b)."), Some(DisplayMode::Indent), true);
+        assert_eq!(
+            fmt.output(first_indent, false),
+            "<div class=\"csl-indent\">2018(b).</div>"
+        );
+
+        // Non-first csl-indent preserves leading space (e.g. journal-of-juridical-sciences)
+        let author_block = fmt.with_display(fmt.plain("ADEYEMI T"), Some(DisplayMode::Block), true);
+        let second_indent = fmt.with_display(fmt.plain(" 2021."), Some(DisplayMode::Indent), true);
+        assert_eq!(
+            fmt.output(fmt.seq([author_block, second_indent]), false),
+            "<div class=\"csl-block\">ADEYEMI T</div><div class=\"csl-indent\"> 2021.</div>"
+        );
+
+        // Non-last csl-block preserves trailing space (e.g. l-homme, indiana)
+        let block_sp = fmt.with_display(fmt.plain("Adeyemi, Tunde "), Some(DisplayMode::Block), true);
+        let left_m = fmt.with_display(fmt.plain("2021 Title."), Some(DisplayMode::LeftMargin), true);
+        assert_eq!(
+            fmt.output(fmt.seq([block_sp, left_m]), false),
+            "<div class=\"csl-block\">Adeyemi, Tunde </div><div class=\"csl-left-margin\">2021 Title.</div>"
         );
     }
 }

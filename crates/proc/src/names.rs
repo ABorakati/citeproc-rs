@@ -893,6 +893,20 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     }
 
     #[inline]
+    fn et_al_enabled(&self, pos: Position) -> bool {
+        if pos == Position::First {
+            self.name_el.enable_et_al()
+        } else {
+            let min = self.name_el.et_al_subsequent_min.or(self.name_el.et_al_min);
+            let use_first = self
+                .name_el
+                .et_al_subsequent_use_first
+                .or(self.name_el.et_al_use_first);
+            min.is_some() && use_first.is_some()
+        }
+    }
+
+    #[inline]
     fn ea_min(&self, pos: Position) -> usize {
         let first = self.name_el.et_al_min.unwrap_or(0);
         let min = if pos == Position::First {
@@ -956,7 +970,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         let name_count = names_slice.len();
         let ea_min = self.ea_min(position);
         let ea_use_first = self.ea_use_first(position);
-        if self.name_el.enable_et_al() && name_count >= ea_min {
+        if self.et_al_enabled(position) && name_count >= ea_min {
             // etal_UseZeroFirst
             if ea_use_first == 0 {
                 return Vec::new();
@@ -2532,5 +2546,149 @@ mod phase3_names_tests {
             "<div class=\"csl-right-inline\">Smith v Jones.</div>"
         );
     }
+
+    #[test]
+    fn phase9_sas_display_and_et_al_subsequent_without_et_al_min() {
+        use citeproc_db::IntraNote;
+        use csl::{Atom, Variable};
+
+        let make_refs = || {
+            let mut r1 = Reference::empty("r1".into(), CslType::ArticleJournal);
+            r1.name.insert(
+                NameVariable::Author,
+                vec![person("Brandt", "Lars"), person("Ruiz", "Marisol")],
+            );
+            r1.ordinary.insert(Variable::Title, "Cardiac outcomes".into());
+
+            let mut r2 = Reference::empty("r2".into(), CslType::ArticleJournal);
+            r2.name.insert(
+                NameVariable::Author,
+                vec![person("Brandt", "Lars"), person("Ruiz", "Marisol")],
+            );
+            r2.ordinary.insert(Variable::Title, "Renal outcomes".into());
+            (r1, r2)
+        };
+
+        // 1. Empty SAS with `display="left-margin"` author + `display="indent"` body + `<layout suffix=".">`
+        let (r1, r2) = make_refs();
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="contributors">
+                <names variable="author">
+                  <name and="text" name-as-sort-order="first" delimiter=", " delimiter-precedes-last="always"/>
+                </names>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography subsequent-author-substitute="">
+                <layout suffix=".">
+                  <group display="left-margin">
+                    <text macro="contributors" suffix=". "/>
+                  </group>
+                  <group display="indent">
+                    <text variable="title"/>
+                  </group>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib[&Atom::from("r1")].as_str(),
+            "<div class=\"csl-left-margin\">Brandt, Lars, and Marisol Ruiz. </div><div class=\"csl-indent\">Cardiac outcomes.</div>"
+        );
+        assert_eq!(
+            bib[&Atom::from("r2")].as_str(),
+            "<div class=\"csl-indent\">Renal outcomes.</div>"
+        );
+
+        // 2. CompleteAll SAS does not carry `<name>` formatting (`small-caps`), while preserving `<names>` formatting (`bold`).
+        let (r1, r2) = make_refs();
+        let mut db2 = MockProcessor::new();
+        db2.insert_references(vec![r1, r2]);
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography subsequent-author-substitute="---">
+                <layout suffix=".">
+                  <names variable="author" font-weight="bold">
+                    <name font-variant="small-caps" and="text"/>
+                  </names>
+                  <text variable="title" prefix=" "/>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db2.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib2 = db2.get_bibliography_map();
+        assert_eq!(
+            bib2[&Atom::from("r2")].as_str(),
+            "<b>---</b> Renal outcomes."
+        );
+
+        // 3. `et-al-subsequent-min` + `et-al-subsequent-use-first` without `et-al-min` / `et-al-use-first`
+        let (r1, r2) = make_refs();
+        let mut db3 = MockProcessor::new();
+        db3.insert_references(vec![r1, r2]);
+        db3.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+              <citation et-al-subsequent-min="2" et-al-subsequent-use-first="1">
+                <layout delimiter="; " suffix=".">
+                  <choose>
+                    <if position="subsequent">
+                      <group delimiter=": ">
+                        <names variable="author"><name form="short"/></names>
+                        <text variable="title"/>
+                      </group>
+                    </if>
+                    <else>
+                      <group delimiter=": ">
+                        <names variable="author"><name/></names>
+                        <text variable="title"/>
+                      </group>
+                    </else>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db3.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![Cite::basic("r1"), Cite::basic("r2")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![Cite::basic("r1")],
+            ),
+        ]);
+        db3.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db3.built_cluster(ClusterId::new(1)).as_str(),
+            "Lars Brandt, Marisol Ruiz: Cardiac outcomes; Lars Brandt, Marisol Ruiz: Renal outcomes."
+        );
+        assert_eq!(
+            db3.built_cluster(ClusterId::new(2)).as_str(),
+            "Brandt et al.: Cardiac outcomes."
+        );
+    }
 }
+
 

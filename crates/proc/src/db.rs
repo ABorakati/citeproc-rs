@@ -11,7 +11,7 @@ use fnv::FnvHashMap;
 use std::sync::Arc;
 
 use crate::cluster;
-use crate::disamb::names::{replace_single_child, NameDisambPass};
+use crate::disamb::names::NameDisambPass;
 use crate::disamb::{
     CachedNfa, Dfa, DirectNfaKey, DisambName, DisambNameData, EdgeData, FreeCondSets,
     StyleDirectDeps,
@@ -1331,7 +1331,6 @@ fn disambiguate_add_year_suffix(
         *ys_gv = gv;
         ys.suffix_num = Some(suffix);
         added_suffix = true;
-        break;
     }
     if added_suffix {
         tree.recompute_group_vars();
@@ -1381,56 +1380,120 @@ fn disambiguate_true(
     if un {
         return false;
     }
-    let mut evaluated_any = false;
-    for cid in cond_refs.into_iter() {
-        if is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx)) {
-            debug!("successfully disambiguated with Cond");
+
+    // Snapshot any gen2 name-block expansions (`add-names` bumps and `by-cite` givenname
+    // levels) so re-rendering the citation from scratch with a fresh `IrState` preserves them
+    // while avoiding stale variable/locator suppressions leaked from discarded `<else>`
+    // branches (e.g., `law-citation-manual`, `universitat-bern-institut-fur-theaterwissenschaft`).
+    let gen2_names: Vec<(csl::NameVariable, u16, Vec<u8>)> = list_all_name_blocks(tree.tree_ref())
+        .into_iter()
+        .filter_map(|nid| {
+            if let Some(IR::Name(nir)) = tree.arena.get(nid).map(|n| &n.get().0) {
+                let levels = nir
+                    .disamb_names
+                    .iter()
+                    .filter_map(|dnr| match dnr {
+                        DisambNameRatchet::Person(r) => Some(r.givenname_level),
+                        _ => None,
+                    })
+                    .collect();
+                Some((nir.variable(), nir.name_counter.bump, levels))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let has_gen2_expansions = gen2_names
+        .iter()
+        .any(|(_, bump, levels)| *bump > 0 || levels.iter().any(|&l| l > 0));
+
+    let max_budget = cond_refs.len().max(1).min(16) as u32;
+    let is_sort_key = ctx.sort_key.is_some();
+    for budget in 1..=max_budget {
+        let mut fresh_state = IrState::new();
+        fresh_state.disamb_count = 1 + budget;
+        let mut fresh_arena = IrArena::new();
+        let fresh_root = ctx
+            .style
+            .citation
+            .intermediate(db, &mut fresh_state, ctx, &mut fresh_arena);
+        let mut fresh_tree = IrTree {
+            root: fresh_root,
+            arena: fresh_arena,
+        };
+        if has_gen2_expansions {
+            let mut changed_any = false;
+            for (block_idx, nid) in list_all_name_blocks(fresh_tree.tree_ref())
+                .into_iter()
+                .enumerate()
+            {
+                let nir = get_nir_mut(nid, &mut fresh_tree.arena);
+                let Some((var, bump, levels)) = gen2_names.get(block_idx) else {
+                    continue;
+                };
+                if *var != nir.variable() {
+                    continue;
+                }
+                let mut block_changed = false;
+                if *bump > nir.name_counter.bump {
+                    nir.name_counter.bump = *bump;
+                    block_changed = true;
+                }
+                let mut person_idx = 0usize;
+                for dnr in nir.disamb_names.iter_mut() {
+                    if let DisambNameRatchet::Person(ratchet) = dnr {
+                        if let Some(&lvl) = levels.get(person_idx) {
+                            if lvl > 0 && ratchet.data.apply_givenname_level(lvl) {
+                                ratchet.givenname_level = ratchet.givenname_level.max(lvl);
+                                block_changed = true;
+                            }
+                        }
+                        person_idx += 1;
+                    }
+                }
+                if block_changed {
+                    let label_after_name = nir
+                        .names_inheritance
+                        .label
+                        .as_ref()
+                        .map_or(false, |x| x.after_name);
+                    let built_label = nir.built_label.clone();
+                    if let Some(rendered) = nir.intermediate_custom(
+                        &ctx.format,
+                        ctx.position.0,
+                        is_sort_key,
+                        ctx.disamb_pass,
+                        None,
+                    ) {
+                        let seq = NameIR::rendered_ntbs_to_node(
+                            rendered,
+                            &mut fresh_tree.arena,
+                            is_sort_key,
+                            label_after_name,
+                            built_label.as_ref(),
+                        );
+                        fresh_tree.replace_single_child(nid, seq);
+                        changed_any = true;
+                    }
+                }
+            }
+            if changed_any {
+                fresh_tree.recompute_group_vars();
+            }
+        }
+        let exhausted = fresh_state.disamb_count == 1;
+        let unambiguous = is_unambiguous(db, fresh_tree.tree_ref(), &ctx.reference.id, Some(ctx));
+        *tree = fresh_tree;
+        *state = fresh_state;
+        if unambiguous {
+            debug!("successfully disambiguated with Cond (budget={})", budget);
             break;
         }
-        {
-            let arena = &mut tree.arena;
-            let (cond, _) = get_cond_mut(cid, arena);
-            let choose = cond.choose.clone();
-            let new_node = choose.intermediate(db, state, ctx, arena);
-            let gv = arena.get(new_node).unwrap().get().1;
-            replace_single_child(cid, new_node, arena);
-            let (cond, cond_gv) = get_cond_mut(cid, arena);
-            cond.done = true;
-            *cond_gv = gv;
+        if !exhausted {
+            break;
         }
-        evaluated_any = true;
-        tree.recompute_group_vars();
     }
-    evaluated_any
-}
-
-/// Directly expands `<if disambiguate="true">` nodes in a bibliography IR tree when the
-/// reference's citation required `disambiguate="true"` (without checking bibliography IR
-/// against citation DFAs).
-fn expand_bib_disambiguate_true(
-    db: &dyn IrDatabase,
-    tree: &mut IrTree,
-    state: &mut IrState,
-    ctx: &CiteContext<'_, Markup>,
-) {
-    let cond_refs = list_all_cond_disambs(tree.tree_ref());
-    if cond_refs.is_empty() {
-        return;
-    }
-    for cid in cond_refs {
-        {
-            let arena = &mut tree.arena;
-            let (cond, _) = get_cond_mut(cid, arena);
-            let choose = cond.choose.clone();
-            let new_node = choose.intermediate(db, state, ctx, arena);
-            let gv = arena.get(new_node).unwrap().get().1;
-            replace_single_child(cid, new_node, arena);
-            let (cond, cond_gv) = get_cond_mut(cid, arena);
-            cond.done = true;
-            *cond_gv = gv;
-        }
-        tree.recompute_group_vars();
-    }
+    true
 }
 
 fn ir_gen0(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
@@ -2127,6 +2190,11 @@ fn bib_item_gen0_acontextual(
         None,
         None,
         |bib, mut ctx| {
+            if db.style_has_disambiguate_cond()
+                && first_cite_used_disambiguate_true(db, ref_id.clone())
+            {
+                ctx.disamb_pass = Some(DisambPass::Conditionals);
+            }
             let mut state = IrState::new();
             let mut arena = IrArena::new();
             let root = bib.intermediate(db, &mut state, &ctx, &mut arena);
@@ -2162,14 +2230,6 @@ fn bib_item_gen0_acontextual(
                 ctx.disamb_pass = Some(DisambPass::AddYearSuffix(suffix));
                 disambiguate_add_year_suffix(&mut tree, &ctx, suffix);
                 log::debug!("bib_ir add_year_suffix: {}", tree);
-            }
-
-            if db.style_has_disambiguate_cond()
-                && first_cite_used_disambiguate_true(db, ref_id.clone())
-            {
-                ctx.disamb_pass = Some(DisambPass::Conditionals);
-                expand_bib_disambiguate_true(db, &mut tree, &mut state, &ctx);
-                log::debug!("bib_ir disambiguate_true: {}", tree);
             }
 
             if bib.second_field_align.is_some() {
@@ -3518,6 +3578,153 @@ mod phase6_audit_tests {
         assert_eq!(
             db.built_cluster(ClusterId::new(2)).as_str(),
             "Brandt, Renal outcomes op. cit."
+        );
+    }
+
+    #[test]
+    fn test_phase9_disambiguate_true_fresh_state_does_not_leak_else_suppressions() {
+        // Reproduces `law-citation-manual` (locator suppressed in `<else>`) and
+        // `universitat-bern-institut-fur-theaterwissenschaft` (substituted `author` suppressed in `<else>`).
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <macro name="primary">
+    <names variable="composer">
+      <name form="short" and="text"/>
+      <substitute>
+        <names variable="author"/>
+        <text variable="title"/>
+      </substitute>
+    </names>
+  </macro>
+  <citation>
+    <layout suffix="." delimiter="; ">
+      <choose>
+        <if position="subsequent">
+          <choose>
+            <if disambiguate="true">
+              <group delimiter=", ">
+                <group delimiter=": ">
+                  <text macro="primary"/>
+                  <text variable="title"/>
+                </group>
+                <text variable="locator" prefix="p. "/>
+              </group>
+            </if>
+            <else>
+              <group delimiter=", ">
+                <text macro="primary"/>
+                <text variable="locator" prefix="p. "/>
+              </group>
+            </else>
+          </choose>
+        </if>
+        <else>
+          <group delimiter=", ">
+            <text macro="primary"/>
+            <text variable="title"/>
+          </group>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        let mk = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name.insert(
+                NameVariable::Author,
+                vec![mk_person("Brandt", "Lars"), mk_person("Ruiz", "Marisol")],
+            );
+            r.ordinary.insert(Variable::Title, title.into());
+            r
+        };
+        db.insert_references(vec![mk("r1", "Renal outcomes"), mk("r2", "Cardiac outcomes")]);
+        let mut c2 = Cite::basic("r1");
+        c2.locators = Some(citeproc_io::Locators::Single(citeproc_io::Locator {
+            locator: citeproc_io::NumberLike::Str("48".into()),
+            loc_type: csl::LocatorType::Page,
+        }));
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![Cite::basic("r1"), Cite::basic("r2")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![c2],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "Brandt and Ruiz: Renal outcomes, p. 48."
+        );
+    }
+
+    #[test]
+    fn test_phase9_multiple_explicit_year_suffix_hooks_all_render() {
+        // Reproduces `journal-of-universal-computer-science/bibliography`:
+        // every explicit `<text variable="year-suffix"/>` in a layout must render the suffix.
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-year-suffix="true">
+    <layout prefix="[" suffix="]">
+      <names variable="author"><name form="short"/></names>
+      <date variable="issued" prefix=", "><date-part name="year"/></date>
+      <text variable="year-suffix"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <sort>
+      <key variable="author"/>
+      <key variable="title"/>
+    </sort>
+    <layout>
+      <group prefix="[" suffix="] ">
+        <names variable="author"><name form="short"/></names>
+        <date variable="issued" prefix=", "><date-part name="year"/></date>
+        <text variable="year-suffix"/>
+      </group>
+      <text variable="title"/>
+      <group prefix=" (" suffix=")">
+        <date variable="issued"><date-part name="year"/></date>
+        <text variable="year-suffix"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#,
+        );
+        let mk = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name
+                .insert(NameVariable::Author, vec![mk_person("Ahmed", "Omar")]);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.date.insert(
+                DateVariable::Issued,
+                DateOrRange::Single(Date::new(2016, 0, 0)),
+            );
+            r
+        };
+        db.insert_references(vec![mk("r1", "Alpha"), mk("r2", "Beta")]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.bib_item("r1".into()).as_str(),
+            "[Ahmed, 2016a] Alpha (2016a)"
+        );
+        assert_eq!(
+            db.bib_item("r2".into()).as_str(),
+            "[Ahmed, 2016b] Beta (2016b)"
         );
     }
 }

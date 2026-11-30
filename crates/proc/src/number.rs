@@ -500,7 +500,7 @@ pub fn get_hyphen(locale: &Locale, variable: NumberVariable) -> &str {
         let sel = SimpleTermSelector::Misc(term, TermFormExtended::Symbol);
         locale
             .get_simple_term(sel)
-            .map(|amp| amp.singular().trim())
+            .map(|amp| amp.singular())
             .unwrap_or("\u{2013}")
     };
     match variable {
@@ -518,8 +518,16 @@ pub fn get_hyphen(locale: &Locale, variable: NumberVariable) -> &str {
 
 #[test]
 fn test_get_hyphen() {
-    let loc = &Locale::default();
-    assert_eq!(get_hyphen(loc, NumberVariable::Locator), "\u{2013}");
+    let mut loc = Locale::default();
+    assert_eq!(get_hyphen(&loc, NumberVariable::Locator), "\u{2013}");
+    loc.simple_terms.insert(
+        SimpleTermSelector::Misc(MiscTerm::PageRangeDelimiter, TermFormExtended::Long),
+        csl::TermPlurality::Invariant("\u{00a0}\u{2013}\u{00a0}".into()),
+    );
+    assert_eq!(
+        get_hyphen(&loc, NumberVariable::Page),
+        "\u{00a0}\u{2013}\u{00a0}"
+    );
 }
 
 pub fn arabic_number(

@@ -283,7 +283,14 @@ impl FromNode for TermEl {
                 SimpleTermSelector::Category(t, attribute_optional_forgiving(node, "form", info)),
                 content,
             )),
-            Quote(t) => Ok(TermEl::Simple(SimpleTermSelector::Quote(t), content)),
+            Quote(t) => {
+                let form: TermFormExtended = attribute_optional_forgiving(node, "form", info);
+                if form == TermFormExtended::Long {
+                    Ok(TermEl::Simple(SimpleTermSelector::Quote(t), content))
+                } else {
+                    Ok(TermEl::Custom(Atom::from(raw_name), form, content))
+                }
+            }
             Numbered(n) => Ok(TermEl::Simple(
                 SimpleTermSelector::Numbered(n, attribute_optional_forgiving(node, "form", info)),
                 content,
@@ -693,6 +700,45 @@ mod merge_tests {
                 false,
             ),
             Some("s.")
+        );
+    }
+
+    #[test]
+    fn non_long_quote_term_does_not_clobber_default_quotes() {
+        let mut base = Locale::parse(EN_US).expect("EN_US parses cleanly");
+        assert_eq!(
+            base.get_text_term(
+                TextTermSelector::Simple(SimpleTermSelector::Quote(QuoteTerm::OpenQuote)),
+                false,
+            ),
+            Some("“")
+        );
+
+        let override_symbol = Locale::parse(
+            r#"<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="en-US">
+                <terms>
+                    <term name="open-quote" form="symbol">'</term>
+                    <term name="close-quote" form="symbol">'</term>
+                </terms>
+            </locale>"#,
+        )
+        .unwrap();
+        base.merge(&override_symbol);
+
+        // Long (default) open-quote / close-quote must remain `“` / `”`
+        assert_eq!(
+            base.get_text_term(
+                TextTermSelector::Simple(SimpleTermSelector::Quote(QuoteTerm::OpenQuote)),
+                false,
+            ),
+            Some("“")
+        );
+        assert_eq!(
+            base.get_text_term(
+                TextTermSelector::Simple(SimpleTermSelector::Quote(QuoteTerm::CloseQuote)),
+                false,
+            ),
+            Some("”")
         );
     }
 }

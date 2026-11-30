@@ -162,8 +162,68 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
     let disamb_participants = db.disamb_participants();
     let mut preordered = Vec::with_capacity(all.len());
 
-    // Put all the cited refs in
+    // Put all the cited refs in.
+    // Match `citeproc-js` (`api_cite.js:258-347`, `registry.js:450-478`):
+    // - When `<bibliography>` has no `<sort>` (`nosort`), `registry.reflist` is rebuilt from
+    //   `mylist` after `<citation><sort>` mutates each cluster's `sortedItems`, so first-appearance
+    //   order (and `citation-number` / unsorted bibliography order) follows `<citation><sort>`.
+    // - When `<bibliography>` has `<sort>` (`!nosort`), each newly-cited item is inserted into
+    //   `registry.reflist` at `api_cite.js:289` *before* `<citation><sort>` runs at `api_cite.js:297`,
+    //   so ties in `<bibliography><sort>` preserve original document input order.
+    let has_bib_sort = style
+        .bibliography
+        .as_ref()
+        .and_then(|b| b.sort.as_ref())
+        .is_some_and(|s| !s.keys.is_empty());
     let mut i = 1;
+    if !has_bib_sort {
+        if let Some(cite_sort) = style
+            .citation
+            .sort
+            .as_ref()
+            .filter(|s| !s.keys.is_empty() && !sort_uses_citation_number(&style, s))
+        {
+        let collator = make_collator(&sort_lang(db));
+        let dummy_cnum = BibNumber::Cited(0);
+        for &cid in db.clusters_ordered().iter() {
+            if db.cluster_note_number(cid).is_none() {
+                continue;
+            }
+            let cites = db.cluster_cites(cid);
+            let mut ordered_cites: Vec<CiteId> = (*cites).clone();
+            if ordered_cites.len() > 1 {
+                let mut keyed: Vec<(CiteId, Option<Demoting>)> = ordered_cites
+                    .into_iter()
+                    .map(|a| {
+                        let key = with_cite_context(db, a, None, None, true, None, |mut a_ctx| {
+                            ctx_sort_items(
+                                db,
+                                CiteOrBib::Citation,
+                                &mut a_ctx,
+                                dummy_cnum,
+                                cite_sort,
+                                0,
+                            )
+                        });
+                        (a, key)
+                    })
+                    .collect();
+                keyed.sort_by(|(_, ka), (_, kb)| {
+                    compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
+                });
+                ordered_cites = keyed.into_iter().map(|(id, _)| id).collect();
+            }
+            for cite_id in ordered_cites {
+                let ref_id = &cite_id.lookup(db).ref_id;
+                if all.contains(ref_id) && !citation_numbers.contains_key(ref_id) {
+                    preordered.push(ref_id.clone());
+                    citation_numbers.insert(ref_id.clone(), BibNumber::Cited(i as u32));
+                    i += 1;
+                }
+            }
+        }
+        }
+    }
     for id in cited_keys.iter() {
         if !citation_numbers.contains_key(id) {
             preordered.push(id.clone());
@@ -243,6 +303,103 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
         }
     }
     Arc::new((now_sorted, citation_numbers))
+}
+
+fn sort_uses_citation_number(style: &Style, sort: &Sort) -> bool {
+    fn elements_use_citation_number<'a>(
+        style: &'a Style,
+        els: &'a [Element],
+        visited: &mut fnv::FnvHashSet<&'a str>,
+    ) -> bool {
+        for el in els {
+            match el {
+                Element::Text(TextElement {
+                    source: TextSource::Variable(StandardVariable::Number(NumberVariable::CitationNumber), _),
+                    ..
+                }) => return true,
+                Element::Text(TextElement {
+                    source: TextSource::Macro(name),
+                    ..
+                }) => {
+                    if visited.insert(name.as_str()) {
+                        if let Some(mac) = style.macros.get(name) {
+                            if elements_use_citation_number(style, mac, visited) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Element::Number(num) if num.variable == NumberVariable::CitationNumber => {
+                    return true;
+                }
+                Element::Label(lab) if lab.variable == NumberVariable::CitationNumber => {
+                    return true;
+                }
+                Element::Group(g) => {
+                    if elements_use_citation_number(style, &g.elements, visited) {
+                        return true;
+                    }
+                }
+                Element::Choose(c) => {
+                    let Choose(ref head, ref rest, ref last) = **c;
+                    let conds_use_cnum = |conds: &Conditions| {
+                        conds.1.iter().any(|cs| {
+                            cs.conds.iter().any(|cond| {
+                                matches!(
+                                    cond,
+                                    Cond::Variable(AnyVariable::Number(
+                                        NumberVariable::CitationNumber
+                                    )) | Cond::IsNumeric(AnyVariable::Number(
+                                        NumberVariable::CitationNumber
+                                    ))
+                                )
+                            })
+                        })
+                    };
+                    if conds_use_cnum(&head.0)
+                        || elements_use_citation_number(style, &head.1, visited)
+                    {
+                        return true;
+                    }
+                    for branch in rest {
+                        if conds_use_cnum(&branch.0)
+                            || elements_use_citation_number(style, &branch.1, visited)
+                        {
+                            return true;
+                        }
+                    }
+                    if elements_use_citation_number(style, &last.0, visited) {
+                        return true;
+                    }
+                }
+                Element::Names(n) => {
+                    if let Some(subs) = &n.substitute {
+                        if elements_use_citation_number(style, &subs.0, visited) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    let mut visited = fnv::FnvHashSet::default();
+    sort.keys.iter().any(|k| match &k.sort_source {
+        SortSource::Variable(AnyVariable::Number(NumberVariable::CitationNumber)) => true,
+        SortSource::Macro(name) => {
+            if visited.insert(name.as_str()) {
+                style
+                    .macros
+                    .get(name)
+                    .map_or(false, |mac| elements_use_citation_number(style, mac, &mut visited))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    })
 }
 
 pub fn clusters_cites_sorted(db: &dyn IrDatabase) -> Arc<Vec<ClusterData>> {
@@ -1132,6 +1289,32 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
     // interpreted as a number, and the rest can still be a string. Hence CmpDate below.
     //
     fn date(&mut self, date: &BodyDate) -> Self::Output {
+        // When an independent `<date>` only requests date-parts (e.g. month/day) that are
+        // all absent on a structured date (e.g. year-only `2018`), return empty/Missing rather
+        // than emitting a zero-filled `00_00/00_00` date token (which has `year: None` and
+        // would erroneously sort before every real year).
+        if let BodyDate::Indep(indep) = date {
+            if let Some(val) = self.ctx.0.reference.date.get(&indep.variable) {
+                let has_any_requested = match val {
+                    DateOrRange::Single(d) => indep.date_parts.iter().any(|dp| match dp.form {
+                        DatePartForm::Year(_) => d.year != 0,
+                        DatePartForm::Month(_, _) => d.month != 0,
+                        DatePartForm::Day(_) => d.day != 0,
+                    }),
+                    DateOrRange::Range(d1, d2) => {
+                        indep.date_parts.iter().any(|dp| match dp.form {
+                            DatePartForm::Year(_) => d1.year != 0 || d2.year != 0,
+                            DatePartForm::Month(_, _) => d1.month != 0 || d2.month != 0,
+                            DatePartForm::Day(_) => d1.day != 0 || d2.day != 0,
+                        })
+                    }
+                    DateOrRange::Literal { .. } => true,
+                };
+                if !has_any_requested {
+                    return (SmartString::new(), GroupVars::Missing);
+                }
+            }
+        }
         let node = date.intermediate(self.db, &mut self.state, &self.ctx.0, &mut self.arena);
         let tree = IrTreeRef::new(node, &self.arena);
         let gv = tree.get_node().unwrap().get().1;
@@ -1785,6 +1968,117 @@ mod phase3_sort_tests {
         let sorted = db.sorted_refs();
         let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids, vec!["p77", "p86", "pe"]);
+    }
+
+    #[test]
+    fn phase9_citation_sorted_first_appearance_order_and_citation_numbers() {
+        // Reproduces `european-journal-of-ultrasound` and `atlas-of-genetics-*`:
+        // when `<citation><sort>` does not depend on `citation-number` and `<bibliography>`
+        // has no `<sort>`, first-appearance order (and `citation-number` assignment) follows
+        // the sorted intra-cluster order.
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, family: &str, given: &str, ndp: Option<&str>, year: i32| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name.insert(
+                NameVariable::Author,
+                vec![citeproc_io::Name::Person(citeproc_io::PersonName {
+                    family: Some(family.into()),
+                    given: Some(given.into()),
+                    non_dropping_particle: ndp.map(Into::into),
+                    ..Default::default()
+                })],
+            );
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)));
+            r
+        };
+        db.insert_references(vec![
+            mk("berg", "Berg", "Jan", Some("van der"), 2014),
+            mk("alembert", "Alembert", "Jean", Some("d'"), 2010),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation collapse="citation-number">
+                <sort><key variable="citation-label"/></sort>
+                <layout prefix="[" suffix="]" delimiter=", ">
+                  <text variable="citation-number"/>
+                </layout>
+              </citation>
+              <bibliography>
+                <layout><text variable="citation-number"/> <names variable="author"><name name-as-sort-order="all"/></names></layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("berg"), Cite::basic("alembert")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["alembert", "berg"]);
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "[1, 2]");
+    }
+
+    #[test]
+    fn phase9_empty_independent_month_day_date_does_not_sort_before_earlier_year() {
+        // Reproduces `journal-of-zoo-and-wildlife-medicine` & `journal-of-applied-animal-science`:
+        // `<date variable="issued"><date-part name="month"/><date-part name="day"/></date>` on a
+        // year-only legislation date (2018) must not emit a zero-year sentinel sorting before 2001.
+        let mut db = MockProcessor::new();
+        let mut case_ref = Reference::empty("case".into(), CslType::LegalCase);
+        case_ref.ordinary.insert(Variable::Title, "Smith v Jones".into());
+        case_ref
+            .date
+            .insert(DateVariable::Issued, DateOrRange::Single(citeproc_io::Date::new(2001, 0, 0)));
+        let mut stat_ref = Reference::empty("stat".into(), CslType::Legislation);
+        stat_ref
+            .ordinary
+            .insert(Variable::Title, "Data Protection Act 2018".into());
+        stat_ref
+            .date
+            .insert(DateVariable::Issued, DateOrRange::Single(citeproc_io::Date::new(2018, 0, 0)));
+        db.insert_references(vec![stat_ref, case_ref]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="author">
+                <names variable="author"><name/></names>
+              </macro>
+              <macro name="date">
+                <choose>
+                  <if type="bill legislation" match="any">
+                    <group delimiter=", ">
+                      <date variable="issued" delimiter=" ">
+                        <date-part name="month" form="short"/>
+                        <date-part name="day"/>
+                      </date>
+                      <date variable="issued">
+                        <date-part name="year"/>
+                      </date>
+                    </group>
+                  </if>
+                  <else>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </else>
+                </choose>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="author"/>
+                  <key macro="date"/>
+                </sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["stat", "case"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["case", "stat"]);
     }
 }
 

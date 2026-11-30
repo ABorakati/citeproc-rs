@@ -298,6 +298,85 @@ mod smash_tests {
             "<div class=\"csl-block\"><i>Efficient indexing at scale</i> 2021,</div> ACM 2021, p. 201-210."
         );
     }
+
+    #[test]
+    fn phase9_formatted_punc_ellipsis_and_div_boundaries() {
+        use crate::output::links::try_link_affixed_opt;
+        use crate::output::markup::Markup;
+        use crate::output::{LocalizedQuotes, OutputFormat};
+        use csl::{DisplayMode, FontStyle, Formatting, Variable};
+
+        let fmt = Markup::test_html();
+        let italic = Formatting {
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        };
+
+        // 1. Multiple consecutive periods after formatted span ending in period
+        // (e.g. `<i>art. cit.</i>` + `.` + `.`, or `<i>ed.</i>` + `.` + `. ` + `<i>Handbook</i>`)
+        let art_cit = fmt.with_format(fmt.plain("art. cit."), Some(italic));
+        assert_eq!(
+            fmt.output(fmt.seq([art_cit, fmt.plain("."), fmt.plain(".")]), false),
+            "<i>art. cit.</i>"
+        );
+        let ed = fmt.with_format(fmt.plain("ed."), Some(italic));
+        let handbook = fmt.with_format(fmt.plain("Handbook"), Some(italic));
+        assert_eq!(
+            fmt.output(
+                fmt.seq([ed, fmt.plain("."), fmt.plain(". "), handbook]),
+                false
+            ),
+            "<i>ed.</i> <i>Handbook</i>"
+        );
+
+        // 2. Literal ellipsis `...` after closing quote must not be smashed to `..`
+        let fr_quotes = LocalizedQuotes {
+            outer: ("«\u{a0}".into(), "\u{a0}»".into()),
+            ..Default::default()
+        };
+        let q_title = fmt.quoted(fmt.plain("Renal outcomes"), fr_quotes);
+        assert_eq!(
+            fmt.output(fmt.seq([q_title, fmt.plain("..."), fmt.plain(", p. 48.")]), false),
+            "«\u{a0}Renal outcomes\u{a0}»..., p. 48."
+        );
+        let q_title_en = fmt.quoted(fmt.plain("Renal outcomes"), LocalizedQuotes::default());
+        assert_eq!(
+            fmt.output(fmt.seq([q_title_en, fmt.plain("...")]), true),
+            "“Renal outcomes”..."
+        );
+
+        // 3. Trailing period after display div ending in a Link migrates inside `</div>`
+        let (url_link, _) =
+            try_link_affixed_opt(Variable::URL, "https://example.org/guidance/data-sharing", None)
+                .unwrap();
+        let left_link = fmt.with_display(fmt.link(url_link), Some(DisplayMode::LeftMargin), true);
+        assert_eq!(
+            fmt.output(fmt.seq([left_link, fmt.plain(".")]), false),
+            "<div class=\"csl-left-margin\">https://example.org/guidance/data-sharing.</div>"
+        );
+
+        // 4. Leading duplicate period inside display block after text ending in period is suppressed
+        let blk_url = fmt.with_display(
+            fmt.plain(". https://doi.org/10.1101/x"),
+            Some(DisplayMode::Block),
+            true,
+        );
+        assert_eq!(
+            fmt.output(fmt.seq([fmt.plain("bioRxiv."), blk_url]), false),
+            "bioRxiv.\n<div class=\"csl-block\"> https://doi.org/10.1101/x</div>"
+        );
+
+        // 5. Trailing layout period migrates inside display div even when div ends with space
+        let left_sp = fmt.with_display(
+            fmt.plain("2001 Smith v Jones. "),
+            Some(DisplayMode::LeftMargin),
+            true,
+        );
+        assert_eq!(
+            fmt.output(fmt.seq([left_sp, fmt.plain(".")]), false),
+            "<div class=\"csl-left-margin\">2001 Smith v Jones. .</div>"
+        );
+    }
 }
 
 impl InlineElement {
@@ -363,6 +442,9 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
                             Some(s1) => smash_just_punc_inner(s1, s2, has_tags),
                             None => {}
                         }
+                        if s2.is_empty() {
+                            pop_tail = true;
+                        }
                     }
                     (InlineElement::Formatted(children, f), InlineElement::Micro(ms2)) => {
                         trace!("formatted, micro");
@@ -373,6 +455,20 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
                                 None => {}
                             },
                             None => {}
+                        }
+                        while matches!(ms2.first(), Some(MicroNode::Text(t)) if t.is_empty()) {
+                            ms2.remove(0);
+                        }
+                        if ms2.is_empty() {
+                            pop_tail = true;
+                        }
+                    }
+                    (InlineElement::Text(s1), InlineElement::Div(_, right)) => {
+                        migrate_leftward_punc_from_div_to_str(s1, right);
+                    }
+                    (InlineElement::Micro(ms1), InlineElement::Div(_, right)) => {
+                        if let Some(MicroNode::Text(s1)) = ms1.last_mut() {
+                            migrate_leftward_punc_from_div_to_str(s1, right);
                         }
                     }
                     (InlineElement::Div(_, left), InlineElement::Div(_, right)) => {
@@ -554,14 +650,24 @@ fn move_around_quote(els: &mut Vec<InlineElement>, ix: usize, piq: bool) -> Opti
         if !is_punc(inside_char) && !is_punc(outside_char) {
             return None;
         } else if !is_punc(inside_char) {
+            if !piq {
+                return None;
+            }
             if let Some(second) = has_two_puncs {
+                if outside_char == second {
+                    // Two identical consecutive punctuation chars in a single text node
+                    // (e.g. literal `"..."` ellipsis) were not produced by merging two
+                    // separate affixes (already collapsed by `normalise_text_elements`)
+                    // and must not be smashed or pulled inside quotes.
+                    return None;
+                }
                 inside_authentic = false;
                 pop_count = 0;
                 out_remove_count = 2;
                 inside_char = outside_char;
                 outside_char = second;
             // Continue onwards
-            } else if piq && can_move_in(outside_char) {
+            } else if can_move_in(outside_char) {
                 {
                     let mut buf = [0u8; 4];
                     insertion_point.push_inside(outside_char.encode_utf8(&mut buf));
@@ -792,7 +898,7 @@ fn migrate_leftward_punc_into_div_str(left: &mut Vec<InlineElement>, s2: &mut St
         _ => return,
     };
     if let Some(s1) = left.last_mut().and_then(find_string_right_unformatted) {
-        if s1.is_empty() || s1.ends_with(smash_trim) {
+        if s1.is_empty() {
             return;
         }
         let b_last = match s1.chars().rev().next() {
@@ -821,7 +927,7 @@ fn migrate_leftward_punc_into_div_str(left: &mut Vec<InlineElement>, s2: &mut St
     } else if let Some(s1) = left.last_mut().and_then(find_string_right_f) {
         // Tail inside the div is formatted (e.g. `<i>Title</i>`); in citeproc-js
         // `child.strings.suffix` renders outside the inner formatting tag and inside `</div>`.
-        if s1.is_empty() || s1.ends_with(smash_trim) {
+        if s1.is_empty() {
             return;
         }
         let b_last = match s1.chars().rev().next() {
@@ -835,7 +941,60 @@ fn migrate_leftward_punc_into_div_str(left: &mut Vec<InlineElement>, s2: &mut St
             left.push(InlineElement::Text(p.encode_utf8(&mut buf).into()));
             s2.remove(0);
         }
+    } else if matches!(
+        left.last(),
+        Some(InlineElement::Linked(_) | InlineElement::Quoted { .. })
+    ) {
+        // Tail inside the div is a link (URL/DOI) or quoted span; in citeproc-js
+        // `@display` wraps `blob.strings.suffix`, so trailing layout/sibling
+        // punctuation renders inside `</div>` (e.g. `...data-sharing.</div>`).
+        let mut buf = [0u8; 4];
+        left.push(InlineElement::Text(p.encode_utf8(&mut buf).into()));
+        s2.remove(0);
     }
+}
+
+/// Match citeproc-js `upward()` + `leftward()` (`src/queue.js:978-982, 1027-1047`):
+/// When an unformatted sibling precedes a display div whose first element starts with
+/// punctuation (e.g. `arctic`: `...bioRxiv.` + `<div class="csl-block">. https://...</div>`),
+/// the leading punctuation migrates upward to the div's prefix and merges/deduplicates
+/// leftward against the preceding sibling.
+fn migrate_leftward_punc_from_div_to_str(s1: &mut String, right: &mut Vec<InlineElement>) {
+    if s1.is_empty() || s1.ends_with(smash_trim) {
+        return;
+    }
+    let s2 = match right.first_mut().and_then(find_string_left) {
+        Some(s) => s,
+        None => return,
+    };
+    let p = match s2.chars().next() {
+        Some(ch) if is_punc(ch) => ch,
+        _ => return,
+    };
+    let b_last = match s1.chars().rev().next() {
+        Some(ch) => ch,
+        None => return,
+    };
+    if b_last == p {
+        s2.remove(0);
+    } else if is_punc(b_last) {
+        let mut work_area = [0u8; 8];
+        let l1 = b_last.encode_utf8(&mut work_area).len();
+        let l2 = p.encode_utf8(&mut work_area[l1..]).len();
+        let pair = &work_area[..l1 + l2];
+        if let Some(Some(replacement)) = FULL_MONTY_PLAIN.get(pair) {
+            let new_len = s1.len() - l1;
+            s1.truncate(new_len);
+            s1.push_str(replacement);
+        } else {
+            s1.push(p);
+        }
+        s2.remove(0);
+    } else {
+        s1.push(p);
+        s2.remove(0);
+    }
+    remove_empty_left(right, 0);
 }
 
 fn remove_empty_left(els: &mut Vec<InlineElement>, ix: usize) -> usize {
@@ -999,11 +1158,8 @@ impl RightQuoteInsertionPoint<'_> {
     /// (after any trailing `Formatted` / `MicroNode::Formatted` span, before the closing quote),
     /// matching citeproc-js `queue.js:1210` (`swapToTheLeft`).
     fn push_inside(&mut self, s: &str) {
-        if s.is_empty() {
-            return;
-        }
-        match self {
-            RightQuoteInsertionPoint::InsideInline(inlines, _) => match inlines.last_mut() {
+        fn push_into_inlines(inlines: &mut Vec<InlineElement>, s: &str) {
+            match inlines.last_mut() {
                 Some(InlineElement::Text(last)) => last.push_str(s),
                 Some(InlineElement::Micro(micros))
                     if matches!(micros.last(), Some(MicroNode::Text(_))) =>
@@ -1012,8 +1168,27 @@ impl RightQuoteInsertionPoint<'_> {
                         last.push_str(s);
                     }
                 }
+                Some(InlineElement::Formatted(inner, fmt))
+                    if fmt.font_style.is_none_or(|v| v == csl::FontStyle::Normal)
+                        && fmt.font_weight.is_none_or(|v| v == csl::FontWeight::Normal)
+                        && fmt
+                            .font_variant
+                            .is_none_or(|v| v == csl::FontVariant::Normal)
+                        && fmt
+                            .text_decoration
+                            .is_none_or(|v| v == csl::TextDecoration::None)
+                        && fmt.vertical_alignment.is_none() =>
+                {
+                    push_into_inlines(inner, s);
+                }
                 _ => inlines.push(InlineElement::Text(s.into())),
-            },
+            }
+        }
+        if s.is_empty() {
+            return;
+        }
+        match self {
+            RightQuoteInsertionPoint::InsideInline(inlines, _) => push_into_inlines(inlines, s),
             RightQuoteInsertionPoint::InsideMicro(micros, _) => match micros.last_mut() {
                 Some(MicroNode::Text(last)) => last.push_str(s),
                 _ => micros.push(MicroNode::Text(s.into())),

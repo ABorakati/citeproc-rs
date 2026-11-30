@@ -262,7 +262,13 @@ where
 {
     let IfThen(ref conditions, ref elements) = *branch;
     let checker = CiteCondChecker(ctx);
-    let (matched, disambiguate) = eval_conditions(conditions, &checker, /* phony, not used */ 0);
+    let (matched, disambiguate) = eval_conditions(conditions, &checker, state.disamb_count);
+    if disambiguate
+        && ctx.disamb_pass == Some(crate::DisambPass::Conditionals)
+        && state.disamb_count > 1
+    {
+        state.disamb_count -= 1;
+    }
     let content = if matched {
         let node = sequence(
             db,
@@ -541,7 +547,9 @@ impl<'a, 'c, O: OutputFormat, I: OutputFormat> CondChecker for CiteCondChecker<'
         self.0.matches_page_cond(p)
     }
     fn is_disambiguate(&self, current_count: u32) -> bool {
-        self.0.is_disambiguate(current_count)
+        // Convention for `IrState::disamb_count` during `DisambPass::Conditionals`:
+        // `0` = unlimited, `1` = budget exhausted, `1 + k` = `k` activations remaining.
+        current_count != 1 && self.0.is_disambiguate(current_count)
     }
     fn csl_type(&self) -> CslType {
         self.0.csl_type()

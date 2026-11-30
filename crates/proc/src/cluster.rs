@@ -85,6 +85,19 @@ pub fn built_cluster_before_output(
 
     let should_reorder = !use_grouped_sort && style.citation.sort.is_some();
     if let Some(maybe_collapse) = style.citation.group_collapsing() {
+        if maybe_collapse.is_some() {
+            for cite in &mut irs {
+                let tree = cite.gen4.tree_ref();
+                let has_rendered_name = tree
+                    .first_names_block()
+                    .and_then(|node| tree.with_node(node).flatten(fmt, None))
+                    .map(|flat| fmt.output(flat, false))
+                    .map_or(false, |s| !s.is_empty());
+                if !has_rendered_name {
+                    cite.clears_have_collapsed = cite_clears_have_collapsed(db, cite);
+                }
+            }
+        }
         group_by_name(&fmt, maybe_collapse, should_reorder, &mut irs);
     }
 
@@ -322,6 +335,7 @@ pub(crate) struct CiteInCluster<O: OutputFormat = Markup> {
     pub has_locator_or_affixes: bool,
     pub renders_citation_number: bool,
     pub is_authorless_group: bool,
+    pub clears_have_collapsed: bool,
     pub own_delimiter: Option<DelimKind>,
 }
 
@@ -394,6 +408,7 @@ impl CiteInCluster<Markup> {
             has_locator_or_affixes: has_locator || cite.has_affix(),
             renders_citation_number,
             is_authorless_group: false,
+            clears_have_collapsed: false,
             own_delimiter: Some(DelimKind::Layout),
             position,
             cite,
@@ -499,51 +514,348 @@ fn prune_leading_empty_wrappers<O: OutputFormat>(tree: &mut IrTree<O>) {
     prune_at(tree.root, &mut tree.arena);
 }
 
-/// Returns true if `tree` is the 2-child `IR::Seq` emitted for `<text variable="citation-label"/>`
-/// (`element.rs:231-251`), i.e. `[IR::Rendered(Some(CiteEdgeData::Output(_))), IR::YearSuffix(Plain)]`.
-/// Per citeproc-js (`node_text.js:152-173`), `citation-label` takes the special rangeable branch
-/// and does NOT clear `state.tmp.have_collapsed`.
-fn is_citation_label_seq<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool {
-    let mut children = tree.children();
-    let (Some(first), Some(second), None) = (children.next(), children.next(), children.next())
-    else {
-        return false;
-    };
-    let first_is_output = matches!(
-        first.get_node().map(|n| &n.get().0),
-        Some(IR::Rendered(Some(CiteEdgeData::Output(_))))
-    );
-    let second_is_plain_ysuf = matches!(
-        second.get_node().map(|n| &n.get().0),
-        Some(IR::YearSuffix(YearSuffix {
-            hook: YearSuffixHook::Plain,
-            ..
-        }))
-    );
-    first_is_output && second_is_plain_ysuf
+#[derive(Default, Copy, Clone)]
+struct HaveCollapsedEval {
+    /// True if a non-locator, non-special `<text variable="..."/>` was executed
+    /// (even if the variable is missing or an enclosing `<group>` was suppressed).
+    clears_have_collapsed: bool,
+    /// True if any variable was attempted (for `<group>` implicit conditional suppression).
+    attempted_var: bool,
+    /// True if any variable produced non-empty output (for `<group>` implicit conditional).
+    rendered_var: bool,
+    /// True if any output was produced (for `<substitute>` short-circuiting).
+    rendered_any: bool,
 }
 
-/// Returns true if the cite rendered a non-locator text variable (e.g. a substituted `title`),
-/// which clears `state.tmp.have_collapsed = false` in citeproc-js (`node_text.js:229-231`).
-/// Terms such as `<text term="anonymous"/>` (even with `text-case`, which have `GroupVars::Plain`),
-/// `<text variable="citation-label"/>` (`node_text.js:152-173`), and bare dates/locators do NOT
-/// block collapsing.
-fn cite_has_non_name_collapse_blocker<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool {
-    let me = match tree.get_node() {
-        Some(node) => node.get(),
-        None => return false,
+fn std_var_to_any(var: csl::StandardVariable) -> csl::AnyVariable {
+    match var {
+        csl::StandardVariable::Ordinary(v) => csl::AnyVariable::Ordinary(v),
+        csl::StandardVariable::Number(nv) => csl::AnyVariable::Number(nv),
+    }
+}
+
+/// Returns true if evaluating `<citation><layout>` for `cite` executes any non-locator,
+/// non-special `<text variable="..."/>` (even when the variable is missing on the item or
+/// inside an enclosing `<group>` that is later suppressed).
+///
+/// Mirrors `citeproc-js` (`node_text.js:229-231` vs `node_text.js:47-173`, `node_number.js`):
+/// only `<text variable="..."/>` (excluding `locator`, `citation-number`, `year-suffix`,
+/// `citation-label`) clears `state.tmp.have_collapsed = false`; `<number>`, `<date>`,
+/// `<label>`, `<text term>`, and `<text value>` leave `have_collapsed` untouched.
+fn cite_clears_have_collapsed(db: &dyn IrDatabase, cite: &CiteInCluster<Markup>) -> bool {
+    let cnum = match cite.cnum {
+        Partial::Filled(n) => Some(n),
+        Partial::Incomparable => None,
     };
-    match (&me.0, me.1) {
-        (IR::Rendered(Some(CiteEdgeData::Title(_))), _) => true,
-        (
-            IR::Rendered(Some(CiteEdgeData::Output(_))),
-            GroupVars::Important | GroupVars::UnresolvedImportant,
-        ) => true,
-        (IR::Seq(_), _) if is_citation_label_seq(tree) => false,
-        (IR::Seq(_) | IR::ConditionalDisamb(_) | IR::Substitute, _) => tree
-            .children()
-            .any(|ch| cite_has_non_name_collapse_blocker(ch)),
-        _ => false,
+    crate::db::with_cite_context(db, cite.cite_id, cnum, None, false, None, |mut ctx| {
+        if cite.gen4.used_disambiguate_true {
+            ctx.disamb_pass = Some(crate::DisambPass::Conditionals);
+        }
+        let checker = crate::choose::CiteCondChecker(&ctx);
+        let mut visited_macros: Vec<&str> = Vec::new();
+        let mut suppressed_vars: Vec<csl::AnyVariable> = Vec::new();
+        eval_elements_have_collapsed(
+            &ctx.style.citation.layout.elements,
+            &ctx,
+            &checker,
+            &mut visited_macros,
+            &mut suppressed_vars,
+            None,
+        )
+        .clears_have_collapsed
+    })
+    .unwrap_or(false)
+}
+
+fn eval_elements_have_collapsed<'a>(
+    elements: &'a [csl::Element],
+    ctx: &crate::cite_context::CiteContext<'a, Markup, Markup>,
+    checker: &crate::choose::CiteCondChecker<'_, 'a, Markup, Markup>,
+    visited_macros: &mut Vec<&'a str>,
+    suppressed_vars: &mut Vec<csl::AnyVariable>,
+    mut pending_suppressed: Option<&mut Vec<csl::AnyVariable>>,
+) -> HaveCollapsedEval {
+    let mut acc = HaveCollapsedEval::default();
+    for el in elements {
+        let r = eval_element_have_collapsed(
+            el,
+            ctx,
+            checker,
+            visited_macros,
+            suppressed_vars,
+            pending_suppressed.as_deref_mut(),
+        );
+        acc.clears_have_collapsed |= r.clears_have_collapsed;
+        if acc.clears_have_collapsed {
+            return acc;
+        }
+        acc.attempted_var |= r.attempted_var;
+        acc.rendered_var |= r.rendered_var;
+        acc.rendered_any |= r.rendered_any;
+    }
+    acc
+}
+
+fn eval_element_have_collapsed<'a>(
+    el: &'a csl::Element,
+    ctx: &crate::cite_context::CiteContext<'a, Markup, Markup>,
+    checker: &crate::choose::CiteCondChecker<'_, 'a, Markup, Markup>,
+    visited_macros: &mut Vec<&'a str>,
+    suppressed_vars: &mut Vec<csl::AnyVariable>,
+    mut pending_suppressed: Option<&mut Vec<csl::AnyVariable>>,
+) -> HaveCollapsedEval {
+    use crate::choose::CondChecker;
+    use csl::{Element, NumberVariable, StandardVariable, TextSource, Variable};
+
+    match el {
+        Element::Text(te) => match &te.source {
+            TextSource::Macro(name) => {
+                if visited_macros.iter().any(|&m| m == name.as_str()) {
+                    return HaveCollapsedEval::default();
+                }
+                let Some(elems) = ctx.style.macros.get(name) else {
+                    return HaveCollapsedEval::default();
+                };
+                visited_macros.push(name.as_str());
+                let res = eval_elements_have_collapsed(
+                    elems,
+                    ctx,
+                    checker,
+                    visited_macros,
+                    suppressed_vars,
+                    pending_suppressed,
+                );
+                visited_macros.pop();
+                res
+            }
+            TextSource::Variable(var, form) => {
+                let is_special = matches!(
+                    var,
+                    StandardVariable::Ordinary(Variable::YearSuffix | Variable::CitationLabel)
+                        | StandardVariable::Number(
+                            NumberVariable::CitationNumber | NumberVariable::Locator
+                        )
+                );
+                let any_var = std_var_to_any(*var);
+                let has_val = !suppressed_vars.contains(&any_var)
+                    && match var {
+                        StandardVariable::Ordinary(Variable::YearSuffix) => {
+                            ctx.year_suffix.is_some()
+                        }
+                        StandardVariable::Ordinary(Variable::CitationLabel) => true,
+                        StandardVariable::Ordinary(v) => {
+                            ctx.get_ordinary(*v, *form).map_or(false, |s| !s.is_empty())
+                        }
+                        StandardVariable::Number(nv) => ctx.get_number(*nv).is_some(),
+                    };
+                if has_val {
+                    if let Some(pending) = pending_suppressed.as_deref_mut() {
+                        pending.push(any_var);
+                    }
+                }
+                HaveCollapsedEval {
+                    clears_have_collapsed: !is_special,
+                    attempted_var: true,
+                    rendered_var: has_val,
+                    rendered_any: has_val,
+                }
+            }
+            TextSource::CustomVariable(name, _) => {
+                let is_special = matches!(
+                    name.as_ref(),
+                    "locator" | "citation-number" | "year-suffix" | "citation-label"
+                );
+                let has_val = checker
+                    .get_custom_variable(name.as_ref())
+                    .map_or(false, |s| !s.is_empty());
+                HaveCollapsedEval {
+                    clears_have_collapsed: !is_special,
+                    attempted_var: true,
+                    rendered_var: has_val,
+                    rendered_any: has_val,
+                }
+            }
+            TextSource::Term(sel, plural) => {
+                let has_val = ctx
+                    .locale
+                    .get_text_term(*sel, *plural)
+                    .map_or(false, |s| !s.is_empty());
+                HaveCollapsedEval {
+                    clears_have_collapsed: false,
+                    attempted_var: false,
+                    rendered_var: false,
+                    rendered_any: has_val,
+                }
+            }
+            TextSource::CustomTerm(name, form, plural) => {
+                let has_val = ctx
+                    .locale
+                    .get_custom_term(name, *form, *plural)
+                    .map_or(false, |s| !s.is_empty());
+                HaveCollapsedEval {
+                    clears_have_collapsed: false,
+                    attempted_var: false,
+                    rendered_var: false,
+                    rendered_any: has_val,
+                }
+            }
+            TextSource::Value(val) => HaveCollapsedEval {
+                clears_have_collapsed: false,
+                attempted_var: false,
+                rendered_var: false,
+                rendered_any: !val.is_empty(),
+            },
+        },
+        Element::Number(ne) => {
+            let any_var = csl::AnyVariable::Number(ne.variable);
+            let has_val =
+                !suppressed_vars.contains(&any_var) && ctx.get_number(ne.variable).is_some();
+            if has_val {
+                if let Some(pending) = pending_suppressed.as_deref_mut() {
+                    pending.push(any_var);
+                }
+            }
+            HaveCollapsedEval {
+                clears_have_collapsed: false,
+                attempted_var: true,
+                rendered_var: has_val,
+                rendered_any: has_val,
+            }
+        }
+        Element::Date(date) => {
+            let dvar = date.variable();
+            let any_var = csl::AnyVariable::Date(dvar);
+            let has_val = !suppressed_vars.contains(&any_var) && checker.get_date(dvar).is_some();
+            if has_val {
+                if let Some(pending) = pending_suppressed.as_deref_mut() {
+                    pending.push(any_var);
+                }
+            }
+            HaveCollapsedEval {
+                clears_have_collapsed: false,
+                attempted_var: true,
+                rendered_var: has_val,
+                rendered_any: has_val,
+            }
+        }
+        Element::Label(le) => {
+            let has_val = ctx.get_number(le.variable).is_some();
+            HaveCollapsedEval {
+                clears_have_collapsed: false,
+                attempted_var: false,
+                rendered_var: false,
+                rendered_any: has_val,
+            }
+        }
+        Element::Group(group) => {
+            let inner = eval_elements_have_collapsed(
+                &group.elements,
+                ctx,
+                checker,
+                visited_macros,
+                suppressed_vars,
+                pending_suppressed,
+            );
+            if inner.attempted_var && !inner.rendered_var {
+                // Implicit conditional suppressed the group's output, but any
+                // `<text variable="..."/>` already executed still cleared `have_collapsed`.
+                HaveCollapsedEval {
+                    clears_have_collapsed: inner.clears_have_collapsed,
+                    attempted_var: true,
+                    rendered_var: false,
+                    rendered_any: false,
+                }
+            } else {
+                inner
+            }
+        }
+        Element::Choose(choose) => {
+            let csl::Choose(head, rest, last) = &**choose;
+            let branch_elems = if crate::choose::eval_conditions(&head.0, checker, 0).0 {
+                &head.1
+            } else if let Some(b) = rest
+                .iter()
+                .find(|b| crate::choose::eval_conditions(&b.0, checker, 0).0)
+            {
+                &b.1
+            } else {
+                &last.0
+            };
+            eval_elements_have_collapsed(
+                branch_elems,
+                ctx,
+                checker,
+                visited_macros,
+                suppressed_vars,
+                pending_suppressed,
+            )
+        }
+        Element::Names(names) => {
+            let mut has_name = false;
+            for nv in &names.variables {
+                let any_var = csl::AnyVariable::Name(*nv);
+                if !suppressed_vars.contains(&any_var)
+                    && ctx.reference.name.get(nv).map_or(false, |v| !v.is_empty())
+                {
+                    has_name = true;
+                    if let Some(pending) = pending_suppressed.as_deref_mut() {
+                        pending.push(any_var);
+                    }
+                }
+            }
+            if has_name {
+                return HaveCollapsedEval {
+                    clears_have_collapsed: false,
+                    attempted_var: true,
+                    rendered_var: true,
+                    rendered_any: true,
+                };
+            }
+            if let Some(sub) = &names.substitute {
+                for child in &sub.0 {
+                    let mut child_suppressed = Vec::new();
+                    let r = eval_element_have_collapsed(
+                        child,
+                        ctx,
+                        checker,
+                        visited_macros,
+                        suppressed_vars,
+                        Some(&mut child_suppressed),
+                    );
+                    if r.clears_have_collapsed {
+                        return HaveCollapsedEval {
+                            clears_have_collapsed: true,
+                            ..r
+                        };
+                    }
+                    let blocks_when_empty = matches!(
+                        child,
+                        Element::Text(t)
+                            if matches!(
+                                t.source,
+                                TextSource::Term(..)
+                                    | TextSource::CustomTerm(..)
+                                    | TextSource::Value(_)
+                            )
+                    );
+                    if r.rendered_any || blocks_when_empty {
+                        suppressed_vars.extend(child_suppressed);
+                        return HaveCollapsedEval {
+                            clears_have_collapsed: false,
+                            attempted_var: true,
+                            rendered_var: r.rendered_var || r.rendered_any,
+                            rendered_any: r.rendered_any,
+                        };
+                    }
+                }
+            }
+            HaveCollapsedEval {
+                clears_have_collapsed: false,
+                attempted_var: true,
+                rendered_var: false,
+                rendered_any: false,
+            }
+        }
     }
 }
 
@@ -555,12 +867,13 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
 ) {
     // Per citeproc-js (`api_cite.js:1541-1546`, `util_names_output.js:484`, `node_text.js:229-231`):
     // - When `collapse` is active, `have_collapsed` starts `true`. If `<names>` renders nothing
-    //   (authorless cite) and no non-locator text variable rendered (e.g. only bare year, locator,
-    //   or `<text term="anonymous"/>`), `have_collapsed` remains `true` and adjacent such cites
-    //   group under `same_names[None]` (joined by the default cite-group delimiter `", "` in-text).
-    // - If a non-locator variable rendered (e.g. `<substitute><text variable="title"/></substitute>`),
-    //   `have_collapsed` becomes `false` and the cite stays `Partial::Incomparable` so it never
-    //   groups or collapses with another cite.
+    //   (authorless cite) and no non-locator `<text variable="..."/>` was evaluated (e.g. only
+    //   `<date>`, `<number>`, `<label>`, `<text term>`, or `<text variable="locator|citation-label"/>`),
+    //   `have_collapsed` remains `true` and adjacent such cites group under `same_names[None]`
+    //   (joined by the default cite-group delimiter `", "` in-text).
+    // - If any non-locator `<text variable="..."/>` was evaluated (even when missing on the item,
+    //   e.g. inside `<names><substitute>` or `<choose>`), `have_collapsed` becomes `false` and the
+    //   cite stays `Partial::Incomparable` so it never groups or collapses with another cite.
     // - When `collapse` is `None` (`cite-group-delimiter` only), `have_collapsed` is `false` and
     //   empty `<names>` never sets `use_cite_group_delimiter`, so authorless cites do not group.
     let mut same_names: HashMap<Option<SmartString>, (usize, bool, Partial<u32>)> = HashMap::new();
@@ -579,9 +892,7 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
                 .and_then(|node| tree.with_node(node).flatten(fmt, None))
                 .map(|flat| fmt.output(flat, false))
                 .filter(|s| !s.is_empty());
-            if rendered.is_none()
-                && (collapse.is_none() || cite_has_non_name_collapse_blocker(tree))
-            {
+            if rendered.is_none() && (collapse.is_none() || cites[ix].clears_have_collapsed) {
                 continue;
             }
             if rendered.is_none() {
@@ -2757,6 +3068,285 @@ mod phase4_cluster_sort_tests {
         assert_eq!(
             db5.built_cluster(ClusterId::new(1)).as_str(),
             "Brandt, Ruiz 2018a; 2018b."
+        );
+    }
+
+    #[test]
+    fn phase9_have_collapsed_ast_semantics() {
+        let make_authorless = |id: &str, ctype: CslType, year: i32, vol: &str| {
+            let mut r = Reference::empty(id.into(), ctype);
+            r.ordinary.insert(Variable::Title, "Untitled".into());
+            r.number
+                .insert(csl::NumberVariable::Volume, NumberLike::Str(vol.into()));
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(year, 0, 0)));
+            r
+        };
+        let cite_with_loc = |id: &str, loc_type: LocatorType, loc: &str| {
+            let mut c = Cite::basic(id);
+            c.locators = Some(Locators::Single(Locator {
+                locator: NumberLike::Str(loc.into()),
+                loc_type,
+            }));
+            c
+        };
+
+        // 1. `<number variable="volume"/>` does NOT clear `have_collapsed` (`the-accounting-review`, `drug-development-research`)
+        let mut db1 = MockProcessor::new();
+        db1.insert_references(vec![
+            make_authorless("c1", CslType::LegalCase, 2001, "1"),
+            make_authorless("s1", CslType::Legislation, 2018, "2"),
+        ]);
+        db1.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+              <macro name="anon">
+                <choose>
+                  <if variable="author editor translator" match="none">
+                    <text term="anonymous" form="short" text-case="capitalize-first"/>
+                  </if>
+                </choose>
+              </macro>
+              <macro name="contributors-short">
+                <names variable="author">
+                  <name form="short"/>
+                  <substitute>
+                    <names variable="editor"/>
+                    <names variable="translator"/>
+                  </substitute>
+                </names>
+                <text macro="anon"/>
+              </macro>
+              <citation collapse="year">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <group delimiter=" ">
+                      <text macro="contributors-short"/>
+                      <date variable="issued"><date-part name="year"/></date>
+                    </group>
+                    <group>
+                      <text term="volume" form="short" suffix=" "/>
+                      <number variable="volume" form="numeric"/>
+                      <label variable="locator" form="short" prefix=", " suffix=" "/>
+                      <text variable="locator"/>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db1.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                cite_with_loc("c1", LocatorType::Paragraph, "4"),
+                cite_with_loc("s1", LocatorType::Section, "5"),
+            ],
+        )]);
+        db1.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db1.built_cluster(ClusterId::new(1)).as_str(),
+            "(Anon. 2001, vol. 1, para. 4, Anon. 2018, vol. 2, sec. 5)"
+        );
+
+        // 2. Attempting a missing `<text variable="publisher"/>` inside `<names><substitute>`
+        //    DOES clear `have_collapsed = false` even when `<text term="anonymous"/>` renders after it
+        //    (`university-of-york-harvard`, `plant-genetic-resources`, `comparative-population-studies`).
+        let mut db2 = MockProcessor::new();
+        db2.insert_references(vec![
+            make_authorless("c1", CslType::LegalCase, 2001, "1"),
+            make_authorless("s1", CslType::Legislation, 2018, "2"),
+        ]);
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+              <macro name="anon">
+                <text term="anonymous" form="short" text-case="capitalize-first" strip-periods="true"/>
+              </macro>
+              <macro name="author-short">
+                <names variable="author">
+                  <name form="short"/>
+                  <substitute>
+                    <names variable="editor"/>
+                    <text variable="publisher" form="short"/>
+                    <text macro="anon"/>
+                  </substitute>
+                </names>
+              </macro>
+              <citation collapse="year">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <text macro="author-short"/>
+                    <date variable="issued"><date-part name="year"/></date>
+                    <group>
+                      <label variable="locator" form="short"/>
+                      <text variable="locator"/>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db2.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                cite_with_loc("c1", LocatorType::Paragraph, "4"),
+                cite_with_loc("s1", LocatorType::Section, "5"),
+            ],
+        )]);
+        db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db2.built_cluster(ClusterId::new(1)).as_str(),
+            "(Anon, 2001, para.4; Anon, 2018, sec.5)"
+        );
+
+        // 3. `<choose>` branch evaluating a missing `<text variable="title-short"/>` on one cite
+        //    clears `have_collapsed` for that cite (`soziologiemagazin`).
+        let mut db3 = MockProcessor::new();
+        db3.insert_references(vec![
+            make_authorless("c1", CslType::LegalCase, 2001, "1"),
+            make_authorless("s1", CslType::Legislation, 2018, "2"),
+        ]);
+        db3.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+              <citation collapse="year">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=": ">
+                    <group delimiter=" ">
+                      <choose>
+                        <if type="legislation">
+                          <text variable="title-short"/>
+                        </if>
+                        <else>
+                          <names variable="author">
+                            <name form="short"/>
+                            <substitute>
+                              <group>
+                                <text term="anonymous" form="short" text-case="capitalize-first"/>
+                              </group>
+                            </substitute>
+                          </names>
+                        </else>
+                      </choose>
+                      <date variable="issued"><date-part name="year"/></date>
+                    </group>
+                    <text variable="locator"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db3.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                cite_with_loc("c1", LocatorType::Paragraph, "4"),
+                cite_with_loc("s1", LocatorType::Section, "5"),
+            ],
+        )]);
+        db3.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db3.built_cluster(ClusterId::new(1)).as_str(),
+            "(Anon. 2001: 4; 2018: 5)"
+        );
+
+        // 4. `<text term="anonymous"/>` BEFORE `<text variable="title"/>` inside `<substitute>`
+        //    short-circuits substitution so `<text variable="title"/>` is never executed and
+        //    `have_collapsed` remains `true`.
+        let mut db4 = MockProcessor::new();
+        db4.insert_references(vec![
+            make_authorless("c1", CslType::LegalCase, 2001, "1"),
+            make_authorless("s1", CslType::Legislation, 2018, "2"),
+        ]);
+        db4.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+              <citation collapse="year">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=" ">
+                    <names variable="author">
+                      <name form="short"/>
+                      <substitute>
+                        <text term="anonymous" form="short" text-case="capitalize-first"/>
+                        <text variable="title"/>
+                      </substitute>
+                    </names>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db4.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("c1"), Cite::basic("s1")],
+        )]);
+        db4.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db4.built_cluster(ClusterId::new(1)).as_str(),
+            "(Anon. 2001, Anon. 2018)"
+        );
+
+        // 5. `collapse="year-suffix"` with `<number variable="volume"/>` (`drug-development-research`)
+        //    also keeps `have_collapsed = true` and joins with `", "`.
+        let mut db5 = MockProcessor::new();
+        db5.insert_references(vec![
+            make_authorless("c1", CslType::LegalCase, 2001, "1"),
+            make_authorless("s1", CslType::Legislation, 2018, "2"),
+        ]);
+        db5.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+              <macro name="anon">
+                <choose>
+                  <if variable="author editor translator" match="none">
+                    <text term="anonymous" form="short" text-case="capitalize-first"/>
+                  </if>
+                </choose>
+              </macro>
+              <macro name="contributors-short">
+                <names variable="author">
+                  <name form="short"/>
+                  <substitute>
+                    <names variable="editor"/>
+                    <names variable="translator"/>
+                  </substitute>
+                </names>
+                <text macro="anon"/>
+              </macro>
+              <citation collapse="year-suffix" disambiguate-add-year-suffix="true">
+                <layout prefix="[" suffix="]" delimiter="; ">
+                  <group delimiter=", ">
+                    <group delimiter=" ">
+                      <text macro="contributors-short"/>
+                      <date variable="issued"><date-part name="year"/></date>
+                    </group>
+                    <group>
+                      <text term="volume" form="short" suffix=" "/>
+                      <number variable="volume" form="numeric"/>
+                      <label variable="locator" form="short" prefix=", " suffix=" "/>
+                      <text variable="locator"/>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db5.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                cite_with_loc("c1", LocatorType::Paragraph, "4"),
+                cite_with_loc("s1", LocatorType::Section, "5"),
+            ],
+        )]);
+        db5.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db5.built_cluster(ClusterId::new(1)).as_str(),
+            "[Anon. 2001, vol. 1, para. 4, Anon. 2018, vol. 2, sec. 5]"
         );
     }
 }

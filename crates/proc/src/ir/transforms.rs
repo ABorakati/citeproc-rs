@@ -294,9 +294,6 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
                         SasSearch::Blocked
                     }
                 }
-                IR::Seq(seq) if seq.display == Some(DisplayMode::LeftMargin) => {
-                    SasSearch::Continue
-                }
                 IR::ConditionalDisamb(_) | IR::Seq(_) => {
                     for child in tree.children() {
                         match search(child) {
@@ -879,8 +876,6 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
         .filter(|x| x.relevant(include_et_al));
 
     let cur = arena.get(current_id).unwrap().get().0.unwrap_name_ir();
-    let cur_name_formatting = cur.names_inheritance.name.formatting;
-    let cur_name_affixes = cur.names_inheritance.name.affixes.clone();
     let label_after_name = cur
         .names_inheritance
         .label
@@ -923,25 +918,20 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
                     let empty_node = arena.new_node((IR::Rendered(None), GroupVars::Important));
                     replace_single_child(current_id, empty_node, arena);
                 } else {
-                    let name_formatting = cur_name_formatting;
-                    let name_affixes = cur_name_affixes.as_ref();
                     let decoded_sas = crate::renderer::decode_xml_numeric_entities(sas);
                     // Remove all children
                     let children: Vec<_> = current_id.children(arena).collect();
                     children.into_iter().for_each(|ch| ch.remove_subtree(arena));
 
-                    // Add the sas --- (preserving `<name>` formatting/affixes when no
-                    // label is present, matching citeproc-js `util_substitute.js:325-332`)
-                    let sas_build = if built_label.is_some() {
-                        fmt.plain(decoded_sas.as_ref())
-                    } else {
-                        fmt.affixed(
-                            fmt.with_format(fmt.plain(decoded_sas.as_ref()), name_formatting),
-                            name_affixes,
-                        )
-                    };
+                    // Match citeproc-js (`util_substitute.js:322-332`, `util_names_output.js:244`,
+                    // `util_names_join.js:181`): for `complete-all`, `name_node.top.blobs[0]` is
+                    // the empty join wrapper (carrying no `<name>` formatting/affixes), while
+                    // `<names>` formatting/affixes remain on the outer `IR::Name` container.
+                    // (`complete-each` / `partial-each` / `partial-first` replace individual
+                    // person blobs and preserve `<name>` formatting via
+                    // `NameIR::subsequent_author_substitute`.)
                     let sas_ir = arena.new_node((
-                        IR::Rendered(Some(CiteEdgeData::Output(sas_build))),
+                        IR::Rendered(Some(CiteEdgeData::Output(fmt.plain(decoded_sas.as_ref())))),
                         GroupVars::Important,
                     ));
                     current_id.append(sas_ir, arena);
@@ -1223,15 +1213,22 @@ fn find_left_right_layout<O: OutputFormat>(
                     }))
                 )
             });
-            let right = node.last_child().filter(|c| {
-                matches!(
-                    arena.get(*c).map(|x| &x.get().0),
-                    Some(IR::Seq(IrSeq {
-                        display: Some(DisplayMode::RightInline),
-                        ..
-                    }))
-                )
-            });
+            // Match citeproc-js (`node_layout.js:20-28`): when `@display` is used on
+            // the last immediate child of `<layout>` (`right-inline`, `indent`,
+            // `left-margin`, or `block`), place the layout suffix inside that node.
+            let right = IrTreeRef::new(root, arena)
+                .reverse_children()
+                .find(|c| !c.is_empty())
+                .map(|c| c.node)
+                .filter(|c| {
+                    matches!(
+                        arena.get(*c).map(|x| &x.get().0),
+                        Some(IR::Seq(IrSeq {
+                            display: Some(_),
+                            ..
+                        }))
+                    )
+                });
             Some(LeftRightLayout {
                 left,
                 right,
