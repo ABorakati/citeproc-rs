@@ -106,7 +106,7 @@ where
         ctx: &CiteContext<'c, O, I>,
         arena: &mut IrArena<O>,
     ) -> NodeId {
-        let renderer = Renderer::cite(ctx);
+        let renderer = Renderer::cite(ctx).with_strip_periods(state.strip_periods());
         match *self {
             Element::Choose(ref ch) => ch.intermediate(db, state, ctx, arena),
 
@@ -121,6 +121,9 @@ where
                             }
                         };
                         state.push_macro(name);
+                        if text.strip_periods {
+                            state.push_strip_periods();
+                        }
                         let ir_sum = sequence(
                             db,
                             state,
@@ -135,10 +138,16 @@ where
                                 display: text.display,
                                 quotes: renderer.quotes_if(text.quotes),
                                 text_case: text.text_case,
+                                is_english: renderer.is_english(),
+                                locale: renderer.effective_locale(),
+                                strip_periods: text.strip_periods,
                                 should_inherit_delim: false,
                                 ..Default::default()
                             }),
                         );
+                        if text.strip_periods {
+                            state.pop_strip_periods();
+                        }
                         state.pop_macro(name);
                         ir_sum
                     }
@@ -174,6 +183,8 @@ where
                                         formatting: text.formatting,
                                         affixes: text.affixes.clone(),
                                         text_case: text.text_case,
+                                        is_english: renderer.is_english(),
+                                        locale: renderer.effective_locale(),
                                         display: text.display,
                                         quotes: renderer.quotes_if(text.quotes),
                                         ..Default::default()
@@ -218,7 +229,12 @@ where
                         let content = renderer
                             .text_term(text, term_selector, plural)
                             .map(edge);
-                        let gv = if term_selector == csl::MiscTerm::NoDate {
+                        // Keep `no date` as `GroupVars::Important` (when non-empty) so
+                        // `<group><text term="no date"/><text variable="year-suffix"/></group>`
+                        // renders `n.d.` when no year-suffix is assigned (matching
+                        // `date_YearSuffixImplicitWithNoDateOneOnly` & `group_ComplexNesting`,
+                        // where `citeproc-js` marks `year-suffix` itself as always-producing-output).
+                        let gv = if content.is_some() && term_selector == csl::MiscTerm::NoDate {
                             GroupVars::Important
                         } else {
                             GroupVars::Plain
@@ -360,24 +376,36 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
         self.arena.new_node((IR::Rendered(None), GroupVars::Plain))
     }
     fn fold(&mut self, elements: &[Element], fold_type: WalkerFoldType) -> Self::Output {
-        let renderer = Renderer::cite(&self.ctx);
+        let renderer = Renderer::cite(&self.ctx).with_strip_periods(self.state.strip_periods());
         match fold_type {
-            WalkerFoldType::Macro(text) => sequence(
-                self.db,
-                &mut self.state,
-                self.ctx,
-                self.arena,
-                &elements,
-                true,
-                Some(&|| IrSeq {
-                    formatting: text.formatting,
-                    affixes: text.affixes.clone(),
-                    display: text.display,
-                    quotes: renderer.quotes_if(text.quotes),
-                    text_case: text.text_case,
-                    ..Default::default()
-                }),
-            ),
+            WalkerFoldType::Macro(text) => {
+                if text.strip_periods {
+                    self.state.push_strip_periods();
+                }
+                let node = sequence(
+                    self.db,
+                    &mut self.state,
+                    self.ctx,
+                    self.arena,
+                    &elements,
+                    true,
+                    Some(&|| IrSeq {
+                        formatting: text.formatting,
+                        affixes: text.affixes.clone(),
+                        display: text.display,
+                        quotes: renderer.quotes_if(text.quotes),
+                        text_case: text.text_case,
+                        is_english: renderer.is_english(),
+                        locale: renderer.effective_locale(),
+                        strip_periods: text.strip_periods,
+                        ..Default::default()
+                    }),
+                );
+                if text.strip_periods {
+                    self.state.pop_strip_periods();
+                }
+                node
+            }
             WalkerFoldType::Group(group) => sequence(
                 self.db,
                 &mut self.state,
@@ -453,7 +481,7 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
         let Self {
             ctx, state, arena, ..
         } = self;
-        let renderer = Renderer::cite(&ctx);
+        let renderer = Renderer::cite(&ctx).with_strip_periods(state.strip_periods());
         let content = state.maybe_suppress_num(var, |_| {
             ctx.get_number(var)
                 .map(|val| renderer.number(number, &val))
@@ -467,7 +495,7 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
     }
 
     fn text_value(&mut self, text: &TextElement, value: &SmartString) -> Self::Output {
-        let renderer = Renderer::cite(&self.ctx);
+        let renderer = Renderer::cite(&self.ctx).with_strip_periods(self.state.strip_periods());
         let content = renderer.text_value(text, value).map(CiteEdgeData::Output);
         self.arena
             .new_node((IR::Rendered(content), GroupVars::Plain))

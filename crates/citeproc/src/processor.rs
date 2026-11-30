@@ -613,14 +613,18 @@ impl Processor {
         style.bibliography.as_ref().map(|bib| {
             let bib_map = self.get_bibliography_map();
             let sorted = self.sorted_refs();
-            let is_html = matches!(self.formatter, Markup::Html(_));
+            let format = match self.formatter {
+                Markup::Html(_) => SupportedFormat::Html,
+                Markup::Rtf(_) => SupportedFormat::Rtf,
+                Markup::Plain(_) => SupportedFormat::Plain,
+            };
             let max_offset = compute_max_offset_for_entries(
                 sorted
                     .0
                     .iter()
                     .filter_map(|k| bib_map.get(k).map(|v| v.as_str())),
                 bib.second_field_align.as_ref(),
-                is_html,
+                format,
             )
             .min(u32::MAX as usize) as u32;
             BibliographyMeta {
@@ -663,6 +667,17 @@ impl Processor {
         } else {
             Some(update)
         }
+    }
+
+    pub(crate) fn reset_last_clusters(&self) {
+        self.last_clusters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn refresh_bibliography_baseline(&self) {
+        let _ = self.save_and_diff_bibliography();
     }
 
     pub fn all_clusters(&self) -> FnvHashMap<ClusterId, Arc<MarkupOutput>> {
@@ -1127,14 +1142,14 @@ impl Processor {
 pub(crate) fn compute_max_offset_for_entries<'a>(
     entries: impl Iterator<Item = &'a str>,
     second_field_align: Option<&csl::style::SecondFieldAlign>,
-    is_html: bool,
+    format: SupportedFormat,
 ) -> usize {
     let mut max_offset = 0usize;
     let mut saw_left_margin = false;
     let mut fallback_max = 0usize;
 
     for entry in entries {
-        if is_html {
+        if matches!(format, SupportedFormat::Html) {
             if let Some(len) = extract_left_margin_text_len(entry) {
                 saw_left_margin = true;
                 max_offset = max_offset.max(len);
@@ -1145,12 +1160,11 @@ pub(crate) fn compute_max_offset_for_entries<'a>(
             // Fallback when running in Plain/RTF mode or `second-field-align="margin"`
             // where `<div class="csl-left-margin">` was not emitted into the string:
             // measure the leading first-field token (e.g. `1. ` or `[12] `).
-            let visible = if is_html {
-                strip_html_to_visible(entry)
-            } else {
-                strip_rtf_or_plain_to_visible(entry)
+            let first_len = match format {
+                SupportedFormat::Html => first_field_token_len(&strip_html_to_visible(entry)),
+                SupportedFormat::Rtf => first_field_token_len(&strip_rtf_to_visible(entry)),
+                SupportedFormat::Plain => first_field_token_len(entry),
             };
-            let first_len = first_field_token_len(&visible);
             fallback_max = fallback_max.max(first_len);
         }
     }
@@ -1263,7 +1277,7 @@ pub(crate) fn decode_html_entities(s: &str) -> String {
     out
 }
 
-fn strip_rtf_or_plain_to_visible(s: &str) -> String {
+fn strip_rtf_to_visible(s: &str) -> String {
     if !s.contains('\\') && !s.contains('{') {
         return s.to_owned();
     }

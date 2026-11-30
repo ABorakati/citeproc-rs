@@ -28,7 +28,11 @@ fn smash_string_push(base: &mut String, suff: &str) {
     let b_ends_punc = btrim.chars().rev().nth(0).map_or(false, is_punc);
     let s_starts_punc = strim.chars().nth(0).map_or(false, is_punc);
     if !b_ends_punc || !s_starts_punc {
-        base.truncate(trimmed_len + std::cmp::max(b_spaces, 1));
+        let keep_space_len = base[trimmed_len..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        base.truncate(trimmed_len + keep_space_len);
         let suff = if b_spaces > 0 { strim } else { suff };
         base.push_str(suff);
         return;
@@ -90,7 +94,11 @@ fn smash_just_punc(base: &mut String, suff: &mut String) {
     let b_ends_punc = btrim.chars().rev().nth(0).map_or(false, is_punc);
     let s_starts_punc = strim.chars().nth(0).map_or(false, is_punc);
     if !b_ends_punc || !s_starts_punc {
-        base.truncate(trimmed_len + std::cmp::max(b_spaces, 1));
+        let keep_space_len = base[trimmed_len..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        base.truncate(trimmed_len + keep_space_len);
         if b_spaces > 0 && strim_len > 0 {
             *suff = strim.into();
         }
@@ -127,8 +135,63 @@ fn smash_just_punc(base: &mut String, suff: &mut String) {
             );
             base.truncate(trimmed_len);
             base.push_str(replacement);
-            *suff = strim[strim_len..].into();
+            *suff = suff[strim_len..].into();
         }
+    }
+}
+
+#[cfg(test)]
+mod smash_tests {
+    use super::*;
+
+    #[test]
+    fn smash_just_punc_leading_space_no_panic_or_drop() {
+        let mut base = String::from("Foo.");
+        let mut suff = String::from(" .");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!(base, "Foo.");
+        assert_eq!(suff, "");
+
+        let mut base = String::from("Foo.");
+        let mut suff = String::from(" . bar");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!(base, "Foo.");
+        assert_eq!(suff, " bar");
+
+        let mut base = String::from("Foo.");
+        let mut suff = String::from("\u{a0}.");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!(base, "Foo.");
+        assert_eq!(suff, "");
+
+        let mut base = String::from("Foo.");
+        let mut suff = String::from("\u{a0}. bar");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!(base, "Foo.");
+        assert_eq!(suff, " bar");
+    }
+
+    #[test]
+    fn smash_collapses_multiple_spaces_safely_with_nbsp() {
+        let mut base = String::from("Foo   ");
+        smash_string_push(&mut base, "  bar");
+        assert_eq!(base, "Foo bar");
+
+        let mut base = String::from("Foo\u{a0} ");
+        smash_string_push(&mut base, " bar");
+        assert_eq!(base, "Foo\u{a0}bar");
+
+        let mut base = String::from("Foo   ");
+        let mut suff = String::from("  bar");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!(base, "Foo ");
+        assert_eq!(suff, "bar");
+
+        let mut base = String::from("Foo\u{a0} ");
+        let mut suff = String::from(" bar");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!(base, "Foo\u{a0}");
+        assert_eq!(suff, "bar");
     }
 }
 

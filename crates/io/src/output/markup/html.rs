@@ -142,7 +142,7 @@ impl FormatCmd {
 
             FormatCmd::FontWeightBold => ("b", ""),
             FormatCmd::FontWeightNormal => ("span", r#" style="font-weight:normal;""#),
-            FormatCmd::FontWeightLight => ("span", r#" style="font-weight:light;""#),
+            FormatCmd::FontWeightLight => ("span", r#" style="font-weight:lighter;""#),
 
             FormatCmd::FontVariantSmallCaps => ("span", r#" style="font-variant:small-caps;""#),
             FormatCmd::FontVariantNormal => ("span", r#" style="font-variant:normal;""#),
@@ -170,11 +170,7 @@ enum Encodable<'a> {
 
 /// Try to gobble up as many non-escaping characters as possible.
 fn scan_encodable_attr<'a>(remain: &'a str) -> IResult<&'a str, Encodable<'a>> {
-    nbc::take_till1(|x| matches!(x, '"' | '\''))
-        .map(Encodable::Chunk)
-        .or(nbc::tag("\"").map(|_| Encodable::Esc("&quot;")))
-        .or(nbc::tag("'").map(|_| Encodable::Esc("&#x27;")))
-        .parse(remain)
+    scan_encodable(remain)
 }
 
 /// Try to gobble up as many non-escaping characters as possible.
@@ -324,6 +320,42 @@ mod tests {
         assert_eq!(
             fmt.output(left, false),
             r#"<div class="csl-left-margin">1. </div>"#
+        );
+    }
+
+    #[test]
+    fn test_html_href_attribute_and_link_id_escaping_and_font_weight_lighter() {
+        use csl::{FontWeight, Formatting};
+
+        let fmt = Markup::html();
+
+        // URL with query `&` must escape `&` in both href attribute and visible text
+        let (url_link, _) =
+            try_link_affixed_opt(Variable::URL, "https://example.com/?a=1&b=2", None).unwrap();
+        assert_eq!(
+            fmt.output(fmt.link(url_link), false),
+            r#"<a href="https://example.com/?a=1&amp;b=2">https://example.com/?a=1&amp;b=2</a>"#
+        );
+
+        // DOI Link::Id with `&` must escape `&` in both href and visible link text (in_attr: false)
+        let (doi_link, _) =
+            try_link_affixed_opt(Variable::DOI, "10.1000/a&b", None).unwrap();
+        assert_eq!(
+            fmt.output(fmt.link(doi_link), false),
+            r#"<a href="https://doi.org/10.1000/a&amp;b">https://doi.org/10.1000/a&amp;b</a>"#
+        );
+
+        // FontWeight::Light emits valid CSS `font-weight:lighter;`
+        let light = fmt.with_format(
+            fmt.plain("light"),
+            Some(Formatting {
+                font_weight: Some(FontWeight::Light),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            fmt.output(light, false),
+            r#"<span style="font-weight:lighter;">light</span>"#
         );
     }
 }

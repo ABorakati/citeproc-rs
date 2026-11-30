@@ -27,13 +27,17 @@ where
         let maybe_leave_unresolved =
             |unresolved: bool, sub_node: NodeId, arena: &mut IrArena<O>| {
                 if unresolved {
-                    let gv = arena.get(sub_node).unwrap().get().1;
+                    let gv = match arena.get(sub_node).unwrap().get().1 {
+                        GroupVars::Missing => GroupVars::UnresolvedMissing,
+                        GroupVars::Plain => GroupVars::UnresolvedPlain,
+                        other => other,
+                    };
                     let cond = arena.new_node((
                         IR::ConditionalDisamb(ConditionalDisambIR {
                             choose: self.clone(),
                             done: false,
                         }),
-                        gv, // TODO: should this be unresolved?
+                        gv,
                     ));
                     cond.append(sub_node, arena);
                     cond
@@ -143,6 +147,7 @@ fn is_bare_choose_seq(seq: &IrSeq) -> bool {
         && seq.quotes.is_none()
         && seq.display.is_none()
         && seq.text_case == TextCase::None
+        && !seq.strip_periods
         && seq.dropped_gv.is_none()
         && !seq.is_layout
 }
@@ -161,6 +166,17 @@ fn flatten_nested_choose_ir<O: OutputFormat>(node: NodeId, arena: &mut IrArena<O
     }
     let children: Vec<NodeId> = node.children(arena).collect();
     for child in children {
+        let is_cond_disamb = matches!(
+            arena.get(child).map(|n| &n.get().0),
+            Some(IR::ConditionalDisamb(_))
+        );
+        if is_cond_disamb {
+            let grandchildren: Vec<NodeId> = child.children(arena).collect();
+            for gc in grandchildren {
+                flatten_nested_choose_ir(gc, arena);
+            }
+            continue;
+        }
         let child_splice_gv = match arena.get(child) {
             Some(n) => match &n.get().0 {
                 IR::Seq(seq) if is_bare_choose_seq(seq) => Some(n.get().1),
@@ -332,12 +348,12 @@ where
     let features = checker.features();
 
     // Match citeproc-js (`attributes.js:182-202`, `517-537`): an item has at most
-    // one `type` and one `country`, so space-separated values within `@type` or
-    // `@country` are ALWAYS composed as a single `any` test before combining with
-    // the enclosing `match` (`all` / `any` / `none` / `nand`). This makes e.g.
-    // `<else-if type="post post-weblog webpage">` (default `match="all"`) work.
+    // one `type`, one `country`, and one `jurisdiction`, so space-separated values
+    // within `@type`, `@country`, or `@jurisdiction` are ALWAYS composed as a single
+    // `any` test before combining with the enclosing `match` (`all` / `any` / `none` / `nand`).
     let mut type_match: Option<bool> = None;
     let mut country_match: Option<bool> = None;
+    let mut jurisdiction_match: Option<bool> = None;
 
     for cond in &cond_set.conds {
         match cond {
@@ -355,6 +371,12 @@ where
                 let matched = checker.matches_country(c);
                 country_match = Some(country_match.unwrap_or(false) || matched);
             }
+            Cond::Jurisdiction(j) => {
+                let matched = j
+                    .split_whitespace()
+                    .any(|part| checker.matches_jurisdiction(part));
+                jurisdiction_match = Some(jurisdiction_match.unwrap_or(false) || matched);
+            }
             _ => {}
         }
     }
@@ -364,7 +386,10 @@ where
         .iter()
         .filter_map(|cond| {
             Some(match cond {
-                Cond::Type(_) | Cond::CustomType(_) | Cond::Country(_) => return None,
+                Cond::Type(_)
+                | Cond::CustomType(_)
+                | Cond::Country(_)
+                | Cond::Jurisdiction(_) => return None,
                 Cond::Variable(var) => checker.has_variable(*var),
                 Cond::IsNumeric(var) => checker.is_numeric(*var),
                 Cond::Disambiguate(d) => *d == checker.is_disambiguate(current_count),
@@ -376,7 +401,7 @@ where
                 Cond::HasYearOnly(_) | Cond::HasMonthOrSeason(_) | Cond::HasDay(_)
                     if !features.condition_date_parts =>
                 {
-                    return None;
+                    false
                 }
                 Cond::HasYearOnly(dvar) => checker.has_year_only(*dvar),
                 Cond::HasMonthOrSeason(dvar) => checker.has_month_or_season(*dvar),
@@ -390,7 +415,6 @@ where
                             .position()
                             .map_or(false, |p| p.matches(Position::ContainerSubsequent))
                 }
-                Cond::Jurisdiction(j) => checker.matches_jurisdiction(j),
                 Cond::CourtClass(cc) => checker.matches_court_class(cc),
                 Cond::Locale(loc) => checker.matches_locale(loc),
                 Cond::Number(n) => checker.matches_number_cond(n),
@@ -419,7 +443,8 @@ where
             })
         })
         .chain(type_match.into_iter())
-        .chain(country_match.into_iter());
+        .chain(country_match.into_iter())
+        .chain(jurisdiction_match.into_iter());
 
     run_matcher(&mut iter_all, &cond_set.match_type)
 }
@@ -771,5 +796,102 @@ mod phase3_choose_and_locale_tests {
         let bib = db.get_bibliography_map();
         let entry = bib.get(&Atom::from("c1")).unwrap();
         assert_eq!(entry.as_str(), "Smith v Jones, 1 Law Reports 45.");
+    }
+
+    #[test]
+    fn macro_text_case_title_affix_scope_and_strip_periods_and_page_quotes() {
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Book);
+        r1.ordinary
+            .insert(Variable::Title, "a tale of two cities".into());
+        r1.ordinary
+            .insert(Variable::ContainerTitle, "J. Med. Sci.".into());
+        r1.number.insert(
+            csl::NumberVariable::Page,
+            citeproc_io::NumberLike::Str("p. 12".into()),
+        );
+
+        let mut r2 = Reference::empty("r2".into(), CslType::Book);
+        r2.ordinary
+            .insert(Variable::Title, "istanbul izmir".into());
+        r2.language = Some(Lang::parse("tr").unwrap());
+
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="title-m">
+                <text variable="title"/>
+              </macro>
+              <macro name="abbrev-m">
+                <text variable="container-title"/>
+              </macro>
+              <citation>
+                <layout delimiter=" | ">
+                  <text macro="title-m" prefix="see " text-case="title"/>
+                  <text macro="abbrev-m" prefix=" / " strip-periods="true"/>
+                  <text variable="page" prefix=" / " quotes="true" strip-periods="true"/>
+                  <text macro="title-m" prefix=" / " text-case="uppercase"/>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(
+            out.as_str(),
+            "see A Tale of Two Cities / J Med Sci / \u{201C}p 12\u{201D} / A TALE OF TWO CITIES | see istanbul izmir / İSTANBUL İZMİR"
+        );
+    }
+
+    #[test]
+    fn disabled_condition_date_parts_not_vacuously_true_and_multi_jurisdiction() {
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::LegalCase);
+        r1.ordinary.insert(Variable::Title, "Case One".into());
+        r1.ordinary.insert(Variable::Jurisdiction, "gb".into());
+        db.insert_references(vec![r1]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <choose>
+                    <if jurisdiction="us gb">
+                      <text value="JURIS-OK"/>
+                    </if>
+                    <else>
+                      <text value="JURIS-FAIL"/>
+                    </else>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "JURIS-OK");
+
+        // Direct CondSet check: disabled `condition_date_parts` must evaluate to false, not vacuously true
+        let mut conds = fnv::FnvHashSet::default();
+        conds.insert(csl::Cond::HasYearOnly(csl::DateVariable::Issued));
+        let cond_set = csl::CondSet {
+            match_type: csl::Match::All,
+            conds,
+        };
+        assert!(!super::eval_condset(
+            &cond_set,
+            &super::UselessCondChecker,
+            0
+        ));
     }
 }

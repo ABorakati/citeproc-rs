@@ -13,6 +13,7 @@
 //! 100% pure Rust, zero filesystem access, and `wasm32-unknown-unknown`-compatible.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::TryFrom;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -32,7 +33,7 @@ pub const ZINC_RTF_HEADER: &str =
     "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Times New Roman;}}\\f0\\fs24 ";
 
 const DEFAULT_STYLE_CACHE_CAP: usize = 16;
-const DEFAULT_LOCALE_CACHE_CAP: usize = 32;
+const DEFAULT_LOCALE_CACHE_CAP: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Error Type
@@ -168,24 +169,22 @@ impl ZincCiteCache {
 
     /// Clears all cached parsed styles and locales.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.styles.clear();
-            guard.locales.clear();
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.styles.clear();
+        guard.locales.clear();
     }
 
     /// Returns `(cached_styles_count, cached_locales_count)`.
     pub fn stats(&self) -> (usize, usize) {
-        match self.inner.lock() {
-            Ok(guard) => (guard.styles.len(), guard.locales.len()),
-            Err(_) => (0, 0),
-        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.styles.len(), guard.locales.len())
     }
 
     /// Retrieves a cached parsed `Arc<Style>` or parses and caches `xml`.
     pub fn get_or_parse_style(&self, xml: &str) -> Result<Arc<Style>, ZincError> {
         let hash = fnv1a_64(xml.as_bytes());
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.styles.get(hash, xml) {
                 return Ok(hit);
             }
@@ -201,20 +200,22 @@ impl ZincCiteCache {
         .map_err(|e| ZincError::InvalidInput(format!("failed to parse CSL style XML: {}", e)))?;
         let arc = Arc::new(parsed);
 
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.styles.insert(hash, xml.to_owned(), Arc::clone(&arc));
         }
         Ok(arc)
     }
 
-    /// Validates and caches a custom locale XML string. Returns `Ok(None)` if the XML
+    /// Validates and caches a custom locale XML string. Returns `None` if the XML
     /// is empty or cannot yet be parsed (allowing fallback to bundled locales).
     pub fn validate_locale_xml(&self, xml: &str) -> Option<Arc<String>> {
         if xml.trim().is_empty() {
             return None;
         }
         let hash = fnv1a_64(xml.as_bytes());
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.locales.get(hash, xml) {
                 return Some(hit);
             }
@@ -223,7 +224,8 @@ impl ZincCiteCache {
             return None;
         }
         let arc = Arc::new(xml.to_owned());
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.locales.insert(hash, xml.to_owned(), Arc::clone(&arc));
         }
         Some(arc)
@@ -233,17 +235,17 @@ impl ZincCiteCache {
         &self,
         locales: &HashMap<String, String>,
     ) -> Arc<dyn citeproc_db::LocaleFetcher> {
-        let mut valid_map = HashMap::with_capacity(locales.len());
+        let mut valid_map: HashMap<String, Arc<String>> = HashMap::with_capacity(locales.len());
         // Sort keys for deterministic cache insertion order.
         let mut keys: Vec<&String> = locales.keys().collect();
         keys.sort();
         for k in keys {
             let xml = &locales[k];
             if let Some(validated) = self.validate_locale_xml(xml) {
-                valid_map.insert(k.clone(), (*validated).clone());
+                valid_map.insert(k.clone(), validated);
             }
         }
-        Arc::new(ChainedLocaleFetcher::with_custom_map(valid_map))
+        Arc::new(ChainedLocaleFetcher::with_custom_arc_map(valid_map))
     }
 
     /// Formats a list of items as a bibliography or citation in the requested formats
@@ -696,6 +698,7 @@ impl ZincCiteCache {
                 .collect()
         } else {
             let mut out = Vec::with_capacity(clusters.len());
+            let mut seen_cids: HashSet<String> = HashSet::with_capacity(clusters.len());
             let mut last_note: u32 = 0;
             for (idx, c) in clusters.iter().enumerate() {
                 let mut c_items = Vec::with_capacity(c.items.len());
@@ -727,10 +730,22 @@ impl ZincCiteCache {
                 } else {
                     0
                 };
-                let cid = if c.citation_id.trim().is_empty() {
+                let base_cid = if c.citation_id.trim().is_empty() {
                     format!("sample_{}", idx)
                 } else {
-                    c.citation_id.clone()
+                    c.citation_id.trim().to_owned()
+                };
+                let cid = if seen_cids.insert(base_cid.clone()) {
+                    base_cid
+                } else {
+                    let mut suffix = 1usize;
+                    loop {
+                        let candidate = format!("{}_{}", base_cid, suffix);
+                        if seen_cids.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                        suffix += 1;
+                    }
                 };
                 let mut cluster = ClusterInput::new(Some(cid), c_items, note_index);
                 cluster.properties.unsorted = c.unsorted;
@@ -945,19 +960,22 @@ pub struct ZincBibStyleFormat {
 impl ZincBibStyleFormat {
     /// Computes Word/LibreOffice paragraph formatting in twips from [`BibliographyParams`].
     pub fn from_params(params: &BibliographyParams) -> Self {
+        let line_spacing_i32 = i32::try_from(params.line_spacing).unwrap_or(i32::MAX);
+        let entry_spacing_i32 = i32::try_from(params.entry_spacing).unwrap_or(i32::MAX);
         let mut f = Self {
             first_line_indent: 0,
             indent: 0,
-            line_spacing: 240 * (params.line_spacing as i32),
-            entry_spacing: 240 * (params.entry_spacing as i32),
+            line_spacing: 240i32.saturating_mul(line_spacing_i32),
+            entry_spacing: 240i32.saturating_mul(entry_spacing_i32),
             tab_stops: Vec::new(),
         };
         if params.hanging_indent {
             f.indent = 720; // 720 twips = 0.5 in
             f.first_line_indent = -720;
         } else if let Some(sfa) = params.second_field_align {
-            let align_at = 24 + (params.max_offset as i32) * 120;
-            f.first_line_indent = -align_at;
+            let max_offset_i32 = i32::try_from(params.max_offset).unwrap_or(i32::MAX);
+            let align_at = 24i32.saturating_add(max_offset_i32.saturating_mul(120));
+            f.first_line_indent = align_at.saturating_neg();
             match sfa {
                 SecondFieldAlign::Margin => {
                     f.tab_stops = vec![0];
@@ -1273,6 +1291,22 @@ fn csl_json_value_to_reference(val: &Value, fallback_id: &str) -> Reference {
 }
 
 fn csl_json_value_to_reference_with_id(val: &Value, id: &str) -> Reference {
+    // Fast path: try direct `Reference` deserialization first (preserving `custom_type`
+    // and custom fields natively handled by `citeproc-io`).
+    if let Some(obj) = val.as_object() {
+        let id_matches = obj.get("id").and_then(Value::as_str) == Some(id);
+        let direct = if id_matches {
+            serde_json::from_value::<Reference>(val.clone())
+        } else {
+            let mut with_id = obj.clone();
+            with_id.insert("id".to_owned(), Value::String(id.to_owned()));
+            serde_json::from_value::<Reference>(Value::Object(with_id))
+        };
+        if let Ok(refr) = direct {
+            return refr;
+        }
+    }
+
     let normalized = normalize_csl_json_value(val, id);
     if let Ok(refr) = serde_json::from_value::<Reference>(normalized.clone()) {
         return refr;
@@ -1314,15 +1348,11 @@ fn normalize_csl_json_value(val: &Value, forced_id: &str) -> Value {
 
     obj.insert("id".to_owned(), Value::String(forced_id.to_owned()));
 
-    // Normalize unknown CSL type strings gracefully to "article" so CSL 1.0.2 types
-    // never fail deserialization.
-    let valid_type = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .filter(|s| CslType::get_attr(s, &features).is_ok())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "article".to_owned());
-    obj.insert("type".to_owned(), Value::String(valid_type));
+    // Do NOT overwrite unknown/custom `type` strings with `"article"` so `citeproc-io`
+    // preserves `Reference.custom_type`. Only remove explicit `null` if present.
+    if matches!(obj.get("type"), Some(Value::Null)) {
+        obj.remove("type");
+    }
 
     // Drop nulls and coerce numbers/booleans in ordinary string variables to strings.
     let keys: Vec<String> = obj.keys().cloned().collect();
@@ -1671,5 +1701,83 @@ mod tests {
         assert_eq!(err_snap.engine, "citeproc-rs");
         assert!(err_snap.error.is_some());
         assert!(err_snap.citations_html.is_empty());
+    }
+
+    #[test]
+    fn zinc_preserves_custom_type_saturates_twips_and_handles_preview_duplicate_ids() {
+        // 1. Custom `type` must be preserved in `Reference.custom_type` (not clobbered to "article").
+        let custom_item = json!({
+            "id": "CUSTOM01",
+            "type": "clinical-guideline",
+            "title": "Guideline"
+        });
+        let refr = csl_json_value_to_reference_with_id(&custom_item, "CUSTOM01");
+        assert_eq!(refr.custom_type.as_deref(), Some("clinical-guideline"));
+
+        // 2. ZincBibStyleFormat::from_params uses saturating arithmetic on extreme values.
+        let extreme = BibliographyParams {
+            bibstart: String::new(),
+            bibend: String::new(),
+            entry_ids: Vec::new(),
+            hanging_indent: false,
+            second_field_align: Some(SecondFieldAlign::Flush),
+            line_spacing: u32::MAX,
+            entry_spacing: u32::MAX,
+            max_offset: usize::MAX,
+        };
+        let fmt = ZincBibStyleFormat::from_params(&extreme);
+        assert_eq!(fmt.line_spacing, i32::MAX);
+        assert_eq!(fmt.entry_spacing, i32::MAX);
+        assert_eq!(fmt.indent, i32::MAX);
+        assert_eq!(fmt.first_line_indent, -i32::MAX);
+
+        // 3. Default locale cache holds >63 locales without thrashing.
+        assert!(DEFAULT_LOCALE_CACHE_CAP >= 128);
+        let cache = ZincCiteCache::new();
+        for i in 0..70 {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US"><terms><term name="and">and{i}</term></terms></locale>"#
+            );
+            assert!(cache.validate_locale_xml(&xml).is_some());
+        }
+        assert_eq!(cache.stats().1, 70);
+
+        // 4. preview_sample disambiguates duplicate citationIDs so all clusters render.
+        let items = vec![sample_article(), sample_book()];
+        let dup_clusters = vec![
+            ZincDocCitationInput {
+                citation_id: "dup".into(),
+                note_index: 0,
+                unsorted: false,
+                items: vec![ZincDocCitationItemInput {
+                    id: "ART01".into(),
+                    locator: None,
+                    label: None,
+                    prefix: None,
+                    suffix: None,
+                    suppress_author: false,
+                    author_only: false,
+                }],
+            },
+            ZincDocCitationInput {
+                citation_id: "dup".into(),
+                note_index: 0,
+                unsorted: false,
+                items: vec![ZincDocCitationItemInput {
+                    id: "BOOK01".into(),
+                    locator: None,
+                    label: None,
+                    prefix: None,
+                    suffix: None,
+                    suppress_author: false,
+                    author_only: false,
+                }],
+            },
+        ];
+        let snap = zinc_preview_sample(SAMPLE_APA_STYLE, Some("en-US"), &items, &dup_clusters);
+        assert!(snap.error.is_none());
+        assert_eq!(snap.citations_plain.len(), 2);
+        assert_eq!(snap.citations_plain[0], "(Smith & Jones, 2020)");
+        assert_eq!(snap.citations_plain[1], "(Schwartz, 2019)");
     }
 }

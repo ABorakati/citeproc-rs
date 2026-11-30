@@ -639,41 +639,47 @@ pub fn disambiguated_person_names(
             matchers.push((matcher, &dn.value));
         }
 
-        let is_ambiguous = |edge: &EdgeData,
-                            self_person: &PersonName,
-                            same: Option<&MatchKey>|
-         -> bool {
+        let clash_count = |edge: &EdgeData,
+                           self_person: &PersonName,
+                           same: Option<&MatchKey>|
+         -> usize {
             let Some(indices) = edge_index.get(edge) else {
-                return false;
+                return 0;
             };
+            let mut count = 0;
             for &idx in indices {
                 let (ref matcher, person) = matchers[idx];
                 if person != self_person && matcher.accepts(edge, same) {
-                    return true;
+                    count += 1;
                 }
             }
-            false
+            count
         };
 
         for &orig in &group_dns {
             let dn_id = db.disamb_name(orig.clone());
             let mut dn = orig.clone();
             let mut edge = dn.single_name_edge(db, Formatting::default());
-            let mut iter = dn.disamb_iter(rule);
+            let iter = dn.disamb_iter(rule);
             let key = dn.family_match_key();
-            let mut max_pass = NameDisambPass::Initial;
-            while is_ambiguous(&edge, &orig.value, key.as_ref()) {
-                if let Some(pass) = iter.next() {
+            let mut min_clashes = clash_count(&edge, &orig.value, key.as_ref());
+            let mut best_pass = NameDisambPass::Initial;
+            if min_clashes > 0 {
+                for pass in iter {
                     dn.apply_upto_pass(pass);
-                    max_pass = pass;
                     edge = dn.single_name_edge(db, Formatting::default());
-                } else {
-                    max_pass = NameDisambPass::Initial;
-                    break;
+                    let new_clashes = clash_count(&edge, &orig.value, key.as_ref());
+                    if new_clashes < min_clashes {
+                        min_clashes = new_clashes;
+                        best_pass = pass;
+                        if min_clashes == 0 {
+                            break;
+                        }
+                    }
                 }
             }
-            if max_pass > NameDisambPass::Initial {
-                results.insert(dn_id, max_pass);
+            if best_pass > NameDisambPass::Initial {
+                results.insert(dn_id, best_pass);
             }
         }
     }

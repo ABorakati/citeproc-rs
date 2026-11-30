@@ -460,16 +460,119 @@ impl Locale {
         ) {
             map.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
-        self.lang = with.lang.clone();
+        if with.lang.is_some() {
+            self.lang = with.lang.clone();
+        }
         extend(&mut self.simple_terms, &with.simple_terms);
         extend(&mut self.gendered_terms, &with.gendered_terms);
         extend(&mut self.role_terms, &with.role_terms);
         extend(&mut self.custom_terms, &with.custom_terms);
         extend(&mut self.dates, &with.dates);
-        // replace the whole ordinals configuration if any of them are specified
+        // Per CSL spec, defining suffix ordinals (`ordinal` / `ordinal-01`..) in a higher-priority
+        // locale replaces the suffix ordinal set from lower-priority locales, while keeping
+        // `long-ordinal-*` terms independent (and a partial `long-ordinal-*` override must NOT
+        // wipe suffix ordinals or other `long-ordinal-*` terms).
         if !with.ordinal_terms.is_empty() {
-            self.ordinal_terms = with.ordinal_terms.clone();
+            let has_suffix_ordinals = with
+                .ordinal_terms
+                .keys()
+                .any(|sel| matches!(sel.0, OrdinalTerm::Ordinal | OrdinalTerm::Mod100(..)));
+            if has_suffix_ordinals {
+                self.ordinal_terms.retain(|sel, _| {
+                    !matches!(sel.0, OrdinalTerm::Ordinal | OrdinalTerm::Mod100(..))
+                });
+            }
+            extend(&mut self.ordinal_terms, &with.ordinal_terms);
         }
         self.options_node.merge(&with.options_node);
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn merge_preserves_lang_on_language_agnostic_override() {
+        let mut base = Locale::parse(EN_US).expect("EN_US parses cleanly");
+        assert_eq!(base.lang, Some(Lang::en_us()));
+
+        let agnostic = Locale::parse(
+            r#"<locale xmlns="http://purl.org/net/xbiblio/csl">
+                <terms><term name="and">&amp;</term></terms>
+            </locale>"#,
+        )
+        .unwrap();
+        assert_eq!(agnostic.lang, None);
+
+        base.merge(&agnostic);
+        assert_eq!(base.lang, Some(Lang::en_us()));
+    }
+
+    #[test]
+    fn merge_partial_long_ordinal_does_not_wipe_suffix_ordinals() {
+        let mut base = Locale::parse(EN_US).expect("EN_US parses cleanly");
+        assert!(base
+            .ordinal_terms
+            .contains_key(&OrdinalTermSelector(OrdinalTerm::Ordinal, Gender::Neuter)));
+        assert!(base
+            .ordinal_terms
+            .contains_key(&OrdinalTermSelector(OrdinalTerm::LongOrdinal02, Gender::Neuter)));
+
+        let partial = Locale::parse(
+            r#"<locale xmlns="http://purl.org/net/xbiblio/csl">
+                <terms><term name="long-ordinal-01">1st-long</term></terms>
+            </locale>"#,
+        )
+        .unwrap();
+
+        base.merge(&partial);
+        assert_eq!(
+            base.ordinal_terms
+                .get(&OrdinalTermSelector(OrdinalTerm::LongOrdinal01, Gender::Neuter))
+                .map(String::as_str),
+            Some("1st-long")
+        );
+        // Other long ordinals and suffix ordinals must survive
+        assert_eq!(
+            base.ordinal_terms
+                .get(&OrdinalTermSelector(OrdinalTerm::LongOrdinal02, Gender::Neuter))
+                .map(String::as_str),
+            Some("second")
+        );
+        assert_eq!(
+            base.ordinal_terms
+                .get(&OrdinalTermSelector(OrdinalTerm::Ordinal, Gender::Neuter))
+                .map(String::as_str),
+            Some("th")
+        );
+    }
+
+    #[test]
+    fn merge_suffix_ordinals_replaces_suffixes_but_keeps_long_ordinals() {
+        let mut base = Locale::parse(EN_US).expect("EN_US parses cleanly");
+        let suffix_override = Locale::parse(
+            r#"<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="de-DE">
+                <terms><term name="ordinal">.</term></terms>
+            </locale>"#,
+        )
+        .unwrap();
+
+        base.merge(&suffix_override);
+        assert_eq!(base.lang.as_ref().map(|l| l.to_string()).as_deref(), Some("de-DE"));
+        assert_eq!(
+            base.ordinal_terms
+                .get(&OrdinalTermSelector(OrdinalTerm::Ordinal, Gender::Neuter))
+                .map(String::as_str),
+            Some(".")
+        );
+        // Old English ordinal-01 ("st") was cleared
+        assert!(!base.ordinal_terms.keys().any(|sel| {
+            matches!(sel.0, OrdinalTerm::Mod100(1, _))
+        }));
+        // Long ordinals were preserved
+        assert!(base
+            .ordinal_terms
+            .contains_key(&OrdinalTermSelector(OrdinalTerm::LongOrdinal01, Gender::Neuter)));
     }
 }

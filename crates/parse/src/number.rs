@@ -466,8 +466,8 @@ fn match_number_joiner(s: &str, is_page: bool) -> Option<(usize, String, bool, b
                 j += 1;
             }
             if had_backslash {
-                // Escaped hyphen (`\-`): literal hyphen, NOT an active range start.
-                return Some((j, "-".to_string(), true, false));
+                // Escaped hyphen (`\-`): literal hyphen inside a single token, NOT a split joiner.
+                return None;
             }
             if saw_en_dash && !saw_ascii_hyphen {
                 // citeproc-js 1.4.60: en-dash equivalence to hyphen is limited to `page`.
@@ -528,16 +528,41 @@ pub fn split_number_parts(input: &str, is_page: bool) -> Vec<NumberPart> {
     let mut raw: Vec<(String, String, bool, bool)> = Vec::new();
     let mut cur_start = 0usize;
     let mut pos = 0usize;
+    let mut chunk_escaped_hyphen = false;
     let len = trimmed.len();
+    let bytes = trimmed.as_bytes();
 
     while pos < len {
+        // Skip escaped hyphens (`\-`, `\\-`, `\–`) in place so they stay inside the current token.
+        if bytes[pos] == b'\\' {
+            let mut k = pos;
+            while k < len && bytes[k] == b'\\' {
+                k += 1;
+            }
+            let dash_start = k;
+            while k < len {
+                if bytes[k] == b'-' {
+                    k += 1;
+                } else if trimmed[k..].starts_with('\u{2013}') {
+                    k += '\u{2013}'.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if k > dash_start {
+                chunk_escaped_hyphen = true;
+                pos = k;
+                continue;
+            }
+        }
         if let Some((jlen, sep, escaped, is_range)) = match_number_joiner(&trimmed[pos..], is_page)
         {
             // Only split on a joiner if it is not at the very beginning (e.g. negative number)
             // and there is remaining content after the joiner.
             if pos > cur_start && pos + jlen < len {
                 let chunk = trimmed[cur_start..pos].to_string();
-                raw.push((chunk, sep, escaped, is_range));
+                raw.push((chunk, sep, escaped || chunk_escaped_hyphen, is_range));
+                chunk_escaped_hyphen = false;
                 pos += jlen;
                 cur_start = pos;
                 continue;
@@ -550,7 +575,12 @@ pub fn split_number_parts(input: &str, is_page: bool) -> Vec<NumberPart> {
         }
     }
     if cur_start <= len {
-        raw.push((trimmed[cur_start..].to_string(), String::new(), false, false));
+        raw.push((
+            trimmed[cur_start..].to_string(),
+            String::new(),
+            chunk_escaped_hyphen,
+            false,
+        ));
     }
 
     // Normalize ampersand spacing (`util_number.js:333-338`):
@@ -665,7 +695,19 @@ pub fn is_numeric(val: &str) -> bool {
     let Some(first) = parts.first() else {
         return false;
     };
-    matches_numeric_master(&first.value)
+    // Pipe-delimited docket numbers like `"91 Civ. 5442 (RPP)|91 Civ. 5471"` (`util_number.js:868-880`)
+    if parts.len() == 1
+        && effective.contains('|')
+        && effective.split('|').all(|seg| !seg.trim().is_empty())
+    {
+        return true;
+    }
+    if first.escaped_hyphen {
+        let unescaped = first.value.replace(r"\-", "-").replace("\\\u{2013}", "-");
+        matches_numeric_master(&unescaped)
+    } else {
+        matches_numeric_master(&first.value)
+    }
 }
 
 /// Multilingual conjunction and range-word list from `citeproc-js` 1.4.58
@@ -778,7 +820,15 @@ pub fn is_plural_number(val: &str) -> bool {
     if !matches_numeric_master(&parts[0].value) {
         return false;
     }
-    if parts[0].escaped_hyphen {
+    if parts.iter().any(|p| p.escaped_hyphen) {
+        return false;
+    }
+    let master_prefix = &parts[0].prefix;
+    if parts
+        .iter()
+        .skip(1)
+        .any(|p| !p.prefix.is_empty() && p.prefix != *master_prefix)
+    {
         return false;
     }
 
@@ -1172,15 +1222,30 @@ mod tests {
         assert_eq!(non_page_parts[0].separator, "\u{2013}");
         assert!(!non_page_parts[0].is_range_start);
 
-        // 1.4.57: bare hyphen preservation in legal_case docket numbers
+        // 1.4.57: bare hyphen preservation in legal_case docket numbers (single token, not split)
         assert_eq!(escape_docket_hyphens("12-345"), r"12\-345");
         assert_eq!(escape_docket_hyphens(r"12\\-345"), r"12\-345");
         let docket_parts =
             split_number_parts_for_variable("12-345", "number", Some("legal_case"));
-        assert_eq!(docket_parts.len(), 2);
+        assert_eq!(docket_parts.len(), 1);
+        assert_eq!(docket_parts[0].value, r"12\-345");
         assert!(docket_parts[0].escaped_hyphen);
         assert!(!docket_parts[0].is_range_start);
-        assert_eq!(docket_parts[0].separator, "-");
+
+        // Escaped hyphens stay inside a single token: `"3\-foo bar"` is NOT numeric
+        assert!(!is_numeric(r"3\-foo bar"));
+        assert_eq!(page_first(r"54\-57").as_deref(), Some(r"54\-57"));
+
+        // Pipe-delimited docket numbers test numeric (`util_number.js:868-880`)
+        assert!(is_numeric("91 Civ. 5442 (RPP)|91 Civ. 5471"));
+        assert!(!is_numeric("|"));
+
+        // Prefix mismatch & escaped hyphen in later parts suppress plurality
+        assert!(is_plural_number("S12-S15"));
+        assert!(is_plural_number("S12-15"));
+        assert!(!is_plural_number("S12-A15"));
+        assert!(!is_plural_number("12-A15"));
+        assert!(!is_plural_number(r"12, 3\-4"));
 
         // Multi-part with prefixes and ampersand
         let parts = split_number_parts("S12-S15 & A20", true);

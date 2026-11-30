@@ -184,13 +184,12 @@ fn all_cite_ids(db: &dyn CiteDatabase) -> Arc<Vec<CiteId>> {
 
 fn clusters_sorted(db: &dyn CiteDatabase) -> Arc<Vec<ClusterData>> {
     let cluster_ids = db.clusters_ordered();
-    let mut clusters: Vec<_> = cluster_ids
+    let clusters: Vec<_> = cluster_ids
         .iter()
         // No number? Not considered to be in document, position participant.
         // Although may be disamb participant.
         .filter_map(|&id| get_cluster_data(db, id))
         .collect();
-    clusters.sort_by_key(|cluster| cluster.number);
     Arc::new(clusters)
 }
 

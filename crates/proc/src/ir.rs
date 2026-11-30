@@ -93,6 +93,9 @@ pub struct IrSeq {
     pub display: Option<DisplayMode>,
     pub quotes: Option<LocalizedQuotes>,
     pub text_case: TextCase,
+    pub is_english: bool,
+    pub locale: Option<csl::Atom>,
+    pub strip_periods: bool,
     /// GroupVars of the dropped nodes in an implicit conditional group.
     ///
     /// If this is Some, it contains the neighbour()-sum of the groupvars of any child nodes that
@@ -120,7 +123,8 @@ impl fmt::Debug for IrSeq {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             formatting, affixes, delimiter, display, quotes,
-            text_case, dropped_gv, should_inherit_delim, is_layout,
+            text_case, is_english, locale, strip_periods,
+            dropped_gv, should_inherit_delim, is_layout,
         } = self;
         let mut f = f.debug_struct("IrSeq");
         if formatting.is_some() { f.field("formatting", &formatting); }
@@ -129,6 +133,9 @@ impl fmt::Debug for IrSeq {
         if display.is_some() { f.field("display", &display); }
         if quotes.is_some() { f.field("quotes", &quotes); }
         if *text_case != TextCase::None { f.field("text_case", &text_case); }
+        if *is_english { f.field("is_english", &is_english); }
+        if locale.is_some() { f.field("locale", &locale); }
+        if *strip_periods { f.field("strip_periods", &strip_periods); }
         if dropped_gv.is_some() { f.field("dropped_gv", &dropped_gv); }
         if *should_inherit_delim { f.field("should_inherit_delim", &should_inherit_delim); }
         if *is_layout { f.field("is_layout", &is_layout); }
@@ -521,32 +528,39 @@ impl IrSeq {
             ref quotes,
             display,
             text_case,
+            is_english,
+            ref locale,
+            strip_periods: _,
             dropped_gv: _,
             should_inherit_delim,
             is_layout: _,
         } = *self;
+        let delim_opt = override_delim
+            .filter(|_| should_inherit_delim)
+            .or(delimiter.as_opt_str());
         let xs: Vec<_> = tree
             .children()
-            .filter_map(|child| child.flatten(fmt, delimiter.as_opt_str()))
+            .filter_map(|child| child.flatten(fmt, delim_opt))
             .collect();
         if xs.is_empty() {
             return None;
         }
-        let delim = override_delim
-            .filter(|_| should_inherit_delim)
-            .or(delimiter.as_opt_str())
-            .unwrap_or("");
-        let grp = fmt.group(xs, delim, formatting);
+        let delim = delim_opt.unwrap_or("");
+        let mut grp = fmt.group(xs, delim, formatting);
+        if text_case != TextCase::None {
+            fmt.apply_text_case(
+                &mut grp,
+                &IngestOptions {
+                    text_case,
+                    is_english,
+                    locale: locale.clone(),
+                    ..Default::default()
+                },
+            );
+        }
         let grp = fmt.affixed_quoted(grp, affixes.as_ref(), quotes.clone());
         // TODO: pass in_bibliography from ctx
-        let mut grp = fmt.with_display(grp, display, true);
-        fmt.apply_text_case(
-            &mut grp,
-            &IngestOptions {
-                text_case,
-                ..Default::default()
-            },
-        );
+        let grp = fmt.with_display(grp, display, true);
         Some(grp)
     }
 
@@ -573,6 +587,9 @@ impl IrSeq {
             // TODO: use these
             quotes: _,
             text_case: _,
+            is_english: _,
+            locale: _,
+            strip_periods: _,
             dropped_gv: _,
             should_inherit_delim,
             is_layout: _,

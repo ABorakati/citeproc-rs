@@ -217,14 +217,6 @@ impl IngestOptions {
                     None
                 }
             }
-            TextCaseMode::Sentence => {
-                if let Some(loc) = self.locale.as_deref() {
-                    if !is_english_locale(Some(loc)) {
-                        return None;
-                    }
-                }
-                Some(mode)
-            }
             _ => Some(mode),
         }
     }
@@ -478,5 +470,25 @@ mod tests {
             fmt.output(built, false),
             "This is a pen that is a Smith pencil"
         );
+
+        // Sentence case must also run in non-English locales (unlike Title case)
+        let opts_de = IngestOptions {
+            text_case: TextCase::Sentence,
+            is_english: false,
+            locale: Some(csl::Atom::from("de-DE")),
+            ..Default::default()
+        };
+        let built_de = fmt.ingest("Der Mann und die Frau", &opts_de);
+        assert_eq!(fmt.output(built_de, false), "Der mann und die frau");
+
+        // Title case remains gated to English
+        let opts_de_title = IngestOptions {
+            text_case: TextCase::Title,
+            is_english: false,
+            locale: Some(csl::Atom::from("de-DE")),
+            ..Default::default()
+        };
+        let built_de_title = fmt.ingest("der mann und die frau", &opts_de_title);
+        assert_eq!(fmt.output(built_de_title, false), "der mann und die frau");
     }
 }

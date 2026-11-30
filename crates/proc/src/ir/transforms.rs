@@ -718,9 +718,10 @@ impl<'a, T> ReducedNameToken<'a, T> {
             NameToken::And => ReducedNameToken::And,
         }
     }
-    fn relevant(&self) -> bool {
+    fn relevant(&self, include_et_al: bool) -> bool {
         match self {
             ReducedNameToken::Name(_) | ReducedNameToken::Literal(_) => true,
+            ReducedNameToken::EtAl | ReducedNameToken::Ellipsis => include_et_al,
             _ => false,
         }
     }
@@ -775,11 +776,12 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
     sas: &str,
     sas_rule: SasRule,
 ) -> bool {
+    let include_et_al = matches!(sas_rule, SasRule::CompleteAll | SasRule::CompleteEach);
     let pre_tokens = previous.iter_bib_rendered_names(fmt);
     let pre_reduced = pre_tokens
         .iter()
         .map(|tok| ReducedNameToken::from_token(tok, &previous.disamb_names))
-        .filter(|x| x.relevant());
+        .filter(|x| x.relevant(include_et_al));
 
     let cur = arena.get(current_id).unwrap().get().0.unwrap_name_ir();
     let label_after_name = cur
@@ -793,7 +795,7 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
     let cur_reduced = cur_tokens
         .iter()
         .map(|tok| ReducedNameToken::from_token(tok, &cur.disamb_names))
-        .filter(|x| x.relevant());
+        .filter(|x| x.relevant(include_et_al));
     debug!(
         "{:?} vs {:?}",
         pre_reduced.clone().collect::<Vec<_>>(),
@@ -856,18 +858,22 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
                 .zip(cur_reduced)
                 .take_while(|(p, c)| p == c)
                 .count();
-            let current = arena.get_mut(current_id).unwrap().get_mut();
-            let current_nir = current.0.unwrap_name_ir_mut();
-            if let Some(rebuilt) = current_nir.subsequent_author_substitute(fmt, count as u32, sas)
-            {
-                let node = NameIR::rendered_ntbs_to_node(
-                    rebuilt,
-                    arena,
-                    false,
-                    label_after_name,
-                    built_label.as_ref(),
-                );
-                replace_single_child(current_id, node, arena);
+            if count > 0 {
+                let current = arena.get_mut(current_id).unwrap().get_mut();
+                let current_nir = current.0.unwrap_name_ir_mut();
+                if let Some(rebuilt) =
+                    current_nir.subsequent_author_substitute(fmt, count as u32, sas)
+                {
+                    let node = NameIR::rendered_ntbs_to_node(
+                        rebuilt,
+                        arena,
+                        false,
+                        label_after_name,
+                        built_label.as_ref(),
+                    );
+                    replace_single_child(current_id, node, arena);
+                    return true;
+                }
             }
         }
         SasRule::PartialFirst => {
@@ -887,6 +893,7 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
                         built_label.as_ref(),
                     );
                     replace_single_child(current_id, node, arena);
+                    return true;
                 }
             }
         }

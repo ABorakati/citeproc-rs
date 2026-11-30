@@ -19,6 +19,10 @@ fn make_collator(lang: &str) -> LocaleCollator {
     )
 }
 
+fn sort_lang(db: &dyn IrDatabase) -> String {
+    db.default_lang().to_string()
+}
+
 mod lexical;
 pub mod natural_sort;
 mod output_format;
@@ -124,7 +128,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
     let now_sorted = if db.bibliography_no_sort() {
         preordered
     } else if let Some(ref sort) = bib {
-        let collator = make_collator(&db.default_lang().to_string());
+        let collator = make_collator(&sort_lang(db));
         let mut keyed: Vec<(Atom, Option<Demoting>)> = preordered
             .into_iter()
             .map(|a| {
@@ -186,13 +190,12 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
 
 pub fn clusters_cites_sorted(db: &dyn IrDatabase) -> Arc<Vec<ClusterData>> {
     let cluster_ids = db.clusters_ordered();
-    let mut clusters: Vec<_> = cluster_ids
+    let clusters: Vec<_> = cluster_ids
         .iter()
         // No number? Not considered to be in document, position participant.
         // Although may be disamb participant.
         .filter_map(|&id| db.cluster_data_sorted(id))
         .collect();
-    clusters.sort_by_key(|cluster| cluster.number);
     Arc::new(clusters)
 }
 
@@ -211,7 +214,7 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
         let style = db.style();
         let max_cnum = citation_numbers_by_id.len() as u32;
         if let Some(sort) = style.citation.sort.as_ref() {
-            let collator = make_collator(&db.default_lang().to_string());
+            let collator = make_collator(&sort_lang(db));
             let getter = |cite_id: &CiteId| -> Option<BibNumber> {
                 let cite = cite_id.lookup(db);
                 let cnum = db.reference(cite.ref_id.clone()).map(|refr| {
@@ -291,7 +294,7 @@ pub(crate) fn grouped_sort_cluster(
     let sorted_refs_arc = db.sorted_refs();
     let (_keys, citation_numbers_by_id) = &*sorted_refs_arc;
     let max_cnum = citation_numbers_by_id.len() as u32;
-    let lang = db.default_lang().to_string();
+    let lang = sort_lang(db);
     let key_collator = make_collator(&lang);
     // citeproc-js `getSortCompare` (sort.js:9-13) uses `ignorePunctuation: true, numeric: true`
     // for authorstring comparison (e.g. `disambiguate_ByCiteIncremental2`).
@@ -435,7 +438,7 @@ struct SortItem {
 }
 #[derive(Debug, PartialEq, Eq)]
 enum SortValue {
-    Macro(Option<NaturalCmp>),
+    Macro(Option<u32>, Option<NaturalCmp>),
     Cnum(Option<u32>),
     OrdinaryVariable(Option<SmartString>),
     Number(Option<citeproc_io::NumericValueOwned>),
@@ -465,8 +468,8 @@ fn compare_opt_demoting(
 ) -> Ordering {
     match (a, b) {
         (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
         (Some(da), Some(db)) => da.cmp_with(db, collator),
     }
 }
@@ -505,8 +508,16 @@ impl Demoting {
         use SortValue::*;
         let (ordering, demoted) = match (&aa.value, &bb.value) {
             (Cnum(a), Cnum(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), Ord::cmp),
-            (Macro(a), Macro(b)) => {
-                compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| x.cmp_with(y, collator))
+            (Macro(cnum_a, a), Macro(cnum_b, b)) => {
+                let (cnum_ord, cnum_dem) =
+                    compare_demoting_none_with(cnum_a.as_ref(), cnum_b.as_ref(), Ord::cmp);
+                if cnum_ord != Ordering::Equal || cnum_dem.is_some() {
+                    (cnum_ord, cnum_dem)
+                } else {
+                    compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                        x.cmp_with(y, collator)
+                    })
+                }
             }
             (OrdinaryVariable(a), OrdinaryVariable(b)) => {
                 compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| collator.compare(x, y))
@@ -589,13 +600,13 @@ fn ctx_sort_items(
         if cite_or_bib == CiteOrBib::Bibliography {
             if let SortItem {
                 direction: Some(SortDirection::Descending),
-                value: SortValue::Cnum(Some(_)),
+                value: SortValue::Cnum(Some(_)) | SortValue::Macro(Some(_), _),
             } = item
             {
                 fake_cnum.set(a_cnum.cited_only().map(|a| max_cnum + 1 - a));
             } else if let SortItem {
                 direction: Some(SortDirection::Ascending),
-                value: SortValue::Cnum(Some(_)),
+                value: SortValue::Cnum(Some(_)) | SortValue::Macro(Some(_), _),
             } = item
             {
                 fake_cnum.set(None);
@@ -608,16 +619,9 @@ fn ctx_sort_items(
             SortSource::Macro(ref macro_name) => {
                 let a_string =
                     sort_string(a_ctx, macro_name.clone(), key.clone(), a_cnum.cited_only());
-                if let Some(cnum) = natural_sort::extract_citation_number(&a_string) {
-                    // We found a <text value="citation-number"/> (or number)
-                    let cnum_item = SortItem {
-                        direction: key.direction,
-                        value: SortValue::Cnum(Some(cnum)),
-                    };
-                    push_item(cnum_item);
-                }
+                let cnum = natural_sort::extract_citation_number(&a_string);
                 let a_nat = NaturalCmp::new(a_string);
-                SortValue::Macro(a_nat)
+                SortValue::Macro(cnum, a_nat)
             }
             // For variables, we're not going to use the CiteContext wrappers, because if a
             // variable is not defined directly on the reference, it shouldn't be sortable-by, so
@@ -976,7 +980,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("indep")
         ),
         Some(Arc::new(
-            "title\u{e000}P000002000_01/P000000000_00\u{e001}".into()
+            "title\u{e000}P0000002000_01/P0000000000_00\u{e001}".into()
         ))
     );
 
@@ -988,7 +992,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("local")
         ),
         Some(Arc::new(
-            "\u{e000}P000002000_/P000000000_\u{e001}".into()
+            "\u{e000}P0000002000_/P0000000000_\u{e001}".into()
         ))
     );
 
@@ -1000,7 +1004,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("year-date")
         ),
         Some(Arc::new(
-            "\u{e000}P000002000_/P000000000_\u{e001}".into()
+            "\u{e000}P0000002000_/P0000000000_\u{e001}".into()
         ))
     );
 
@@ -1012,7 +1016,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("year-date-choose")
         ),
         Some(Arc::new(
-            "\u{e000}P000002000_/P000000000_\u{e001}".into()
+            "\u{e000}P0000002000_/P0000000000_\u{e001}".into()
         ))
     );
 
@@ -1245,4 +1249,62 @@ mod phase3_sort_tests {
         let ids2: Vec<&str> = sorted2.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids2, vec!["Q2", "Q3", "Q1"]);
     }
+
+    #[test]
+    fn sort_macro_citation_number_mixed_cited_and_uncited() {
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(Variable::Title, title.into());
+            r
+        };
+        db.insert_references(vec![
+            mk("u1", "Zebra"),
+            mk("c1", "Beta"),
+            mk("u2", "Alpha"),
+            mk("c2", "Gamma"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="cnum">
+                <text variable="citation-number"/>
+              </macro>
+              <citation><layout><text variable="citation-number"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="cnum" sort="descending"/>
+                  <key variable="title"/>
+                </sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        // Only cite c1 and c2; u1 and u2 remain uncited in bibliography.
+        db.set_all_uncited(Arc::new(citeproc_db::Uncited::All));
+        cite_all(&mut db, &["c1", "c2"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        // Cited items come first (descending: c2, c1), uncited items demoted after (sorted by title: u2, u1).
+        assert_eq!(ids, vec!["c2", "c1", "u2", "u1"]);
+    }
+
+    #[test]
+    fn compare_opt_demoting_places_none_after_some() {
+        let collator = make_collator("en-US");
+        let some = Demoting {
+            fake_cnum: None,
+            items: vec![],
+        };
+        assert_eq!(
+            compare_opt_demoting(None, Some(&some), &collator),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_opt_demoting(Some(&some), None, &collator),
+            Ordering::Less
+        );
+        assert_eq!(compare_opt_demoting(None, None, &collator), Ordering::Equal);
+    }
 }
+

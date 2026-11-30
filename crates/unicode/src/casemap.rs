@@ -398,9 +398,9 @@ pub fn transform_chunks(
         return Vec::new();
     }
 
-    // Non-English locale gating for Title and Sentence case.
+    // Non-English locale gating applies ONLY to Title case (per CSL 1.0.2 & citeproc-js).
     if options.gate_non_english
-        && matches!(mode, TextCaseMode::Title | TextCaseMode::Sentence)
+        && matches!(mode, TextCaseMode::Title)
         && !is_english_locale(options.locale)
     {
         return chunks
@@ -1401,9 +1401,10 @@ mod tests {
             transform_str("Review of book by A.N. author", TextCaseMode::Title, &de),
             "Review of book by A.N. author"
         );
+        // Sentence case runs in non-English locales (only Title case is English-gated)
         assert_eq!(
             transform_str("Der Mann und die Frau", TextCaseMode::Sentence, &de),
-            "Der Mann und die Frau"
+            "Der mann und die frau"
         );
         // Uppercase / Lowercase still apply for non-English locales
         assert_eq!(

@@ -20,6 +20,7 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub reference: &'a Reference,
     pub locator_type: Option<LocatorType>,
     pub locator_is_numeric: bool,
+    pub locator_is_multiple: bool,
     pub position: Position,
     pub has_frnn: bool,
     pub year_suffix: bool,
@@ -63,6 +64,14 @@ where
             .map(Locator::value)
             .map(NumericValue::from_localized(and_term))
             .map_or(false, |v| v.is_numeric());
+        let locator_is_multiple = ctx
+            .cite
+            .locators
+            .as_ref()
+            .and_then(|ls| ls.single())
+            .map(Locator::value)
+            .map(NumericValue::from_localized(and_term))
+            .map_or(false, |v| citeproc_parse::number::is_multiple(v.verbatim()));
         let mut ref_ctx = RefContext {
             format: &ctx.format,
             style: ctx.style,
@@ -74,6 +83,7 @@ where
                 Locators::Multiple { .. } => None,
             }),
             locator_is_numeric,
+            locator_is_multiple,
             position: ctx.position.0,
             has_frnn: ctx.position.1.is_some(),
             // XXX: technically Cites need to know this during the Conditionals pass as well,
@@ -110,6 +120,7 @@ where
             position,
             locator_type,
             locator_is_numeric,
+            false,
             has_frnn,
             year_suffix,
             names_delimiter,
@@ -128,6 +139,7 @@ where
         position: Position,
         locator_type: Option<LocatorType>,
         locator_is_numeric: bool,
+        locator_is_multiple: bool,
         has_frnn: bool,
         year_suffix: bool,
         names_delimiter: Option<SmartString>,
@@ -142,6 +154,7 @@ where
             reference,
             locator_type,
             locator_is_numeric,
+            locator_is_multiple,
             position,
             has_frnn,
             year_suffix,
@@ -240,7 +253,7 @@ where
                 NumberVariable::Locator => self.locator_type.is_some(),
                 NumberVariable::PageFirst => self.get_number(NumberVariable::PageFirst).is_some(),
                 NumberVariable::FirstReferenceNoteNumber => self.has_frnn,
-                NumberVariable::CitationNumber => self.style.bibliography.is_some(),
+                NumberVariable::CitationNumber => true,
                 _ => self.get_number(v).is_some(),
             },
             AnyVariable::Ordinary(v) => match v {
@@ -262,6 +275,7 @@ where
                 self.locator_type.is_some() && self.locator_is_numeric
             }
             AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => self.has_frnn,
+            AnyVariable::Number(NumberVariable::CitationNumber) => true,
             AnyVariable::Number(num) => self.get_number(*num).map_or(false, |r| r.is_numeric()),
             AnyVariable::Ordinary(v) => self
                 .reference
@@ -274,6 +288,9 @@ where
 
     fn is_multiple(&self, var: AnyVariable) -> bool {
         match var {
+            AnyVariable::Number(NumberVariable::Locator) => {
+                self.locator_type.is_some() && self.locator_is_multiple
+            }
             AnyVariable::Number(num) => self
                 .get_number(num)
                 .map_or(false, |r| citeproc_parse::number::is_multiple(r.verbatim())),
@@ -351,6 +368,12 @@ where
     fn csl_type(&self) -> CslType {
         self.reference.csl_type
     }
+    fn custom_type(&self) -> Option<&str> {
+        self.reference.custom_type.as_deref()
+    }
+    fn get_custom_variable(&self, name: &str) -> Option<&str> {
+        self.reference.custom(name)
+    }
     fn locator_type(&self) -> Option<LocatorType> {
         self.locator_type
     }
@@ -423,6 +446,13 @@ impl<'a, O: OutputFormat> StyleWalker for DisambCounter<'a, O> {
         self.macro_cache.insert(name.clone(), count);
         count
     }
+    fn names(&mut self, names: &Names) -> Self::Output {
+        if let Some(subst) = &names.substitute {
+            self.fold(&subst.0, WalkerFoldType::Substitute)
+        } else {
+            0
+        }
+    }
     fn choose(&mut self, choose: &Choose) -> Self::Output {
         let Choose(head, rest, last) = choose;
         let iter = std::iter::once(head).chain(rest.iter());
@@ -438,6 +468,10 @@ impl<'a, O: OutputFormat> StyleWalker for DisambCounter<'a, O> {
             if eval_true {
                 let count = self.fold(&branch.1, WalkerFoldType::IfThen);
                 return sum.saturating_add(count);
+            }
+            if is_disambiguate {
+                let count = self.fold(&branch.1, WalkerFoldType::IfThen);
+                sum = sum.saturating_add(count);
             }
         }
         sum = sum.saturating_add(self.fold(&last.0, WalkerFoldType::Else));
@@ -530,5 +564,69 @@ mod test {
             ),
             0,
         );
+        // Nested <if disambiguate="true"> inside a disambiguate="true" branch must be counted.
+        assert_eq!(
+            with_test_citation(
+                count_plain,
+                r#"<choose>
+                    <if disambiguate="true">
+                        <choose>
+                            <if disambiguate="true" />
+                        </choose>
+                    </if>
+                </choose>"#,
+            ),
+            2,
+        );
+        // <if disambiguate="true"> inside <names><substitute> must be counted.
+        assert_eq!(
+            with_test_citation(
+                count_plain,
+                r#"<names variable="author">
+                    <substitute>
+                        <choose>
+                            <if disambiguate="true" />
+                        </choose>
+                    </substitute>
+                </names>"#,
+            ),
+            1,
+        );
+    }
+
+    #[test]
+    fn test_ref_context_custom_vars_cnum_and_locator_is_multiple() {
+        let format = Markup::default();
+        let locale = citeproc_db::PredefinedLocales::bundled_en_us()
+            .fetch_locale(&Lang::en_us())
+            .unwrap();
+        let style = Style::default();
+        let mut refr = Reference::empty(Atom::from("id"), CslType::Book);
+        refr.custom_type = Some("custom-legal".into());
+        refr.custom.insert("my-field".into(), "hello".into());
+        let (names_delimiter, name_el) = style.name_info_citation();
+        let ctx = RefContext::from_parts_with_disamb_flag(
+            &format,
+            &style,
+            &locale,
+            &refr,
+            Position::First,
+            Some(LocatorType::Appendix),
+            true,
+            true,
+            false,
+            false,
+            names_delimiter,
+            name_el,
+            CiteOrBib::Citation,
+            true,
+        );
+        assert_eq!(ctx.custom_type(), Some("custom-legal"));
+        assert_eq!(ctx.get_custom_variable("my-field"), Some("hello"));
+        assert!(ctx.has_variable(AnyVariable::Number(NumberVariable::CitationNumber)));
+        assert!(ctx.is_numeric(AnyVariable::Number(NumberVariable::CitationNumber)));
+        assert!(ctx.is_multiple(AnyVariable::Number(NumberVariable::Locator)));
+        assert_eq!(ctx.locator_type(), Some(LocatorType::Appendix));
     }
 }
+

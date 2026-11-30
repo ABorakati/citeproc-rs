@@ -115,13 +115,17 @@ pub fn lang_base(lang: &str) -> Option<&'static str> {
     }
     let key = core::str::from_utf8(&buf[..primary.len()]).ok()?;
 
-    // Exact port of CSL.LANG_BASES from citeproc-js/src/load.js (normalized to BCP-47 hyphen).
+    // Port of CSL.LANG_BASES from citeproc-js/src/load.js (normalized to BCP-47 hyphen),
+    // with `sr` mapped to bundled `sr-Cyrl-RS` plus all additional bundled CSL locales.
     match key {
         "af" => Some("af-ZA"),
         "ar" => Some("ar"),
+        "bal" => Some("bal-PK"),
         "bg" => Some("bg-BG"),
+        "brh" => Some("brh-PK"),
         "ca" => Some("ca-AD"),
         "cs" => Some("cs-CZ"),
+        "cy" => Some("cy-GB"),
         "da" => Some("da-DK"),
         "de" => Some("de-DE"),
         "el" => Some("el-GR"),
@@ -132,29 +136,38 @@ pub fn lang_base(lang: &str) -> Option<&'static str> {
         "fa" => Some("fa-IR"),
         "fi" => Some("fi-FI"),
         "fr" => Some("fr-FR"),
+        "gl" => Some("gl-ES"),
         "he" => Some("he-IL"),
+        "hi" => Some("hi-IN"),
         "hr" => Some("hr-HR"),
         "hu" => Some("hu-HU"),
+        "hy" => Some("hy-AM"),
+        "id" => Some("id-ID"),
         "is" => Some("is-IS"),
         "it" => Some("it-IT"),
         "ja" => Some("ja-JP"),
         "km" => Some("km-KH"),
         "ko" => Some("ko-KR"),
+        "la" => Some("la"),
+        "lij" => Some("lij-IT"),
         "lt" => Some("lt-LT"),
         "lv" => Some("lv-LV"),
         "mn" => Some("mn-MN"),
+        "ms" => Some("ms-MY"),
         "nb" => Some("nb-NO"),
         "nl" => Some("nl-NL"),
         "nn" => Some("nn-NO"),
+        "pa" => Some("pa-PK"),
         "pl" => Some("pl-PL"),
         "pt" => Some("pt-PT"),
         "ro" => Some("ro-RO"),
         "ru" => Some("ru-RU"),
         "sk" => Some("sk-SK"),
         "sl" => Some("sl-SI"),
-        "sr" => Some("sr-RS"),
+        "sr" => Some("sr-Cyrl-RS"),
         "sv" => Some("sv-SE"),
         "th" => Some("th-TH"),
+        "tl" => Some("tl-PH"),
         "tr" => Some("tr-TR"),
         "uk" => Some("uk-UA"),
         "vi" => Some("vi-VN"),
@@ -228,7 +241,7 @@ fn exact_locale_xml(normalized_lower: &str) -> Option<&'static str> {
         "ru-ru" => Some(include_str!("../data/locales-ru-RU.xml")),
         "sk-sk" => Some(include_str!("../data/locales-sk-SK.xml")),
         "sl-si" => Some(include_str!("../data/locales-sl-SI.xml")),
-        "sr-cyrl-rs" => Some(include_str!("../data/locales-sr-Cyrl-RS.xml")),
+        "sr-rs" | "sr-cyrl-rs" => Some(include_str!("../data/locales-sr-Cyrl-RS.xml")),
         "sr-latn-rs" => Some(include_str!("../data/locales-sr-Latn-RS.xml")),
         "sv-se" => Some(include_str!("../data/locales-sv-SE.xml")),
         "th-th" => Some(include_str!("../data/locales-th-TH.xml")),
@@ -306,9 +319,12 @@ mod tests {
         let expected = [
             ("af", "af-ZA"),
             ("ar", "ar"),
+            ("bal", "bal-PK"),
             ("bg", "bg-BG"),
+            ("brh", "brh-PK"),
             ("ca", "ca-AD"),
             ("cs", "cs-CZ"),
+            ("cy", "cy-GB"),
             ("da", "da-DK"),
             ("de", "de-DE"),
             ("el", "el-GR"),
@@ -319,35 +335,44 @@ mod tests {
             ("fa", "fa-IR"),
             ("fi", "fi-FI"),
             ("fr", "fr-FR"),
+            ("gl", "gl-ES"),
             ("he", "he-IL"),
+            ("hi", "hi-IN"),
             ("hr", "hr-HR"),
             ("hu", "hu-HU"),
+            ("hy", "hy-AM"),
+            ("id", "id-ID"),
             ("is", "is-IS"),
             ("it", "it-IT"),
             ("ja", "ja-JP"),
             ("km", "km-KH"),
             ("ko", "ko-KR"),
+            ("la", "la"),
+            ("lij", "lij-IT"),
             ("lt", "lt-LT"),
             ("lv", "lv-LV"),
             ("mn", "mn-MN"),
+            ("ms", "ms-MY"),
             ("nb", "nb-NO"),
             ("nl", "nl-NL"),
             ("nn", "nn-NO"),
+            ("pa", "pa-PK"),
             ("pl", "pl-PL"),
             ("pt", "pt-PT"),
             ("ro", "ro-RO"),
             ("ru", "ru-RU"),
             ("sk", "sk-SK"),
             ("sl", "sl-SI"),
-            ("sr", "sr-RS"),
+            ("sr", "sr-Cyrl-RS"),
             ("sv", "sv-SE"),
             ("th", "th-TH"),
+            ("tl", "tl-PH"),
             ("tr", "tr-TR"),
             ("uk", "uk-UA"),
             ("vi", "vi-VN"),
             ("zh", "zh-CN"),
         ];
-        assert_eq!(expected.len(), 42);
+        assert_eq!(expected.len(), 54);
         for (input, base) in expected {
             assert_eq!(lang_base(input), Some(base), "failed for {input}");
             assert_eq!(
@@ -392,8 +417,22 @@ mod tests {
         assert_eq!(locale_xml("zh"), locale_xml("zh-CN"));
         assert_eq!(locale_xml("en_gb"), locale_xml("en-GB"));
         assert_eq!(locale_xml("DE_at"), locale_xml("de-AT"));
+        assert_eq!(locale_xml("sr"), locale_xml("sr-Cyrl-RS"));
+        assert_eq!(locale_xml("sr-RS"), locale_xml("sr-Cyrl-RS"));
         assert_eq!(locale_xml("sr_cyrl_rs"), locale_xml("sr-Cyrl-RS"));
         assert_eq!(locale_xml("sr-LATN-rs"), locale_xml("sr-Latn-RS"));
+        assert_eq!(locale_xml("bal"), locale_xml("bal-PK"));
+        assert_eq!(locale_xml("brh"), locale_xml("brh-PK"));
+        assert_eq!(locale_xml("cy"), locale_xml("cy-GB"));
+        assert_eq!(locale_xml("gl"), locale_xml("gl-ES"));
+        assert_eq!(locale_xml("hi"), locale_xml("hi-IN"));
+        assert_eq!(locale_xml("hy"), locale_xml("hy-AM"));
+        assert_eq!(locale_xml("id"), locale_xml("id-ID"));
+        assert_eq!(locale_xml("la"), locale_xml("la"));
+        assert_eq!(locale_xml("lij"), locale_xml("lij-IT"));
+        assert_eq!(locale_xml("ms"), locale_xml("ms-MY"));
+        assert_eq!(locale_xml("pa"), locale_xml("pa-PK"));
+        assert_eq!(locale_xml("tl"), locale_xml("tl-PH"));
         assert_eq!(locale_xml("fr-BE"), locale_xml("fr-FR"));
         assert_eq!(locale_xml("en-AU"), Some(EN_US_XML));
         assert_ne!(locale_xml("en-GB"), Some(EN_US_XML));

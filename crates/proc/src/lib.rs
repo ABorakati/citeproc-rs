@@ -151,6 +151,9 @@ pub struct NamesInheritance {
     pub formatting: Option<Formatting>,
     pub display: Option<DisplayMode>,
     pub affixes: Option<Affixes>,
+    pub is_english: bool,
+    pub locale: Option<csl::Atom>,
+    pub and_symbol_term: Option<SmartString>,
     // CSL-M: institutions
     // pub with: Option<NameWith>,
     // CSL-M: institutions
@@ -180,6 +183,11 @@ impl NamesInheritance {
             formatting: other.formatting.or(self.formatting),
             display: other.display.or(self.display),
             affixes: other.affixes.or_else(|| self.affixes.clone()),
+            is_english: other.is_english || self.is_english,
+            locale: other.locale.or_else(|| self.locale.clone()),
+            and_symbol_term: other
+                .and_symbol_term
+                .or_else(|| self.and_symbol_term.clone()),
         }
     }
     fn from_names(ctx_name: &Name, ctx_delim: &Option<SmartString>, names: &Names) -> Self {
@@ -200,6 +208,9 @@ impl NamesInheritance {
             formatting: names.formatting,
             display: names.display,
             affixes: names.affixes.clone(),
+            is_english: false,
+            locale: None,
+            and_symbol_term: None,
         }
     }
     fn from_sort_key(sort_key: &SortKey) -> Self {
@@ -221,6 +232,9 @@ impl NamesInheritance {
             formatting: None,
             display: None,
             affixes: None,
+            is_english: false,
+            locale: None,
+            and_symbol_term: None,
         }
     }
 }
@@ -236,6 +250,7 @@ pub struct IrState {
     pub name_override: NameOverrider,
     suppressed: FnvHashSet<AnyVariable>,
     pub disamb_count: u32,
+    strip_periods_depth: u32,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
@@ -264,9 +279,13 @@ impl NameOverrider {
         ctx_delim: &Option<SmartString>,
         sort_key: &SortKey,
     ) -> NamesInheritance {
-        let over = NamesInheritance::from_sort_key(sort_key);
+        let mut over = NamesInheritance::from_sort_key(sort_key);
         match &self.name_override {
-            None => over,
+            None => {
+                over.name = ctx_name.merge(&over.name);
+                over.delimiter = over.delimiter.or_else(|| ctx_delim.clone());
+                over
+            }
             Some(stacked) => stacked.override_with(ctx_name, ctx_delim, over),
         }
     }
@@ -389,5 +408,17 @@ impl IrState {
 
     pub fn pop_macro(&mut self, macro_name: &SmartString) {
         self.macro_stack.remove(macro_name);
+    }
+
+    pub fn strip_periods(&self) -> bool {
+        self.strip_periods_depth > 0
+    }
+
+    pub fn push_strip_periods(&mut self) {
+        self.strip_periods_depth += 1;
+    }
+
+    pub fn pop_strip_periods(&mut self) {
+        self.strip_periods_depth = self.strip_periods_depth.saturating_sub(1);
     }
 }

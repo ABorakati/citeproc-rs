@@ -15,10 +15,12 @@ struct PersonNameInput {
     pub non_dropping_particle: Option<String>,
     pub dropping_particle: Option<String>,
     pub suffix: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "RelaxedBool::deserialize_bool")]
     pub static_particles: bool,
     #[serde(default, deserialize_with = "RelaxedBool::deserialize_bool")]
     pub comma_suffix: bool,
+    #[serde(default, deserialize_with = "RelaxedBool::deserialize_option_bool")]
+    pub parse_names: Option<bool>,
 }
 
 // kebab-case here is the same as Strum's "kebab_case",
@@ -129,6 +131,7 @@ impl From<PersonNameInput> for PersonName {
             suffix,
             static_particles,
             comma_suffix,
+            parse_names,
         } = input;
 
         let mut pn = PersonName {
@@ -142,55 +145,80 @@ impl From<PersonNameInput> for PersonName {
             is_latin_cyrillic,
         };
 
-        if pn.static_particles {
-            pn.family.as_mut().map(replace_apostrophes_mut);
-            pn.given.as_mut().map(replace_apostrophes_mut);
-            pn.non_dropping_particle.as_mut().map(replace_apostrophes_mut);
-            pn.dropping_particle.as_mut().map(replace_apostrophes_mut);
+        if pn.static_particles || parse_names == Some(false) {
+            if let Some(s) = pn.family.as_mut() {
+                replace_apostrophes_mut(s, false);
+            }
+            if let Some(s) = pn.given.as_mut() {
+                replace_apostrophes_mut(s, false);
+            }
+            if let Some(s) = pn.non_dropping_particle.as_mut() {
+                replace_apostrophes_mut(s, false);
+            }
+            if let Some(s) = pn.dropping_particle.as_mut() {
+                replace_apostrophes_mut(s, false);
+            }
             return pn;
         }
 
-        // Preserve outer-quoted `given` without particle/suffix extraction.
-        let given_is_quoted = pn
+        // Per citeproc-js (`util_names_render.js:844`), particle/suffix parsing only runs when
+        // `given` is present (so lone family/institutional names are not split into particles).
+        let has_given = pn
             .given
             .as_deref()
-            .is_some_and(|g| g.len() >= 2 && g.starts_with('"') && g.ends_with('"'));
-        let given_for_parse = if given_is_quoted {
-            None
-        } else {
-            pn.given.as_deref()
-        };
+            .is_some_and(|g| !g.trim().is_empty());
 
-        let had_family = pn.family.is_some();
-        let raw_family = pn
-            .family
-            .as_deref()
-            .map(str::trim_start)
-            .unwrap_or("");
+        if has_given {
+            // Preserve outer-quoted `given` without particle/suffix extraction.
+            let given_is_quoted = pn
+                .given
+                .as_deref()
+                .is_some_and(|g| g.len() >= 2 && g.starts_with('"') && g.ends_with('"'));
+            let given_for_parse = if given_is_quoted {
+                None
+            } else {
+                pn.given.as_deref()
+            };
 
-        let parsed = citeproc_parse::particles::parse_name_particles(
-            raw_family,
-            given_for_parse,
-            pn.dropping_particle.as_deref(),
-            pn.non_dropping_particle.as_deref(),
-            pn.suffix.as_deref(),
-        );
+            let had_family = pn.family.is_some();
+            let raw_family = pn
+                .family
+                .as_deref()
+                .map(str::trim_start)
+                .unwrap_or("");
 
-        if had_family {
-            pn.family = Some(parsed.family.into());
+            let parsed = citeproc_parse::particles::parse_name_particles(
+                raw_family,
+                given_for_parse,
+                pn.dropping_particle.as_deref(),
+                pn.non_dropping_particle.as_deref(),
+                pn.suffix.as_deref(),
+            );
+
+            if had_family {
+                pn.family = Some(parsed.family.into());
+            }
+            if !given_is_quoted {
+                pn.given = parsed.given.map(Into::into);
+            }
+            pn.dropping_particle = parsed.dropping_particle.map(Into::into);
+            pn.non_dropping_particle = parsed.non_dropping_particle.map(Into::into);
+            pn.suffix = parsed.suffix.map(Into::into);
+            pn.comma_suffix = pn.comma_suffix || parsed.comma_suffix;
         }
-        if !given_is_quoted {
-            pn.given = parsed.given.map(Into::into);
-        }
-        pn.dropping_particle = parsed.dropping_particle.map(Into::into);
-        pn.non_dropping_particle = parsed.non_dropping_particle.map(Into::into);
-        pn.suffix = parsed.suffix.map(Into::into);
-        pn.comma_suffix = pn.comma_suffix || parsed.comma_suffix;
 
-        pn.family.as_mut().map(replace_apostrophes_mut);
-        pn.given.as_mut().map(replace_apostrophes_mut);
-        pn.non_dropping_particle.as_mut().map(replace_apostrophes_mut);
-        pn.dropping_particle.as_mut().map(replace_apostrophes_mut);
+        if let Some(s) = pn.family.as_mut() {
+            replace_apostrophes_mut(s, true);
+        }
+        if let Some(s) = pn.given.as_mut() {
+            replace_apostrophes_mut(s, true);
+        }
+        if let Some(s) = pn.non_dropping_particle.as_mut() {
+            replace_apostrophes_mut(s, true);
+        }
+        if let Some(s) = pn.dropping_particle.as_mut() {
+            replace_apostrophes_mut(s, true);
+        }
 
         pn
     }
@@ -402,8 +430,16 @@ impl TrimInPlace for String {
     }
 }
 
-fn replace_apostrophes_mut(s: &mut String) {
-    let trim_quoted = s.trim_matches('\"');
+fn replace_apostrophes_mut(s: &mut String, strip_outer_quotes: bool) {
+    let trim_quoted = if strip_outer_quotes
+        && s.len() >= 2
+        && s.starts_with('"')
+        && s.ends_with('"')
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s.as_str()
+    };
     let replaced = lazy::lazy_replace_char(trim_quoted, '\'', "\u{2019}");
     if trim_quoted.len() == s.len() && replaced.is_borrowed() {
         return;
@@ -476,4 +512,61 @@ fn test_particle_edge_cases() {
     assert_eq!(pn4.family.as_deref(), Some("Park"));
     assert_eq!(pn4.given.as_deref(), Some("Seo-yeon"));
     assert_eq!(pn4.dropping_particle, None);
+}
+
+#[test]
+fn test_parse_names_false_family_only_and_quote_handling() {
+    // `parse-names: false` (bool, int 0, string "false") skips particle & suffix parsing
+    let pn_bool: PersonName = serde_json::from_str(
+        r#"{"family": "van der Waals", "given": "Johannes, Jr.", "parse-names": false}"#,
+    )
+    .unwrap();
+    assert_eq!(pn_bool.family.as_deref(), Some("van der Waals"));
+    assert_eq!(pn_bool.given.as_deref(), Some("Johannes, Jr."));
+    assert_eq!(pn_bool.non_dropping_particle, None);
+    assert_eq!(pn_bool.suffix, None);
+
+    let pn_int: PersonName = serde_json::from_str(
+        r#"{"family": "von Neumann", "given": "John", "parse-names": 0}"#,
+    )
+    .unwrap();
+    assert_eq!(pn_int.family.as_deref(), Some("von Neumann"));
+    assert_eq!(pn_int.non_dropping_particle, None);
+
+    let pn_str: PersonName = serde_json::from_str(
+        r#"{"family": "de Gaulle", "given": "Charles", "parse-names": "false"}"#,
+    )
+    .unwrap();
+    assert_eq!(pn_str.family.as_deref(), Some("de Gaulle"));
+    assert_eq!(pn_str.non_dropping_particle, None);
+
+    // Family-only name (given is None) does NOT extract particles
+    let fam_only: PersonName = PersonNameInput {
+        family: Some("van der Corporation".into()),
+        given: None,
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(fam_only.family.as_deref(), Some("van der Corporation"));
+    assert_eq!(fam_only.non_dropping_particle, None);
+
+    // Unbalanced quote is NOT stripped
+    let unbalanced: PersonName = PersonNameInput {
+        family: Some("\"Unbalanced".into()),
+        given: Some("Jane".into()),
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(unbalanced.family.as_deref(), Some("\"Unbalanced"));
+
+    // static_particles == true preserves outer quotes
+    let static_quoted: PersonName = PersonNameInput {
+        family: Some("\"van Dyke\"".into()),
+        given: Some("Dick".into()),
+        static_particles: true,
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(static_quoted.family.as_deref(), Some("\"van Dyke\""));
+    assert_eq!(static_quoted.non_dropping_particle, None);
 }

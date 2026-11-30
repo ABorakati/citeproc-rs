@@ -33,7 +33,7 @@ impl Symbol for ClusterId {
     }
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Ord)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum IntraNote {
     Single(u32),
@@ -46,27 +46,35 @@ impl IntraNote {
             IntraNote::Single(x) | IntraNote::Multi(x, _) => *x,
         }
     }
-}
 
-impl PartialOrd for IntraNote {
-    fn partial_cmp(&self, other: &IntraNote) -> Option<Ordering> {
-        use IntraNote::*;
-        match (self, other) {
-            (Single(_), Multi(..)) => Some(Ordering::Less),
-            (Multi(..), Single(_)) => Some(Ordering::Greater),
-            (Single(a), Single(b)) => a.partial_cmp(b),
-            (Multi(a, b), Multi(c, d)) => a.partial_cmp(c).and_then(|e| {
-                if e == Ordering::Equal {
-                    b.partial_cmp(d)
-                } else {
-                    Some(e)
-                }
-            }),
+    pub fn intra_index(&self) -> u32 {
+        match self {
+            IntraNote::Single(_) => 0,
+            IntraNote::Multi(_, idx) => *idx,
+        }
+    }
+
+    fn sort_key(&self) -> (u32, u32, bool) {
+        match self {
+            IntraNote::Single(n) => (*n, 0, false),
+            IntraNote::Multi(n, i) => (*n, *i, true),
         }
     }
 }
 
-#[derive(Deserialize, Ord, Eq, PartialEq)]
+impl Ord for IntraNote {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for IntraNote {
+    fn partial_cmp(&self, other: &IntraNote) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[derive(Clone, Copy, Debug)]
 pub enum ClusterNumber {
@@ -78,30 +86,119 @@ pub enum ClusterNumber {
 impl ClusterNumber {
     pub fn sub_note(self, note: IntraNote) -> Option<u32> {
         use ClusterNumber::*;
-        use IntraNote::*;
         match self {
-            Note(self_note) => match (self_note, note) {
-                (Single(a), Single(b))
-                | (Single(a), Multi(b, _))
-                | (Multi(a, _), Single(b))
-                | (Multi(a, _), Multi(b, _)) => Some(a - b),
-            },
+            Note(self_note) => self_note.note_number().checked_sub(note.note_number()),
             _ => None,
         }
     }
 }
 
 use std::cmp::Ordering;
-impl PartialOrd for ClusterNumber {
-    fn partial_cmp(&self, other: &ClusterNumber) -> Option<Ordering> {
+
+impl Ord for ClusterNumber {
+    fn cmp(&self, other: &Self) -> Ordering {
         use ClusterNumber::*;
         match (self, other) {
-            (OutsideFlow, _) => None,
-            (_, OutsideFlow) => None,
-            (InText(_), Note(_)) => Some(Ordering::Less),
-            (Note(_), InText(_)) => Some(Ordering::Greater),
-            (InText(a), InText(b)) => a.partial_cmp(b),
-            (Note(a), Note(b)) => a.partial_cmp(b),
+            (OutsideFlow, OutsideFlow) => Ordering::Equal,
+            (OutsideFlow, _) => Ordering::Less,
+            (_, OutsideFlow) => Ordering::Greater,
+            (InText(a), InText(b)) => a.cmp(b),
+            (InText(_), Note(_)) => Ordering::Less,
+            (Note(_), InText(_)) => Ordering::Greater,
+            (Note(a), Note(b)) => a.cmp(b),
         }
+    }
+}
+
+impl PartialOrd for ClusterNumber {
+    fn partial_cmp(&self, other: &ClusterNumber) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intra_note_ord_and_partial_ord_are_consistent() {
+        let samples = [
+            IntraNote::Single(1),
+            IntraNote::Multi(1, 0),
+            IntraNote::Multi(1, 1),
+            IntraNote::Single(2),
+            IntraNote::Multi(2, 0),
+            IntraNote::Single(10),
+        ];
+
+        // Single(10) must never sort before Multi(1, 0).
+        assert!(IntraNote::Single(10) > IntraNote::Multi(1, 0));
+        assert!(IntraNote::Multi(1, 0) < IntraNote::Single(2));
+        assert!(IntraNote::Single(1) < IntraNote::Multi(1, 1));
+
+        for &a in &samples {
+            for &b in &samples {
+                assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
+                assert_eq!(a == b, a.cmp(&b) == Ordering::Equal);
+                assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+            }
+        }
+        for i in 0..samples.len() {
+            for j in (i + 1)..samples.len() {
+                assert!(samples[i] < samples[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn cluster_number_ord_partial_ord_and_sub_note_never_panic() {
+        let samples = [
+            ClusterNumber::OutsideFlow,
+            ClusterNumber::InText(1),
+            ClusterNumber::InText(2),
+            ClusterNumber::Note(IntraNote::Single(1)),
+            ClusterNumber::Note(IntraNote::Multi(1, 0)),
+            ClusterNumber::Note(IntraNote::Multi(1, 1)),
+            ClusterNumber::Note(IntraNote::Single(2)),
+        ];
+
+        for &a in &samples {
+            for &b in &samples {
+                assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
+                assert_eq!(a == b, a.cmp(&b) == Ordering::Equal);
+                assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+            }
+        }
+        for i in 0..samples.len() {
+            for j in (i + 1)..samples.len() {
+                assert!(samples[i] < samples[j]);
+            }
+        }
+
+        // sub_note uses checked_sub and returns None on underflow instead of panicking.
+        assert_eq!(
+            ClusterNumber::Note(IntraNote::Single(1)).sub_note(IntraNote::Single(3)),
+            None
+        );
+        assert_eq!(
+            ClusterNumber::Note(IntraNote::Multi(2, 1)).sub_note(IntraNote::Multi(5, 0)),
+            None
+        );
+        assert_eq!(
+            ClusterNumber::Note(IntraNote::Single(5)).sub_note(IntraNote::Multi(2, 1)),
+            Some(3)
+        );
+        assert_eq!(
+            ClusterNumber::Note(IntraNote::Multi(5, 1)).sub_note(IntraNote::Single(5)),
+            Some(0)
+        );
+        assert_eq!(
+            ClusterNumber::InText(5).sub_note(IntraNote::Single(1)),
+            None
+        );
+        assert_eq!(
+            ClusterNumber::OutsideFlow.sub_note(IntraNote::Single(1)),
+            None
+        );
     }
 }

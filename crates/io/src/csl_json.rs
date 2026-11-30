@@ -195,9 +195,14 @@ impl RelaxedBool {
     pub fn deserialize_bool<'de, D: serde::de::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         Self::deserialize(d).map(|circa| circa.to_bool())
     }
+    pub fn deserialize_option_bool<'de, D: serde::de::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<bool>, D::Error> {
+        LenientRelaxedBool::deserialize(d).map(|b| b.0)
+    }
     pub fn to_bool(&self) -> bool {
         match *self {
-            RelaxedBool::Str(ref s) => s == "true",
+            RelaxedBool::Str(ref s) => s == "true" || s == "1",
             RelaxedBool::Num(n) => n != 0i32,
             RelaxedBool::Bool(value) => value,
         }
@@ -701,22 +706,58 @@ impl<'de> Deserialize<'de> for Reference {
                         }
                     }
                     for (k, extra_names) in parsed.names {
-                        let converted: Vec<Name> = extra_names
-                            .into_iter()
-                            .map(|en| match en {
-                                crate::extra::ParsedExtraName::Literal(lit) => {
-                                    Name::from_literal(lit)
+                        if extra_names.is_empty() {
+                            continue;
+                        }
+                        let join_extra_names = || {
+                            let mut out = String::new();
+                            for (idx, en) in extra_names.iter().enumerate() {
+                                if idx > 0 {
+                                    out.push_str("; ");
                                 }
-                                crate::extra::ParsedExtraName::Person { family, given } => {
-                                    Name::Person(PersonName::from_family_given(family, given))
+                                match en {
+                                    crate::extra::ParsedExtraName::Literal(lit) => {
+                                        out.push_str(lit);
+                                    }
+                                    crate::extra::ParsedExtraName::Person { family, given } => {
+                                        out.push_str(family);
+                                        if !given.is_empty() {
+                                            out.push_str(" || ");
+                                            out.push_str(given);
+                                        }
+                                    }
                                 }
-                            })
-                            .collect();
-                        if !converted.is_empty() {
-                            if let Ok(AnyVariable::Name(var)) =
-                                AnyVariable::get_attr(&k, &features)
-                            {
+                            }
+                            out
+                        };
+                        match AnyVariable::get_attr(&k, &features) {
+                            Ok(AnyVariable::Name(var)) => {
+                                let converted: Vec<Name> = extra_names
+                                    .into_iter()
+                                    .map(|en| match en {
+                                        crate::extra::ParsedExtraName::Literal(lit) => {
+                                            Name::from_literal(lit)
+                                        }
+                                        crate::extra::ParsedExtraName::Person { family, given } => {
+                                            Name::Person(PersonName::from_family_given(
+                                                family, given,
+                                            ))
+                                        }
+                                    })
+                                    .collect();
                                 name.entry(var).or_insert(converted);
+                            }
+                            Ok(AnyVariable::Ordinary(var)) => {
+                                let val = join_extra_names();
+                                ordinary.entry(var).or_insert(val);
+                            }
+                            Ok(AnyVariable::Number(var)) => {
+                                let val = join_extra_names();
+                                number.entry(var).or_insert_with(|| NumberLike::Str(val));
+                            }
+                            _ => {
+                                let val = join_extra_names();
+                                custom.entry(Atom::from(k)).or_insert(val);
                             }
                         }
                     }

@@ -45,9 +45,34 @@ impl<'a> MarkupWriter for PlainWriter<'a> {
         .unwrap()
     }
 
-    fn stack_preorder(&mut self, _stack: &[FormatCmd]) {}
+    fn stack_preorder(&mut self, stack: &[FormatCmd]) {
+        for cmd in stack.iter() {
+            match cmd {
+                FormatCmd::DisplayBlock => self.dest.push('\n'),
+                FormatCmd::DisplayIndent => self.dest.push_str("\n    "),
+                _ => {}
+            }
+        }
+    }
 
-    fn stack_postorder(&mut self, _stack: &[FormatCmd]) {}
+    fn stack_postorder(&mut self, stack: &[FormatCmd]) {
+        for cmd in stack.iter().rev() {
+            match cmd {
+                FormatCmd::DisplayLeftMargin => {
+                    if !self.dest.is_empty() && !self.dest.ends_with(' ') {
+                        self.dest.push(' ');
+                    }
+                }
+                FormatCmd::DisplayRightInline
+                | FormatCmd::DisplayBlock
+                | FormatCmd::DisplayIndent => {
+                    let tlen = self.dest.trim_end_matches(' ').len();
+                    self.dest.truncate(tlen);
+                }
+                _ => {}
+            }
+        }
+    }
 
     fn write_micro(&mut self, micro: &MicroNode, trim_start: bool) {
         use MicroNode::*;
@@ -117,5 +142,37 @@ impl<'a> MarkupWriter for PlainWriter<'a> {
             }
             Link::Id { id, url: _ } => self.write_escaped(id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::output::markup::Markup;
+    use crate::output::OutputFormat;
+    use csl::DisplayMode;
+
+    #[test]
+    fn test_plain_display_modes_and_unicode_sup_sub() {
+        let fmt = Markup::plain();
+
+        let left = fmt.with_display(fmt.plain("[1]"), Some(DisplayMode::LeftMargin), true);
+        assert_eq!(fmt.output(left, false), "[1] ");
+
+        let left_spaced = fmt.with_display(fmt.plain("1. "), Some(DisplayMode::LeftMargin), true);
+        assert_eq!(fmt.output(left_spaced, false), "1. ");
+
+        let block = fmt.with_display(fmt.plain("Heading "), Some(DisplayMode::Block), true);
+        assert_eq!(fmt.output(block, false), "\nHeading");
+
+        let indent = fmt.with_display(fmt.plain("Note text. "), Some(DisplayMode::Indent), true);
+        assert_eq!(fmt.output(indent, false), "\n    Note text.");
+
+        // Unicode superscripts & subscripts are preserved verbatim in Plain output
+        let sup_sub = fmt.ingest("1ʳᵉ édition H₂O x²", &Default::default());
+        assert_eq!(fmt.output(sup_sub, false), "1ʳᵉ édition H₂O x²");
+
+        // Explicit HTML <sup>/<sub> tags strip to plain text (matching citeproc-js text format)
+        let html_sup = fmt.ingest("H<sub>2</sub>O and 2<sup>nd</sup>", &Default::default());
+        assert_eq!(fmt.output(html_sup, false), "H2O and 2nd");
     }
 }

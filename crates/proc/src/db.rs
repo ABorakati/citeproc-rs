@@ -141,7 +141,8 @@ fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable
 
     fn collect(
         style: &Style,
-        base: &NameEl,
+        ctx_name: &NameEl,
+        inherited: &NameEl,
         el: &Element,
         visited_macros: &mut FnvHashSet<(SmartString, NameEl)>,
         seen: &mut FnvHashSet<(NameVariable, NameEl)>,
@@ -149,9 +150,12 @@ fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable
     ) {
         match el {
             Element::Names(n) => {
+                // Match `NamesInheritance::override_with` (`lib.rs:168`): if `<names>` supplies
+                // its own `<name>` child, merge from root `ctx_name`; otherwise inherit from the
+                // enclosing `<names>` (or `ctx_name` at top level).
                 let effective = match &n.name {
-                    Some(name) => base.merge(name),
-                    None => base.clone(),
+                    Some(name) => ctx_name.merge(name),
+                    None => inherited.clone(),
                 };
                 for &var in &n.variables {
                     if seen.insert((var, effective.clone())) {
@@ -160,39 +164,39 @@ fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable
                 }
                 if let Some(subs) = &n.substitute {
                     for e in &subs.0 {
-                        collect(style, &effective, e, visited_macros, seen, out);
+                        collect(style, ctx_name, &effective, e, visited_macros, seen, out);
                     }
                 }
             }
             Element::Group(g) => {
                 for e in &g.elements {
-                    collect(style, base, e, visited_macros, seen, out);
+                    collect(style, ctx_name, inherited, e, visited_macros, seen, out);
                 }
             }
             Element::Choose(c) => {
                 let csl::style::Choose(ref iff, ref elseifs, ref elsee) = **c;
                 for e in &iff.1 {
-                    collect(style, base, e, visited_macros, seen, out);
+                    collect(style, ctx_name, inherited, e, visited_macros, seen, out);
                 }
                 for elseif in elseifs {
                     for e in &elseif.1 {
-                        collect(style, base, e, visited_macros, seen, out);
+                        collect(style, ctx_name, inherited, e, visited_macros, seen, out);
                     }
                 }
                 for e in &elsee.0 {
-                    collect(style, base, e, visited_macros, seen, out);
+                    collect(style, ctx_name, inherited, e, visited_macros, seen, out);
                 }
             }
             Element::Text(TextElement {
                 source: TextSource::Macro(m),
                 ..
             }) => {
-                if !visited_macros.insert((m.clone(), base.clone())) {
+                if !visited_macros.insert((m.clone(), inherited.clone())) {
                     return;
                 }
                 if let Some(mac) = style.macros.get(m) {
                     for e in mac {
-                        collect(style, base, e, visited_macros, seen, out);
+                        collect(style, ctx_name, inherited, e, visited_macros, seen, out);
                     }
                 }
             }
@@ -201,12 +205,20 @@ fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable
     }
 
     let style = db.style();
-    let base = style.name_citation();
+    let ctx_name = style.name_citation();
     let mut visited_macros = FnvHashSet::default();
     let mut seen = FnvHashSet::default();
     let mut out = Vec::new();
     for el in &style.citation.layout.elements {
-        collect(&style, &base, el, &mut visited_macros, &mut seen, &mut out);
+        collect(
+            &style,
+            &ctx_name,
+            &ctx_name,
+            el,
+            &mut visited_macros,
+            &mut seen,
+            &mut out,
+        );
     }
     Arc::new(out)
 }
@@ -521,8 +533,9 @@ macro_rules! preamble {
 }
 
 
-/// Checks whether `ref_id` could have produced `edges` at `cite_ctx` using the
-/// canonicalized, Salsa-memoized `direct_ref_nfa` query.
+/// Checks whether `ref_id` could have produced `edges` at `cite_ctx` (or at
+/// `Position::First`/`Position::Subsequent` for cross-position clashes when the style
+/// distinguishes positions) using the canonicalized, Salsa-memoized `direct_ref_nfa` query.
 fn direct_ref_matches_cite(
     db: &dyn IrDatabase,
     ref_id: &Atom,
@@ -530,9 +543,35 @@ fn direct_ref_matches_cite(
     edges: &[EdgeData],
 ) -> bool {
     let (deps, _) = db.style_direct_deps();
-    let key = deps.canonicalize_key(DirectNfaKey::from_cite_context(ref_id.clone(), cite_ctx));
-    db.direct_ref_nfa(key)
+    let base_key = DirectNfaKey::from_cite_context(ref_id.clone(), cite_ctx);
+    let canonical = deps.canonicalize_key(base_key.clone());
+    if db
+        .direct_ref_nfa(canonical.clone())
         .map_or(false, |nfa| nfa.accepts_data(edges))
+    {
+        return true;
+    }
+    if deps.pos_first_or_subsequent || deps.pos_any_fine {
+        for alt_pos in [Position::First, Position::Subsequent] {
+            if alt_pos == base_key.position {
+                continue;
+            }
+            let mut alt_key = base_key.clone();
+            alt_key.position = alt_pos;
+            if alt_pos == Position::First {
+                alt_key.has_frnn = false;
+            }
+            let alt_canonical = deps.canonicalize_key(alt_key);
+            if alt_canonical != canonical
+                && db
+                    .direct_ref_nfa(alt_canonical)
+                    .map_or(false, |nfa| nfa.accepts_data(edges))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Checks whether reference `ref_id` could have produced `edges`.
@@ -1017,7 +1056,11 @@ fn disambiguate_add_givennames(
     None
 }
 
-fn disambiguate_add_year_suffix(tree: &mut IrTree, ctx: &CiteContext<'_, Markup>, suffix: u32) {
+fn disambiguate_add_year_suffix(
+    tree: &mut IrTree,
+    ctx: &CiteContext<'_, Markup>,
+    suffix: u32,
+) -> bool {
     // First see if we can do it with an explicit one
     let hooks = tree.tree_ref().list_year_suffix_hooks();
     let mut added_suffix = false;
@@ -1038,7 +1081,7 @@ fn disambiguate_add_year_suffix(tree: &mut IrTree, ctx: &CiteContext<'_, Markup>
     }
     if added_suffix {
         tree.recompute_group_vars();
-        return;
+        return true;
     }
 
     // Then attempt to do it for the ones that are embedded in date output
@@ -1055,10 +1098,14 @@ fn disambiguate_add_year_suffix(tree: &mut IrTree, ctx: &CiteContext<'_, Markup>
         let (ys, ys_gv) = get_ys_mut(yid, &mut tree.arena);
         *ys_gv = gv;
         ys.suffix_num = Some(suffix);
+        added_suffix = true;
         break;
     }
 
-    tree.recompute_group_vars();
+    if added_suffix {
+        tree.recompute_group_vars();
+    }
+    added_suffix
 }
 
 #[inline(never)]
@@ -1067,24 +1114,56 @@ fn disambiguate_true(
     tree: &mut IrTree,
     state: &mut IrState,
     ctx: &CiteContext<'_, Markup>,
-) {
+) -> bool {
     debug!(
         "attempting to disambiguate {:?} ({}) with {:?}",
         ctx.cite_id, &ctx.reference.id, ctx.disamb_pass
     );
     let cond_refs = list_all_cond_disambs(tree.tree_ref());
     if cond_refs.is_empty() {
-        return;
+        return false;
     }
     let un = is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx));
     if un {
-        return;
+        return false;
     }
+    let mut evaluated_any = false;
     for cid in cond_refs.into_iter() {
         if is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx)) {
             debug!("successfully disambiguated with Cond");
             break;
         }
+        {
+            let arena = &mut tree.arena;
+            let (cond, _) = get_cond_mut(cid, arena);
+            let choose = cond.choose.clone();
+            let new_node = choose.intermediate(db, state, ctx, arena);
+            let gv = arena.get(new_node).unwrap().get().1;
+            replace_single_child(cid, new_node, arena);
+            let (cond, cond_gv) = get_cond_mut(cid, arena);
+            cond.done = true;
+            *cond_gv = gv;
+        }
+        evaluated_any = true;
+        tree.recompute_group_vars();
+    }
+    evaluated_any
+}
+
+/// Directly expands `<if disambiguate="true">` nodes in a bibliography IR tree when the
+/// reference's citation required `disambiguate="true"` (without checking bibliography IR
+/// against citation DFAs).
+fn expand_bib_disambiguate_true(
+    db: &dyn IrDatabase,
+    tree: &mut IrTree,
+    state: &mut IrState,
+    ctx: &CiteContext<'_, Markup>,
+) {
+    let cond_refs = list_all_cond_disambs(tree.tree_ref());
+    if cond_refs.is_empty() {
+        return;
+    }
+    for cid in cond_refs {
         {
             let arena = &mut tree.arena;
             let (cond, _) = get_cond_mut(cid, arena);
@@ -1227,6 +1306,7 @@ impl IrGenCow {
             let cloned = self.to_mut();
             let also_add_names = ctx.style.citation.disambiguate_add_names;
             disambiguate_add_givennames(db, cloned.tree_mut(), ctx, also_add_names);
+            self.update_is_ambiguous(db, ctx);
         }
     }
     fn disambiguate_add_year_suffix(
@@ -1245,10 +1325,12 @@ impl IrGenCow {
             };
             let cloned = self.to_mut();
             ctx.disamb_pass = Some(DisambPass::AddYearSuffix(year_suffix));
-            disambiguate_add_year_suffix(cloned.tree_mut(), &ctx, year_suffix);
-            // Only recompute ambiguity if the style actually has `<if disambiguate="true">`
-            // conditionals that could inspect `disambiguation_finished` in the next pass.
-            if has_disamb_cond && !self.disambiguation_finished {
+            let added = disambiguate_add_year_suffix(cloned.tree_mut(), &ctx, year_suffix);
+            if added {
+                // Unique per-reference year suffixes resolve the ambiguity even though
+                // `EdgeData::YearSuffix` is a generic placeholder in other refs' DFAs.
+                cloned.disambiguation_finished = true;
+            } else if has_disamb_cond && !self.disambiguation_finished {
                 self.update_is_ambiguous(db, ctx);
             }
         }
@@ -1268,8 +1350,9 @@ impl IrGenCow {
         }
         let cloned = self.to_mut();
         ctx.disamb_pass = Some(DisambPass::Conditionals);
-        cloned.used_disambiguate_true = true;
-        disambiguate_true(db, &mut cloned.tree, &mut cloned.state, &ctx);
+        if disambiguate_true(db, &mut cloned.tree, &mut cloned.state, &ctx) {
+            cloned.used_disambiguate_true = true;
+        }
     }
 }
 
@@ -1587,7 +1670,7 @@ fn bib_item_gen0_acontextual(
                 && first_cite_used_disambiguate_true(db, ref_id.clone())
             {
                 ctx.disamb_pass = Some(DisambPass::Conditionals);
-                disambiguate_true(db, &mut tree, &mut state, &ctx);
+                expand_bib_disambiguate_true(db, &mut tree, &mut state, &ctx);
                 log::debug!("bib_ir disambiguate_true: {}", tree);
             }
 
@@ -1676,6 +1759,9 @@ fn get_bibliography_map(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<MarkupO
     for key in sorted_refs.0.iter() {
         // TODO: put Nones in there so they can be updated
         if let Some(mut gen0) = db.bib_item_gen0(key.clone()) {
+            // Preserve the unmutated IR for subsequent-author-substitute comparison so 3+
+            // consecutive substituted non-name entries all match the original text.
+            let unmutated_gen0 = Arc::clone(&gen0);
             // in a bibliography, we do the affixes etc inside Layout, so they're not here
             let current = gen0.tree_ref().first_names_or_substitute_block();
             let sas = style.bibliography.as_ref().and_then(|bib| {
@@ -1707,7 +1793,7 @@ fn get_bibliography_map(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<MarkupO
             if !string.is_empty() {
                 m.insert(key.clone(), Arc::new(string));
             }
-            prev = current.map(|cur| (cur, gen0));
+            prev = current.map(|cur| (cur, unmutated_gen0));
         }
     }
     Arc::new(m)
@@ -1727,37 +1813,53 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
     // footnote. This makes sense because note styles usually have a near-bibliography level of
     // detail, but in-text styles are often just author-date or a bibligraphy item number.
     let mut first_seen: FnvHashMap<Atom, ClusterNumber> = FnvHashMap::default();
+    // Separate last-seen table for `near-note` distance (CSL 1.0.2 & citeproc-js api_cite.js:670-676).
+    let mut last_seen: FnvHashMap<Atom, ClusterNumber> = FnvHashMap::default();
 
-    let mut last_note_num = None;
+    let mut last_note_num: Option<u32> = None;
     let mut clusters_in_last_note: Vec<ClusterId> = Vec::new();
 
     let mut prev_in_text: Option<&ClusterData> = None;
     let mut prev_note: Option<&ClusterData> = None;
 
     for cluster in clusters.iter() {
+        // Non-monotonic note reset (citeproc-js api_cite.js:368-373): when note numbering
+        // restarts (e.g. a new chapter/section with a strictly smaller note number), reset
+        // note position tracking state.
+        if let ClusterNumber::Note(this_intra) = cluster.number {
+            let this_n = this_intra.note_number();
+            if let Some(prev_n) = last_note_num {
+                if this_n < prev_n {
+                    first_seen.clear();
+                    last_seen.clear();
+                    prev_note = None;
+                    clusters_in_last_note.clear();
+                    last_note_num = None;
+                }
+            }
+        }
+
         let prev_in_group = if let ClusterNumber::Note(_) = cluster.number {
             !clusters_in_last_note.is_empty()
         } else {
             false
         };
-        let is_near = move |n: u32| {
-            cluster
-                .number
-                .sub_note(IntraNote::Single(n))
-                .map_or(false, |d| d <= near_note_distance)
-        };
-        let in_text = match cluster.number {
-            ClusterNumber::InText(_n) => true,
-            ClusterNumber::OutsideFlow => true,
-            _ => false,
+        let is_near = |other_note_num: u32| -> bool {
+            match cluster.number {
+                ClusterNumber::Note(this_intra) => this_intra
+                    .note_number()
+                    .checked_sub(other_note_num)
+                    .map_or(false, |d| d <= near_note_distance),
+                _ => false,
+            }
         };
         for (j, &cite_id) in cluster.cites.iter().enumerate() {
             let cite = cite_id.lookup(db);
-            let prev_cite = cluster
-                .cites
-                // 0 - 1 == usize::MAX is never going to come up with anything
-                .get(j.wrapping_sub(1))
-                .map(|&prev_id| prev_id.lookup(db));
+            let prev_cite = if j > 0 {
+                cluster.cites.get(j - 1).map(|&prev_id| prev_id.lookup(db))
+            } else {
+                None
+            };
             enum Where {
                 SameCluster(Arc<Cite<Markup>>),
                 // Note Number here, so we can selectively apply near-note
@@ -1766,136 +1868,163 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
                 // other in the document.
                 PrevCluster(Arc<Cite<Markup>>, Option<u32>),
             }
-            let matching_prev: Option<Position> = prev_cite
-                .and_then(|p| {
+            let matching_prev: Option<Position> = if j > 0 {
+                prev_cite.and_then(|p| {
                     if p.ref_id == cite.ref_id {
                         Some(Where::SameCluster(p))
                     } else {
                         None
                     }
                 })
-                .or_else(|| {
-                    if let Some(prev_cluster) = match cluster.number {
-                        ClusterNumber::OutsideFlow => None,
-                        ClusterNumber::InText(_) => prev_in_text,
-                        ClusterNumber::Note(_) => prev_note,
-                    } {
-                        let prev_number = match prev_cluster.number {
-                            ClusterNumber::Note(intra) => Some(intra.note_number()),
-                            _ => None,
-                        };
-                        let cites_all_same = if prev_in_group && !in_text {
-                            // { id: 1, note: 4, cites: [A] },
-                            // { id: 2, note: 4, cites: [B] },
-                            // { id: 3: note: 5, cites: [B] } => subsequent
-                            // (because prev note wasn't homogenous)
-                            clusters_in_last_note
-                                .iter()
-                                .filter_map(|&cluster_id| db.cluster_cites_sorted(cluster_id))
-                                .all(|cites| {
-                                    cites
-                                        .iter()
-                                        .all(|cite_id| cite_id.lookup(db).ref_id == cite.ref_id)
-                                })
-                        } else {
-                            prev_cluster
-                                .cites
-                                .iter()
-                                .all(|&pid| pid.lookup(db).ref_id == cite.ref_id)
-                        };
-                        // Even if len was 0, fine because last() will end up with None anyway
+            } else {
+                match cluster.number {
+                    ClusterNumber::OutsideFlow => None,
+                    ClusterNumber::InText(_) => prev_in_text.and_then(|prev_cluster| {
+                        let cites_all_same = prev_cluster
+                            .cites
+                            .iter()
+                            .all(|&pid| pid.lookup(db).ref_id == cite.ref_id);
                         if cites_all_same {
-                            // Pick the last one to match locators against
                             prev_cluster
                                 .cites
                                 .last()
-                                .map(|&pid| Where::PrevCluster(pid.lookup(db), prev_number))
+                                .map(|&pid| Where::PrevCluster(pid.lookup(db), None))
                         } else {
                             None
                         }
-                    } else {
-                        None
-                    }
-                })
-                .map(|prev| {
-                    enum Num {
-                        SameCluster,
-                        PrevButInText,
-                        PrevNote(u32),
-                    }
-                    let nn = match &prev {
-                        Where::SameCluster(_) => Num::SameCluster,
-                        Where::PrevCluster(_, None) => Num::PrevButInText,
-                        Where::PrevCluster(_, Some(n)) => Num::PrevNote(*n),
-                    };
-                    let near = match nn {
-                        Num::SameCluster => true,
-                        Num::PrevButInText => false,
-                        Num::PrevNote(n) => is_near(n),
-                    };
-                    let prev = match &prev {
-                        Where::SameCluster(prev) | Where::PrevCluster(prev, _) => prev,
-                    };
-                    match (prev.locators.as_ref(), cite.locators.as_ref(), near) {
-                        // no locators
-                        (None, None, false) => Position::Ibid,
-                        (None, None, true) => Position::IbidNear,
-                        // prev no locator, cur has locator
-                        (None, Some(_cur), false) => Position::IbidWithLocator,
-                        (None, Some(_cur), true) => Position::IbidWithLocatorNear,
-                        // Despite "position can only be subsequent", we get
-                        // near/far note, as they imply subsequent.
-                        (Some(_pre), None, x) => {
-                            if x {
-                                Position::NearNote
+                    }),
+                    ClusterNumber::Note(this_intra) => prev_note.and_then(|prev_cluster| {
+                        let prev_n = match prev_cluster.number {
+                            ClusterNumber::Note(intra) => intra.note_number(),
+                            _ => return None,
+                        };
+                        let this_n = this_intra.note_number();
+                        if this_n == prev_n {
+                            // Same-note multi-cluster ibid (citeproc-js api_cite.js:558-566):
+                            // check only the immediately preceding cite (`prev_cluster.cites.last()`).
+                            prev_cluster.cites.last().and_then(|&pid| {
+                                let last_cite = pid.lookup(db);
+                                if last_cite.ref_id == cite.ref_id {
+                                    Some(Where::PrevCluster(last_cite, Some(prev_n)))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else if this_n.checked_sub(prev_n) == Some(1) {
+                            // Consecutive note (no intervening prose footnotes):
+                            // require all cites in the previous note to reference this same item.
+                            let cites_all_same = if prev_in_group {
+                                clusters_in_last_note
+                                    .iter()
+                                    .filter_map(|&cluster_id| db.cluster_cites_sorted(cluster_id))
+                                    .all(|cites| {
+                                        cites.iter().all(|cite_id| {
+                                            cite_id.lookup(db).ref_id == cite.ref_id
+                                        })
+                                    })
                             } else {
-                                Position::FarNote
-                            }
-                        }
-                        // both have locator, but it's the same locator
-                        (Some(pre), Some(cur), x) if pre == cur => {
-                            if x {
-                                Position::IbidNear
+                                prev_cluster
+                                    .cites
+                                    .iter()
+                                    .all(|&pid| pid.lookup(db).ref_id == cite.ref_id)
+                            };
+                            if cites_all_same {
+                                prev_cluster
+                                    .cites
+                                    .last()
+                                    .map(|&pid| Where::PrevCluster(pid.lookup(db), Some(prev_n)))
                             } else {
-                                Position::Ibid
+                                None
                             }
+                        } else {
+                            // Intervening prose footnotes (`this_n - prev_n > 1`): no ibid.
+                            None
                         }
-                        (_, _, x) => {
-                            if x {
-                                Position::IbidWithLocatorNear
-                            } else {
-                                Position::IbidWithLocator
-                            }
+                    }),
+                }
+            }
+            .map(|prev| {
+                enum Num {
+                    SameCluster,
+                    PrevButInText,
+                    PrevNote(u32),
+                }
+                let nn = match &prev {
+                    Where::SameCluster(_) => Num::SameCluster,
+                    Where::PrevCluster(_, None) => Num::PrevButInText,
+                    Where::PrevCluster(_, Some(n)) => Num::PrevNote(*n),
+                };
+                let near = match nn {
+                    Num::SameCluster => true,
+                    Num::PrevButInText => false,
+                    Num::PrevNote(n) => is_near(n),
+                };
+                let prev = match &prev {
+                    Where::SameCluster(prev) | Where::PrevCluster(prev, _) => prev,
+                };
+                match (prev.locators.as_ref(), cite.locators.as_ref(), near) {
+                    // no locators
+                    (None, None, false) => Position::Ibid,
+                    (None, None, true) => Position::IbidNear,
+                    // prev no locator, cur has locator
+                    (None, Some(_cur), false) => Position::IbidWithLocator,
+                    (None, Some(_cur), true) => Position::IbidWithLocatorNear,
+                    // Despite "position can only be subsequent", we get
+                    // near/far note, as they imply subsequent.
+                    (Some(_pre), None, x) => {
+                        if x {
+                            Position::NearNote
+                        } else {
+                            Position::FarNote
                         }
                     }
-                });
+                    // both have locator, but it's the same locator
+                    (Some(pre), Some(cur), x) if pre == cur => {
+                        if x {
+                            Position::IbidNear
+                        } else {
+                            Position::Ibid
+                        }
+                    }
+                    (_, _, x) => {
+                        if x {
+                            Position::IbidWithLocatorNear
+                        } else {
+                            Position::IbidWithLocator
+                        }
+                    }
+                }
+            });
             let seen = first_seen.get(&cite.ref_id).cloned();
             match seen {
                 Some(ClusterNumber::Note(first_note_number)) => {
                     match cluster.number {
                         ClusterNumber::Note(this_intranote) => {
-                            debug_assert!(
-                                // the PartialOrd impl sometimes returns None => false
-                                // so !
-                                !(this_intranote < first_note_number),
-                                "note numbers not monotonic: {:?} came after but was less than {:?}",
-                                cluster.number,
-                                first_note_number,
-                            );
-                            let unsigned = first_note_number.note_number();
-                            if let Some(pos) = matching_prev {
-                                map.insert(cite_id, (pos, Some(unsigned)));
-                            } else if this_intranote == first_note_number || is_near(unsigned) {
-                                // XXX: not sure about this one
-                                // unimplemented!("cite position for same number, but different cluster");
-                                map.insert(cite_id, (Position::NearNote, Some(unsigned)));
+                            let first_num = first_note_number.note_number();
+                            // Suppress FRNN when citing in the same note as the first reference
+                            // (citeproc-js api_cite.js:655-657).
+                            let frnn = if this_intranote.note_number() == first_num {
+                                None
                             } else {
-                                map.insert(cite_id, (Position::FarNote, Some(unsigned)));
+                                Some(first_num)
+                            };
+                            let last_num = last_seen
+                                .get(&cite.ref_id)
+                                .and_then(|cn| match cn {
+                                    ClusterNumber::Note(intra) => Some(intra.note_number()),
+                                    _ => None,
+                                })
+                                .unwrap_or(first_num);
+                            if let Some(pos) = matching_prev {
+                                map.insert(cite_id, (pos, frnn));
+                            } else if is_near(last_num) {
+                                map.insert(cite_id, (Position::NearNote, frnn));
+                            } else {
+                                map.insert(cite_id, (Position::FarNote, frnn));
                             }
+                            last_seen.insert(cite.ref_id.clone(), cluster.number);
                         }
                         ClusterNumber::InText(_this_intext) => {
-                            log::warn!("InText should not be sorted after a Note");
-                            // this won't happen; InText is sorted before Note. Nevertheless:
                             map.insert(cite_id, (Position::First, None));
                         }
                         ClusterNumber::OutsideFlow => {
@@ -1909,11 +2038,19 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
                         ClusterNumber::Note(_) => {
                             // Overwrite
                             first_seen.insert(cite.ref_id.clone(), cluster.number);
+                            last_seen.insert(cite.ref_id.clone(), cluster.number);
                             // First 'full' cite.
                             map.insert(cite_id, (Position::First, None));
                         }
                         ClusterNumber::InText(itnum) => {
-                            let diff = itnum.wrapping_sub(seen_in_text_num);
+                            let last_in_text = last_seen
+                                .get(&cite.ref_id)
+                                .and_then(|cn| match cn {
+                                    ClusterNumber::InText(n) => Some(*n),
+                                    _ => None,
+                                })
+                                .unwrap_or(seen_in_text_num);
+                            let diff = itnum.wrapping_sub(last_in_text);
                             let pos = if let Some(pos) = matching_prev {
                                 pos
                             } else if diff <= near_note_distance {
@@ -1922,6 +2059,7 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
                                 Position::FarNote
                             };
                             map.insert(cite_id, (pos, None));
+                            last_seen.insert(cite.ref_id.clone(), cluster.number);
                         }
                         ClusterNumber::OutsideFlow => {
                             map.insert(cite_id, (Position::First, None));
@@ -1932,6 +2070,7 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
                     match cluster.number {
                         ClusterNumber::Note(_) | ClusterNumber::InText(_) => {
                             first_seen.insert(cite.ref_id.clone(), cluster.number);
+                            last_seen.insert(cite.ref_id.clone(), cluster.number);
                         }
                         ClusterNumber::OutsideFlow => {}
                     }
@@ -1991,3 +2130,465 @@ fn intext(db: &dyn IrDatabase, id: CiteId) -> Option<Arc<IrGen>> {
         Arc::new(irgen)
     })
 }
+
+#[cfg(test)]
+mod phase6_audit_tests {
+    use super::*;
+    use crate::test::MockProcessor;
+    use citeproc_io::{Date, DateOrRange, Locator, Locators, Name, PersonName, Reference};
+    use csl::{CslType, DateVariable, LocatorType, NameForm, NameVariable, Variable};
+
+    fn mk_person(family: &str, given: &str) -> Name {
+        Name::Person(PersonName {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    }
+
+    fn mk_note_style(near_note_distance: u32) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <citation near-note-distance="{}">
+    <layout delimiter="; ">
+      <text variable="title"/>
+    </layout>
+  </citation>
+</style>"#,
+            near_note_distance
+        )
+    }
+
+    fn mk_basic_ref(id: &str, title: &str) -> Reference {
+        let mut r = Reference::empty(id.into(), CslType::Book);
+        r.ordinary.insert(Variable::Title, title.into());
+        r
+    }
+
+    #[test]
+    fn test_positions_near_note_tracks_last_seen() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(&mk_note_style(5));
+        db.insert_references(vec![mk_basic_ref("a", "A"), mk_basic_ref("b", "B")]);
+        let clusters = vec![
+            (ClusterId::new(1), ClusterNumber::Note(IntraNote::Single(1)), vec![Cite::basic("a")]),
+            (ClusterId::new(2), ClusterNumber::Note(IntraNote::Single(5)), vec![Cite::basic("b")]),
+            (ClusterId::new(3), ClusterNumber::Note(IntraNote::Single(6)), vec![Cite::basic("a")]),
+            (ClusterId::new(4), ClusterNumber::Note(IntraNote::Single(8)), vec![Cite::basic("b")]),
+            // 10 - 1 = 9 > 5 (first_seen), but 10 - 6 = 4 <= 5 (last_seen) => NearNote with FRNN 1!
+            (ClusterId::new(5), ClusterNumber::Note(IntraNote::Single(10)), vec![Cite::basic("a")]),
+            (ClusterId::new(6), ClusterNumber::Note(IntraNote::Single(12)), vec![Cite::basic("b")]),
+            // 17 - 10 = 7 > 5 (last_seen) => FarNote with FRNN 1!
+            (ClusterId::new(7), ClusterNumber::Note(IntraNote::Single(17)), vec![Cite::basic("a")]),
+        ];
+        db.init_clusters(clusters);
+        db.set_clusters_ordered(Arc::new((1..=7).map(ClusterId::new).collect()));
+
+        let poss = db.cite_positions();
+        let c = |n: u32| db.cluster_cites(ClusterId::new(n))[0];
+        assert_eq!(poss[&c(1)], (Position::First, None));
+        assert_eq!(poss[&c(3)], (Position::NearNote, Some(1)));
+        assert_eq!(poss[&c(5)], (Position::NearNote, Some(1)));
+        assert_eq!(poss[&c(7)], (Position::FarNote, Some(1)));
+    }
+
+    #[test]
+    fn test_positions_no_ibid_across_intervening_prose_footnote() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(&mk_note_style(5));
+        db.insert_references(vec![mk_basic_ref("a", "A")]);
+        // Note 2 is a prose footnote (no cluster) between note 1 and note 3.
+        db.init_clusters(vec![
+            (ClusterId::new(1), ClusterNumber::Note(IntraNote::Single(1)), vec![Cite::basic("a")]),
+            (ClusterId::new(2), ClusterNumber::Note(IntraNote::Single(3)), vec![Cite::basic("a")]),
+            (ClusterId::new(3), ClusterNumber::Note(IntraNote::Single(4)), vec![Cite::basic("a")]),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![
+            ClusterId::new(1),
+            ClusterId::new(2),
+            ClusterId::new(3),
+        ]));
+
+        let poss = db.cite_positions();
+        let c = |n: u32| db.cluster_cites(ClusterId::new(n))[0];
+        assert_eq!(poss[&c(1)], (Position::First, None));
+        // Must NOT be Ibid across intervening note 2!
+        assert_eq!(poss[&c(2)], (Position::NearNote, Some(1)));
+        // Consecutive note 3 -> 4 IS IbidNear.
+        assert_eq!(poss[&c(3)], (Position::IbidNear, Some(1)));
+    }
+
+    #[test]
+    fn test_positions_same_note_suppresses_frnn() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(&mk_note_style(5));
+        db.insert_references(vec![mk_basic_ref("a", "A"), mk_basic_ref("b", "B")]);
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Multi(2, 1)),
+                vec![Cite::basic("a"), Cite::basic("b"), Cite::basic("a")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Multi(2, 2)),
+                vec![Cite::basic("a")],
+            ),
+            (
+                ClusterId::new(3),
+                ClusterNumber::Note(IntraNote::Single(3)),
+                vec![Cite::basic("b")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![
+            ClusterId::new(1),
+            ClusterId::new(2),
+            ClusterId::new(3),
+        ]));
+
+        let poss = db.cite_positions();
+        let c1 = db.cluster_cites(ClusterId::new(1));
+        let c2 = db.cluster_cites(ClusterId::new(2));
+        let c3 = db.cluster_cites(ClusterId::new(3));
+        assert_eq!(poss[&c1[0]], (Position::First, None));
+        assert_eq!(poss[&c1[1]], (Position::First, None));
+        // Second cite of "a" in the same note 2 suppresses FRNN (None, not Some(2)).
+        assert_eq!(poss[&c1[2]], (Position::NearNote, None));
+        // Separate cluster in same note 2 following "a" is IbidNear with suppressed FRNN.
+        assert_eq!(poss[&c2[0]], (Position::IbidNear, None));
+        // Next note 3 gets FRNN Some(2).
+        assert_eq!(poss[&c3[0]], (Position::NearNote, Some(2)));
+    }
+
+    #[test]
+    fn test_positions_same_note_multi_cluster_ibid() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(&mk_note_style(5));
+        db.insert_references(vec![mk_basic_ref("a", "A"), mk_basic_ref("b", "B")]);
+        let mut b_with_loc = Cite::basic("b");
+        b_with_loc.locators = Some(Locators::Single(Locator {
+            locator: citeproc_io::NumberLike::Str("5".into()),
+            loc_type: LocatorType::Page,
+        }));
+        db.init_clusters(vec![
+            (ClusterId::new(1), ClusterNumber::Note(IntraNote::Single(1)), vec![Cite::basic("a")]),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Multi(4, 1)),
+                vec![Cite::basic("a"), Cite::basic("b")],
+            ),
+            (
+                ClusterId::new(3),
+                ClusterNumber::Note(IntraNote::Multi(4, 2)),
+                vec![b_with_loc],
+            ),
+            (
+                ClusterId::new(4),
+                ClusterNumber::Note(IntraNote::Multi(4, 3)),
+                vec![Cite::basic("a")],
+            ),
+            (
+                ClusterId::new(5),
+                ClusterNumber::Note(IntraNote::Single(5)),
+                vec![Cite::basic("a")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new((1..=5).map(ClusterId::new).collect()));
+
+        let poss = db.cite_positions();
+        let c2 = db.cluster_cites(ClusterId::new(2));
+        let c3 = db.cluster_cites(ClusterId::new(3));
+        let c4 = db.cluster_cites(ClusterId::new(4));
+        let c5 = db.cluster_cites(ClusterId::new(5));
+        assert_eq!(poss[&c2[0]], (Position::NearNote, Some(1)));
+        assert_eq!(poss[&c2[1]], (Position::First, None));
+        // Same-note multi-cluster matches prev_cluster.cites.last() == "b" with new locator.
+        assert_eq!(poss[&c3[0]], (Position::IbidWithLocatorNear, None));
+        // Prev cluster in same note ended with "b", so "a" is NearNote (not ibid), FRNN Some(1).
+        assert_eq!(poss[&c4[0]], (Position::NearNote, Some(1)));
+        // Note 4 had mixed items (a and b), so note 5 is NearNote (not ibid).
+        assert_eq!(poss[&c5[0]], (Position::NearNote, Some(1)));
+    }
+
+    #[test]
+    fn test_positions_non_monotonic_note_reset() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(&mk_note_style(5));
+        db.insert_references(vec![mk_basic_ref("a", "A"), mk_basic_ref("b", "B")]);
+        // Chapter 1: notes 1, 2, 5; Chapter 2 restarts at notes 1, 2, 3.
+        db.init_clusters(vec![
+            (ClusterId::new(1), ClusterNumber::Note(IntraNote::Single(1)), vec![Cite::basic("a")]),
+            (ClusterId::new(2), ClusterNumber::Note(IntraNote::Single(2)), vec![Cite::basic("a")]),
+            (ClusterId::new(3), ClusterNumber::Note(IntraNote::Single(5)), vec![Cite::basic("b")]),
+            (ClusterId::new(4), ClusterNumber::Note(IntraNote::Single(1)), vec![Cite::basic("a")]),
+            (ClusterId::new(5), ClusterNumber::Note(IntraNote::Single(2)), vec![Cite::basic("a")]),
+            (ClusterId::new(6), ClusterNumber::Note(IntraNote::Single(3)), vec![Cite::basic("b")]),
+        ]);
+        db.set_clusters_ordered(Arc::new((1..=6).map(ClusterId::new).collect()));
+
+        let poss = db.cite_positions();
+        let c = |n: u32| db.cluster_cites(ClusterId::new(n))[0];
+        assert_eq!(poss[&c(1)], (Position::First, None));
+        assert_eq!(poss[&c(2)], (Position::IbidNear, Some(1)));
+        assert_eq!(poss[&c(3)], (Position::First, None));
+        // After note number dropped from 5 -> 1, tracking resets cleanly.
+        assert_eq!(poss[&c(4)], (Position::First, None));
+        assert_eq!(poss[&c(5)], (Position::IbidNear, Some(1)));
+        assert_eq!(poss[&c(6)], (Position::First, None));
+    }
+
+    #[test]
+    fn test_year_suffix_prevents_disambiguate_true_conditional() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-year-suffix="true">
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <names variable="author"><name form="short"/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+      <choose>
+        <if disambiguate="true">
+          <text variable="title" prefix=", "/>
+        </if>
+      </choose>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        let mk = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Interview);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.name.insert(NameVariable::Author, vec![mk_person("Smith", "Jane")]);
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2020, 0, 0)));
+            r
+        };
+        db.insert_references(vec![mk("r1", "Alpha"), mk("r2", "Beta")]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(out.as_str(), "Smith 2020a; Smith 2020b");
+    }
+
+    #[test]
+    fn test_givenname_disamb_prevents_disambiguate_true_conditional() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-givenname="true" givenname-disambiguation-rule="by-cite">
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <names variable="author"><name form="short"/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+      <choose>
+        <if disambiguate="true">
+          <text variable="title" prefix=", "/>
+        </if>
+      </choose>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        let mk = |id: &str, given: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.name.insert(NameVariable::Author, vec![mk_person("Smith", given)]);
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2020, 0, 0)));
+            r
+        };
+        db.insert_references(vec![mk("r1", "Alice", "Alpha"), mk("r2", "Bob", "Beta")]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        let out = db.built_cluster(ClusterId::new(1));
+        assert_eq!(out.as_str(), "Alice Smith 2020; Bob Smith 2020");
+    }
+
+    #[test]
+    fn test_bib_disambiguate_true_expands_directly() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation>
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <names variable="author"><name form="short"/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+      <choose>
+        <if disambiguate="true">
+          <text variable="title" prefix=", "/>
+        </if>
+      </choose>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <group delimiter=" ">
+        <names variable="author"><name/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+      <choose>
+        <if disambiguate="true">
+          <text variable="title" prefix=" [DISAMB: " suffix="]"/>
+        </if>
+      </choose>
+    </layout>
+  </bibliography>
+</style>"#,
+        );
+        let mk = |id: &str, family: &str, year: i32, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.name.insert(NameVariable::Author, vec![mk_person(family, "Jane")]);
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(year, 0, 0)));
+            r
+        };
+        db.insert_references(vec![
+            mk("s1", "Smith", 2020, "Alpha"),
+            mk("s2", "Smith", 2020, "Beta"),
+            mk("j1", "Jones", 2021, "Gamma"),
+        ]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("s1"), Cite::basic("s2"), Cite::basic("j1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        let bib = db.get_bibliography_map();
+        assert_eq!(bib[&Atom::from("s1")].as_str(), "Jane Smith 2020 [DISAMB: Alpha].");
+        assert_eq!(bib[&Atom::from("s2")].as_str(), "Jane Smith 2020 [DISAMB: Beta].");
+        // Unambiguous Jones must NOT expand <if disambiguate="true"> in bibliography.
+        assert_eq!(bib[&Atom::from("j1")].as_str(), "Jane Jones 2021.");
+    }
+
+    #[test]
+    fn test_unique_name_configurations_substitute_own_name_merges_from_ctx_name() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation>
+    <layout>
+      <names variable="author">
+        <name form="short"/>
+        <substitute>
+          <names variable="editor">
+            <name initialize-with=". "/>
+          </names>
+        </substitute>
+      </names>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        let configs = db.unique_name_configurations();
+        let editor_cfg = configs
+            .iter()
+            .find(|(var, _)| *var == NameVariable::Editor)
+            .expect("editor config should be collected");
+        // Substitute <names variable="editor"> has its own <name>, so it merges from
+        // style.name_citation() (NOT inheriting `form="short"` from outer author <name>).
+        assert_ne!(editor_cfg.1.form, Some(NameForm::Short));
+        assert_eq!(editor_cfg.1.initialize_with.as_deref(), Some(". "));
+    }
+
+    #[test]
+    fn test_sas_three_consecutive_substituted_and_et_al_mismatch() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation><layout><text variable="title"/></layout></citation>
+  <bibliography subsequent-author-substitute="---" et-al-min="3" et-al-use-first="2">
+    <layout suffix=".">
+      <group delimiter=". ">
+        <names variable="author">
+          <name/>
+          <substitute>
+            <text variable="container-title"/>
+          </substitute>
+        </names>
+        <text variable="title"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#,
+        );
+        let mk_anon = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleNewspaper);
+            r.ordinary.insert(Variable::ContainerTitle, "The Times".into());
+            r.ordinary.insert(Variable::Title, title.into());
+            r
+        };
+        let mut r_three = Reference::empty("r3a".into(), CslType::Book);
+        r_three.ordinary.insert(Variable::Title, "Three Authors".into());
+        r_three.name.insert(
+            NameVariable::Author,
+            vec![
+                mk_person("Smith", "A"),
+                mk_person("Jones", "B"),
+                mk_person("Brown", "C"),
+            ],
+        );
+        let mut r_two = Reference::empty("r2a".into(), CslType::Book);
+        r_two.ordinary.insert(Variable::Title, "Two Authors".into());
+        r_two.name.insert(
+            NameVariable::Author,
+            vec![mk_person("Smith", "A"), mk_person("Jones", "B")],
+        );
+        db.insert_references(vec![
+            mk_anon("t1", "First"),
+            mk_anon("t2", "Second"),
+            mk_anon("t3", "Third"),
+            r_three,
+            r_two,
+        ]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("t1"),
+                Cite::basic("t2"),
+                Cite::basic("t3"),
+                Cite::basic("r3a"),
+                Cite::basic("r2a"),
+            ],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        let bib = db.get_bibliography_map();
+        assert_eq!(bib[&Atom::from("t1")].as_str(), "The Times. First.");
+        assert_eq!(bib[&Atom::from("t2")].as_str(), "---. Second.");
+        // 3rd consecutive substituted non-name entry must ALSO be substituted (not alternate).
+        assert_eq!(bib[&Atom::from("t3")].as_str(), "---. Third.");
+        // `A Smith, B Jones, et al.` followed by `A Smith, B Jones` must NOT substitute.
+        assert!(bib[&Atom::from("r3a")].contains("et al."));
+        assert!(
+            !bib[&Atom::from("r2a")].starts_with("---"),
+            "Smith & Jones must not match Smith, Jones, et al.: got {}",
+            bib[&Atom::from("r2a")]
+        );
+    }
+}
+

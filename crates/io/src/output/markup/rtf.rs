@@ -46,19 +46,22 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
 
     fn stack_preorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter() {
-            let tag = cmd.rtf_tag();
-            self.dest.push('{');
-            self.dest.push_str(tag);
+            let (pre, _) = cmd.rtf_tags();
+            self.dest.push_str(pre);
         }
     }
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter().rev() {
-            if *cmd == FormatCmd::DisplayRightInline {
+            if matches!(
+                *cmd,
+                FormatCmd::DisplayRightInline | FormatCmd::DisplayBlock | FormatCmd::DisplayIndent
+            ) {
                 let tlen = self.dest.trim_end_matches(' ').len();
                 self.dest.truncate(tlen);
             }
-            self.dest.push('}');
+            let (_, post) = cmd.rtf_tags();
+            self.dest.push_str(post);
         }
     }
 
@@ -78,11 +81,10 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
                 self.write_escaped(localized.closing(*is_inner));
             }
             Formatted(nodes, cmd) => {
-                let tag = cmd.rtf_tag();
-                self.dest.push('{');
-                self.dest.push_str(tag);
+                let (pre, post) = cmd.rtf_tags();
+                self.dest.push_str(pre);
                 self.write_micros(nodes, trim_start);
-                self.dest.push('}');
+                self.dest.push_str(post);
             }
             NoCase(inners) => {
                 self.write_micros(inners, trim_start);
@@ -132,34 +134,33 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
 }
 
 impl FormatCmd {
-    fn rtf_tag(self) -> &'static str {
+    fn rtf_tags(self) -> (&'static str, &'static str) {
         use super::FormatCmd::*;
         match self {
-            // TODO: RTF display commands
-            DisplayBlock => "",
-            DisplayIndent => "",
-            DisplayLeftMargin => "",
-            DisplayRightInline => "",
+            DisplayBlock => ("\\line ", "\\line\r\n"),
+            DisplayIndent => ("\n\\tab ", "\\line\r\n"),
+            DisplayLeftMargin => ("", "\\tab "),
+            DisplayRightInline => ("", ""),
 
-            FontStyleItalic => "\\i ",
-            FontStyleOblique => "\\i ",
-            FontStyleNormal => "\\i0 ",
+            FontStyleItalic => ("{\\i ", "}"),
+            FontStyleOblique => ("{\\i ", "}"),
+            FontStyleNormal => ("{\\i0 ", "}"),
 
-            FontWeightBold => "\\b ",
-            FontWeightNormal => "\\b0 ",
+            FontWeightBold => ("{\\b ", "}"),
+            FontWeightNormal => ("{\\b0 ", "}"),
 
-            // Not supported?
-            FontWeightLight => "\\b0 ",
+            // Not supported in RTF (citeproc-js: `"@font-weight/light": false`)
+            FontWeightLight => ("", ""),
 
-            FontVariantSmallCaps => "\\scaps ",
-            FontVariantNormal => "\\scaps0 ",
+            FontVariantSmallCaps => ("{\\scaps ", "}"),
+            FontVariantNormal => ("{\\scaps0 ", "}"),
 
-            TextDecorationUnderline => "\\ul ",
-            TextDecorationNone => "\\ul0 ",
+            TextDecorationUnderline => ("{\\ul ", "}"),
+            TextDecorationNone => ("{\\ul0 ", "}"),
 
-            VerticalAlignmentSuperscript => "\\super ",
-            VerticalAlignmentSubscript => "\\sub ",
-            VerticalAlignmentBaseline => "\\nosupersub ",
+            VerticalAlignmentSuperscript => ("{\\super ", "}"),
+            VerticalAlignmentSubscript => ("{\\sub ", "}"),
+            VerticalAlignmentBaseline => ("{\\nosupersub ", "}"),
         }
     }
 }
@@ -323,6 +324,44 @@ mod test {
         out.push_str("Hello");
         fmt.stack_postorder(&mut out, &stack);
         assert_eq!(&out, "{\\b {\\i Hello}}");
+    }
+
+    #[test]
+    fn test_rtf_display_modes_font_weight_light_and_link_id() {
+        use crate::output::links::try_link_affixed_opt;
+        use crate::output::markup::Markup;
+        use crate::output::OutputFormat;
+        use csl::{DisplayMode, FontWeight, Formatting, Variable};
+
+        let fmt = Markup::rtf();
+
+        let left = fmt.with_display(fmt.plain("[1]"), Some(DisplayMode::LeftMargin), true);
+        assert_eq!(&fmt.output(left, false), "[1]\\tab ");
+
+        let block = fmt.with_display(fmt.plain("Heading "), Some(DisplayMode::Block), true);
+        assert_eq!(&fmt.output(block, false), "\\line Heading\\line\r\n");
+
+        let indent = fmt.with_display(fmt.plain("Note "), Some(DisplayMode::Indent), true);
+        assert_eq!(&fmt.output(indent, false), "\n\\tab Note\\line\r\n");
+
+        // FontWeight::Light is a no-op (no `\b0` and no stray braces)
+        let light = fmt.with_format(
+            fmt.plain("light"),
+            Some(Formatting {
+                font_weight: Some(FontWeight::Light),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(&fmt.output(light, false), "light");
+
+        // Link::Id visible display text uses RTF text escaping (not URL percent-encoding)
+        let (doi_link, _) =
+            try_link_affixed_opt(Variable::DOI, "10.1000/test[1]", None).unwrap();
+        let out = fmt.output(fmt.link(doi_link), false);
+        assert_eq!(
+            &out,
+            r#"{\field{\*\fldinst{HYPERLINK "https://doi.org/10.1000/test%5B1%5D"}}{\fldrslt https://doi.org/10.1000/test[1]}}"#
+        );
     }
 
     /// See the main citeproc/tests/suite.rs

@@ -10,6 +10,17 @@ use crate::prelude::*;
 use citeproc_io::output::markup::Markup;
 use csl::*;
 
+/// Match `element::mark_locator_done`: once `locator` or `locator-extra` renders,
+/// suppress subsequent `<text>` or `<number>` renderings of the same variable in this cite.
+fn mark_locator_done(state: &mut IrState, var: NumberVariable) {
+    if matches!(var, NumberVariable::Locator | NumberVariable::LocatorExtra) {
+        let was_sub = state.name_override.in_substitute;
+        state.name_override.in_substitute = true;
+        let _: Option<()> = state.maybe_suppress_num(var, |_| None);
+        state.name_override.in_substitute = was_sub;
+    }
+}
+
 fn ref_sequence_with_stack<'c>(
     db: &dyn IrDatabase,
     state: &mut IrState,
@@ -134,6 +145,9 @@ impl Disambiguation<Markup> for Element {
                 if var == NumberVariable::Locator {
                     let edge = state
                         .maybe_suppress_num(var, |_| ctx.locator_type.map(|_| EdgeData::Locator));
+                    if edge.is_some() {
+                        mark_locator_done(state, var);
+                    }
                     let gv = GroupVars::rendered_if(edge.is_some());
                     return (RefIR::Edge(edge), gv);
                 }
@@ -152,6 +166,9 @@ impl Disambiguation<Markup> for Element {
                         StandardVariable::Number(v @ NumberVariable::Locator) => {
                             if let Some(_loctype) = ctx.locator_type {
                                 let edge = state.maybe_suppress_num(v, |_| Some(EdgeData::Locator));
+                                if edge.is_some() {
+                                    mark_locator_done(state, v);
+                                }
                                 let gv = GroupVars::rendered_if(edge.is_some());
                                 return (RefIR::Edge(edge), gv);
                             }
@@ -164,12 +181,10 @@ impl Disambiguation<Markup> for Element {
                             }
                         }
                         StandardVariable::Number(v @ NumberVariable::CitationNumber) => {
-                            if ctx.style.bibliography.is_some() {
-                                let edge =
-                                    state.maybe_suppress_num(v, |_| Some(EdgeData::CitationNumber));
-                                let gv = GroupVars::rendered_if(edge.is_some());
-                                return (RefIR::Edge(edge), gv);
-                            }
+                            let edge =
+                                state.maybe_suppress_num(v, |_| Some(EdgeData::CitationNumber));
+                            let gv = GroupVars::rendered_if(edge.is_some());
+                            return (RefIR::Edge(edge), gv);
                         }
                         StandardVariable::Ordinary(v @ Variable::YearSuffix) => {
                             if ctx.year_suffix {
@@ -261,7 +276,17 @@ impl Disambiguation<Markup> for Element {
                         .map(EdgeData::Output);
                     (RefIR::Edge(content), GroupVars::Plain)
                 }
-                TextSource::CustomVariable(_, _) => (RefIR::Edge(None), GroupVars::Missing),
+                TextSource::CustomVariable(ref name, _form) => {
+                    let content = ctx
+                        .reference
+                        .custom(name.as_ref())
+                        .filter(|v| !v.is_empty())
+                        .map(|val| renderer.text_custom_variable(text, val))
+                        .map(|x| fmt.output_in_context(x, stack, None))
+                        .map(EdgeData::Output);
+                    let gv = GroupVars::rendered_if(content.is_some());
+                    (RefIR::Edge(content), gv)
+                }
                 TextSource::Macro(ref name) => {
                     let macro_elements = match ctx.style.macros.get(name) {
                         Some(els) => els,
@@ -299,16 +324,20 @@ impl Disambiguation<Markup> for Element {
                     NumberVariable::Locator if ctx.locator_type.is_some() => {
                         Some(EdgeData::LocatorLabel)
                     }
-                    NumberVariable::FirstReferenceNoteNumber if ctx.has_frnn => {
+                    NumberVariable::FirstReferenceNoteNumber
+                        if ctx.has_frnn && !state.is_suppressed_num(var) =>
+                    {
                         Some(EdgeData::FrnnLabel)
                     }
-                    NumberVariable::CitationNumber if ctx.style.bibliography.is_some() => {
+                    NumberVariable::CitationNumber if !state.is_suppressed_num(var) => {
                         Some(EdgeData::CitationNumberLabel)
                     }
                     NumberVariable::Locator
                     | NumberVariable::FirstReferenceNoteNumber
-                    | NumberVariable::CitationNumber
-                    | _ if state.is_suppressed_num(var) => {
+                    | NumberVariable::CitationNumber => {
+                        return (RefIR::Edge(None), GroupVars::new());
+                    }
+                    _ if state.is_suppressed_num(var) => {
                         return (RefIR::Edge(None), GroupVars::new());
                     }
                     _ => None,

@@ -76,7 +76,7 @@ mod ref_context;
 
 pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
-pub use ref_context::RefContext;
+pub use ref_context::{RefContext, MAX_DISAMB_COUNT};
 
 pub use finite_automata::{
     CachedNfa, Dfa, EdgeData, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES,
@@ -259,7 +259,8 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
     }
 }
 
-const STANDARD_LOCATORS: [LocatorType; 16] = [
+const ALL_LOCATORS: [LocatorType; 55] = [
+    // CSL 1.0.1 standard locators
     LocatorType::Page,
     LocatorType::Book,
     LocatorType::Chapter,
@@ -276,9 +277,50 @@ const STANDARD_LOCATORS: [LocatorType; 16] = [
     LocatorType::SubVerbo,
     LocatorType::Verse,
     LocatorType::Volume,
+    // CSL 1.0.2 locators
+    LocatorType::Act,
+    LocatorType::Appendix,
+    LocatorType::ArticleLocator,
+    LocatorType::Canon,
+    LocatorType::Elocation,
+    LocatorType::Equation,
+    LocatorType::Rule,
+    LocatorType::Scene,
+    LocatorType::Supplement,
+    LocatorType::Table,
+    LocatorType::Timestamp,
+    LocatorType::TitleLocator,
+    // CSL-M / legal locators
+    LocatorType::Article,
+    LocatorType::Subparagraph,
+    LocatorType::Subsection,
+    LocatorType::Schedule,
+    LocatorType::Title,
+    LocatorType::Unpublished,
+    LocatorType::Addendum,
+    LocatorType::Amendment,
+    LocatorType::Annotation,
+    LocatorType::Bibliography,
+    LocatorType::Clause,
+    LocatorType::Comment,
+    LocatorType::Decision,
+    LocatorType::Department,
+    LocatorType::Example,
+    LocatorType::Field,
+    LocatorType::Hypothetical,
+    LocatorType::Illustration,
+    LocatorType::Introduction,
+    LocatorType::Preamble,
+    LocatorType::Principle,
+    LocatorType::Publication,
+    LocatorType::Randnummer,
+    LocatorType::Series,
+    LocatorType::Subchapter,
+    LocatorType::Subdivision,
+    LocatorType::Version,
 ];
 
-fn locator_bit(lt: LocatorType) -> u32 {
+fn locator_bit(lt: LocatorType) -> u64 {
     match lt {
         LocatorType::Page => 1 << 0,
         LocatorType::Book => 1 << 1,
@@ -296,6 +338,45 @@ fn locator_bit(lt: LocatorType) -> u32 {
         LocatorType::SubVerbo => 1 << 13,
         LocatorType::Verse => 1 << 14,
         LocatorType::Volume => 1 << 15,
+        LocatorType::Act => 1 << 16,
+        LocatorType::Appendix => 1 << 17,
+        LocatorType::ArticleLocator => 1 << 18,
+        LocatorType::Canon => 1 << 19,
+        LocatorType::Elocation => 1 << 20,
+        LocatorType::Equation => 1 << 21,
+        LocatorType::Rule => 1 << 22,
+        LocatorType::Scene => 1 << 23,
+        LocatorType::Supplement => 1 << 24,
+        LocatorType::Table => 1 << 25,
+        LocatorType::Timestamp => 1 << 26,
+        LocatorType::TitleLocator => 1 << 27,
+        LocatorType::Article => 1 << 28,
+        LocatorType::Subparagraph => 1 << 29,
+        LocatorType::Subsection => 1 << 30,
+        LocatorType::Schedule => 1 << 31,
+        LocatorType::Title => 1 << 32,
+        LocatorType::Unpublished => 1 << 33,
+        LocatorType::Addendum => 1 << 34,
+        LocatorType::Amendment => 1 << 35,
+        LocatorType::Annotation => 1 << 36,
+        LocatorType::Bibliography => 1 << 37,
+        LocatorType::Clause => 1 << 38,
+        LocatorType::Comment => 1 << 39,
+        LocatorType::Decision => 1 << 40,
+        LocatorType::Department => 1 << 41,
+        LocatorType::Example => 1 << 42,
+        LocatorType::Field => 1 << 43,
+        LocatorType::Hypothetical => 1 << 44,
+        LocatorType::Illustration => 1 << 45,
+        LocatorType::Introduction => 1 << 46,
+        LocatorType::Preamble => 1 << 47,
+        LocatorType::Principle => 1 << 48,
+        LocatorType::Publication => 1 << 49,
+        LocatorType::Randnummer => 1 << 50,
+        LocatorType::Series => 1 << 51,
+        LocatorType::Subchapter => 1 << 52,
+        LocatorType::Subdivision => 1 << 53,
+        LocatorType::Version => 1 << 54,
         _ => 0,
     }
 }
@@ -310,7 +391,8 @@ struct RefFreeVars {
     pos_far_note: bool,
     uses_locator: bool,
     uses_locator_is_numeric: bool,
-    tested_locators: u32,
+    uses_locator_is_multiple: bool,
+    tested_locators: u64,
     uses_frnn: bool,
     uses_year_suffix: bool,
 }
@@ -325,6 +407,7 @@ impl RefFreeVars {
         self.pos_far_note |= other.pos_far_note;
         self.uses_locator |= other.uses_locator;
         self.uses_locator_is_numeric |= other.uses_locator_is_numeric;
+        self.uses_locator_is_multiple |= other.uses_locator_is_multiple;
         self.tested_locators |= other.tested_locators;
         self.uses_frnn |= other.uses_frnn;
         self.uses_year_suffix |= other.uses_year_suffix;
@@ -408,6 +491,7 @@ impl<'a> RefFreeVarsWalker<'a> {
             }
             Cond::IsMultiple(AnyVariable::Number(NumberVariable::Locator)) => {
                 dyn_vars.uses_locator = true;
+                dyn_vars.uses_locator_is_multiple = true;
                 Tri::Dynamic
             }
             Cond::Variable(AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber))
@@ -697,20 +781,9 @@ impl<'a> RefFreeVarsWalker<'a> {
                     v.pos_subsequent = true;
                 }
                 if let Some(subst) = &names.substitute {
-                    // Only walk substitute if this reference doesn't directly supply any of the
-                    // primary variables, OR if a style might suppress the primary variable earlier
-                    // (which is rare; checking if none are present prunes substitute macros in
-                    // giant styles while still handling fallback chains accurately).
-                    let any_present = names.variables.iter().any(|nv| {
-                        self.checker
-                            .reference
-                            .name
-                            .get(nv)
-                            .map_or(false, |v| !v.is_empty())
-                    });
-                    if !any_present {
-                        v.merge(self.walk_elements(&subst.0));
-                    }
+                    // Always walk substitute conservatively: primary name variables may be
+                    // suppressed by earlier substitute blocks, and macro results are memoized.
+                    v.merge(self.walk_elements(&subst.0));
                 }
                 v
             }
@@ -817,6 +890,7 @@ pub struct DirectNfaKey {
     pub position: Position,
     pub locator_type: Option<LocatorType>,
     pub locator_is_numeric: bool,
+    pub locator_is_multiple: bool,
     pub has_frnn: bool,
 }
 
@@ -832,6 +906,14 @@ impl DirectNfaKey {
             .map(Locator::value)
             .map(NumericValue::from_localized(and_term))
             .map_or(false, |v| v.is_numeric());
+        let locator_is_multiple = ctx
+            .cite
+            .locators
+            .as_ref()
+            .and_then(|ls| ls.single())
+            .map(Locator::value)
+            .map(NumericValue::from_localized(and_term))
+            .map_or(false, |v| citeproc_parse::number::is_multiple(v.verbatim()));
         let locator_type = ctx.cite.locators.as_ref().and_then(|locs| match locs {
             Locators::Single(l) => Some(l.loc_type),
             Locators::Multiple { .. } => None,
@@ -841,6 +923,7 @@ impl DirectNfaKey {
             position: ctx.position.0,
             locator_type,
             locator_is_numeric,
+            locator_is_multiple,
             has_frnn: ctx.position.1.is_some(),
         }
     }
@@ -854,7 +937,8 @@ pub struct StyleDirectDeps {
     pub pos_any_fine: bool,
     pub uses_locator: bool,
     pub uses_locator_is_numeric: bool,
-    pub tested_locators: u32,
+    pub uses_locator_is_multiple: bool,
+    pub tested_locators: u64,
     pub tests_nonstandard_locator: bool,
     pub uses_frnn: bool,
 }
@@ -869,14 +953,18 @@ impl StyleDirectDeps {
         if !self.uses_locator_is_numeric {
             key.locator_is_numeric = false;
         }
+        if !self.uses_locator_is_multiple {
+            key.locator_is_multiple = false;
+        }
         if !self.uses_locator && self.tested_locators == 0 && !self.tests_nonstandard_locator {
             key.locator_type = None;
             key.locator_is_numeric = false;
+            key.locator_is_multiple = false;
         } else if let Some(lt) = key.locator_type {
             if !self.tests_nonstandard_locator {
                 let bit = locator_bit(lt);
                 if bit == 0 || (self.tested_locators & bit) == 0 {
-                    if let Some(&canonical_lt) = STANDARD_LOCATORS
+                    if let Some(&canonical_lt) = ALL_LOCATORS
                         .iter()
                         .find(|&&cand| (self.tested_locators & locator_bit(cand)) == 0)
                     {
@@ -948,6 +1036,12 @@ pub fn compute_style_direct_deps(style: &csl::Style) -> (StyleDirectDeps, bool) 
                     {
                         deps.uses_locator = true;
                         deps.uses_locator_is_numeric = true;
+                    }
+                    Cond::IsMultiple(AnyVariable::Number(NumberVariable::Locator))
+                        if record_deps =>
+                    {
+                        deps.uses_locator = true;
+                        deps.uses_locator_is_multiple = true;
                     }
                     Cond::Variable(AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber))
                     | Cond::IsNumeric(AnyVariable::Number(
@@ -1092,6 +1186,7 @@ pub fn create_direct_ref_nfa(
         key.position,
         key.locator_type,
         key.locator_is_numeric,
+        key.locator_is_multiple,
         key.has_frnn,
         false,
         names_delimiter,
@@ -1110,7 +1205,7 @@ pub fn create_direct_ref_nfa(
     for &ys in year_suffix_opts {
         let mut ctx = base_ctx.clone();
         ctx.year_suffix = ys;
-        let max_c = ctx.disamb_count.min(4);
+        let max_c = ctx.disamb_count.min(MAX_DISAMB_COUNT);
         for c in 0..=max_c {
             ctx.disamb_count = c;
             let mut state = IrState::new();
@@ -1182,6 +1277,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         reference: refr,
         locator_type: None,
         locator_is_numeric: false,
+        locator_is_multiple: false,
         position: Position::First,
         has_frnn: false,
         year_suffix: false,
@@ -1221,9 +1317,14 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     }
 
     // Stage 2: for each reachable position, prune `<choose>` branches further with that position
-    // fixed, then enumerate only the locators / frnn / year-suffix combinations reachable there.
-    let mut run_specs: Vec<(Position, Option<LocatorType>, bool, bool, bool)> = Vec::new();
-    let mut runs_exceeded = false;
+    // fixed, then enumerate combinations in two tiers:
+    //   Tier 1: baseline spec for EVERY reachable position first (with `locator: None`, or the
+    //           first locator for `IbidWithLocator*`) so no position (e.g. `Position::Subsequent`)
+    //           is ever starved by locator permutations on `Position::First`.
+    //   Tier 2: all remaining locator / numeric / multiple / frnn / year-suffix permutations.
+    type RunSpec = (Position, Option<LocatorType>, bool, bool, bool, bool);
+    let mut tier1_specs: Vec<RunSpec> = Vec::new();
+    let mut tier2_specs: Vec<RunSpec> = Vec::new();
 
     for &pos in &positions {
         let vars = {
@@ -1238,7 +1339,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         ) {
             locators.push(None);
         }
-        for &lt in &STANDARD_LOCATORS {
+        for &lt in &ALL_LOCATORS {
             if (vars.tested_locators & locator_bit(lt)) != 0 {
                 locators.push(Some(lt));
             }
@@ -1250,7 +1351,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                 Position::IbidWithLocator | Position::IbidWithLocatorNear
             )
         {
-            if let Some(&fallback_lt) = STANDARD_LOCATORS
+            if let Some(&fallback_lt) = ALL_LOCATORS
                 .iter()
                 .find(|&&lt| (vars.tested_locators & locator_bit(lt)) == 0)
             {
@@ -1273,6 +1374,9 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             &[true]
         };
 
+        let primary_loc = locators.first().copied().unwrap_or(None);
+        let primary_frnn = frnn_opts[0];
+
         for &ys in year_suffix_opts {
             for &frnn in frnn_opts {
                 for &loc in &locators {
@@ -1281,33 +1385,46 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                     } else {
                         &[false]
                     };
+                    let loc_mult_opts: &[bool] = if loc.is_some() && vars.uses_locator_is_multiple {
+                        &[false, true]
+                    } else {
+                        &[false]
+                    };
                     for &loc_num in loc_num_opts {
-                        if run_specs.len() >= MAX_BRANCH_RUNS {
-                            runs_exceeded = true;
-                            break;
+                        for &loc_mult in loc_mult_opts {
+                            let spec = (pos, loc, loc_num, loc_mult, frnn, ys);
+                            if loc == primary_loc
+                                && frnn == primary_frnn
+                                && !loc_num
+                                && !loc_mult
+                            {
+                                tier1_specs.push(spec);
+                            } else {
+                                tier2_specs.push(spec);
+                            }
                         }
-                        run_specs.push((pos, loc, loc_num, frnn, ys));
-                    }
-                    if runs_exceeded {
-                        break;
                     }
                 }
-                if runs_exceeded {
-                    break;
-                }
             }
-            if runs_exceeded {
-                break;
-            }
-        }
-        if runs_exceeded {
-            break;
         }
     }
 
+    // Deduplicate identical `RefIR` trees *as* they are generated so duplicate locator branches
+    // collapse naturally instead of exhausting `MAX_BRANCH_RUNS`, while capping total raw
+    // evaluations to keep huge styles bounded and fast.
+    const MAX_RAW_EVALS: usize = MAX_BRANCH_RUNS * 4;
     let has_disamb_cond = db.style_has_disambiguate_cond();
-    let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(run_specs.len());
-    'specs: for (pos, loc, loc_num, has_frnn, ys) in run_specs {
+    let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(MAX_BRANCH_RUNS.min(tier1_specs.len() + tier2_specs.len()));
+    let mut runs_exceeded = false;
+    let mut raw_evals = 0usize;
+
+    'specs: for (pos, loc, loc_num, loc_mult, has_frnn, ys) in
+        tier1_specs.into_iter().chain(tier2_specs.into_iter())
+    {
+        if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {
+            runs_exceeded = true;
+            break 'specs;
+        }
         let fc = run_spec_to_free_cond(pos, loc, ys);
         let ctx = RefContext::from_parts_with_disamb_flag(
             &fmt,
@@ -1317,6 +1434,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             pos,
             loc,
             loc_num,
+            loc_mult,
             has_frnn,
             ys,
             names_delimiter.clone(),
@@ -1326,10 +1444,11 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         );
         let count = ctx.disamb_count;
         for c in 0..=count {
-            if vec.len() >= MAX_BRANCH_RUNS {
+            if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {
                 runs_exceeded = true;
                 break 'specs;
             }
+            raw_evals += 1;
             let mut cloned = ctx.clone();
             cloned.disamb_count = c;
             let mut state = IrState::new();
@@ -1345,7 +1464,9 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                 ysh_plain_edge.clone(),
                 ysh_edge.clone(),
             );
-            vec.push((fc, ir));
+            if !vec.iter().any(|(_, existing)| existing == &ir) {
+                vec.push((fc, ir));
+            }
         }
     }
 

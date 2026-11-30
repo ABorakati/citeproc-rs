@@ -46,20 +46,44 @@ fn is_plain_html5_text(fragment: &str) -> bool {
 
 impl MicroNode {
     pub fn parse(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
+        Self::parse_with_sup_sub(fragment, options, true)
+    }
+
+    pub fn parse_plain(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
+        Self::parse_with_sup_sub(fragment, options, false)
+    }
+
+    fn parse_with_sup_sub(
+        fragment: &str,
+        options: &IngestOptions,
+        decompose_sup_sub: bool,
+    ) -> Vec<MicroNode> {
+        let to_nodes = |plain: &str| {
+            if decompose_sup_sub {
+                super::superscript::parse_sup_sub(plain)
+            } else if plain.is_empty() {
+                Vec::new()
+            } else {
+                vec![MicroNode::Text(plain.into())]
+            }
+        };
         if options.is_attribute {
             let plain = options.plain(fragment);
-            super::superscript::parse_sup_sub(&plain)
+            to_nodes(&plain)
         } else {
             let result: Vec<MicroNode> = if is_plain_html5_text(fragment) {
                 if fragment.is_empty() {
                     Vec::new()
                 } else {
                     let plain = options.plain(fragment);
-                    super::superscript::parse_sup_sub(&plain)
+                    to_nodes(&plain)
                 }
             } else {
                 let mut tag_parser = TagParser::new(&fragment);
-                tag_parser.walk(&MicroHtmlReader { options })
+                tag_parser.walk(&MicroHtmlReader {
+                    options,
+                    decompose_sup_sub,
+                })
             };
             if options.no_parse_quotes {
                 result
@@ -153,6 +177,7 @@ impl HtmlReader<String> for PlainHtmlReader {
 
 struct MicroHtmlReader<'a> {
     options: &'a IngestOptions,
+    decompose_sup_sub: bool,
 }
 
 impl HtmlReader<MicroNode> for MicroHtmlReader<'_> {
@@ -178,7 +203,13 @@ impl HtmlReader<MicroNode> for MicroHtmlReader<'_> {
 
     fn plain<'input>(&self, s: &'input str) -> Option<Vec<MicroNode>> {
         let plain = self.options.plain(s);
-        Some(super::superscript::parse_sup_sub(&plain))
+        if self.decompose_sup_sub {
+            Some(super::superscript::parse_sup_sub(&plain))
+        } else if plain.is_empty() {
+            Some(Vec::new())
+        } else {
+            Some(vec![MicroNode::Text(plain.into_owned())])
+        }
     }
 }
 
@@ -233,7 +264,10 @@ mod fast_path_equivalence_tests {
 
     fn parse_via_tag_parser(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
         let mut tag_parser = TagParser::new(fragment);
-        let result: Vec<MicroNode> = tag_parser.walk(&MicroHtmlReader { options });
+        let result: Vec<MicroNode> = tag_parser.walk(&MicroHtmlReader {
+            options,
+            decompose_sup_sub: true,
+        });
         if options.no_parse_quotes {
             result
         } else {

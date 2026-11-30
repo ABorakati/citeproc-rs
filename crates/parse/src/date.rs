@@ -130,13 +130,13 @@ impl PartialDate {
 /// - `1..=12` -> calendar month
 /// - `21..=24` -> EDTF seasons 1..=4 (Spring, Summer, Autumn, Winter)
 /// - `13..=16` -> CSL legacy seasons 1..=4
-/// - `17..=18` -> CSL Down Under seasons 1..=2 (Spring, Summer)
+/// - `17..=20` -> CSL Down Under seasons 1..=4 (Spring, Summer, Autumn, Winter)
 fn decode_month_or_season(n: u32) -> Option<(Option<u8>, Option<u8>)> {
     match n {
         1..=12 => Some((Some(n as u8), None)),
         21..=24 => Some((None, Some((n - 20) as u8))),
         13..=16 => Some((None, Some((n - 12) as u8))),
-        17..=18 => Some((None, Some((n - 16) as u8))),
+        17..=20 => Some((None, Some((n - 16) as u8))),
         _ => None,
     }
 }
@@ -192,7 +192,7 @@ fn normalize_japanese_date(input: &str) -> String {
     s = s.replace(['\u{5E74}', '\u{6708}'], "-"); // 年, 月
     s = s.replace('\u{301C}', "/"); // 〜
     s = s.replace("-/", "/");
-    while s.ends_with('-') {
+    while s.ends_with(['-', '.', '\u{3002}']) {
         s.pop();
     }
     s
@@ -254,14 +254,17 @@ fn strip_fuzzy_markers(s: &str) -> (&str, bool) {
 /// - `YYYY/MM/DD`, `MM/DD/YYYY`, `DD/MM/YYYY`, `MM-DD-YYYY`, `DD-MM-YYYY`, `M-YYYY`
 /// - EDTF uncertainty markers `?`, `~`, `%` anywhere at part boundaries.
 fn parse_edtf_or_numeric_single(input: &str) -> Option<ParsedDatePart> {
-    let (cleaned, mut circa) = strip_fuzzy_markers(input);
+    let no_time = strip_time_component(input.trim());
+    let (cleaned, mut circa) = strip_fuzzy_markers(no_time);
     if cleaned.is_empty() {
         return None;
     }
 
-    // Optional leading minus for negative/BCE years (e.g., `-0044`, `-5`, `-0044-03-15`).
+    // Optional leading minus/plus for signed years (e.g., `-0044`, `+2020`, `-5`, `-0044-03-15`).
     let (negative, body) = if let Some(rest) = cleaned.strip_prefix('-') {
         (true, rest)
+    } else if let Some(rest) = cleaned.strip_prefix('+') {
+        (false, rest)
     } else {
         (false, cleaned)
     };
@@ -378,7 +381,11 @@ fn parse_edtf_or_numeric_single(input: &str) -> Option<ParsedDatePart> {
                 // swapping to `DD/MM/YYYY` if first component > 12 (`util_dateparser.js:268`).
                 let year = i32::try_from(v2).ok()?;
                 let (m_raw, d_raw) = if v0 > 12 { (v1, v0) } else { (v0, v1) };
-                let (month, season) = decode_month_or_season(m_raw)?;
+                let (month, season) = if m_raw == 0 {
+                    (None, None)
+                } else {
+                    decode_month_or_season(m_raw)?
+                };
                 let day = if d_raw == 0 {
                     None
                 } else if d_raw <= 31 {
@@ -533,8 +540,8 @@ fn find_numeric_range_hyphen(s: &str) -> Option<usize> {
         if bytes[i] == b'-' {
             let (left, _) = strip_fuzzy_markers(&s[..i]);
             let (right, _) = strip_fuzzy_markers(&s[i + 1..]);
-            let left_digits = left.strip_prefix('-').unwrap_or(left);
-            let right_digits = right.strip_prefix('-').unwrap_or(right);
+            let left_digits = left.strip_prefix(['-', '+']).unwrap_or(left);
+            let right_digits = right.strip_prefix(['-', '+']).unwrap_or(right);
             if left_digits.len() == 4
                 && left_digits.bytes().all(|b| b.is_ascii_digit())
                 && right_digits.len() == 4
@@ -614,7 +621,8 @@ fn parse_day_or_number_token(tok: &str) -> Option<(&str, i32)> {
 /// Parse one side of a natural-language date into a [`PartialDate`].
 fn parse_natural_side(side: &str) -> PartialDate {
     let mut acc = PartialDate::default();
-    let cleaned = side.replace([',', ';'], " ");
+    let no_time = strip_time_component(side.trim());
+    let cleaned = no_time.replace([',', ';'], " ");
 
     for raw_tok in cleaned.split_whitespace() {
         let (tok, fuzzy) = strip_fuzzy_markers(raw_tok);
@@ -708,11 +716,19 @@ fn parse_natural_side(side: &str) -> PartialDate {
             }
         }
 
-        // Negative year token (e.g., `-44` or `-0044`).
+        // Signed year token (e.g., `-44`, `-0044`, `+0500`, `+2020`).
         if let Some(rest) = tok.strip_prefix('-') {
             if !rest.is_empty() && rest.len() <= 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
                 if let Ok(num) = rest.parse::<i32>() {
                     acc.year = Some(-num.abs());
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = tok.strip_prefix('+') {
+            if !rest.is_empty() && rest.len() <= 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(num) = rest.parse::<i32>() {
+                    acc.year = Some(num.abs());
                     continue;
                 }
             }
@@ -754,9 +770,13 @@ fn parse_natural_side(side: &str) -> PartialDate {
                 };
                 acc.year = Some(y);
             } else if let Some(prev) = acc.pending_number.replace(num) {
-                // Two non-4-digit numbers on the same side: if day unset and prev is a day, keep it.
+                // Two non-4-digit numbers on the same side:
+                // - `"12 May 500"`: `prev` is day (1..=31), `num` stays pending as year
+                // - `"500 May 12"`: `prev` is year (> 31), `num` (1..=31) stays pending as day
                 if acc.day.is_none() && (1..=31).contains(&prev) {
                     acc.day = Some(prev as u8);
+                } else if acc.year.is_none() && (1..=31).contains(&num) {
+                    acc.year = Some(prev);
                 } else {
                     acc.invalid = true;
                 }
@@ -840,10 +860,10 @@ pub fn parse_raw_date(raw: &str) -> ParsedDate {
         };
     }
 
-    // Preprocess Japanese kanji / imperial era dates, strip clock times, normalize dashes.
+    // Preprocess Japanese kanji / imperial era dates and normalize dashes.
+    // Time components (`T...`, `HH:MM:SS`) are stripped per-side so timestamp ranges stay intact.
     let jp_norm = normalize_japanese_date(trimmed);
-    let no_time = strip_time_component(&jp_norm);
-    let normalized = no_time.replace(['\u{2013}', '\u{2014}'], "-");
+    let normalized = jp_norm.replace(['\u{2013}', '\u{2014}'], "-");
 
     // Fast path: ISO 8601 / EDTF / pure numeric dates and ranges.
     if let Some(parsed) = try_parse_edtf(&normalized) {
@@ -1260,6 +1280,80 @@ mod tests {
                 text: "---///???~~~".to_string(),
                 circa: false,
             }
+        );
+    }
+
+    #[test]
+    fn test_audit_hardening_date_edge_cases() {
+        // Down Under seasons 19..=20
+        assert_eq!(
+            parse_raw_date("2020-19"),
+            ParsedDate::Single(part(2020, None, None, Some(3), false))
+        );
+        assert_eq!(
+            parse_raw_date("2020-20"),
+            ParsedDate::Single(part(2020, None, None, Some(4), false))
+        );
+
+        // Timestamp ranges strip T... per-side rather than truncating the range
+        assert_eq!(
+            parse_raw_date("2020-05-01T12:00:00Z/2020-05-03T18:30:00Z"),
+            ParsedDate::Range(
+                part(2020, Some(5), Some(1), None, false),
+                part(2020, Some(5), Some(3), None, false),
+            )
+        );
+        assert_eq!(
+            parse_raw_date("2020-05-01T12:00:00Z - 2020-05-03T18:30:00Z"),
+            ParsedDate::Range(
+                part(2020, Some(5), Some(1), None, false),
+                part(2020, Some(5), Some(3), None, false),
+            )
+        );
+        assert_eq!(
+            parse_raw_date("2013-02-16 10:10:56/2013-02-18 12:00:00"),
+            ParsedDate::Range(
+                part(2013, Some(2), Some(16), None, false),
+                part(2013, Some(2), Some(18), None, false),
+            )
+        );
+
+        // Leading `+` year and `00/00/YYYY`
+        assert_eq!(
+            parse_raw_date("+2020"),
+            ParsedDate::Single(part(2020, None, None, None, false))
+        );
+        assert_eq!(
+            parse_raw_date("+2020-05-12"),
+            ParsedDate::Single(part(2020, Some(5), Some(12), None, false))
+        );
+        assert_eq!(
+            parse_raw_date("00/00/2020"),
+            ParsedDate::Single(part(2020, None, None, None, false))
+        );
+        assert_eq!(
+            parse_raw_date("00-00-1999"),
+            ParsedDate::Single(part(1999, None, None, None, false))
+        );
+
+        // 3-digit year before day (`"500 May 12"`)
+        assert_eq!(
+            parse_raw_date("500 May 12"),
+            ParsedDate::Single(part(500, Some(5), Some(12), None, false))
+        );
+
+        // Trailing `.` / `。` on Japanese dates
+        assert_eq!(
+            parse_raw_date("2020年5月1日."),
+            ParsedDate::Single(part(2020, Some(5), Some(1), None, false))
+        );
+        assert_eq!(
+            parse_raw_date("明治30年5月1日."),
+            ParsedDate::Single(part(1897, Some(5), Some(1), None, false))
+        );
+        assert_eq!(
+            parse_raw_date("2020年5月."),
+            ParsedDate::Single(part(2020, Some(5), None, None, false))
         );
     }
 }

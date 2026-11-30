@@ -69,7 +69,6 @@ const DATE_VARIABLES: &[&str] = &[
 /// plus `authority` and `editortranslator` from CSL-M/CSL-JSON).
 const NAME_VARIABLES: &[&str] = &[
     "author",
-    "authority",
     "chair",
     "collection-editor",
     "commenter",
@@ -164,7 +163,11 @@ fn normalize_key(raw_key: &str) -> Option<String> {
         // Keep `archive_location` as-is if already underscore, or keep hyphens/underscores
         // Wait: in `citeproc-js` `[\-_a-z]+` preserves `-` and `_` as-is, except
         // human-readable keys with spaces/capitals normalize spaces/underscores to hyphens.
-        return Some(canonicalize_ordinary_key(raw_key));
+        let canon = canonicalize_ordinary_key(raw_key);
+        if canon == "note" {
+            return None;
+        }
+        return Some(canon);
     }
     if is_upper_acronym {
         let lower = raw_key.to_ascii_lowercase();
@@ -284,7 +287,6 @@ fn is_known_ordinary_variable(key: &str) -> bool {
             | "locator"
             | "locator-extra"
             | "medium"
-            | "note"
             | "number"
             | "number-of-pages"
             | "number-of-volumes"
@@ -495,12 +497,8 @@ pub fn parse_note_field_hacks(note: &str) -> ParsedExtra {
             parsed.csl_type = Some(val);
             lines[i].clear();
         } else if is_date_variable(&key) {
-            // Keep first or allow override? In citeproc-js, `parseNoteFieldHacks` overwrites
-            // on Item[key] when `allowDateOverride` is true, or sets if missing. Recording
-            // in order (or updating existing entry) preserves latest/exact value.
-            if let Some(existing) = parsed.dates.iter_mut().find(|(k, _)| k == &key) {
-                existing.1 = val;
-            } else {
+            // First wins for duplicate date lines (matching `citeproc-js/src/load.js:470`).
+            if !parsed.dates.iter().any(|(k, _)| k == &key) {
                 parsed.dates.push((key, val));
             }
             lines[i].clear();
@@ -943,5 +941,43 @@ My plain note";
             extract_page_first("70\\-72-83\\-84"),
             Some("70\\-72-83\\-84".to_owned())
         );
+    }
+
+    #[test]
+    fn test_note_lines_preserved_authority_ordinary_and_first_date_wins() {
+        // "Note: ..." must be preserved in remaining_note, never deleted as a field override
+        let p1 = parse_note_field_hacks("Note: see appendix");
+        assert!(p1.ordinary.is_empty());
+        assert_eq!(p1.remaining_note.as_deref(), Some("Note: see appendix"));
+
+        // Lowercase "note: ..." must also be preserved in remaining_note
+        let p1_lower = parse_note_field_hacks("note: see appendix");
+        assert!(p1_lower.ordinary.is_empty());
+        assert_eq!(p1_lower.remaining_note.as_deref(), Some("note: see appendix"));
+
+        // Extracted field followed by "Note: ..." preserves the Note line
+        let p2 = parse_note_field_hacks("DOI: 10.1/2\nNote: see appendix");
+        assert_eq!(
+            p2.ordinary,
+            vec![("DOI".to_owned(), "10.1/2".to_owned())]
+        );
+        assert_eq!(p2.remaining_note.as_deref(), Some("Note: see appendix"));
+
+        // "authority: ..." is an ordinary CSL variable, NOT a name variable
+        let p3 = parse_note_field_hacks("authority: Supreme Court");
+        assert!(p3.names.is_empty());
+        assert_eq!(
+            p3.ordinary,
+            vec![("authority".to_owned(), "Supreme Court".to_owned())]
+        );
+        assert_eq!(p3.remaining_note, None);
+
+        // Duplicate date lines: first wins (citeproc-js/src/load.js:470)
+        let p4 = parse_note_field_hacks("original-date: 1964\noriginal-date: 1999");
+        assert_eq!(
+            p4.dates,
+            vec![("original-date".to_owned(), "1964".to_owned())]
+        );
+        assert_eq!(p4.remaining_note, None);
     }
 }

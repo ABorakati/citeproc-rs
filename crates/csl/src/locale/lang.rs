@@ -172,7 +172,7 @@ pub enum IsoLang {
     Chinese,
     #[strum(serialize = "fr", serialize = "fra")]
     French,
-    #[strum(serialize = "es", serialize = "esp")]
+    #[strum(serialize = "es", serialize = "spa")]
     Spanish,
     #[strum(serialize = "ja", serialize = "jpn")]
     Japanese,
@@ -271,6 +271,72 @@ struct InlineIter {
 
 use std::mem;
 
+/// Returns the primary CSL dialect country subtag for an ISO language, if one exists.
+///
+/// Mirrors `CSL.LANG_BASES` and bundled CSL locales:
+/// - `Some(Some(country))`: primary dialect is `lang-COUNTRY` (e.g. `de -> de-DE`, `es -> es-ES`, `nl -> nl-NL`).
+/// - `Some(None)`: primary dialect is bare `lang` (e.g. `ar`, `eu`, `la`).
+/// - `None`: no known primary dialect (falls straight back to `en-US`).
+fn primary_dialect_country(lang: &IsoLang) -> Option<Option<IsoCountry>> {
+    use self::IsoCountry as C;
+    use self::IsoLang as L;
+    match lang {
+        L::English => Some(Some(C::US)),
+        L::Deutsch => Some(Some(C::DE)),
+        L::French => Some(Some(C::FR)),
+        L::Portuguese => Some(Some(C::PT)),
+        L::Spanish => Some(Some(C::ES)),
+        L::Chinese => Some(Some(C::CN)),
+        L::Japanese => Some(Some(C::JP)),
+        L::Arabic => Some(None),
+        L::Klingon => None,
+        L::Other(code) => match code.as_str() {
+            "af" => Some(Some(C::Other("ZA".into()))),
+            "bal" | "brh" | "pa" => Some(Some(C::Other("PK".into()))),
+            "bg" => Some(Some(C::Other("BG".into()))),
+            "ca" => Some(Some(C::Other("AD".into()))),
+            "cs" => Some(Some(C::Other("CZ".into()))),
+            "cy" => Some(Some(C::GB)),
+            "da" => Some(Some(C::Other("DK".into()))),
+            "el" => Some(Some(C::Other("GR".into()))),
+            "et" => Some(Some(C::Other("EE".into()))),
+            "eu" | "la" => Some(None),
+            "fa" => Some(Some(C::Other("IR".into()))),
+            "fi" => Some(Some(C::Other("FI".into()))),
+            "gl" => Some(Some(C::ES)),
+            "he" => Some(Some(C::Other("IL".into()))),
+            "hi" => Some(Some(C::Other("IN".into()))),
+            "hr" => Some(Some(C::Other("HR".into()))),
+            "hu" => Some(Some(C::Other("HU".into()))),
+            "hy" => Some(Some(C::Other("AM".into()))),
+            "id" => Some(Some(C::Other("ID".into()))),
+            "is" => Some(Some(C::Other("IS".into()))),
+            "it" | "lij" => Some(Some(C::Other("IT".into()))),
+            "km" => Some(Some(C::Other("KH".into()))),
+            "ko" => Some(Some(C::Other("KR".into()))),
+            "lt" => Some(Some(C::Other("LT".into()))),
+            "lv" => Some(Some(C::Other("LV".into()))),
+            "mn" => Some(Some(C::Other("MN".into()))),
+            "ms" => Some(Some(C::Other("MY".into()))),
+            "nb" | "nn" => Some(Some(C::Other("NO".into()))),
+            "nl" => Some(Some(C::Other("NL".into()))),
+            "pl" => Some(Some(C::Other("PL".into()))),
+            "ro" => Some(Some(C::Other("RO".into()))),
+            "ru" => Some(Some(C::Other("RU".into()))),
+            "sk" => Some(Some(C::Other("SK".into()))),
+            "sl" => Some(Some(C::Other("SI".into()))),
+            "sr" => Some(Some(C::Other("Cyrl-RS".into()))),
+            "sv" => Some(Some(C::Other("SE".into()))),
+            "th" => Some(Some(C::Other("TH".into()))),
+            "tl" => Some(Some(C::Other("PH".into()))),
+            "tr" => Some(Some(C::Other("TR".into()))),
+            "uk" => Some(Some(C::Other("UA".into()))),
+            "vi" => Some(Some(C::Other("VN".into()))),
+            _ => None,
+        },
+    }
+}
+
 impl Iterator for FileIter {
     type Item = Lang;
     fn next(&mut self) -> Option<Lang> {
@@ -280,12 +346,15 @@ impl Iterator for FileIter {
         let next = self.current.as_ref().and_then(|curr| match curr {
             // Technically speaking most countries' English dialects are closer to en-GB than en-US,
             // but predictably implementing the spec is more important.
-            Iso(English, Some(co)) if *co != US => Some(Iso(English, Some(US))),
             Iso(English, Some(US)) => None,
-            Iso(Deutsch, Some(co)) if *co != DE => Some(Iso(Deutsch, Some(DE))),
-            Iso(French, Some(co)) if *co != FR => Some(Iso(French, Some(FR))),
-            Iso(Portuguese, Some(co)) if *co != PT => Some(Iso(Portuguese, Some(PT))),
-            Iso(Chinese, Some(TW)) => Some(Iso(Chinese, Some(CN))),
+            Iso(lang, co) => {
+                if let Some(primary) = primary_dialect_country(lang) {
+                    if *co != primary {
+                        return Some(Iso(lang.clone(), primary));
+                    }
+                }
+                Some(Iso(English, Some(US)))
+            }
             _ => Some(Iso(English, Some(US))),
         });
         mem::replace(&mut self.current, next)
@@ -512,7 +581,42 @@ fn lang_from_str() {
         Ok(Lang::Iso(IsoLang::Other("ko".into()), None))
     );
 
+    // ISO 639-3 Spanish is `spa`
+    assert_eq!(Lang::from_str("spa"), Ok(Lang::Iso(IsoLang::Spanish, None)));
+    assert_eq!(
+        Lang::from_str("spa-MX"),
+        Ok(Lang::Iso(IsoLang::Spanish, Some(IsoCountry::Other("MX".into()))))
+    );
+
     // Non-language garbage must still fail
     assert!(Lang::from_str("English").is_err());
     assert!(Lang::from_str("garbage").is_err());
+}
+
+#[test]
+fn test_file_iter_primary_dialects_and_bare_subtags() {
+    let to_tags = |s: &str| -> Vec<String> {
+        Lang::from_str(s)
+            .unwrap()
+            .file_iter()
+            .map(|l| l.to_string())
+            .collect()
+    };
+
+    assert_eq!(to_tags("es-MX"), vec!["es-MX", "es-ES", "en-US"]);
+    assert_eq!(to_tags("es"), vec!["es", "es-ES", "en-US"]);
+    assert_eq!(to_tags("nl-BE"), vec!["nl-BE", "nl-NL", "en-US"]);
+    assert_eq!(to_tags("it-CH"), vec!["it-CH", "it-IT", "en-US"]);
+    assert_eq!(to_tags("sv-FI"), vec!["sv-FI", "sv-SE", "en-US"]);
+    assert_eq!(to_tags("de"), vec!["de", "de-DE", "en-US"]);
+    assert_eq!(to_tags("fr"), vec!["fr", "fr-FR", "en-US"]);
+    assert_eq!(to_tags("pt"), vec!["pt", "pt-PT", "en-US"]);
+    assert_eq!(to_tags("zh"), vec!["zh", "zh-CN", "en-US"]);
+    assert_eq!(to_tags("sr"), vec!["sr", "sr-Cyrl-RS", "en-US"]);
+    assert_eq!(to_tags("sr-Latn-RS"), vec!["sr-Latn-RS", "sr-Cyrl-RS", "en-US"]);
+    assert_eq!(to_tags("sr-Cyrl-RS"), vec!["sr-Cyrl-RS", "en-US"]);
+    assert_eq!(to_tags("ar-EG"), vec!["ar-EG", "ar", "en-US"]);
+    assert_eq!(to_tags("ar"), vec!["ar", "en-US"]);
+    assert_eq!(to_tags("en-US"), vec!["en-US"]);
+    assert_eq!(to_tags("en"), vec!["en", "en-US"]);
 }

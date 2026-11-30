@@ -374,7 +374,7 @@ enum IterState {
     TriedFull,
 }
 
-/// Split `given_name` on ASCII spaces outside `<...>` HTML tags so attributes
+/// Split `given_name` on Unicode whitespace outside `<...>` HTML tags so attributes
 /// such as `<span style="font-variant: small-caps;">John</span>` are never split.
 fn split_words_preserving_tags(given_name: &str) -> Vec<&str> {
     let mut words = Vec::new();
@@ -384,11 +384,11 @@ fn split_words_preserving_tags(given_name: &str) -> Vec<&str> {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
-            ' ' if !in_tag => {
+            c if c.is_whitespace() && !in_tag => {
                 if start < idx {
                     words.push(&given_name[start..idx]);
                 }
-                start = idx + 1;
+                start = idx + c.len_utf8();
             }
             _ => {}
         }
@@ -599,5 +599,17 @@ fn test_lowercase_hyphenated_given_names() {
     // name_LowercaseSurnameSuffix.txt: initialize="true", initialize-with-hyphen="true"
     assert_eq!(initialize("Guo-ping", true, Some(""), true), "G");
     assert_eq!(initialize("Joon-ho", true, Some(""), true), "J");
+}
+
+#[test]
+fn test_unicode_whitespace_splitting() {
+    assert_eq!(
+        initialize("John\u{00A0}Quiggly", true, Some(". "), true),
+        "J. Q."
+    );
+    assert_eq!(
+        initialize("<b>John</b>\tQuiggly", true, Some(". "), true),
+        "<b>J.</b> Q."
+    );
 }
 

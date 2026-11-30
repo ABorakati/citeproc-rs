@@ -609,3 +609,30 @@ test_parse!(
         assert_eq!(r.custom("count"), Some("7"));
     }
 );
+
+test_parse!(
+    note_colon_preserved_and_authority_extracted,
+    r#" {
+        "id": "ITEM-NOTE-1",
+        "type": "legal_case",
+        "note": "DOI: 10.1/2\nauthority: Supreme Court\nNote: see appendix"
+    } "#,
+    |r: Reference| {
+        assert_key_deref!(r.ordinary, Variable::DOI, Some("10.1/2"));
+        assert_key_deref!(r.ordinary, Variable::Authority, Some("Supreme Court"));
+        assert_key_deref!(r.ordinary, Variable::Note, Some("Note: see appendix"));
+    }
+);
+
+test_parse!(
+    note_only_colon_preserved,
+    r#" {
+        "id": "ITEM-NOTE-2",
+        "type": "book",
+        "note": "Note: see appendix"
+    } "#,
+    |r: Reference| {
+        assert_key_deref!(r.ordinary, Variable::Note, Some("Note: see appendix"));
+    }
+);
+

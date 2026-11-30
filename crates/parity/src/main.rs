@@ -36,6 +36,15 @@ impl DirLocaleFetcher {
             cache: RwLock::new(HashMap::new()),
         }
     }
+
+    fn load_locale_file(&self, tag: &str) -> Option<String> {
+        let filename = format!("locales-{}.xml", tag);
+        let path = self.locales_dir.join(&filename);
+        match fs::read_to_string(&path) {
+            Ok(xml) if citeproc_db::parse_locale_cached(&xml).is_ok() => Some(xml),
+            _ => None,
+        }
+    }
 }
 
 impl LocaleFetcher for DirLocaleFetcher {
@@ -47,12 +56,17 @@ impl LocaleFetcher for DirLocaleFetcher {
             }
         }
 
-        let filename = format!("locales-{}.xml", key);
-        let path = self.locales_dir.join(&filename);
-        let loaded = match fs::read_to_string(&path) {
-            Ok(xml) if citeproc_db::parse_locale_cached(&xml).is_ok() => Some(xml),
-            _ => None,
-        };
+        let mut loaded = self.load_locale_file(&key);
+        // Only fall back via `lang_base` when `key` is a bare primary tag without `-`,
+        // so region-qualified exact locales (e.g. `en-GB`) are never shadowed by a base
+        // dialect file (e.g. `locales-en-US.xml`) in `--locales-dir`.
+        if loaded.is_none() && !key.contains('-') {
+            if let Some(base) = citeproc::engine::lang_base(&key) {
+                if base != key {
+                    loaded = self.load_locale_file(base);
+                }
+            }
+        }
 
         if let Ok(mut guard) = self.cache.write() {
             guard.insert(key, loaded.clone());
@@ -200,13 +214,11 @@ fn normalize_csl_json_value(val: &Value, forced_id: &str) -> Value {
 
     obj.insert("id".to_owned(), Value::String(forced_id.to_owned()));
 
-    let valid_type = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .filter(|s| CslType::get_attr(s, &features).is_ok())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "article".to_owned());
-    obj.insert("type".to_owned(), Value::String(valid_type));
+    // Preserve unknown/custom `type` strings so `citeproc-io` populates `Reference.custom_type`
+    // instead of clobbering them to `"article"`. Only remove explicit `null`.
+    if matches!(obj.get("type"), Some(Value::Null)) {
+        obj.remove("type");
+    }
 
     let keys: Vec<String> = obj.keys().cloned().collect();
     for k in keys {
@@ -261,6 +273,16 @@ fn parse_csl_json_item(val: &Value, idx: usize) -> Reference {
             _ => None,
         })
         .unwrap_or_else(|| format!("item-{}", idx));
+
+    // Try direct deserialization after ensuring `id` is present so valid items without
+    // a string `id` still preserve `custom_type` and custom fields directly.
+    if let Some(obj) = val.as_object() {
+        let mut with_id = obj.clone();
+        with_id.insert("id".to_owned(), Value::String(id.clone()));
+        if let Ok(refr) = serde_json::from_value::<Reference>(Value::Object(with_id)) {
+            return refr;
+        }
+    }
 
     let normalized = normalize_csl_json_value(val, &id);
     if let Ok(refr) = serde_json::from_value::<Reference>(normalized.clone()) {
@@ -804,7 +826,12 @@ mod tests {
 <locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
   <terms><term name="and">OVERRIDE_AND</term></terms>
 </locale>"#;
+        let custom_fr = r#"<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="fr-FR">
+  <terms><term name="and">OVERRIDE_FR_ET</term></terms>
+</locale>"#;
         fs::write(dir.join("locales-en-US.xml"), custom_en).unwrap();
+        fs::write(dir.join("locales-fr-FR.xml"), custom_fr).unwrap();
 
         let fetcher = build_locale_fetcher(Some(dir.clone()));
 
@@ -812,15 +839,43 @@ mod tests {
         let en = fetcher.fetch_string(&Lang::en_us()).unwrap().unwrap();
         assert!(en.contains("OVERRIDE_AND"));
 
-        // Missing locale in override dir falls back cleanly to bundled 63 CSL 1.0.2 locales.
-        let fr = fetcher
-            .fetch_string(&Lang::from_str("fr-FR").unwrap())
+        // Bare primary tag "fr" falls back to locales-fr-FR.xml in --locales-dir.
+        let fr_bare = fetcher
+            .fetch_string(&Lang::from_str("fr").unwrap())
             .unwrap()
             .unwrap();
-        assert!(csl::Locale::parse(&fr).is_ok());
-        assert!(fr.contains("et"));
+        assert!(fr_bare.contains("OVERRIDE_FR_ET"));
+
+        // Region-qualified en-GB must NOT be shadowed by locales-en-US.xml in --locales-dir.
+        let en_gb = fetcher
+            .fetch_string(&Lang::from_str("en-GB").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!en_gb.contains("OVERRIDE_AND"));
+        assert!(en_gb.contains("xml:lang=\"en-GB\""));
+
+        // Missing locale in override dir falls back cleanly to bundled 63 CSL 1.0.2 locales.
+        let de = fetcher
+            .fetch_string(&Lang::from_str("de-DE").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(csl::Locale::parse(&de).is_ok());
+        assert!(de.contains("und"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_csl_json_item_preserves_custom_type() {
+        let item = json!({
+            "id": "CUSTOM-1",
+            "type": "clinical-guideline",
+            "title": 123,
+            "publisher": null
+        });
+        let refr = parse_csl_json_item(&item, 0);
+        assert_eq!(refr.id.as_ref(), "CUSTOM-1");
+        assert_eq!(refr.custom_type.as_deref(), Some("clinical-guideline"));
     }
 
     #[test]

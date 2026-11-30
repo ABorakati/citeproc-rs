@@ -809,4 +809,57 @@ fn test_empty_delimiter_group_preserves_year_suffix_dfa() {
     );
 }
 
+#[test]
+fn test_global_with_initials_three_same_surname_authors_no_rollback() {
+    let mut db = MockProcessor::new();
+    db.set_style_text(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-givenname="true" givenname-disambiguation-rule="all-names-with-initials">
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <names variable="author">
+          <name form="short" initialize-with=". "/>
+        </names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+</style>"#,
+    );
+    let mk_ref = |id: &str, given: &str, year: i32| {
+        let mut r = Reference::empty(id.into(), CslType::Book);
+        r.name.insert(
+            csl::NameVariable::Author,
+            vec![citeproc_io::Name::Person(citeproc_io::PersonName {
+                family: Some("Smith".into()),
+                given: Some(given.into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        r.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)),
+        );
+        r
+    };
+    db.insert_references(vec![
+        mk_ref("r1", "Alice", 2020),
+        mk_ref("r2", "John", 2021),
+        mk_ref("r3", "James", 2022),
+    ]);
+    use citeproc_db::ClusterId;
+    let c1 = ClusterId::new(1);
+    db.init_clusters(vec![(
+        c1,
+        ClusterNumber::InText(1),
+        vec![Cite::basic("r1"), Cite::basic("r2"), Cite::basic("r3")],
+    )]);
+    db.set_clusters_ordered(std::sync::Arc::new(vec![c1]));
+
+    let out = db.built_cluster(c1);
+    assert_eq!(out.as_str(), "A. Smith 2020; J. Smith 2021; J. Smith 2022");
+}
+
 

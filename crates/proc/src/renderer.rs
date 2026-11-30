@@ -132,24 +132,43 @@ impl<'a, O: OutputFormat, I: OutputFormat> GenericContext<'a, O, I> {
 
 pub struct Renderer<'a, O: OutputFormat, Custom: OutputFormat = O> {
     ctx: GenericContext<'a, O, Custom>,
+    strip_periods: bool,
 }
 
 impl<'c, O: OutputFormat> Renderer<'c, O, O> {
     pub fn refr(c: &'c RefContext<'c, O>) -> Self {
         Renderer {
             ctx: GenericContext::Ref(c),
+            strip_periods: false,
         }
     }
 }
 
 impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
     pub fn gen(ctx: GenericContext<'c, O, I>) -> Renderer<'c, O, I> {
-        Renderer { ctx }
+        Renderer {
+            ctx,
+            strip_periods: false,
+        }
     }
     pub fn cite(c: &'c CiteContext<'c, O, I>) -> Self {
         Renderer {
             ctx: GenericContext::Cit(c),
+            strip_periods: false,
         }
+    }
+
+    pub fn with_strip_periods(mut self, strip_periods: bool) -> Self {
+        self.strip_periods = strip_periods;
+        self
+    }
+
+    pub fn is_english(&self) -> bool {
+        self.ctx.is_english()
+    }
+
+    pub fn effective_locale(&self) -> Option<csl::Atom> {
+        self.ctx.effective_locale()
     }
 
     #[inline]
@@ -210,6 +229,16 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
 
     /// With variable="locator", this assumes ctx has a locator_type and will panic otherwise.
     pub fn number(&self, number: &NumberElement, val: &NumericValue<'_>) -> O::Build {
+        self.number_inner(number, val, false, false)
+    }
+
+    fn number_inner(
+        &self,
+        number: &NumberElement,
+        val: &NumericValue<'_>,
+        quotes: bool,
+        strip_periods: bool,
+    ) -> O::Build {
         let locale = self.ctx.locale();
         debug!("number {:?}", val);
         let prf = self.page_range_format(number.variable);
@@ -257,13 +286,14 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         let options = IngestOptions {
             text_case: number.text_case,
             quotes: self.quotes(),
+            strip_periods: strip_periods || self.strip_periods,
             is_english,
             locale,
             ..Default::default()
         };
         let b = fmt.ingest(&string, &options);
         let b = fmt.with_format(b, number.formatting);
-        let b = fmt.affixed(b, number.affixes.as_ref());
+        let b = fmt.affixed_quoted(b, number.affixes.as_ref(), self.quotes_if(quotes));
         fmt.with_display(b, number.display, self.ctx.in_bibliography())
     }
 
@@ -306,7 +336,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 text_case: text.text_case,
                 display: text.display,
             };
-            self.number(&number, val)
+            self.number_inner(&number, val, text.quotes, text.strip_periods)
         } else {
             self.text_variable(text, StandardVariable::Number(variable), val.verbatim())
         }
@@ -325,7 +355,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             },
             text_case: text.text_case,
             quotes: self.quotes(),
-            strip_periods: text.strip_periods,
+            strip_periods: text.strip_periods || self.strip_periods,
             is_english: self.ctx.is_english(),
             locale: self.ctx.effective_locale(),
             ..Default::default()
@@ -341,7 +371,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         let options = IngestOptions {
             text_case: text.text_case,
             quotes: self.quotes(),
-            strip_periods: text.strip_periods,
+            strip_periods: text.strip_periods || self.strip_periods,
             is_english: self.ctx.is_english(),
             locale: self.ctx.effective_locale(),
             ..Default::default()
@@ -357,7 +387,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         let options = IngestOptions {
             text_case: text.text_case,
             quotes: self.quotes(),
-            strip_periods: text.strip_periods,
+            strip_periods: text.strip_periods || self.strip_periods,
             is_english,
             locale,
             ..Default::default()
@@ -380,7 +410,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 let options = IngestOptions {
                     text_case: text.text_case,
                     quotes: self.quotes(),
-                    strip_periods: text.strip_periods,
+                    strip_periods: text.strip_periods || self.strip_periods,
                     is_english,
                     locale: eff_locale,
                     ..Default::default()
@@ -405,7 +435,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 let options = IngestOptions {
                     text_case: text.text_case,
                     quotes: self.quotes(),
-                    strip_periods: text.strip_periods,
+                    strip_periods: text.strip_periods || self.strip_periods,
                     is_english,
                     locale: eff_locale,
                     ..Default::default()
@@ -560,7 +590,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     let (is_english, locale) = self.non_variable_case_locale(text_case);
                     let options = IngestOptions {
                         text_case,
-                        strip_periods,
+                        strip_periods: strip_periods || self.strip_periods,
                         quotes: self.quotes(),
                         is_english,
                         locale,
@@ -616,7 +646,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             let (is_english, locale) = self.non_variable_case_locale(label.text_case);
             let options = IngestOptions {
                 text_case: label.text_case,
-                strip_periods: label.strip_periods,
+                strip_periods: label.strip_periods || self.strip_periods,
                 quotes: self.quotes(),
                 is_english,
                 locale,

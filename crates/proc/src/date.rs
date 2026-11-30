@@ -149,17 +149,18 @@ where
     fn intermediate(
         &self,
         _db: &dyn IrDatabase,
-        _state: &mut IrState,
+        state: &mut IrState,
         ctx: &CiteContext<'c, O, I>,
         arena: &mut IrArena<O>,
     ) -> NodeId {
+        let strip_periods = state.strip_periods();
         let (either, var) = match self {
             BodyDate::Indep(idate) => (
-                intermediate_generic_indep(idate, GenericContext::Cit(ctx), arena),
+                intermediate_generic_indep(idate, GenericContext::Cit(ctx), arena, strip_periods),
                 idate.variable,
             ),
             BodyDate::Local(ldate) => (
-                intermediate_generic_local(ldate, GenericContext::Cit(ctx), arena),
+                intermediate_generic_local(ldate, GenericContext::Cit(ctx), arena, strip_periods),
                 ldate.variable,
             ),
         };
@@ -174,10 +175,11 @@ impl Disambiguation<Markup> for BodyDate {
         &self,
         _db: &dyn IrDatabase,
         ctx: &RefContext<Markup>,
-        _state: &mut IrState,
+        state: &mut IrState,
         stack: Formatting,
     ) -> (RefIR, GroupVars) {
         let _fmt = ctx.format;
+        let strip_periods = state.strip_periods();
         let mut arena = IrArena::new();
         let (either, var) = match self {
             BodyDate::Indep(idate) => (
@@ -185,6 +187,7 @@ impl Disambiguation<Markup> for BodyDate {
                     idate,
                     GenericContext::Ref(ctx),
                     &mut arena,
+                    strip_periods,
                 ),
                 idate.variable,
             ),
@@ -193,6 +196,7 @@ impl Disambiguation<Markup> for BodyDate {
                     ldate,
                     GenericContext::Ref(ctx),
                     &mut arena,
+                    strip_periods,
                 ),
                 ldate.variable,
             ),
@@ -214,6 +218,7 @@ struct GenericDateBits<'a> {
     overall_text_case: TextCase,
     is_english: bool,
     effective_locale: Option<csl::Atom>,
+    strip_periods: bool,
     display: Option<DisplayMode>,
     sorting: bool,
     locale: &'a Locale,
@@ -250,6 +255,8 @@ impl<'a, O: OutputFormat> PartBuilder<'a, O> {
                         formatting: bits.overall_formatting,
                         affixes: bits.overall_affixes.clone(),
                         text_case: bits.overall_text_case,
+                        is_english: bits.is_english,
+                        locale: bits.effective_locale.clone(),
                         display: bits.display,
                         ..Default::default()
                     }),
@@ -302,19 +309,18 @@ impl<'a, O: OutputFormat> PartBuilder<'a, O> {
                 if each.is_empty() {
                     return Either::Build(None);
                 }
-                let mut built = fmt.affixed(
-                    fmt.group(each, "", bits.overall_formatting),
-                    bits.overall_affixes.as_ref(),
-                );
-                let options = IngestOptions {
-                    text_case: bits.overall_text_case,
-                    is_english: bits.is_english,
-                    locale: bits.effective_locale.clone(),
-                    ..Default::default()
-                };
+                let mut inner = fmt.group(each, "", bits.overall_formatting);
                 if bits.overall_text_case != TextCase::None {
-                    fmt.apply_text_case(&mut built, &options);
+                    let options = IngestOptions {
+                        text_case: bits.overall_text_case,
+                        is_english: bits.is_english,
+                        locale: bits.effective_locale.clone(),
+                        ..Default::default()
+                    };
+                    fmt.apply_text_case(&mut inner, &options);
                 }
+                let built = fmt.affixed(inner, bits.overall_affixes.as_ref());
+                let built = fmt.with_display(built, bits.display, true);
                 Either::Build(Some(built))
             }
             PartAccumulator::Seq(seq) => Either::Ir(seq),
@@ -331,6 +337,7 @@ impl<'a> GenericDateBits<'a> {
             overall_text_case: TextCase::None,
             is_english: false,
             effective_locale: None,
+            strip_periods: false,
             display: None,
             sorting: true,
             locale,
@@ -342,6 +349,7 @@ fn intermediate_generic_local<'c, O, I>(
     local: &LocalizedDate,
     ctx: GenericContext<'c, O, I>,
     arena: &mut IrArena<O>,
+    strip_periods: bool,
 ) -> Option<Either<O>>
 where
     O: OutputFormat,
@@ -367,6 +375,7 @@ where
             overall_text_case,
             is_english: ctx.is_english(),
             effective_locale: ctx.effective_locale(),
+            strip_periods,
             display: if ctx.in_bibliography() {
                 local.display
             } else {
@@ -387,7 +396,10 @@ where
                 affixes: part.affixes.clone(),
                 formatting: localized.formatting.or(part.formatting),
                 text_case: localized.text_case.or(part.text_case),
-                range_delimiter: localized.range_delimiter.clone(),
+                range_delimiter: localized
+                    .range_delimiter
+                    .clone()
+                    .or_else(|| part.range_delimiter.clone()),
             };
             parts.push(merged);
         } else {
@@ -411,6 +423,7 @@ fn intermediate_generic_indep<'c, O, I>(
     indep: &IndependentDate,
     ctx: GenericContext<'c, O, I>,
     arena: &mut IrArena<O>,
+    strip_periods: bool,
 ) -> Option<Either<O>>
 where
     O: OutputFormat,
@@ -427,6 +440,7 @@ where
             overall_text_case: indep.text_case,
             is_english: ctx.is_english(),
             effective_locale: ctx.effective_locale(),
+            strip_periods,
             display: if ctx.in_bibliography() {
                 indep.display
             } else {
@@ -460,6 +474,7 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
     let len_hint = parts.len();
     let mut val = ctx.reference().date.get(&var)?.clone();
     let sorting = gen_date.sorting;
+    let strip_periods = gen_date.strip_periods;
     if gen_date.sorting {
         // force range with zeroes on the end date if single
         val = match val {
@@ -476,7 +491,16 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
                     if sorting || matches {
                         let is_filtered =
                             !matches && ctx.sort_key().map_or(false, |k| k.is_macro());
-                        dp_render_either(var, dp, ctx.clone(), arena, single, false, is_filtered)
+                        dp_render_either(
+                            var,
+                            dp,
+                            ctx.clone(),
+                            arena,
+                            single,
+                            AffixStrip::None,
+                            is_filtered,
+                            strip_periods,
+                        )
                     } else {
                         None
                     }
@@ -506,7 +530,23 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
                 do_single(&mut builder, second, &delim, arena);
                 return Some(builder.into_either(fmt));
             }
-            let tokens = DateRangePartsIter::new(gen_date.sorting, parts, selector, first, second);
+            let default_range_delim = gen_date
+                .locale
+                .get_simple_term(SimpleTermSelector::Misc(
+                    MiscTerm::YearRangeDelimiter,
+                    TermFormExtended::Long,
+                ))
+                .map(|tp| tp.singular())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("\u{2013}");
+            let tokens = DateRangePartsIter::new(
+                gen_date.sorting,
+                parts,
+                selector,
+                first,
+                second,
+                default_range_delim,
+            );
             let mut builder = PartBuilder::new(gen_date, len_hint);
             let mut seen_one = false;
             let mut last_rdel = false;
@@ -519,31 +559,33 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
                         builder.push_either(arena, Either::Build(Some(fmt.plain(range_delim))));
                         last_rdel = true;
                     }
-                    DateToken::Part(date, part, is_max_diff) => {
-                        if !last_rdel && seen_one && !delim.is_empty() {
-                            builder.push_either(arena, Either::Build(Some(fmt.plain(&delim))))
-                        }
-                        last_rdel = false;
+                    DateToken::Part(date, part, strip) => {
                         if let Some((_form, either)) = dp_render_either(
                             var,
                             part,
                             ctx.clone(),
                             arena,
                             date,
-                            is_max_diff,
+                            strip,
                             false,
+                            strip_periods,
                         ) {
+                            if !last_rdel && seen_one && !delim.is_empty() {
+                                builder.push_either(arena, Either::Build(Some(fmt.plain(&delim))))
+                            }
+                            last_rdel = false;
+                            seen_one = true;
                             builder.push_either(arena, either);
                         }
                     }
                 }
-                seen_one = true;
             }
             Some(builder.into_either(fmt))
         }
         DateOrRange::Literal { literal, circa: _ } => {
             let options = IngestOptions {
                 text_case: gen_date.overall_text_case,
+                strip_periods: gen_date.strip_periods,
                 is_english: gen_date.is_english,
                 locale: gen_date.effective_locale.clone(),
                 ..Default::default()
@@ -551,16 +593,22 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
             let b = fmt.ingest(&literal, &options);
             let b = fmt.with_format(b, gen_date.overall_formatting);
             let b = fmt.affixed(b, gen_date.overall_affixes.as_ref());
+            let b = fmt.with_display(b, gen_date.display, true);
             Some(Either::Build(Some(b)))
         }
     }
 }
 
-type IsMaxDiff = bool;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AffixStrip {
+    None,
+    Prefix,
+    Suffix,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DateToken<'a> {
-    Part(&'a Date, &'a DatePart, IsMaxDiff),
+    Part(&'a Date, &'a DatePart, AffixStrip),
     RangeDelim(&'a str),
 }
 
@@ -625,6 +673,19 @@ impl WhichDelim {
     }
 }
 
+fn part_has_value(part: &DatePart, date: &Date) -> bool {
+    match part.form {
+        DatePartForm::Day(_) => date.day != 0,
+        DatePartForm::Month(form, _) => match form {
+            MonthForm::Numeric | MonthForm::NumericLeadingZeros => {
+                date.month > 0 && date.month <= 12
+            }
+            _ => date.month > 0 && date.month <= 16,
+        },
+        DatePartForm::Year(_) => date.year != 0,
+    }
+}
+
 impl<'a> DateRangePartsIter<'a> {
     fn new(
         sorting: bool,
@@ -632,36 +693,91 @@ impl<'a> DateRangePartsIter<'a> {
         selector: Option<DateParts>,
         first: &'a Date,
         second: &'a Date,
+        default_range_delim: &'a str,
     ) -> Self {
-        let mut vec = Vec::with_capacity(parts.len() + 2);
+        let mut vec = Vec::with_capacity(parts.len() * 2 + 1);
 
         let max_diff = WhichDelim::diff(parts, selector, sorting, first, second);
-        let matches = |part: &DatePart| {
-            if let Some(selector) = selector {
-                // Don't filter out if we're sorting -- just render zeroes later
-                sorting || dp_matches(part, selector)
-            } else {
-                true
-            }
-        };
-        for part in parts {
-            if !matches(part) {
-                continue;
-            }
-            let is_max_diff = max_diff.matches_form(&part.form);
-            vec.push(DateToken::Part(first, part, is_max_diff));
-            if is_max_diff {
-                let delim = part
-                    .range_delimiter
-                    .as_ref()
-                    .map(|rd| rd.0.as_ref())
-                    .unwrap_or("\u{2013}");
-                vec.push(DateToken::RangeDelim(delim));
-                for p in parts {
-                    if matches(p) && WhichDelim::from_form(&p.form) <= max_diff {
-                        vec.push(DateToken::Part(second, p, false));
-                    }
+        let visible: Vec<&'a DatePart> = parts
+            .iter()
+            .filter(|part| {
+                if let Some(selector) = selector {
+                    // Don't filter out if we're sorting -- just render zeroes later
+                    sorting || dp_matches(part, selector)
+                } else {
+                    true
                 }
+            })
+            .collect();
+
+        // Mirror citeproc-js (`node_datepart.js:127-231`): locate the display-order
+        // span `[first_diff_idx..=last_diff_idx]` of parts `<= max_diff` that actually
+        // have a non-zero value on either side.
+        let diff_span = if max_diff != WhichDelim::None {
+            let mut first_idx = None;
+            let mut last_idx = None;
+            for (i, part) in visible.iter().enumerate() {
+                if WhichDelim::from_form(&part.form) <= max_diff
+                    && (part_has_value(part, first) || part_has_value(part, second))
+                {
+                    if first_idx.is_none() {
+                        first_idx = Some(i);
+                    }
+                    last_idx = Some(i);
+                }
+            }
+            first_idx.zip(last_idx)
+        } else {
+            None
+        };
+
+        if let Some((first_diff_idx, last_diff_idx)) = diff_span {
+            let first_strip_idx = (0..=last_diff_idx)
+                .rev()
+                .find(|&i| part_has_value(visible[i], first))
+                .unwrap_or(last_diff_idx);
+            let second_strip_idx = (first_diff_idx..=last_diff_idx)
+                .find(|&i| part_has_value(visible[i], second))
+                .unwrap_or(first_diff_idx);
+
+            for (i, &part) in visible[..=last_diff_idx].iter().enumerate() {
+                let strip = if i == first_strip_idx {
+                    AffixStrip::Suffix
+                } else {
+                    AffixStrip::None
+                };
+                vec.push(DateToken::Part(first, part, strip));
+            }
+
+            let range_delim = visible[last_diff_idx]
+                .range_delimiter
+                .as_ref()
+                .or_else(|| {
+                    visible[first_diff_idx..=last_diff_idx]
+                        .iter()
+                        .find(|p| max_diff.matches_form(&p.form))
+                        .and_then(|p| p.range_delimiter.as_ref())
+                })
+                .map(|rd| rd.0.as_ref())
+                .unwrap_or(default_range_delim);
+            vec.push(DateToken::RangeDelim(range_delim));
+
+            for (offset, &part) in visible[first_diff_idx..=last_diff_idx].iter().enumerate() {
+                let i = first_diff_idx + offset;
+                let strip = if i == second_strip_idx {
+                    AffixStrip::Prefix
+                } else {
+                    AffixStrip::None
+                };
+                vec.push(DateToken::Part(second, part, strip));
+            }
+
+            for &part in &visible[last_diff_idx + 1..] {
+                vec.push(DateToken::Part(first, part, AffixStrip::None));
+            }
+        } else {
+            for &part in &visible {
+                vec.push(DateToken::Part(first, part, AffixStrip::None));
             }
         }
 
@@ -704,49 +820,63 @@ fn test_range_dp_sequence() {
 
     let first = Date::new(1998, 3, 27);
     let second = Date::new(1998, 3, 29);
-    let iter = DateRangePartsIter::new(false, &parts, None, &first, &second);
+    let iter = DateRangePartsIter::new(false, &parts, None, &first, &second, "\u{2013}");
     assert_eq!(
         iter.collect::<Vec<_>>(),
         vec![
-            DateToken::Part(&first, day, true),
+            DateToken::Part(&first, day, AffixStrip::Suffix),
             DateToken::RangeDelim(".."),
-            DateToken::Part(&second, day, false),
-            DateToken::Part(&first, month, false),
-            DateToken::Part(&first, year, false),
+            DateToken::Part(&second, day, AffixStrip::Prefix),
+            DateToken::Part(&first, month, AffixStrip::None),
+            DateToken::Part(&first, year, AffixStrip::None),
         ]
     );
 
     let first = Date::new(1998, 3, 27);
     let second = Date::new(1998, 4, 29);
-    let iter = DateRangePartsIter::new(false, &parts, None, &first, &second);
+    let iter = DateRangePartsIter::new(false, &parts, None, &first, &second, "\u{2013}");
     assert_eq!(
         iter.collect::<Vec<_>>(),
         vec![
-            DateToken::Part(&first, day, false),
-            DateToken::Part(&first, month, true),
+            DateToken::Part(&first, day, AffixStrip::None),
+            DateToken::Part(&first, month, AffixStrip::Suffix),
             DateToken::RangeDelim("-"),
-            DateToken::Part(&second, day, false),
-            DateToken::Part(&second, month, false),
-            DateToken::Part(&first, &parts[2], false),
+            DateToken::Part(&second, day, AffixStrip::Prefix),
+            DateToken::Part(&second, month, AffixStrip::None),
+            DateToken::Part(&first, &parts[2], AffixStrip::None),
         ]
     );
 
     // Same-year range with date-parts="year" must collapse to a single year without range delimiter.
     let first = Date::new(2020, 3, 10);
     let second = Date::new(2020, 3, 14);
-    let iter = DateRangePartsIter::new(false, &parts, Some(DateParts::Year), &first, &second);
+    let iter = DateRangePartsIter::new(
+        false,
+        &parts,
+        Some(DateParts::Year),
+        &first,
+        &second,
+        "\u{2013}",
+    );
     assert_eq!(
         iter.collect::<Vec<_>>(),
-        vec![DateToken::Part(&first, year, false)]
+        vec![DateToken::Part(&first, year, AffixStrip::None)]
     );
 
     // Same-year, same-month range with date-parts="year-month" also collapses cleanly.
-    let iter = DateRangePartsIter::new(false, &parts, Some(DateParts::YearMonth), &first, &second);
+    let iter = DateRangePartsIter::new(
+        false,
+        &parts,
+        Some(DateParts::YearMonth),
+        &first,
+        &second,
+        "\u{2013}",
+    );
     assert_eq!(
         iter.collect::<Vec<_>>(),
         vec![
-            DateToken::Part(&first, month, false),
-            DateToken::Part(&first, year, false),
+            DateToken::Part(&first, month, AffixStrip::None),
+            DateToken::Part(&first, year, AffixStrip::None),
         ]
     );
 
@@ -758,14 +888,15 @@ fn test_range_dp_sequence() {
         Some(DateParts::YearMonth),
         &first,
         &second_apr,
+        "\u{2013}",
     );
     assert_eq!(
         iter.collect::<Vec<_>>(),
         vec![
-            DateToken::Part(&first, month, true),
+            DateToken::Part(&first, month, AffixStrip::Suffix),
             DateToken::RangeDelim("-"),
-            DateToken::Part(&second_apr, month, false),
-            DateToken::Part(&first, year, false),
+            DateToken::Part(&second_apr, month, AffixStrip::Prefix),
+            DateToken::Part(&first, year, AffixStrip::None),
         ]
     );
 }
@@ -805,6 +936,276 @@ fn test_same_year_localized_range_collapses() {
     assert_eq!(out.as_str(), "2020");
 }
 
+#[cfg(test)]
+mod phase6_date_tests {
+    use crate::prelude::*;
+    use crate::test::MockProcessor;
+    use citeproc_db::{ClusterId, ClusterNumber};
+    use citeproc_io::{Cite, Date, DateOrRange, Reference};
+    use csl::{CslType, DateVariable};
+    use std::sync::Arc;
+
+    fn render_single_cite(style: &str, refr: Reference) -> String {
+        let id = refr.id.clone();
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![refr]);
+        db.set_style_text(style);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic(id.as_ref())],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        db.built_cluster(ClusterId::new(1)).to_string()
+    }
+
+    #[test]
+    fn mdy_dmy_ymd_and_missing_day_date_ranges() {
+        let mdy_style = r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation>
+            <layout>
+              <date variable="issued" form="text"/>
+            </layout>
+          </citation>
+        </style>"#;
+
+        // MDY same-month
+        let mut r = Reference::empty("r1".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2003, 8, 23)),
+        );
+        assert_eq!(render_single_cite(mdy_style, r), "August 3\u{2013}23, 2003");
+
+        // MDY same-year, different-month
+        let mut r = Reference::empty("r2".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2003, 10, 23)),
+        );
+        assert_eq!(
+            render_single_cite(mdy_style, r),
+            "August 3\u{2013}October 23, 2003"
+        );
+
+        // MDY cross-year
+        let mut r = Reference::empty("r3".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2004, 10, 23)),
+        );
+        assert_eq!(
+            render_single_cite(mdy_style, r),
+            "August 3, 2003\u{2013}October 23, 2004"
+        );
+
+        // MDY missing-day range
+        let mut r = Reference::empty("r4".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 0), Date::new(2003, 10, 0)),
+        );
+        assert_eq!(
+            render_single_cite(mdy_style, r),
+            "August\u{2013}October 2003"
+        );
+
+        // MDY asymmetric missing-day range
+        let mut r = Reference::empty("r5".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 0), Date::new(2003, 10, 23)),
+        );
+        assert_eq!(
+            render_single_cite(mdy_style, r),
+            "August\u{2013}October 23, 2003"
+        );
+
+        // DMY with delimiter=" " and missing day (must not emit spurious leading space)
+        let dmy_style = r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation>
+            <layout>
+              <date variable="issued" delimiter=" ">
+                <date-part name="day"/>
+                <date-part name="month"/>
+                <date-part name="year"/>
+              </date>
+            </layout>
+          </citation>
+        </style>"#;
+
+        let mut r = Reference::empty("r6".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2003, 10, 23)),
+        );
+        assert_eq!(
+            render_single_cite(dmy_style, r),
+            "3 August\u{2013}23 October 2003"
+        );
+
+        let mut r = Reference::empty("r7".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 0), Date::new(2003, 10, 0)),
+        );
+        assert_eq!(
+            render_single_cite(dmy_style, r),
+            "August\u{2013}October 2003"
+        );
+
+        // ISO YMD with delimiter="-"
+        let ymd_style = r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation>
+            <layout>
+              <date variable="issued" delimiter="-">
+                <date-part name="year"/>
+                <date-part name="month" form="numeric-leading-zeros"/>
+                <date-part name="day" form="numeric-leading-zeros"/>
+              </date>
+            </layout>
+          </citation>
+        </style>"#;
+
+        let mut r = Reference::empty("r8".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2004, 10, 23)),
+        );
+        assert_eq!(
+            render_single_cite(ymd_style, r),
+            "2003-08-03\u{2013}2004-10-23"
+        );
+
+        let mut r = Reference::empty("r9".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2003, 10, 23)),
+        );
+        assert_eq!(
+            render_single_cite(ymd_style, r),
+            "2003-08-03\u{2013}10-23"
+        );
+
+        // Prefix-delimited CJK/Nordic YMD (second's first diff part strips prefix="-")
+        let ymd_prefix_style = r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation>
+            <layout>
+              <date variable="issued">
+                <date-part name="year"/>
+                <date-part name="month" form="numeric-leading-zeros" prefix="-"/>
+                <date-part name="day" form="numeric-leading-zeros" prefix="-"/>
+              </date>
+            </layout>
+          </citation>
+        </style>"#;
+
+        let mut r = Reference::empty("r10".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2003, 10, 23)),
+        );
+        assert_eq!(
+            render_single_cite(ymd_prefix_style, r),
+            "2003-08-03\u{2013}10-23"
+        );
+
+        // Open year range
+        let mut r = Reference::empty("r11".into(), CslType::Book);
+        r.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(1987, 0, 0), Date::new(0, 0, 0)),
+        );
+        assert_eq!(render_single_cite(mdy_style, r), "1987\u{2013}");
+    }
+
+    #[test]
+    fn date_ad_threshold_short_year_locale_delim_display_and_text_case_scope() {
+        let style = r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <locale>
+            <terms>
+              <term name="ad">AD</term>
+              <term name="year-range-delimiter">/</term>
+            </terms>
+          </locale>
+          <citation>
+            <layout delimiter=" | ">
+              <date variable="issued">
+                <date-part name="year"/>
+              </date>
+              <date variable="original-date">
+                <date-part name="year" form="short"/>
+              </date>
+              <date variable="accessed" prefix="seen " text-case="uppercase">
+                <date-part name="month"/>
+                <date-part name="year" prefix=" "/>
+              </date>
+            </layout>
+          </citation>
+          <bibliography>
+            <layout>
+              <date variable="accessed" display="block">
+                <date-part name="year"/>
+              </date>
+              <date variable="event-date" display="block">
+                <date-part name="year"/>
+              </date>
+            </layout>
+          </bibliography>
+        </style>"#;
+
+        let mut r1 = Reference::empty("r1".into(), CslType::Book);
+        r1.date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(499, 0, 0)));
+        r1.date.insert(
+            DateVariable::OriginalDate,
+            DateOrRange::Single(Date::new(1000, 0, 0)),
+        );
+        r1.date.insert(
+            DateVariable::Accessed,
+            DateOrRange::Single(Date::new(2020, 5, 0)),
+        );
+        r1.date.insert(
+            DateVariable::EventDate,
+            DateOrRange::Literal {
+                literal: "Spring 2021".into(),
+                circa: false,
+            },
+        );
+
+        let mut r2 = Reference::empty("r2".into(), CslType::Book);
+        r2.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Range(Date::new(500, 0, 0), Date::new(999, 0, 0)),
+        );
+
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(style);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "499AD00seen MAY 2020 | 500/999"
+        );
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&csl::Atom::from("r1")).unwrap().as_str(),
+            "<div class=\"csl-block\">2020</div><div class=\"csl-block\">Spring 2021</div>"
+        );
+    }
+}
+
 fn dp_matches(part: &DatePart, selector: DateParts) -> bool {
     match part.form {
         DatePartForm::Day(_) => selector == DateParts::YearMonthDay,
@@ -819,21 +1220,24 @@ fn dp_render_either<'c, O: OutputFormat, I: OutputFormat>(
     ctx: GenericContext<'c, O, I>,
     arena: &mut IrArena<O>,
     date: &Date,
-    is_max_diff: bool,
+    strip: AffixStrip,
     is_filtered: bool,
+    macro_strip_periods: bool,
 ) -> Option<(DatePartForm, Either<O>)> {
     let fmt = ctx.format();
     if let Some(key) = ctx.sort_key() {
         let string = dp_render_sort_string(part, date, key, is_filtered);
         return string.map(|s| (part.form, Either::Build(Some(fmt.text_node(s, None)))));
     }
-    let string = dp_render_string(part, &ctx, date);
+    let string = dp_render_string(part, &ctx, date, macro_strip_periods);
     string
         .map(|s| {
             let mut affixes = part.affixes.clone();
-            if is_max_diff {
-                if let Some(ref mut aff) = affixes {
-                    aff.suffix = "".into();
+            if let Some(ref mut aff) = affixes {
+                match strip {
+                    AffixStrip::None => {}
+                    AffixStrip::Prefix => aff.prefix = "".into(),
+                    AffixStrip::Suffix => aff.suffix = "".into(),
                 }
             }
             let part_text_case = part.text_case.unwrap_or_default();
@@ -972,8 +1376,8 @@ fn render_year(date: &Date, form: YearForm, locale: &Locale) -> SmartString {
             return imp;
         }
     }
-    // Only do short form ('07) for four-digit years
-    match (form, year > 1000) {
+    // Only do short form ('07) for four-digit years (>= 1000)
+    match (form, year >= 1000) {
         (YearForm::Short, true) => write!(s, "{:02}", year.unsigned_abs() % 100).unwrap(),
         (YearForm::Long, _) | (YearForm::Short, false) | (YearForm::Imperial, _) => {
             write!(s, "{}", year.unsigned_abs()).unwrap()
@@ -987,7 +1391,7 @@ fn render_year(date: &Date, form: YearForm, locale: &Locale) -> SmartString {
         } else {
             s.push_str("BC");
         }
-    } else if year < 1000 {
+    } else if year < 500 {
         let sel = SimpleTermSelector::Misc(MiscTerm::Ad, TermFormExtended::Long);
         let sel = TextTermSelector::Simple(sel);
         if let Some(ad) = locale.get_text_term(sel, false) {
@@ -1003,10 +1407,17 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
     part: &DatePart,
     ctx: &GenericContext<'c, O, I>,
     date: &Date,
+    macro_strip_periods: bool,
 ) -> Option<SmartString> {
     let locale = ctx.locale();
     match part.form {
-        DatePartForm::Year(form) => Some(render_year(date, form, ctx.locale())),
+        DatePartForm::Year(form) => {
+            if date.year == 0 {
+                None
+            } else {
+                Some(render_year(date, form, ctx.locale()))
+            }
+        }
         DatePartForm::Month(form, strip_periods) => match form {
             MonthForm::Numeric => {
                 if date.month == 0 || date.month > 12 {
@@ -1040,7 +1451,7 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
                             .unwrap_or("undefined")
                             .into()
                     });
-                Some(if strip_periods {
+                Some(if strip_periods || macro_strip_periods {
                     lazy::lazy_replace_char_owned(string, '.', "")
                 } else {
                     string

@@ -34,12 +34,9 @@ impl PartialOrd for Date {
 }
 impl Ord for Date {
     fn cmp(&self, other: &Self) -> Ordering {
-        let mut cmp = self.year.cmp(&other.year);
-        if self.month < 13 && other.month < 13 {
-            // less specific comes first, so zeroes (absent) can just be compared directly
-            cmp = cmp.then(self.month.cmp(&other.month))
-        }
-        cmp.then(self.day.cmp(&other.day))
+        // Strict total order on (year, month, day): less specific (0) comes first,
+        // calendar months 1..=12 follow, and seasons 13..=16 follow after.
+        (self.year, self.month, self.day).cmp(&(other.year, other.month, other.day))
     }
 }
 
@@ -65,7 +62,19 @@ fn test_date_ord() {
     assert!(Date::new(2000, 0, 0) < Date::new(2000, 5, 0));
     assert!(Date::new(2000, 5, 0) < Date::new(2000, 5, 1));
 
-    assert!(Date::new(2000, 0, 0) < Date::new(2001, 0, 0));
+    // Strict total order / transitivity across calendar months and seasons (13..=16)
+    let jan = Date::new(2000, 1, 0);
+    let may = Date::new(2000, 5, 0);
+    let spring = Date::new(2000, 13, 0);
+    let winter = Date::new(2000, 16, 0);
+    assert!(jan < may);
+    assert!(may < spring);
+    assert!(jan < spring);
+    assert!(spring < winter);
+
+    let mut dates = vec![winter, may, spring, jan, Date::new(2000, 0, 0)];
+    dates.sort();
+    assert_eq!(dates, vec![Date::new(2000, 0, 0), jan, may, spring, winter]);
 }
 
 // TODO: implement PartialOrd?

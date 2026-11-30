@@ -94,7 +94,14 @@ impl<'a> LayoutStream<'a> {
             // Per citeproc-js (api_cite.js:1257-1264): when the preceding cite has no suffix and
             // this prefix starts with ';', '.', or ',', suppress the inter-cite delimiter.
             if starts_punc(pre.as_ref()) {
-                self.pop_delim();
+                let prev_before_delim = match self.chunks.as_slice() {
+                    [.., prev, Chunk::Delim(_)] => Some(prev),
+                    [.., prev] => Some(prev),
+                    [] => None,
+                };
+                if !matches!(prev_before_delim, Some(Chunk::Suffix(_))) {
+                    self.pop_delim();
+                }
             }
             self.chunks.push(Chunk::Prefix(pre))
         }

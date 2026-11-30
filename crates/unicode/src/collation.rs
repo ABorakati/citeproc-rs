@@ -231,8 +231,8 @@ pub(crate) fn parse_locale_fallback(raw: &str) -> Locale {
 /// - Negative years (`year < 0`) encode as `N{offset:010}` where
 ///   `offset = (year as i64) + (i32::MAX as i64 + 1)`, mapping `i32::MIN..=-1`
 ///   monotonically to `0..=2_147_483_647`.
-/// - Non-negative years (`year >= 0`) encode as `P{year:09}` (e.g. `2026` ->
-///   `"P000002026"`).
+/// - Non-negative years (`year >= 0`) encode as `P{year:010}` (e.g. `2026` ->
+///   `"P0000002026"`), covering the full `0..=i32::MAX` range in fixed width.
 ///
 /// Since `'N' < 'P'` in both ASCII and every UCA locale, all negative years
 /// sort before all non-negative years, and within each half earlier years sort
@@ -243,7 +243,7 @@ pub fn encode_sort_year(year: i32) -> String {
         let encoded = (year as i64) + NEG_OFFSET;
         format!("N{encoded:010}")
     } else {
-        format!("P{year:09}")
+        format!("P{year:010}")
     }
 }
 
@@ -389,12 +389,14 @@ mod tests {
             1999,
             2026,
             999_999_999,
+            i32::MAX,
         ];
         let encoded: Vec<String> = years.iter().map(|&y| encode_sort_year(y)).collect();
 
-        // Check format for non-negative years matches P{year:09}
-        assert_eq!(encode_sort_year(0), "P000000000");
-        assert_eq!(encode_sort_year(2026), "P000002026");
+        // Check format for non-negative years matches P{year:010}
+        assert_eq!(encode_sort_year(0), "P0000000000");
+        assert_eq!(encode_sort_year(2026), "P0000002026");
+        assert_eq!(encode_sort_year(i32::MAX), "P2147483647");
         assert!(encode_sort_year(-44).starts_with('N'));
 
         // Strictly increasing under plain lexicographic order

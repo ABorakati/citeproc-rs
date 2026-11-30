@@ -132,7 +132,10 @@ impl OutputFormat for Markup {
 
     #[inline]
     fn ingest(&self, input: &str, options: &IngestOptions) -> Self::Build {
-        let mut nodes = MicroNode::parse(input, options);
+        let mut nodes = match self {
+            Markup::Plain(_) => MicroNode::parse_plain(input, options),
+            _ => MicroNode::parse(input, options),
+        };
         options.apply_text_case_micro(&mut nodes);
         if nodes.is_empty() {
             return Vec::new();
@@ -372,7 +375,7 @@ pub trait MarkupWriter {
                     self.write_raw(a_href);
                     self.write_url(url, false, true);
                     self.write_raw(href_close);
-                    self.write_url(url, false, true);
+                    self.write_url(url, false, false);
                     self.write_raw(a_close);
                 } else {
                     self.write_escaped(id);

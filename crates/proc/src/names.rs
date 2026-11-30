@@ -100,16 +100,39 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
                 }
             })
             .collect();
+        let mut ni = names_inheritance.clone();
+        ni.is_english = ctx.is_english();
+        ni.locale = ctx.effective_locale();
+        ni.and_symbol_term = locale
+            .simple_terms
+            .get(&csl::SimpleTermSelector::Misc(
+                csl::MiscTerm::And,
+                csl::TermFormExtended::Symbol,
+            ))
+            .map(|tp| tp.singular().into());
+        if state.strip_periods() {
+            if let Some(ref mut label) = ni.label {
+                label.strip_periods = Some(true);
+            }
+        }
+        let etal_term = locale
+            .et_al_term(ni.et_al.as_ref())
+            .map(|(a, b)| {
+                let s = if state.strip_periods() {
+                    citeproc_io::lazy::lazy_replace_char_owned(SmartString::from(a), '.', "")
+                } else {
+                    SmartString::from(a)
+                };
+                (s, b)
+            });
         NameIR::new(
             ctx,
-            names_inheritance.clone(),
+            ni,
             var,
             label_var,
             ratchets,
             style,
-            locale
-                .et_al_term(names_inheritance.et_al.as_ref())
-                .map(|(a, b)| (SmartString::from(a), b)),
+            etal_term,
             locale.and_term(None).map(|x| x.into()),
         )
     };
@@ -209,8 +232,29 @@ pub(crate) fn sort_strings_for_names(
     };
     let mut out = Vec::new();
     if let Some(values) = refr.name.get(&var) {
-        for value in values {
-            match value {
+        // Mirror citeproc-js (`node_key.js:72-99`, `util_names_constraints.js:38-97`):
+        // apply et-al-min / et-al-use-first / et-al-use-last truncation to name sort keys
+        // without emitting `et al.` or `…`.
+        let selected_indices: Vec<usize> = if runner.name_el.enable_et_al()
+            && values.len() >= runner.ea_min(Position::First)
+        {
+            let ea_use_first = runner.ea_use_first(Position::First);
+            if ea_use_first == 0 {
+                Vec::new()
+            } else if runner.name_el.et_al_use_last == Some(true)
+                && ea_use_first + 2 <= values.len()
+            {
+                let mut idx: Vec<usize> = (0..ea_use_first).collect();
+                idx.push(values.len() - 1);
+                idx
+            } else {
+                (0..ea_use_first.min(values.len())).collect()
+            }
+        } else {
+            (0..values.len()).collect()
+        };
+        for idx in selected_indices {
+            match &values[idx] {
                 Name::Person(pn) => {
                     runner.person_name_sort_keys(pn, &mut out);
                 }
@@ -227,6 +271,47 @@ pub(crate) fn sort_strings_for_names(
     } else {
         Some(out)
     }
+}
+
+fn has_names_subtree<O: OutputFormat>(node: NodeId, arena: &IrArena<O>) -> bool {
+    let Some(n) = arena.get(node) else {
+        return false;
+    };
+    match &n.get().0 {
+        IR::Name(_) | IR::NameCounter(_) => true,
+        IR::Seq(_) | IR::ConditionalDisamb(_) | IR::Substitute => node
+            .children(arena)
+            .any(|child| has_names_subtree(child, arena)),
+        IR::Rendered(_) | IR::YearSuffix(_) => false,
+    }
+}
+
+fn wrap_outer_names<O: OutputFormat>(
+    inner: NodeId,
+    arena: &mut IrArena<O>,
+    names_inheritance: &NamesInheritance,
+    in_bibliography: bool,
+) -> NodeId {
+    let display = if in_bibliography {
+        names_inheritance.display
+    } else {
+        None
+    };
+    if names_inheritance.formatting.is_none()
+        && names_inheritance.affixes.is_none()
+        && display.is_none()
+    {
+        return inner;
+    }
+    let outer_seq = IrSeq {
+        formatting: names_inheritance.formatting,
+        affixes: names_inheritance.affixes.clone(),
+        display,
+        ..Default::default()
+    };
+    let outer = arena.new_node((IR::Seq(outer_seq), GroupVars::Important));
+    outer.append(inner, arena);
+    outer
 }
 
 pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
@@ -276,7 +361,6 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
 
     if names_inheritance.name.form == Some(NameForm::Count) {
         let name_irs = nirs_iterator.collect();
-        // TODO: styling with a surrounding IrSeq
         let mut nc = IrNameCounter {
             name_irs,
             group_vars: GroupVars::new(),
@@ -294,10 +378,20 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
                     let node = el.intermediate(db, &mut new_state, ctx, arena);
                     if !IrTree::is_empty(node, arena) {
                         new_state.name_override.restore_name_overrides(old);
+                        let is_names_sub = has_names_subtree(node, arena);
                         let wrapper = arena.new_node((IR::Substitute, GroupVars::Important));
                         wrapper.append(node, arena);
                         *state = new_state;
-                        return wrapper;
+                        return if is_names_sub {
+                            wrapper
+                        } else {
+                            wrap_outer_names(
+                                wrapper,
+                                arena,
+                                &names_inheritance,
+                                ctx.in_bibliography,
+                            )
+                        };
                     }
                     if substitute_element_blocks_when_empty(el) {
                         break;
@@ -311,7 +405,11 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
         let nc_node = arena.new_node((IR::NameCounter(nc), GroupVars::Important));
         let sub_node = arena.new_node((new_ir, gv));
         nc_node.append(sub_node, arena);
-        return nc_node;
+        return if ctx.sort_key.is_none() {
+            wrap_outer_names(nc_node, arena, &names_inheritance, ctx.in_bibliography)
+        } else {
+            nc_node
+        };
     }
 
     let seq_node = arena.new_node((IR::Rendered(None), GroupVars::Missing));
@@ -375,10 +473,15 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
                 let node = el.intermediate(db, &mut new_state, ctx, arena);
                 if !IrTree::is_empty(node, arena) {
                     new_state.name_override.restore_name_overrides(old);
+                    let is_names_sub = has_names_subtree(node, arena);
                     let wrapper = arena.new_node((IR::Substitute, GroupVars::Important));
                     wrapper.append(node, arena);
                     *state = new_state;
-                    return wrapper;
+                    return if is_names_sub {
+                        wrapper
+                    } else {
+                        wrap_outer_names(wrapper, arena, &names_inheritance, ctx.in_bibliography)
+                    };
                 }
                 if substitute_element_blocks_when_empty(el) {
                     break;
@@ -397,7 +500,7 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
         affixes: names_inheritance.affixes.clone(),
         delimiter: names_inheritance.delimiter.clone(),
         display: if ctx.in_bibliography {
-            names.display
+            names_inheritance.display
         } else {
             None
         },
@@ -497,12 +600,13 @@ impl<'c, O: OutputFormat> NameIR<O> {
             // Don't care about disambiguation with count. It's for sorting.
             return count_instead;
         }
-        let (ntbs, ntb_len) = runner.names_to_builds(
+        let (ntbs, ntb_len) = runner.names_to_builds_with_symbol(
             &self.disamb_names,
             position,
             &self.names_inheritance.et_al,
             is_sort_key,
             self.and_term.as_ref(),
+            self.names_inheritance.and_symbol_term.as_ref(),
             self.etal_term.as_ref(),
         );
 
@@ -534,10 +638,12 @@ impl<'c, O: OutputFormat> NameIR<O> {
                     }
                     DisambNameRatchet::Person(pn) => {
                         cloned_runner.name_el = &pn.data.el;
-                        let ret = cloned_runner.render_person_name_inner(
+                        let ret = cloned_runner.render_person_name_with_locale(
                             &pn.data.value,
                             !pn.data.primary,
                             is_sort_key,
+                            self.names_inheritance.is_english,
+                            self.names_inheritance.locale.as_ref(),
                         );
                         cloned_runner.name_el = &self.names_inheritance.name;
                         Some(maybe_subst(ret)).filter(|x| !fmt.is_empty(&x))
@@ -774,14 +880,23 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         match names_slice.get(idx) {
             Some(DisambNameRatchet::Literal { .. }) => false,
             Some(DisambNameRatchet::Person(pn)) => {
-                if pn.data.el.form == Some(NameForm::Short) {
+                let val = &pn.data.value;
+                if !val.is_latin_cyrillic || val.family.as_ref().map_or(true, |s| s.is_empty()) {
                     return false;
                 }
-                let val = &pn.data.value;
-                val.is_latin_cyrillic
-                    && val.family.as_ref().map_or(false, |s| !s.is_empty())
-                    && (val.given.as_ref().map_or(false, |s| !s.is_empty())
-                        || val.suffix.as_ref().map_or(false, |s| !s.is_empty()))
+                let has_demoted_ndp = self.demote_non_dropping_particle
+                    == DemoteNonDroppingParticle::DisplayAndSort
+                    && val
+                        .non_dropping_particle
+                        .as_ref()
+                        .map_or(false, |s| !s.is_empty());
+                if pn.data.el.form == Some(NameForm::Short) {
+                    // LATIN_SHORT_NASO_DEMOTED: `[Family, SortSeparator, NonDroppingParticle]`
+                    return has_demoted_ndp;
+                }
+                val.given.as_ref().map_or(false, |s| !s.is_empty())
+                    || val.suffix.as_ref().map_or(false, |s| !s.is_empty())
+                    || has_demoted_ndp
             }
             None => false,
         }
@@ -809,10 +924,31 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     .map(NameToken::Name)
                     .take(ea_use_first)
                     .intercalate(&NameToken::Delimiter);
-                nms.push(NameToken::Delimiter);
-                nms.push(NameToken::Ellipsis);
-                nms.push(NameToken::Space);
-                nms.push(NameToken::Name(last));
+                if is_sort_key {
+                    nms.push(NameToken::Delimiter);
+                    nms.push(NameToken::Name(last));
+                } else {
+                    let dpl = self
+                        .name_el
+                        .delimiter_precedes_last
+                        .unwrap_or(DelimiterPrecedes::Contextual);
+                    let delim_before_ellipsis = ea_use_first >= 2
+                        || match dpl {
+                            DelimiterPrecedes::Always => true,
+                            DelimiterPrecedes::AfterInvertedName => {
+                                self.is_name_inverted(names_slice, 0)
+                            }
+                            DelimiterPrecedes::Contextual | DelimiterPrecedes::Never => false,
+                        };
+                    if delim_before_ellipsis {
+                        nms.push(NameToken::Delimiter);
+                    } else {
+                        nms.push(NameToken::Space);
+                    }
+                    nms.push(NameToken::Ellipsis);
+                    nms.push(NameToken::Space);
+                    nms.push(NameToken::Name(last));
+                }
                 nms
             } else {
                 let mut nms = (0..name_count)
@@ -968,12 +1104,20 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         }
     }
 
-    fn format_with_part(&self, o_part: &Option<NamePart>, s: impl AsRef<str>) -> O::Build {
+    fn format_with_part(
+        &self,
+        o_part: &Option<NamePart>,
+        s: impl AsRef<str>,
+        is_english: bool,
+        locale: Option<&csl::Atom>,
+    ) -> O::Build {
         let fmt = self.fmt;
         // We don't want quotes to be parsed in names, so don't leave MicroNodes; we just
         // want InlineElement::Text but with text-casing applied.
         let mut options = IngestOptions {
             no_parse_quotes: true,
+            is_english,
+            locale: locale.cloned(),
             ..Default::default()
         };
         match o_part {
@@ -987,22 +1131,36 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     ..
                 } = *part;
                 options.text_case = text_case;
-                let mut b = fmt.ingest(s.as_ref(), &options);
-                fmt.apply_text_case(&mut b, &options);
+                let b = fmt.ingest(s.as_ref(), &options);
                 fmt.with_format(b, formatting)
             }
         }
     }
 
-    pub(crate) fn render_person_name(&self, pn: &PersonName, seen_one: bool) -> O::Build {
-        self.render_person_name_inner(pn, seen_one, false)
+    fn format_part_no_case(&self, o_part: &Option<NamePart>, s: impl AsRef<str>) -> O::Build {
+        let fmt = self.fmt;
+        let options = IngestOptions {
+            no_parse_quotes: true,
+            ..Default::default()
+        };
+        let b = fmt.ingest(s.as_ref(), &options);
+        match o_part {
+            None => b,
+            Some(ref part) => fmt.with_format(b, part.formatting),
+        }
     }
 
-    fn render_person_name_inner(
+    pub(crate) fn render_person_name(&self, pn: &PersonName, seen_one: bool) -> O::Build {
+        self.render_person_name_with_locale(pn, seen_one, false, true, None)
+    }
+
+    fn render_person_name_with_locale(
         &self,
         pn: &PersonName,
         seen_one: bool,
         is_sort_key: bool,
+        is_english: bool,
+        locale: Option<&csl::Atom>,
     ) -> O::Build {
         let fmt = self.fmt;
         let demote = if is_sort_key
@@ -1045,17 +1203,32 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                             },
                             self.initialize_with_hyphen,
                         );
-                        parts.push(self.format_with_part(given_part, initialized.as_ref()));
+                        parts.push(self.format_with_part(
+                            given_part,
+                            initialized.as_ref(),
+                            is_english,
+                            locale,
+                        ));
                         if token != NamePartToken::Given {
                             if let Some(dp) = pn.dropping_particle.as_ref() {
                                 parts.push(fmt.plain(" "));
-                                parts.push(self.format_with_part(given_part, dp.clone()));
+                                parts.push(self.format_with_part(
+                                    given_part,
+                                    dp.clone(),
+                                    is_english,
+                                    locale,
+                                ));
                             }
                         }
                         if token == NamePartToken::GivenAndBoth {
                             if let Some(ndp) = pn.non_dropping_particle.as_ref() {
                                 parts.push(fmt.plain(" "));
-                                parts.push(self.format_with_part(family_part, ndp.clone()));
+                                parts.push(self.format_with_part(
+                                    family_part,
+                                    ndp.clone(),
+                                    is_english,
+                                    locale,
+                                ));
                             }
                         }
                         let b = fmt.group(parts, "", None);
@@ -1088,7 +1261,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     let mut parts = Vec::new();
                     if let Some(dp) = dp {
                         let string = dp.clone();
-                        parts.push(self.format_with_part(given_part, string));
+                        parts.push(self.format_with_part(given_part, string, is_english, locale));
                         if dp_should_append_space(dp) {
                             parts.push(fmt.plain(" "));
                         }
@@ -1096,19 +1269,24 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     let mut casing = Vec::new();
                     if let Some(ndp) = ndp {
                         let string = ndp.clone();
-                        casing.push(self.format_with_part(family_part, string));
+                        casing.push(self.format_part_no_case(family_part, string));
                         if dp_should_append_space(ndp) {
                             casing.push(fmt.plain(" "));
                         }
                     }
-                    casing.push(self.format_with_part(family_part, fam.clone()));
+                    casing.push(self.format_part_no_case(family_part, fam.clone()));
                     let mut casing = fmt.group(casing, "", None);
-                    let options = IngestOptions {
-                        no_parse_quotes: true,
-                        text_case: family_part.as_ref().map_or(TextCase::None, |p| p.text_case),
-                        ..Default::default()
-                    };
-                    fmt.apply_text_case(&mut casing, &options);
+                    let family_case = family_part.as_ref().map_or(TextCase::None, |p| p.text_case);
+                    if family_case != TextCase::None {
+                        let options = IngestOptions {
+                            no_parse_quotes: true,
+                            text_case: family_case,
+                            is_english,
+                            locale: locale.cloned(),
+                            ..Default::default()
+                        };
+                        fmt.apply_text_case(&mut casing, &options);
+                    }
                     parts.push(casing);
                     if let Some(suffix) = suffix {
                         let mut string = SmartString::new();
@@ -1130,6 +1308,8 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     build.push(self.format_with_part(
                         family_part,
                         pn.non_dropping_particle.as_ref().unwrap().clone(),
+                        is_english,
+                        locale,
                     ));
                 }
                 NamePartToken::DroppingParticle => {
@@ -1137,6 +1317,8 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     build.push(self.format_with_part(
                         given_part,
                         pn.dropping_particle.as_ref().unwrap().clone(),
+                        is_english,
+                        locale,
                     ));
                 }
                 NamePartToken::Suffix => {
@@ -1194,9 +1376,30 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         &'a self,
         names_slice: &[DisambNameRatchet<O::Build>],
         position: Position,
+        et_al: &Option<NameEtAl>,
+        is_sort_key: bool,
+        and_term: Option<&SmartString>,
+        etal_term: Option<&(SmartString, Option<Formatting>)>,
+    ) -> (impl Iterator<Item = NameTokenBuilt<O::Build>> + 'a, u16) {
+        self.names_to_builds_with_symbol(
+            names_slice,
+            position,
+            et_al,
+            is_sort_key,
+            and_term,
+            None,
+            etal_term,
+        )
+    }
+
+    fn names_to_builds_with_symbol(
+        &'a self,
+        names_slice: &[DisambNameRatchet<O::Build>],
+        position: Position,
         _et_al: &Option<NameEtAl>,
         is_sort_key: bool,
         and_term: Option<&SmartString>,
+        and_symbol_term: Option<&SmartString>,
         etal_term: Option<&(SmartString, Option<Formatting>)>,
     ) -> (impl Iterator<Item = NameTokenBuilt<O::Build>> + 'a, u16) {
         let fmt = self.fmt.clone();
@@ -1208,6 +1411,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         });
 
         let and_term = and_term.cloned();
+        let and_symbol_term = and_symbol_term.cloned();
 
         let iterator = name_tokens.into_iter().filter_map(move |n| {
             Some(match n {
@@ -1228,7 +1432,9 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                 NameToken::And => {
                     // If an And token shows up, we already know self.name_el.and is Some.
                     let form = match self.name_el.and {
-                        Some(NameAnd::Symbol) => "&",
+                        Some(NameAnd::Symbol) => {
+                            and_symbol_term.as_ref().map(|x| x.as_ref()).unwrap_or("&")
+                        }
                         _ => and_term.as_ref().map(|x| x.as_ref()).unwrap_or("and"),
                     };
                     let mut string: SmartString = form.into();
@@ -1788,6 +1994,253 @@ mod phase3_names_tests {
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
             "<b>Doe</b>, <b>J.</b> Q. | <b>Doe</b>, <b>J.</b>-Q. | <b>Doe</b>, <b>J.</b> Q. | <b>Doe</b>, <b>J.</b>-Q."
+        );
+    }
+
+    #[test]
+    fn outer_names_formatting_affixes_display_on_substitute_and_count() {
+        let mut db = MockProcessor::new();
+        let mut r_title = Reference::empty("r_title".into(), CslType::Book);
+        r_title
+            .ordinary
+            .insert(csl::Variable::Title, "Shared Title".into());
+        let mut r_title2 = Reference::empty("r_title2".into(), CslType::Book);
+        r_title2
+            .ordinary
+            .insert(csl::Variable::Title, "Shared Title".into());
+        let mut r_editor = Reference::empty("r_editor".into(), CslType::Book);
+        r_editor
+            .name
+            .insert(NameVariable::Editor, vec![person("Smith", "Jane")]);
+        let mut r_authors = Reference::empty("r_authors".into(), CslType::Book);
+        r_authors.name.insert(
+            NameVariable::Author,
+            vec![person("Alpha", "A."), person("Beta", "B.")],
+        );
+
+        db.insert_references(vec![r_title, r_title2, r_editor, r_authors]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <names variable="author" prefix="(" suffix=")" font-weight="bold">
+                    <name form="short"/>
+                    <substitute>
+                      <names variable="editor"/>
+                      <text variable="title"/>
+                    </substitute>
+                  </names>
+                  <names variable="author" prefix=" [" suffix="]" font-style="italic">
+                    <name form="count"/>
+                  </names>
+                </layout>
+              </citation>
+              <bibliography subsequent-author-substitute="---">
+                <layout>
+                  <names variable="author" prefix="(" suffix=")" display="block">
+                    <name form="short"/>
+                    <substitute>
+                      <names variable="editor"/>
+                      <text variable="title"/>
+                    </substitute>
+                  </names>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("r_title"),
+                Cite::basic("r_title2"),
+                Cite::basic("r_editor"),
+                Cite::basic("r_authors"),
+            ],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(<b>Shared Title</b>) | (<b>Shared Title</b>) | (<b>Smith</b>) | (<b>Alpha, Beta</b>) [<i>2</i>]"
+        );
+
+        let bib = db.get_bibliography_map();
+        let vals: Vec<&str> = ["r_title", "r_title2", "r_editor", "r_authors"]
+            .iter()
+            .map(|id| bib.get(&csl::Atom::from(*id)).unwrap().as_str())
+            .collect();
+        assert_eq!(
+            vals,
+            vec![
+                "<div class=\"csl-block\">(Shared Title)</div>",
+                "<div class=\"csl-block\">(---)</div>",
+                "<div class=\"csl-block\">(Smith)</div>",
+                "<div class=\"csl-block\">(Alpha, Beta)</div>",
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_key_variable_names_truncation_and_inherited_options() {
+        let mut db = MockProcessor::new();
+        // Three authors: Doe, Zebra, Alpha (year 2001)
+        let mut r1 = Reference::empty("r1".into(), CslType::Book);
+        r1.name.insert(
+            NameVariable::Author,
+            vec![
+                person("Doe", "John"),
+                person("Zebra", "Zoe"),
+                person("Alpha", "Amy"),
+            ],
+        );
+        r1.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2001, 0, 0)),
+        );
+        // Three authors: Doe, Adams, Omega (year 2002)
+        let mut r2 = Reference::empty("r2".into(), CslType::Book);
+        r2.name.insert(
+            NameVariable::Author,
+            vec![
+                person("Doe", "John"),
+                person("Adams", "Al"),
+                person("Omega", "Ollie"),
+            ],
+        );
+        r2.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2002, 0, 0)),
+        );
+
+        db.insert_references(vec![r1.clone(), r2.clone()]);
+        // names-min="3" names-use-first="1" truncates both to "Doe John", so tie breaks by year (2001 before 2002)!
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key variable="author" names-min="3" names-use-first="1"/>
+                  <key variable="issued"/>
+                </sort>
+                <layout>
+                  <date variable="issued"><date-part name="year"/></date>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r2"), Cite::basic("r1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib = db.get_bibliography_map();
+        let sorted = db.sorted_refs();
+        let years: Vec<&str> = sorted
+            .0
+            .iter()
+            .map(|id| bib.get(id).unwrap().as_str())
+            .collect();
+        assert_eq!(years, vec!["2001", "2002"]);
+
+        // Now test names-use-last="true": r1 has (Doe, Alpha), r2 has (Doe, Omega) -> r1 sorts before r2 even with descending year!
+        let mut db2 = MockProcessor::new();
+        db2.insert_references(vec![r1, r2]);
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography et-al-min="3" et-al-use-first="1" et-al-use-last="true">
+                <sort>
+                  <key variable="author"/>
+                  <key variable="issued" sort="descending"/>
+                </sort>
+                <layout>
+                  <date variable="issued"><date-part name="year"/></date>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db2.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r2"), Cite::basic("r1")],
+        )]);
+        db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib2 = db2.get_bibliography_map();
+        let sorted2 = db2.sorted_refs();
+        let years2: Vec<&str> = sorted2
+            .0
+            .iter()
+            .map(|id| bib2.get(id).unwrap().as_str())
+            .collect();
+        assert_eq!(years2, vec!["2001", "2002"]);
+    }
+
+    #[test]
+    fn name_part_text_case_locale_dedup_and_symbol_and_use_last_delimiter() {
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Book);
+        r1.name.insert(
+            NameVariable::Author,
+            vec![
+                Name::Person(PersonName {
+                    family: Some("berg".into()),
+                    non_dropping_particle: Some("van der".into()),
+                    given: Some("jan".into()),
+                    is_latin_cyrillic: true,
+                    ..Default::default()
+                }),
+                person("Smith", "Alice"),
+            ],
+        );
+        let mut r2 = Reference::empty("r2".into(), CslType::Book);
+        r2.name.insert(
+            NameVariable::Author,
+            vec![
+                person("One", "A."),
+                person("Two", "B."),
+                person("Three", "C."),
+            ],
+        );
+
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   demote-non-dropping-particle="display-and-sort">
+              <locale>
+                <terms>
+                  <term name="and" form="symbol">+</term>
+                </terms>
+              </locale>
+              <citation>
+                <layout delimiter=" | ">
+                  <names variable="author">
+                    <name form="short" name-as-sort-order="all" and="symbol"
+                          delimiter-precedes-last="after-inverted-name"
+                          et-al-min="3" et-al-use-first="1" et-al-use-last="true">
+                      <name-part name="family" text-case="capitalize-first"/>
+                    </name>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        // r1: `Berg, van der` is inverted (`LATIN_SHORT_NASO_DEMOTED`), so `, + ` precedes `Smith`!
+        // r2: `et-al-use-first="1"` with non-inverted `One` uses space before ellipsis: `One … Three`!
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "Berg, Van der, + Smith | One … Three"
         );
     }
 }
