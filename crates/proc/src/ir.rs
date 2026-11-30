@@ -545,8 +545,9 @@ impl IrSeq {
         if xs.is_empty() {
             return None;
         }
-        let delim = delim_opt.unwrap_or("");
-        let mut grp = fmt.group(xs, delim, formatting);
+        let delim_raw = delim_opt.unwrap_or("");
+        let delim = crate::renderer::decode_xml_numeric_entities(delim_raw);
+        let mut grp = fmt.group(xs, delim.as_ref(), formatting);
         if text_case != TextCase::None {
             fmt.apply_text_case(
                 &mut grp,
@@ -558,7 +559,8 @@ impl IrSeq {
                 },
             );
         }
-        let grp = fmt.affixed_quoted(grp, affixes.as_ref(), quotes.clone());
+        let decoded_af = crate::renderer::decode_affixes(affixes.as_ref());
+        let grp = fmt.affixed_quoted(grp, decoded_af.as_deref(), quotes.clone());
         // TODO: pass in_bibliography from ctx
         let grp = fmt.with_display(grp, display, true);
         Some(grp)

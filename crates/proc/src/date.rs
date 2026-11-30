@@ -319,7 +319,8 @@ impl<'a, O: OutputFormat> PartBuilder<'a, O> {
                     };
                     fmt.apply_text_case(&mut inner, &options);
                 }
-                let built = fmt.affixed(inner, bits.overall_affixes.as_ref());
+                let decoded_af = crate::renderer::decode_affixes(bits.overall_affixes.as_ref());
+                let built = fmt.affixed(inner, decoded_af.as_deref());
                 let built = fmt.with_display(built, bits.display, true);
                 Either::Build(Some(built))
             }
@@ -357,11 +358,13 @@ where
 {
     let locale = ctx.locale();
     let locale_date: &LocaleDate = locale.dates.get(&local.form)?;
-    let overall_text_case = if local.text_case != TextCase::None {
-        local.text_case
-    } else {
-        locale_date.text_case
-    };
+    // Mirror citeproc-js (`util_datenode.js:28-67`, `CSL.Util.fixDateNode`,
+    // `node_date.js`, `queue.js`): when substituting a localized `<date form="text|numeric">`
+    // with the locale's `<date>` template, only `prefix`, `suffix`, `display`, `date-parts`,
+    // and child `<date-part>` overrides are copied from the calling `<date>`. Formatting
+    // attributes (e.g., `font-weight="normal"`) on the calling `<date form="...">` are
+    // dropped (preserving any `locale_date.formatting`), and container `<date text-case="...">`
+    // is not applied to child `<date-part>`s or `year-suffix`.
     let gen_date = if ctx.sort_key().is_some() {
         GenericDateBits::sorting(locale)
     } else {
@@ -370,9 +373,9 @@ where
                 .delimiter
                 .clone()
                 .unwrap_or_else(Default::default),
-            overall_formatting: local.formatting,
+            overall_formatting: locale_date.formatting,
             overall_affixes: local.affixes.clone(),
-            overall_text_case,
+            overall_text_case: TextCase::None,
             is_english: ctx.is_english(),
             effective_locale: ctx.effective_locale(),
             strip_periods,
@@ -437,7 +440,10 @@ where
             overall_delimiter: indep.delimiter.clone().unwrap_or_else(Default::default),
             overall_formatting: indep.formatting,
             overall_affixes: indep.affixes.clone(),
-            overall_text_case: indep.text_case,
+            // Match citeproc-js (`node_date.js` + `queue.js`): `<date>` is a container
+            // blob so outer `<date text-case="...">` is not applied to child `<date-part>`s
+            // or `year-suffix` (e.g. `2016a`, never `2016A`).
+            overall_text_case: TextCase::None,
             is_english: ctx.is_english(),
             effective_locale: ctx.effective_locale(),
             strip_periods,
@@ -592,7 +598,8 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
             };
             let b = fmt.ingest(&literal, &options);
             let b = fmt.with_format(b, gen_date.overall_formatting);
-            let b = fmt.affixed(b, gen_date.overall_affixes.as_ref());
+            let decoded_af = crate::renderer::decode_affixes(gen_date.overall_affixes.as_ref());
+            let b = fmt.affixed(b, decoded_af.as_deref());
             let b = fmt.with_display(b, gen_date.display, true);
             Some(Either::Build(Some(b)))
         }
@@ -1196,12 +1203,51 @@ mod phase6_date_tests {
 
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "499AD00seen MAY 2020 | 500/999"
+            "499AD00seen May 2020 | 500/999"
         );
         let bib = db.get_bibliography_map();
         assert_eq!(
             bib.get(&csl::Atom::from("r1")).unwrap().as_str(),
             "<div class=\"csl-block\">2020</div><div class=\"csl-block\">Spring 2021</div>"
+        );
+    }
+
+    #[test]
+    fn localized_date_drops_calling_formatting_and_indep_date_does_not_uppercase_year_suffix() {
+        let style = r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation disambiguate-add-year-suffix="true">
+            <layout delimiter=" | ">
+              <group font-weight="bold">
+                <date variable="issued" form="text" date-parts="year" font-weight="normal"/>
+              </group>
+              <date variable="issued" text-case="uppercase" prefix=" / ">
+                <date-part name="year"/>
+              </date>
+            </layout>
+          </citation>
+        </style>"#;
+
+        let mut r1 = Reference::empty("r1".into(), CslType::Book);
+        r1.date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2016, 0, 0)));
+        let mut r2 = Reference::empty("r2".into(), CslType::Book);
+        r2.date
+            .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2016, 0, 0)));
+
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(style);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "<b>2016a</b> / 2016 | <b>2016b</b> / 2016"
         );
     }
 }

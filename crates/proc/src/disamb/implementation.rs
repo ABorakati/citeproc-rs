@@ -321,9 +321,10 @@ impl Disambiguation<Markup> for Element {
             Element::Label(label) => {
                 let var = label.variable;
                 let custom = match var {
-                    NumberVariable::Locator if ctx.locator_type.is_some() => {
-                        Some(EdgeData::LocatorLabel)
-                    }
+                    // Match `element.rs`: `<label variable="locator"/>` renders a fallback
+                    // `"page"` label even when `locator` is absent (implicit `<group>`
+                    // conditionals still suppress it when paired with a missing `<text variable="locator"/>`).
+                    NumberVariable::Locator => Some(EdgeData::LocatorLabel),
                     NumberVariable::FirstReferenceNoteNumber
                         if ctx.has_frnn && !state.is_suppressed_num(var) =>
                     {
@@ -332,9 +333,7 @@ impl Disambiguation<Markup> for Element {
                     NumberVariable::CitationNumber if !state.is_suppressed_num(var) => {
                         Some(EdgeData::CitationNumberLabel)
                     }
-                    NumberVariable::Locator
-                    | NumberVariable::FirstReferenceNoteNumber
-                    | NumberVariable::CitationNumber => {
+                    NumberVariable::FirstReferenceNoteNumber | NumberVariable::CitationNumber => {
                         return (RefIR::Edge(None), GroupVars::new());
                     }
                     _ if state.is_suppressed_num(var) => {

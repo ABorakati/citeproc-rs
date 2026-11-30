@@ -81,14 +81,7 @@ pub fn built_cluster_before_output(
 
     let should_reorder = !use_grouped_sort && style.citation.sort.is_some();
     if let Some(maybe_collapse) = style.citation.group_collapsing() {
-        let has_citation_names = citation_has_names(&style);
-        group_by_name(
-            &fmt,
-            maybe_collapse,
-            should_reorder,
-            has_citation_names,
-            &mut irs,
-        );
+        group_by_name(&fmt, maybe_collapse, should_reorder, &mut irs);
     }
 
     // cluster mode has to be applied before group_and_collapse because it would otherwise be
@@ -174,6 +167,16 @@ pub fn built_cluster_before_output(
                         .with_node(node)
                         // this is something @fbennett made up specifically for author-only / clusters.
                         .flatten(fmt, None)
+                })
+                .map(|built| {
+                    // Per citeproc-js (`api_cite.js:1247-1249`, `queue.js:369,473,641`):
+                    // `author-only` without an `<intext>` layout sets `suppress_decorations = true`,
+                    // stripping CSL element formatting (including `<et-al font-style="italic"/>`).
+                    if style.intext.is_none() {
+                        strip_author_only_decorations(built)
+                    } else {
+                        built
+                    }
                 })
                 .unwrap_or_else(|| fmt.plain(CLUSTER_NO_PRINTED_FORM))
         });
@@ -288,6 +291,7 @@ pub(crate) struct CiteInCluster<O: OutputFormat = Markup> {
     pub has_locator: bool,
     pub has_locator_or_affixes: bool,
     pub renders_citation_number: bool,
+    pub is_authorless_group: bool,
     pub own_delimiter: Option<DelimKind>,
 }
 
@@ -357,6 +361,7 @@ impl CiteInCluster<Markup> {
             has_locator,
             has_locator_or_affixes: has_locator || cite.has_affix(),
             renders_citation_number,
+            is_authorless_group: false,
             own_delimiter: Some(DelimKind::Layout),
             position,
             cite,
@@ -383,60 +388,42 @@ impl CiteInCluster<Markup> {
 // Cite Grouping & Collapsing //
 ////////////////////////////////
 
-fn citation_has_names(style: &csl::Style) -> bool {
-    fn elements_have_names<'a>(
-        elements: &'a [csl::Element],
-        style: &'a csl::Style,
-        visited: &mut fnv::FnvHashSet<&'a str>,
-    ) -> bool {
-        for el in elements {
-            match el {
-                csl::Element::Names(_) => return true,
-                csl::Element::Group(g) => {
-                    if elements_have_names(&g.elements, style, visited) {
-                        return true;
-                    }
-                }
-                csl::Element::Choose(ch) => {
-                    if elements_have_names(&ch.0 .1, style, visited)
-                        || ch
-                            .1
-                            .iter()
-                            .any(|b| elements_have_names(&b.1, style, visited))
-                        || elements_have_names(&ch.2 .0, style, visited)
-                    {
-                        return true;
-                    }
-                }
-                csl::Element::Text(t) => {
-                    if let csl::TextSource::Macro(name) = &t.source {
-                        if visited.insert(name.as_str()) {
-                            if let Some(m) = style.macros.get(name) {
-                                if elements_have_names(m, style, visited) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-                csl::Element::Label(_) | csl::Element::Number(_) | csl::Element::Date(_) => {}
+fn strip_author_only_decorations(inlines: MarkupBuild) -> MarkupBuild {
+    use citeproc_io::output::markup::InlineElement;
+    let mut out = Vec::with_capacity(inlines.len());
+    for el in inlines {
+        match el {
+            InlineElement::Formatted(inner, _) | InlineElement::Quoted { inlines: inner, .. } => {
+                out.extend(strip_author_only_decorations(inner));
             }
+            InlineElement::Div(mode, inner) => {
+                out.push(InlineElement::Div(
+                    mode,
+                    strip_author_only_decorations(inner),
+                ));
+            }
+            other => out.push(other),
         }
-        false
     }
-    let mut visited = fnv::FnvHashSet::default();
-    elements_have_names(&style.citation.layout.elements, style, &mut visited)
+    out
 }
 
+/// Returns true if the cite rendered a non-locator text variable (e.g. a substituted `title`),
+/// which clears `state.tmp.have_collapsed = false` in citeproc-js (`node_text.js:229-231`).
+/// Terms such as `<text term="anonymous"/>` (even with `text-case`, which have `GroupVars::Plain`)
+/// and bare dates/locators do NOT block collapsing.
 fn cite_has_non_name_collapse_blocker<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool {
     let me = match tree.get_node() {
         Some(node) => node.get(),
         None => return false,
     };
-    match &me.0 {
-        IR::Substitute => true,
-        IR::Rendered(Some(CiteEdgeData::Title(_) | CiteEdgeData::Output(_))) => true,
-        IR::Seq(_) | IR::ConditionalDisamb(_) => tree
+    match (&me.0, me.1) {
+        (IR::Rendered(Some(CiteEdgeData::Title(_))), _) => true,
+        (
+            IR::Rendered(Some(CiteEdgeData::Output(_))),
+            GroupVars::Important | GroupVars::UnresolvedImportant,
+        ) => true,
+        (IR::Seq(_) | IR::ConditionalDisamb(_) | IR::Substitute, _) => tree
             .children()
             .any(|ch| cite_has_non_name_collapse_blocker(ch)),
         _ => false,
@@ -447,15 +434,18 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
     fmt: &Markup,
     collapse: Option<Collapse>,
     should_reorder: bool,
-    has_citation_names: bool,
     cites: &mut Vec<CiteInCluster<O>>,
 ) {
-    // `same_names[None]` is only used for nameless year-only citation styles (such as
-    // `magic_ImplicitYearSuffixExplicitDelimiter.txt`) that contain neither `<names>` nor
-    // non-locator text variables. In author-date styles, authorless cites (including cites
-    // that substituted a `<text variable="title"/>`) must keep `unique_name_number =
-    // Partial::Incomparable` so they never group or collapse with each other (matching
-    // citeproc-js `util_names_output.js:480-553` and `node_text.js:228-231`).
+    // Per citeproc-js (`api_cite.js:1541-1546`, `util_names_output.js:484`, `node_text.js:229-231`):
+    // - When `collapse` is active, `have_collapsed` starts `true`. If `<names>` renders nothing
+    //   (authorless cite) and no non-locator text variable rendered (e.g. only bare year, locator,
+    //   or `<text term="anonymous"/>`), `have_collapsed` remains `true` and adjacent such cites
+    //   group under `same_names[None]` (joined by the default cite-group delimiter `", "` in-text).
+    // - If a non-locator variable rendered (e.g. `<substitute><text variable="title"/></substitute>`),
+    //   `have_collapsed` becomes `false` and the cite stays `Partial::Incomparable` so it never
+    //   groups or collapses with another cite.
+    // - When `collapse` is `None` (`cite-group-delimiter` only), `have_collapsed` is `false` and
+    //   empty `<names>` never sets `use_cite_group_delimiter`, so authorless cites do not group.
     let mut same_names: HashMap<Option<SmartString>, (usize, bool, Partial<u32>)> = HashMap::new();
 
     // First, group cites with the same name
@@ -473,9 +463,12 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
                 .map(|flat| fmt.output(flat, false))
                 .filter(|s| !s.is_empty());
             if rendered.is_none()
-                && (has_citation_names || cite_has_non_name_collapse_blocker(tree))
+                && (collapse.is_none() || cite_has_non_name_collapse_blocker(tree))
             {
                 continue;
+            }
+            if rendered.is_none() {
+                cites[ix].is_authorless_group = true;
             }
             if let Some(&(oix, _, name_number)) = same_names.get(&rendered) {
                 // set the name number on all of them
@@ -539,7 +532,11 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
             run.iter().map(|x| x.unique_name_number).collect::<Vec<_>>()
         );
         let set_delim = |cite: &mut CiteInCluster<O>| {
-            cite.own_delimiter = Some(DelimKind::CiteGroup);
+            cite.own_delimiter = Some(if cite.is_authorless_group {
+                DelimKind::DefaultCiteGroup
+            } else {
+                DelimKind::CiteGroup
+            });
         };
         match run {
             [] => log::warn!("run of same name should never be empty"),
@@ -588,10 +585,26 @@ fn cite_ends_with_bare_numeric<O: OutputFormat>(cite: &CiteInCluster<O>) -> bool
     };
     let s = plain_fmt.output(flat, false);
     let last_tok = s
-        .rsplit(|c: char| c.is_whitespace() || c == '-' || c == '\u{2013}')
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '-' | '\u{2013}' | '.' | ':'))
         .next()
         .unwrap_or("");
     !last_tok.is_empty() && last_tok.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns true if the cite's flattened plain text ends directly with an ASCII alphabetic
+/// year-suffix (i.e. not followed by a closing `)` or other suffix from `<date suffix=")">`).
+/// Mirrors citeproc-js `queue.js:457-458` where a non-empty suffix on `<date>` flattens the
+/// first cite's year+suffix into a string rather than leaving a trailing `NumericBlob`.
+fn cite_ends_with_bare_year_suffix<O: OutputFormat>(cite: &CiteInCluster<O>) -> bool {
+    if cite.cite.has_suffix() {
+        return false;
+    }
+    let plain_fmt = Markup::plain();
+    let Some(flat) = cite.gen4.tree_ref().flatten(&plain_fmt, None) else {
+        return false;
+    };
+    let s = plain_fmt.output(flat, false);
+    s.chars().next_back().map_or(false, |c| c.is_ascii_alphabetic())
 }
 
 pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
@@ -637,6 +650,8 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
     // Per citeproc-js (`api_cite.js:1022-1050`):
     // Inside a collapsed name run:
     // - If `after-collapse-delimiter` is explicitly set: use it after a locator, else `layout_delim`.
+    // - Else if authorless (`use_cite_group_delimiter` never set, `have_collapsed` stayed true):
+    //   use default in-text `", "` (or `layout_delim` for note styles).
     // - Otherwise: use `cite-group-delimiter` (even after a locator or affix).
     let in_name_run_delim = |cite: &CiteInCluster<O>| {
         if has_explicit_after_collapse {
@@ -645,6 +660,8 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
             } else {
                 Some(DelimKind::Layout)
             }
+        } else if cite.is_authorless_group {
+            Some(DelimKind::DefaultCiteGroup)
         } else {
             Some(DelimKind::CiteGroup)
         }
@@ -745,7 +762,16 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
             let ranged = collapse == Collapse::YearSuffixRanged;
             let by_name = group_by_mut(cites.as_mut(), |a, b| a.by_name() == b.by_name());
             for name_run in by_name {
-                let name_run_end_delim = name_run.last().and_then(|l| l.own_delimiter);
+                // Per citeproc-js (`api_cite.js:1029`): under `collapse="year-suffix-ranged"`
+                // (as well as `collapse="year"`), `after-collapse-delimiter` separates even
+                // single-cite name runs (`collapse !== "year-suffix"`), whereas under
+                // `collapse="year-suffix"` single-cite runs use `layout/@delimiter` unless
+                // they carry a locator.
+                let name_run_end_delim = if ranged {
+                    Some(DelimKind::AfterCollapse)
+                } else {
+                    name_run.last().and_then(|l| l.own_delimiter)
+                };
                 // suppress names in the tail.
                 for cite in &mut name_run[1..] {
                     suppress_names(cite, fmt);
@@ -758,11 +784,46 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                     for cite in &mut year_run[1..] {
                         suppress_year(cite);
                     }
-                    for cite in year_run.iter_mut() {
-                        cite.own_delimiter = Some(DelimKind::YearSuffix);
+                    // Per citeproc-js (`queue.js:457-458,565-596,653-672`):
+                    // `year-suffix-delimiter` (`successor_prefix`) is emitted between adjacent
+                    // cites in a `year_run` only when the preceding cite ends with a live
+                    // `NumericBlob` (bare year-suffix or bare numeric locator, or a year-suppressed
+                    // single-blob year-suffix) and the next cite starts with a live `NumericBlob`
+                    // (no prefix, suffix, or locator flattening it). Otherwise `splice_delimiter`
+                    // (`in_name_run_delim`) is used (e.g. `Ahmed (2016b), (a)` when `<date>` has
+                    // `suffix=")"`).
+                    for i in 0..year_run.len().saturating_sub(1) {
+                        let prev_live = !year_run[i].cite.has_suffix()
+                            && if year_run[i].has_locator {
+                                cite_ends_with_bare_numeric(&year_run[i])
+                            } else if i > 0 {
+                                true
+                            } else {
+                                cite_ends_with_bare_year_suffix(&year_run[i])
+                            };
+                        let next_live = !year_run[i + 1].cite.has_prefix()
+                            && !year_run[i + 1].cite.has_suffix()
+                            && !year_run[i + 1].has_locator;
+                        year_run[i].own_delimiter = if prev_live && next_live {
+                            Some(DelimKind::YearSuffix)
+                        } else {
+                            in_name_run_delim(&year_run[i])
+                        };
                     }
                     if ranged {
-                        let rangeable_ysufs = group_by_mut(year_run, |a, b| {
+                        let first_can_range = year_run.first().map_or(false, |c| {
+                            !c.has_locator
+                                && !c.cite.has_suffix()
+                                && cite_ends_with_bare_year_suffix(c)
+                        });
+                        let range_slice = if first_can_range {
+                            &mut year_run[..]
+                        } else if year_run.len() > 1 {
+                            &mut year_run[1..]
+                        } else {
+                            &mut year_run[0..0]
+                        };
+                        let rangeable_ysufs = group_by_mut(range_slice, |a, b| {
                             a.by_year_suffix().map(|ysuf| ysuf + 1) == b.by_year_suffix()
                                 && !a.has_locator
                                 && !a.cite.has_suffix()
@@ -1860,9 +1921,339 @@ mod phase4_cluster_sort_tests {
                 super::CiteInCluster::new(cid, cite, csl::Position::First, None, gen4, &fmt)
             })
             .collect();
-        super::group_by_name(&fmt, Some(csl::Collapse::Year), true, true, &mut cites);
+        super::group_by_name(&fmt, Some(csl::Collapse::Year), true, &mut cites);
         let ordered: Vec<&str> = cites.iter().map(|c| c.cite.ref_id.as_ref()).collect();
         assert_eq!(ordered, vec!["a1", "a2", "b1", "b2", "c1"]);
+    }
+
+    #[test]
+    fn phase7_authorless_and_anon_cites_group_with_default_cite_group_delimiter() {
+        let mut case1 = Reference::empty("case1".into(), CslType::LegalCase);
+        case1.ordinary.insert(Variable::Title, "Smith v Jones".into());
+        case1.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Single(Date::new(2001, 0, 0)),
+        );
+        let mut stat1 = Reference::empty("stat1".into(), CslType::Legislation);
+        stat1
+            .ordinary
+            .insert(Variable::Title, "Data Protection Act 2018".into());
+        stat1.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Single(Date::new(2018, 0, 0)),
+        );
+        let cite_loc = |id: &str, loc_type: LocatorType, val: &str| {
+            let mut c = Cite::basic(id);
+            c.locators = Some(Locators::Single(Locator {
+                locator: NumberLike::Str(val.into()),
+                loc_type,
+            }));
+            c
+        };
+
+        // 1. Bare authorless cites (`acta-chiropterologica` / `amphibia-reptilia`)
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![case1.clone(), stat1.clone()]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation collapse="year" disambiguate-add-year-suffix="true">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <names variable="author"><name form="short"/></names>
+                    <date variable="issued"><date-part name="year"/></date>
+                    <text variable="locator"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                cite_loc("case1", LocatorType::Paragraph, "4"),
+                cite_loc("stat1", LocatorType::Section, "5"),
+            ],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(2001, 4, 2018, 5)"
+        );
+
+        // 2. `<text term="anonymous" text-case="capitalize-first"/>` (`alcohol-and-alcoholism`)
+        let mut db_anon = MockProcessor::new();
+        db_anon.insert_references(vec![case1.clone(), stat1.clone()]);
+        db_anon.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+              <macro name="anon">
+                <choose>
+                  <if variable="author editor translator" match="none">
+                    <text term="anonymous" form="short" text-case="capitalize-first"/>
+                  </if>
+                </choose>
+              </macro>
+              <citation collapse="year" disambiguate-add-year-suffix="true">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <group>
+                      <names variable="author"><name form="short"/></names>
+                      <text macro="anon"/>
+                    </group>
+                    <date variable="issued"><date-part name="year"/></date>
+                    <group delimiter=" ">
+                      <label variable="locator" form="short"/>
+                      <text variable="locator"/>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db_anon.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                cite_loc("case1", LocatorType::Paragraph, "4"),
+                cite_loc("stat1", LocatorType::Section, "5"),
+            ],
+        )]);
+        db_anon.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db_anon.built_cluster(ClusterId::new(1)).as_str(),
+            "(Anon., 2001, para. 4, Anon., 2018, sec. 5)"
+        );
+
+        // 3. Explicit custom `cite-group-delimiter="; "` still uses default `", "` for authorless cites
+        let mut db_cgd = MockProcessor::new();
+        db_cgd.insert_references(vec![
+            case1,
+            stat1,
+            ref_item("s1", vec![person("Smith", "A.")], 2001, "One"),
+            ref_item("s2", vec![person("Smith", "A.")], 2018, "Two"),
+        ]);
+        db_cgd.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation collapse="year" cite-group-delimiter="; ">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <names variable="author"><name form="short"/></names>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db_cgd.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("s1"), Cite::basic("s2")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::InText(2),
+                vec![Cite::basic("case1"), Cite::basic("stat1")],
+            ),
+        ]);
+        db_cgd.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db_cgd.built_cluster(ClusterId::new(1)).as_str(),
+            "(Smith, 2001; 2018)"
+        );
+        assert_eq!(
+            db_cgd.built_cluster(ClusterId::new(2)).as_str(),
+            "(2001, 2018)"
+        );
+    }
+
+    #[test]
+    fn phase7_year_suffix_ranged_after_collapse_delimiter_and_arachne_delimiters() {
+        // 1. `annual-reviews-author-date`: `collapse="year-suffix-ranged"` + `after-collapse-delimiter="; "`
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![
+            ref_item("d1", vec![person("d'Alembert", "Jean")], 2010, "Elements"),
+            ref_item("v1", vec![person("van der Berg", "Jan")], 2014, "Stroke"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation collapse="year-suffix-ranged" year-suffix-delimiter="," after-collapse-delimiter="; " disambiguate-add-year-suffix="true">
+                <layout prefix="(" suffix=")" delimiter=", ">
+                  <group delimiter=" ">
+                    <names variable="author"><name form="short"/></names>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut v_affix = Cite::basic("v1");
+        v_affix.prefix = Some("see also ".into());
+        v_affix.suffix = Some(", passim".into());
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("d1"), v_affix],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(d&#x27;Alembert 2010; see also van der Berg 2014, passim)"
+        );
+
+        // 2. `arachne`: `<date prefix="(" suffix=")">` flattens first year-suffix blob -> `", "`
+        // while bare numeric locator `45` (even without space after `p.`) leaves a live NumericBlob -> `"; "`
+        let mut db2 = MockProcessor::new();
+        db2.insert_references(vec![
+            ref_item("a1", vec![person("Ahmed", "Sara")], 2016, "Sleep"),
+            ref_item("a2", vec![person("Ahmed", "Omar")], 2016, "Screen"),
+        ]);
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation collapse="year-suffix" disambiguate-add-year-suffix="true">
+                <layout delimiter="; ">
+                  <group delimiter=", ">
+                    <group delimiter=" ">
+                      <names variable="author"><name form="short"/></names>
+                      <date variable="issued" prefix="(" suffix=")"><date-part name="year"/></date>
+                    </group>
+                    <group>
+                      <label variable="locator" form="short"/>
+                      <text variable="locator"/>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db2.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("a1"), Cite::basic("a2")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::InText(2),
+                vec![cite_with_page("a1", "45"), Cite::basic("a2")],
+            ),
+        ]);
+        db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db2.built_cluster(ClusterId::new(1)).as_str(),
+            "Ahmed (2016a), (b)"
+        );
+        assert_eq!(
+            db2.built_cluster(ClusterId::new(2)).as_str(),
+            "Ahmed (2016a), p.45; (b)"
+        );
+    }
+
+    #[test]
+    fn phase7_author_only_strips_etal_italics_and_cite_suffix_keeps_comma_outside_quotes() {
+        // 1. `cambridge-university-press-author-date`: `mode="author-only"` strips `<et-al font-style="italic"/>`
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![ref_item(
+            "y",
+            vec![
+                person("Yamamoto", "A."),
+                person("B", "B."),
+                person("C", "C."),
+            ],
+            2020,
+            "Study",
+        )]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation et-al-min="3" et-al-use-first="1">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=" ">
+                    <names variable="author">
+                      <name form="short"/>
+                      <et-al font-style="italic"/>
+                    </names>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut ao = Cite::basic("y");
+        ao.mode = Some(citeproc_io::CiteMode::AuthorOnly);
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("y")],
+            ),
+            (ClusterId::new(2), ClusterNumber::InText(2), vec![ao]),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Yamamoto <i>et al.</i> 2020)"
+        );
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "Yamamoto et al."
+        );
+
+        // 2. Cite suffix `, passim` stays outside closing quote while `. More text` pulls period inside
+        let mut db2 = MockProcessor::new();
+        db2.insert_references(vec![ref_item(
+            "v1",
+            vec![person("van der Berg", "Jan")],
+            2014,
+            "Stroke Pathways in Rural Districts",
+        )]);
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0" default-locale="en-US">
+              <locale xml:lang="en-US">
+                <style-options punctuation-in-quote="true"/>
+              </locale>
+              <citation>
+                <layout suffix="." delimiter="; ">
+                  <group delimiter=", ">
+                    <names variable="author"><name form="short"/></names>
+                    <text variable="title" quotes="true"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut c_comma = Cite::basic("v1");
+        c_comma.prefix = Some("see also ".into());
+        c_comma.suffix = Some(", passim".into());
+        let mut c_period = Cite::basic("v1");
+        c_period.suffix = Some(". More text".into());
+        db2.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![c_comma],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![c_period],
+            ),
+        ]);
+        db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db2.built_cluster(ClusterId::new(1)).as_str(),
+            "see also van der Berg, “Stroke Pathways in Rural Districts”, passim."
+        );
+        assert_eq!(
+            db2.built_cluster(ClusterId::new(2)).as_str(),
+            "van der Berg, “Stroke Pathways in Rural Districts.” More text."
+        );
     }
 }
 

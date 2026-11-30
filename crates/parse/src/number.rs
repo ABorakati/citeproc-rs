@@ -1000,6 +1000,9 @@ mod tests {
         assert!(!is_numeric(
             "version: 2002, amended effective June 1, 2010, and January 1, 2017"
         ));
+        assert!(!is_numeric("WHO/EMP/2020.1"));
+        assert!(!is_numeric("2020.1"));
+        assert!(!is_numeric("[1.2.3]"));
     }
 
     #[test]

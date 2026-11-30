@@ -164,6 +164,10 @@ pub trait RenderContext {
                 let tri = crate::citation_label::Trigraph::default();
                 Some(Cow::Owned(tri.make_label(self.reference())))
             }
+            (Variable::URL, VariableForm::Short) => get(Variable::URL).map(|u| match u {
+                Cow::Borrowed(s) => shorten_url(s),
+                Cow::Owned(s) => Cow::Owned(shorten_url(&s).into_owned()),
+            }),
             _ => get(var),
         }
     }
@@ -347,3 +351,77 @@ where
         &self.style.features
     }
 }
+
+/// Shorten a URL for `<text variable="URL" form="short"/>`, matching
+/// `citeproc-js` (`node_text.js:318-323`):
+/// 1. `value.replace(/(.*\.[^\/]+)\/.*/, "$1")`
+/// 2. If the result contains `//www.`, strip the first `http://` or `https://`.
+pub(crate) fn shorten_url(url: &str) -> Cow<'_, str> {
+    let mut shortened = url;
+    for (slash_idx, _) in url.rmatch_indices('/') {
+        let before = &url[..slash_idx];
+        let seg_start = before.rfind('/').map_or(0, |i| i + 1);
+        let seg = &before[seg_start..];
+        if seg.find('.').is_some_and(|dot| dot + 1 < seg.len()) {
+            shortened = before;
+            break;
+        }
+    }
+    if shortened.contains("//www.") {
+        let http = shortened.find("http://");
+        let https = shortened.find("https://");
+        let found = match (http, https) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, 7))
+                } else {
+                    Some((b, 8))
+                }
+            }
+            (Some(a), None) => Some((a, 7)),
+            (None, Some(b)) => Some((b, 8)),
+            (None, None) => None,
+        };
+        if let Some((pos, len)) = found {
+            let mut out = String::with_capacity(shortened.len() - len);
+            out.push_str(&shortened[..pos]);
+            out.push_str(&shortened[pos + len..]);
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(shortened)
+}
+
+#[cfg(test)]
+mod url_short_tests {
+    use super::shorten_url;
+
+    #[test]
+    fn shorten_url_matches_citeproc_js() {
+        assert_eq!(
+            shorten_url("https://example.org/guidance/data-sharing"),
+            "https://example.org"
+        );
+        assert_eq!(
+            shorten_url("https://www.example.org/guidance/data-sharing"),
+            "www.example.org"
+        );
+        assert_eq!(shorten_url("http://www.example.org/"), "www.example.org");
+        assert_eq!(shorten_url("https://example.org"), "https://example.org");
+        assert_eq!(
+            shorten_url("https://example.org/foo.bar/baz"),
+            "https://example.org/foo.bar"
+        );
+        assert_eq!(
+            shorten_url("https://example.org/a/b/c.html"),
+            "https://example.org"
+        );
+        assert_eq!(shorten_url("http://localhost/foo"), "http://localhost/foo");
+        assert_eq!(
+            shorten_url("https://sub.domain.co.uk/path?a=1&b=2"),
+            "https://sub.domain.co.uk"
+        );
+        assert_eq!(shorten_url("www.example.org/foo/bar"), "www.example.org");
+    }
+}
+

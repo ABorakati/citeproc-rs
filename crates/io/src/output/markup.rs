@@ -437,32 +437,36 @@ fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<Format
         Some(DisplayMode::RightInline) => stack.push(DisplayRightInline),
         _ => {}
     }
+    // Match citeproc-js `CSL.FORMAT_KEY_SEQUENCE` (`src/load.js:1056-1064`), which wraps
+    // decorations inside-out in order: font-style, font-variant, font-weight,
+    // text-decoration, vertical-align. Since `stack_preorder` emits index 0 outermost,
+    // push in outermost-to-innermost order here.
+    match formatting.vertical_alignment {
+        Some(VerticalAlignment::Superscript) => stack.push(VerticalAlignmentSuperscript),
+        Some(VerticalAlignment::Subscript) => stack.push(VerticalAlignmentSubscript),
+        Some(VerticalAlignment::Baseline) => stack.push(VerticalAlignmentBaseline),
+        _ => {}
+    }
+    match formatting.text_decoration {
+        Some(TextDecoration::Underline) => stack.push(TextDecorationUnderline),
+        Some(TextDecoration::None) => stack.push(TextDecorationNone),
+        _ => {}
+    }
     match formatting.font_weight {
         Some(FontWeight::Bold) => stack.push(FontWeightBold),
         Some(FontWeight::Light) => stack.push(FontWeightLight),
         Some(FontWeight::Normal) => stack.push(FontWeightNormal),
         _ => {}
     }
-    match formatting.font_style {
-        Some(FontStyle::Italic) => stack.push(FontStyleItalic),
-        Some(FontStyle::Oblique) => stack.push(FontStyleOblique),
-        Some(FontStyle::Normal) => stack.push(FontStyleNormal),
-        _ => {}
-    }
     match formatting.font_variant {
         Some(FontVariant::SmallCaps) => stack.push(FontVariantSmallCaps),
         Some(FontVariant::Normal) => stack.push(FontVariantNormal),
         _ => {}
-    };
-    match formatting.text_decoration {
-        Some(TextDecoration::Underline) => stack.push(TextDecorationUnderline),
-        Some(TextDecoration::None) => stack.push(TextDecorationNone),
-        _ => {}
     }
-    match formatting.vertical_alignment {
-        Some(VerticalAlignment::Superscript) => stack.push(VerticalAlignmentSuperscript),
-        Some(VerticalAlignment::Subscript) => stack.push(VerticalAlignmentSubscript),
-        Some(VerticalAlignment::Baseline) => stack.push(VerticalAlignmentBaseline),
+    match formatting.font_style {
+        Some(FontStyle::Italic) => stack.push(FontStyleItalic),
+        Some(FontStyle::Oblique) => stack.push(FontStyleOblique),
+        Some(FontStyle::Normal) => stack.push(FontStyleNormal),
         _ => {}
     }
     stack

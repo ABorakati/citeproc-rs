@@ -293,7 +293,8 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         };
         let b = fmt.ingest(&string, &options);
         let b = fmt.with_format(b, number.formatting);
-        let b = fmt.affixed_quoted(b, number.affixes.as_ref(), self.quotes_if(quotes));
+        let decoded_af = decode_affixes(number.affixes.as_ref());
+        let b = fmt.affixed_quoted(b, decoded_af.as_deref(), self.quotes_if(quotes));
         fmt.with_display(b, number.display, self.ctx.in_bibliography())
     }
 
@@ -383,6 +384,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         if value.is_empty() {
             return None;
         }
+        let decoded = decode_xml_numeric_entities(value);
         let (is_english, locale) = self.non_variable_case_locale(text.text_case);
         let options = IngestOptions {
             text_case: text.text_case,
@@ -392,7 +394,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             locale,
             ..Default::default()
         };
-        Some(self.render_text_el(value, text, &options, None))
+        Some(self.render_text_el(decoded.as_ref(), text, &options, None))
     }
 
     pub fn text_term(
@@ -406,6 +408,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             .get_text_term(term_selector, plural)
             .filter(|x| !x.is_empty())
             .map(|val| {
+                let decoded = decode_xml_numeric_entities(val);
                 let (is_english, eff_locale) = self.non_variable_case_locale(text.text_case);
                 let options = IngestOptions {
                     text_case: text.text_case,
@@ -415,7 +418,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     locale: eff_locale,
                     ..Default::default()
                 };
-                self.render_text_el(val, text, &options, None)
+                self.render_text_el(decoded.as_ref(), text, &options, None)
             })
     }
 
@@ -431,6 +434,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             .get_custom_term(name, form, plural)
             .filter(|x| !x.is_empty())
             .map(|val| {
+                let decoded = decode_xml_numeric_entities(val);
                 let (is_english, eff_locale) = self.non_variable_case_locale(text.text_case);
                 let options = IngestOptions {
                     text_case: text.text_case,
@@ -440,7 +444,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     locale: eff_locale,
                     ..Default::default()
                 };
-                self.render_text_el(val, text, &options, None)
+                self.render_text_el(decoded.as_ref(), text, &options, None)
             })
     }
 
@@ -452,22 +456,39 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         hyper: Option<Variable>,
     ) -> O::Build {
         let fmt = self.fmt();
-        let mut affixes = text.affixes.as_ref();
-        // Match citeproc-js (`queue.js:225`) French guillemet orthography: replace
-        // spaces inside `« ... »` with narrow no-break space (U+202F) and preserve
-        // literal guillemets rather than converting them to non-French locale quotes.
+        let decoded_af = decode_affixes(text.affixes.as_ref());
+        let mut affixes = decoded_af.as_deref();
+        // Match citeproc-js (`queue.js:225`) French punctuation/guillemet orthography:
+        // replace ASCII space before `:`, `;`, `?`, `!`, `»` and after `«` with narrow
+        // no-break space (U+202F), and preserve literal guillemets rather than converting
+        // them to non-French locale quotes.
+        let has_guillemet_space = string.contains("« ") || string.contains(" »");
+        let has_french_punct_space = string.contains(" :")
+            || string.contains(" ;")
+            || string.contains(" ?")
+            || string.contains(" !");
         let (normalized_string, adjusted_options): (Cow<'_, str>, Option<IngestOptions>) =
-            if string.contains("« ") || string.contains(" »") {
+            if has_guillemet_space || has_french_punct_space {
                 let replaced = string
                     .replace("« ", "«\u{202f}")
-                    .replace(" »", "\u{202f}»");
-                let mut opts = options.clone();
-                if !replaced.contains(['"', '\'', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}']) {
-                    opts.no_parse_quotes = true;
-                } else if !replaced.contains(['"', '\u{201C}', '\u{201D}']) {
-                    opts.quotes.outer = ("«\u{202f}".into(), "\u{202f}»".into());
-                }
-                (Cow::Owned(replaced), Some(opts))
+                    .replace(" »", "\u{202f}»")
+                    .replace(" :", "\u{202f}:")
+                    .replace(" ;", "\u{202f};")
+                    .replace(" ?", "\u{202f}?")
+                    .replace(" !", "\u{202f}!");
+                let adjusted = if has_guillemet_space {
+                    let mut opts = options.clone();
+                    if !replaced.contains(['"', '\'', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}'])
+                    {
+                        opts.no_parse_quotes = true;
+                    } else if !replaced.contains(['"', '\u{201C}', '\u{201D}']) {
+                        opts.quotes.outer = ("«\u{202f}".into(), "\u{202f}»".into());
+                    }
+                    Some(opts)
+                } else {
+                    None
+                };
+                (Cow::Owned(replaced), adjusted)
             } else {
                 (Cow::Borrowed(string), None)
             };
@@ -596,9 +617,11 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                         locale,
                         ..Default::default()
                     };
-                    let b = fmt.ingest(term_text, &options);
+                    let decoded = decode_xml_numeric_entities(term_text);
+                    let b = fmt.ingest(decoded.as_ref(), &options);
                     let b = fmt.with_format(b, formatting);
-                    fmt.affixed(b, affixes.as_ref())
+                    let decoded_af = decode_affixes(affixes.as_ref());
+                    fmt.affixed(b, decoded_af.as_deref())
                 })
         })
     }
@@ -657,12 +680,78 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 .get_text_term(TextTermSelector::Gendered(sel), plural)
                 .filter(|x| !x.is_empty())
                 .map(|val| {
-                    let b = fmt.ingest(val, &options);
+                    let decoded = decode_xml_numeric_entities(val);
+                    let b = fmt.ingest(decoded.as_ref(), &options);
                     let b = fmt.with_format(b, label.formatting);
-                    fmt.affixed(b, label.affixes.as_ref())
+                    let decoded_af = decode_affixes(label.affixes.as_ref());
+                    fmt.affixed(b, decoded_af.as_deref())
                 })
         })
     }
+}
+
+/// Decode double-escaped numeric XML character references (`&#160;`, `&#x00A0;`,
+/// `&#8211;`, `&#8212;`, etc.) in CSL style-sourced strings (delimiters, affixes,
+/// literal values, terms), matching `citeproc-js` (`xmljson.js:563-576`), which
+/// unescapes `&amp;` before numeric `&#...;` entities.
+pub(crate) fn decode_xml_numeric_entities(s: &str) -> Cow<'_, str> {
+    if !s.contains("&#") {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut changed = false;
+    while i < len {
+        if bytes[i] == b'&' && i + 2 < len && bytes[i + 1] == b'#' {
+            let is_hex = bytes[i + 2] == b'x' || bytes[i + 2] == b'X';
+            let digits_start = if is_hex { i + 3 } else { i + 2 };
+            let mut j = digits_start;
+            while j < len && j - digits_start < 6 {
+                let b = bytes[j];
+                let ok = if is_hex {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                };
+                if !ok {
+                    break;
+                }
+                j += 1;
+            }
+            if j > digits_start && j < len && bytes[j] == b';' {
+                let radix = if is_hex { 16 } else { 10 };
+                if let Ok(code) = u32::from_str_radix(&s[digits_start..j], radix) {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        i = j + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+pub(crate) fn decode_affixes(affixes: Option<&Affixes>) -> Option<Cow<'_, Affixes>> {
+    let af = affixes?;
+    if !af.prefix.contains("&#") && !af.suffix.contains("&#") {
+        return Some(Cow::Borrowed(af));
+    }
+    Some(Cow::Owned(Affixes {
+        prefix: SmartString::from(decode_xml_numeric_entities(&af.prefix).as_ref()),
+        suffix: SmartString::from(decode_xml_numeric_entities(&af.suffix).as_ref()),
+    }))
 }
 
 #[cfg(test)]
@@ -997,6 +1086,86 @@ mod phase4_renderer_tests {
         )]);
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "45 p.");
+    }
+
+    #[test]
+    fn double_escaped_xml_entities_url_short_and_bib_leading_term_capitalization() {
+        assert_eq!(
+            super::decode_xml_numeric_entities("&#160;: ").as_ref(),
+            "\u{00a0}: "
+        );
+        assert_eq!(
+            super::decode_xml_numeric_entities(". &#8211; &#x2014;").as_ref(),
+            ". \u{2013} \u{2014}"
+        );
+
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Report);
+        r1.ordinary
+            .insert(Variable::Title, "Guidance on data sharing".into());
+        r1.ordinary.insert(
+            Variable::URL,
+            "https://example.org/guidance/data-sharing".into(),
+        );
+        r1.number.insert(
+            NumberVariable::Number,
+            NumberLike::Str("WHO/EMP/2020.1".into()),
+        );
+        r1.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2021, 0, 0)),
+        );
+        db.insert_references(vec![r1]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="ct">
+                <text variable="title"/>
+              </macro>
+              <citation>
+                <layout>
+                  <text term="anonymous" form="short"/>
+                  <text variable="URL" form="short" prefix=" | "/>
+                  <choose>
+                    <if is-numeric="number">
+                      <text variable="number" prefix=" | No. "/>
+                    </if>
+                    <else>
+                      <text variable="number" prefix=" | "/>
+                    </else>
+                  </choose>
+                  <text macro="ct" text-case="title" prefix=" | "/>
+                </layout>
+              </citation>
+              <bibliography>
+                <layout>
+                  <group delimiter=". ">
+                    <text term="anonymous" form="short"/>
+                    <group delimiter="&amp;#160;: ">
+                      <date variable="issued" form="text" date-parts="year" prefix="(" suffix=")"/>
+                      <text variable="title"/>
+                    </group>
+                  </group>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "anon. | <a href=\"https://example.org/\">https://example.org</a> | WHO/EMP/2020.1 | Guidance on data sharing"
+        );
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&csl::Atom::from("r1")).unwrap().as_str(),
+            "Anon. (2021)\u{00a0}: Guidance on data sharing"
+        );
     }
 }
 

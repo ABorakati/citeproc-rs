@@ -395,7 +395,11 @@ where
                 Cond::Disambiguate(d) => *d == checker.is_disambiguate(current_count),
                 // None in a bibliography
                 Cond::Position(pos) => checker.position().map_or(false, |p| p.matches(*pos)),
-                Cond::Locator(typ) => checker.locator_type() == Some(*typ),
+                // Match citeproc-js (`attributes.js:106-113`): when a cite/bibliography
+                // item has no explicit locator label, `@locator` defaults to `"page"`.
+                Cond::Locator(typ) => {
+                    checker.locator_type().unwrap_or(LocatorType::Page) == *typ
+                }
                 Cond::IsUncertainDate(dvar) => checker.is_uncertain_date(*dvar),
 
                 Cond::HasYearOnly(_) | Cond::HasMonthOrSeason(_) | Cond::HasDay(_)
@@ -828,9 +832,10 @@ mod phase3_choose_and_locale_tests {
               </macro>
               <citation>
                 <layout delimiter=" | ">
-                  <text macro="title-m" prefix="see " text-case="title"/>
+                  <text variable="title" prefix="see " text-case="title"/>
                   <text macro="abbrev-m" prefix=" / " strip-periods="true"/>
                   <text variable="page" prefix=" / " quotes="true" strip-periods="true"/>
+                  <text variable="title" prefix=" / " text-case="uppercase"/>
                   <text macro="title-m" prefix=" / " text-case="uppercase"/>
                 </layout>
               </citation>
@@ -845,7 +850,7 @@ mod phase3_choose_and_locale_tests {
         let out = db.built_cluster(ClusterId::new(1));
         assert_eq!(
             out.as_str(),
-            "see A Tale of Two Cities / J Med Sci / \u{201C}p 12\u{201D} / A TALE OF TWO CITIES | see istanbul izmir / İSTANBUL İZMİR"
+            "see A Tale of Two Cities / J Med Sci / \u{201C}p 12\u{201D} / A TALE OF TWO CITIES / a tale of two cities | see istanbul izmir / İSTANBUL İZMİR / istanbul izmir"
         );
     }
 
@@ -893,5 +898,66 @@ mod phase3_choose_and_locale_tests {
             &super::UselessCondChecker,
             0
         ));
+    }
+
+    #[test]
+    fn locator_condition_defaults_to_page_when_absent_matching_citeproc_js() {
+        // Reproduces `new-harts-rules-author-date` bibliography on legislation/legal_case:
+        // `<else-if locator="column page" match="any"/>` skips `label-volume` (`vol. 2`)
+        // and `<else-if is-numeric="volume" locator="page">` emits bare `2`.
+        let mut db = MockProcessor::new();
+        let mut stat = Reference::empty("stat1".into(), CslType::Legislation);
+        stat.ordinary
+            .insert(Variable::Title, "Data Protection Act 2018".into());
+        stat.ordinary
+            .insert(Variable::ContainerTitle, "UK Public General Acts".into());
+        stat.number.insert(
+            csl::NumberVariable::Volume,
+            citeproc_io::NumberLike::Str("2".into()),
+        );
+        db.insert_references(vec![stat]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout><text variable="title"/></layout>
+              </citation>
+              <bibliography>
+                <layout suffix=".">
+                  <group delimiter=", ">
+                    <text variable="title"/>
+                    <group delimiter=", ">
+                      <text variable="container-title" font-style="italic"/>
+                      <choose>
+                        <if locator="column page" match="any"/>
+                        <else>
+                          <group delimiter=" ">
+                            <label variable="volume" form="short"/>
+                            <text variable="volume"/>
+                          </group>
+                        </else>
+                      </choose>
+                    </group>
+                    <choose>
+                      <if is-numeric="volume" locator="page">
+                        <text variable="volume"/>
+                      </if>
+                    </choose>
+                  </group>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("stat1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&Atom::from("stat1")).unwrap().as_str(),
+            "Data Protection Act 2018, <i>UK Public General Acts</i>, 2."
+        );
     }
 }

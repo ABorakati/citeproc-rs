@@ -110,10 +110,7 @@ impl<'a> NumericValue<'a> {
         Some(parsed)
     }
     pub fn is_numeric(&self) -> bool {
-        match *self {
-            NumericValue::Tokens(_, _, is_numeric) => is_numeric,
-            NumericValue::Str(ref s) => citeproc_parse::number::is_numeric(s),
-        }
+        citeproc_parse::number::is_numeric(self.verbatim())
     }
     /// Determine whether the raw numeric string tests true for CSL-M `is-multiple`
     /// (`citeproc-js` 1.4.56/1.4.58).
@@ -610,6 +607,12 @@ fn test_citeproc_parse_numeric_and_locator_helpers() {
     assert!(is_numeric_str("123/456/789"));
     assert!(is_numeric_str("p. 5"));
     assert!(!is_numeric_str("2nd edition"));
+    assert!(!is_numeric_str("WHO/EMP/2020.1"));
+    assert!(!NumericValue::parse("WHO/EMP/2020.1").is_numeric());
+    assert!(!NumericValue::parse("2020.1").is_numeric());
+    assert!(!NumericValue::parse("[1.2.3]").is_numeric());
+    assert!(NumericValue::parse("123/456/789").is_numeric());
+    assert!(NumericValue::parse("2nd").is_numeric());
 
     let nv = NumericValue::parse("pp. 12-15");
     assert!(nv.is_numeric());

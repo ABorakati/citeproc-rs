@@ -13,10 +13,67 @@ fn make_collator(lang: &str) -> LocaleCollator {
         lang,
         CollationOptions {
             numeric: true,
-            ignore_punctuation: false,
+            ignore_punctuation: true,
             strength: CollationStrength::Secondary,
         },
     )
+}
+
+/// Match `citeproc-js` (`node_key.js:197` + `sort.js:9-42`): replace ASCII spaces with the
+/// non-punctuation separator `|` and append a trailing `|` on text segments so word boundaries
+/// sort before letters even under UCA `ignore_punctuation: true` (e.g. `"A Hansen"` < `"Ab Delrahman"`),
+/// while leading/embedded punctuation such as `[s.n.]` or `*Data Protection Act 2018*` is ignored.
+/// Leaves `natural_sort` private-use sentinel segments (`\u{E000}..\u{E005}`) intact.
+fn encode_sort_spaces(s: SmartString) -> SmartString {
+    if s.is_empty() {
+        return s;
+    }
+    let mut out = SmartString::new();
+    let mut in_sentinel = false;
+    let mut has_plain_text = false;
+    let mut prev_char: Option<char> = None;
+    let mut iter = s.chars().peekable();
+    while let Some(ch) = iter.next() {
+        match ch {
+            natural_sort::DATE_START
+            | natural_sort::NUM_START
+            | natural_sort::CITATION_NUM_START => {
+                in_sentinel = true;
+                out.push(ch);
+            }
+            natural_sort::DATE_END
+            | natural_sort::NUM_END
+            | natural_sort::CITATION_NUM_END => {
+                in_sentinel = false;
+                out.push(ch);
+            }
+            ' ' if !in_sentinel => {
+                has_plain_text = true;
+                out.push('|');
+            }
+            '\'' | '\u{2019}'
+                if !in_sentinel
+                    && prev_char.map_or(false, char::is_lowercase)
+                    && iter.peek().copied().map_or(false, char::is_uppercase) =>
+            {
+                // Match `citeproc-js` (`d'Wander` -> `d|Wander|`, `d'Alembert` -> `d|Alembert|`)
+                // while leaving uppercase surnames like `O'Brien` unsplit (`OBrien`).
+                has_plain_text = true;
+                out.push('|');
+            }
+            _ => {
+                if !in_sentinel {
+                    has_plain_text = true;
+                }
+                out.push(ch);
+            }
+        }
+        prev_char = Some(ch);
+    }
+    if has_plain_text && !in_sentinel {
+        out.push('|');
+    }
+    out
 }
 
 fn sort_lang(db: &dyn IrDatabase) -> String {
@@ -483,7 +540,9 @@ fn compare_date_or_range(a: &DateOrRange, b: &DateOrRange, collator: &LocaleColl
             a1.cmp(b1).then_with(|| a2.cmp(b2))
         }
         (DateOrRange::Literal { literal: a, .. }, DateOrRange::Literal { literal: b, .. }) => {
-            collator.compare(a, b)
+            let ea = encode_sort_spaces(a.as_str().into());
+            let eb = encode_sort_spaces(b.as_str().into());
+            collator.compare(&ea, &eb)
         }
         // Structured dates sort before literal date strings.
         (DateOrRange::Literal { .. }, _) => Ordering::Greater,
@@ -620,7 +679,7 @@ fn ctx_sort_items(
                 let a_string =
                     sort_string(a_ctx, macro_name.clone(), key.clone(), a_cnum.cited_only());
                 let cnum = natural_sort::extract_citation_number(&a_string);
-                let a_nat = NaturalCmp::new(a_string);
+                let a_nat = NaturalCmp::new(encode_sort_spaces(a_string));
                 SortValue::Macro(cnum, a_nat)
             }
             // For variables, we're not going to use the CiteContext wrappers, because if a
@@ -630,7 +689,7 @@ fn ctx_sort_items(
                 AnyVariable::Ordinary(v) => {
                     use citeproc_io::micro_html_to_string;
                     fn strip_markup(s: impl AsRef<str>) -> SmartString {
-                        micro_html_to_string(s.as_ref(), &Default::default())
+                        encode_sort_spaces(micro_html_to_string(s.as_ref(), &Default::default()))
                     }
                     let got = a_ctx
                         .get_ordinary(v, VariableForm::default())
@@ -648,7 +707,8 @@ fn ctx_sort_items(
                         v,
                         key,
                         cite_or_bib,
-                    );
+                    )
+                    .map(|v| v.into_iter().map(encode_sort_spaces).collect());
                     SortValue::Names(a_strings)
                 }
                 AnyVariable::Date(v) => {
@@ -662,7 +722,7 @@ fn ctx_sort_items(
                     .reference
                     .custom(name.as_ref())
                     .filter(|v| !v.is_empty())
-                    .map(|s| micro_html_to_string(s, &Default::default()));
+                    .map(|s| encode_sort_spaces(micro_html_to_string(s, &Default::default())));
                 SortValue::OrdinaryVariable(got)
             }
         };
@@ -1305,6 +1365,51 @@ mod phase3_sort_tests {
             Ordering::Less
         );
         assert_eq!(compare_opt_demoting(None, None, &collator), Ordering::Equal);
+    }
+
+    #[test]
+    fn sort_ignores_leading_brackets_and_asterisks_like_citeproc_js() {
+        // Reproduces `archeologies-et-sciences-de-lantiquite` (`[s.n.]` sorts under `s`, after `Patel`)
+        // and `effective-altruism-wiki` (`*Data Protection Act 2018*` sorts under `D`).
+        let mut db = MockProcessor::new();
+        let mut adeyemi = Reference::empty("adeyemi".into(), CslType::Book);
+        adeyemi
+            .name
+            .insert(NameVariable::Author, vec![person_with_ndp("Adeyemi", "Tunde", None)]);
+        let mut patel = Reference::empty("patel".into(), CslType::Book);
+        patel
+            .name
+            .insert(NameVariable::Author, vec![person_with_ndp("Patel", "Nisha", None)]);
+        let mut sn = Reference::empty("sn".into(), CslType::Legislation);
+        sn.ordinary
+            .insert(Variable::Title, "Data Protection Act 2018".into());
+        db.insert_references(vec![sn, patel, adeyemi]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0" default-locale="fr-FR">
+              <macro name="author-bib">
+                <choose>
+                  <if variable="author">
+                    <names variable="author">
+                      <name name-as-sort-order="all" initialize-with="."/>
+                    </names>
+                  </if>
+                  <else>
+                    <text value="[s.n.]"/>
+                  </else>
+                </choose>
+              </macro>
+              <citation><layout><text macro="author-bib"/></layout></citation>
+              <bibliography>
+                <sort><key macro="author-bib"/></sort>
+                <layout><text macro="author-bib"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["sn", "patel", "adeyemi"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["adeyemi", "patel", "sn"]);
     }
 }
 

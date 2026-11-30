@@ -292,12 +292,57 @@ impl DisambNameData {
         if pass == NameDisambPass::Initial {
             // noop, but also won't reverse higher settings.
         }
-        if pass >= NameDisambPass::WithFormLong {
+        if pass >= NameDisambPass::WithFormLongWithInitials {
             self.el.form = Some(NameForm::Long);
+        }
+        if pass == NameDisambPass::WithFormLongWithInitials && self.el.initialize_with.is_none() {
+            // Match citeproc-js (`util_names_render.js:741-747`): `*-with-initials` rules
+            // initialize given names with `""` even when `<name>` omits `initialize-with`.
+            self.el.initialize_with = Some("".into());
+            if self.el.initialize.is_none() {
+                self.el.initialize = Some(true);
+            }
         }
         if pass >= NameDisambPass::WithInitializeFalse {
             self.el.initialize = Some(false);
         }
+    }
+
+    /// Returns the `citeproc-js` givenname expansion level (`util_names_render.js:718-738`):
+    /// `0` = `form="short"` (family only), `1` = `form="long"` with initials,
+    /// `2` = `form="long"` full given name.
+    pub(crate) fn givenname_level(&self) -> u8 {
+        if self.el.form == Some(NameForm::Short) {
+            0
+        } else if self.el.initialize_with.is_some() && self.el.initialize != Some(false) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Raises `self.el` to at least `target_level` (`0 | 1 | 2`) without ever shrinking it,
+    /// matching `citeproc-js` (`util_names_render.js:733-738`, `api_cite.js:1568-1579`).
+    /// Returns `true` if `self.el` was modified.
+    pub(crate) fn apply_givenname_level(&mut self, target_level: u8) -> bool {
+        let cur = self.givenname_level();
+        if target_level <= cur {
+            return false;
+        }
+        match target_level {
+            1 => {
+                self.el.form = Some(NameForm::Long);
+                if self.el.initialize_with.is_none() {
+                    self.el.initialize_with = Some("".into());
+                }
+            }
+            2 => {
+                self.el.form = Some(NameForm::Long);
+                self.el.initialize = Some(false);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Render the name to an EdgeData, using the db's default formatter,
@@ -391,24 +436,22 @@ impl Iterator for SingleNameDisambIter {
     fn next(&mut self) -> Option<Self::Item> {
         match self.method {
             SingleNameDisambMethod::None => None,
-            SingleNameDisambMethod::AddInitials => {
-                if self.has_initialize_with {
-                    match self.state {
-                        NameDisambState::Original => {
-                            if self.name_form == NameForm::Short {
-                                self.state = NameDisambState::AddedInitials;
-                                Some(NameDisambPass::WithFormLong)
-                            } else {
-                                None
-                            }
+            SingleNameDisambMethod::AddInitials => match self.state {
+                NameDisambState::Original => {
+                    if self.name_form == NameForm::Short {
+                        self.state = NameDisambState::AddedInitials;
+                        if self.has_initialize_with {
+                            Some(NameDisambPass::WithFormLong)
+                        } else {
+                            Some(NameDisambPass::WithFormLongWithInitials)
                         }
-                        NameDisambState::AddedInitials => None,
-                        NameDisambState::AddedGivenName => unreachable!(),
+                    } else {
+                        None
                     }
-                } else {
-                    None
                 }
-            }
+                NameDisambState::AddedInitials => None,
+                NameDisambState::AddedGivenName => unreachable!(),
+            },
             SingleNameDisambMethod::AddInitialsThenGivenName => {
                 if self.initialize_with {
                     match (self.state, self.name_form) {
@@ -444,6 +487,7 @@ impl Iterator for SingleNameDisambIter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NameDisambPass {
     Initial,
+    WithFormLongWithInitials,
     WithFormLong,
     WithInitializeFalse,
 }
@@ -802,6 +846,10 @@ where
             and_term,
             built_label,
         }
+    }
+
+    pub(crate) fn variable(&self) -> NameVariable {
+        self.variable
     }
 
     pub fn achieved_count(&mut self, count: u16) {

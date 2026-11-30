@@ -292,20 +292,20 @@ fn wrap_outer_names<O: OutputFormat>(
     names_inheritance: &NamesInheritance,
     in_bibliography: bool,
 ) -> NodeId {
+    // Match citeproc-js (`util_substitute.js:67-99, 224-253`, `node_names.js`,
+    // `util_names_output.js:206-211`): outer `<names>` `formatting` and `affixes`
+    // only wrap `<names>` output (and shorthand `<names/>` substitutes, which already
+    // inherit them via `state.name_override`). Non-`<names>` `<substitute>` elements
+    // and `<name form="count"/>` only inherit bibliography `display`.
     let display = if in_bibliography {
         names_inheritance.display
     } else {
         None
     };
-    if names_inheritance.formatting.is_none()
-        && names_inheritance.affixes.is_none()
-        && display.is_none()
-    {
+    if display.is_none() {
         return inner;
     }
     let outer_seq = IrSeq {
-        formatting: names_inheritance.formatting,
-        affixes: names_inheritance.affixes.clone(),
         display,
         ..Default::default()
     };
@@ -579,11 +579,12 @@ impl<'c, O: OutputFormat> NameIR<O> {
         pass: Option<DisambPass>,
         substitute: Option<(u32, &str)>,
     ) -> Option<Vec<O::Build>> {
-        let (mut subst_count, subst_text) = substitute.unwrap_or((0, ""));
+        let (mut subst_count, subst_text_raw) = substitute.unwrap_or((0, ""));
+        let subst_text = crate::renderer::decode_xml_numeric_entities(subst_text_raw);
         let mut maybe_subst = |x: O::Build| -> O::Build {
             if subst_count > 0 {
                 subst_count -= 1;
-                fmt.plain(subst_text)
+                fmt.plain(subst_text.as_ref())
             } else {
                 x
             }
@@ -2063,7 +2064,7 @@ mod phase3_names_tests {
 
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "(<b>Shared Title</b>) | (<b>Shared Title</b>) | (<b>Smith</b>) | (<b>Alpha, Beta</b>) [<i>2</i>]"
+            "Shared Title | Shared Title | (<b>Smith</b>) | (<b>Alpha, Beta</b>)2"
         );
 
         let bib = db.get_bibliography_map();
@@ -2074,8 +2075,8 @@ mod phase3_names_tests {
         assert_eq!(
             vals,
             vec![
-                "<div class=\"csl-block\">(Shared Title)</div>",
-                "<div class=\"csl-block\">(---)</div>",
+                "<div class=\"csl-block\">Shared Title</div>",
+                "<div class=\"csl-block\">---</div>",
                 "<div class=\"csl-block\">(Smith)</div>",
                 "<div class=\"csl-block\">(Alpha, Beta)</div>",
             ]

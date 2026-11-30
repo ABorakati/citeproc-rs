@@ -76,7 +76,7 @@ where
         // Unlike cite, we will apply affixes and formatting in the seq, so that they go inside
         // any second-field-align content.
         let layout = &self.layout;
-        sequence(
+        let root = sequence(
             db,
             state,
             ctx,
@@ -90,7 +90,58 @@ where
                 is_layout: true,
                 ..Default::default()
             }),
-        )
+        );
+        // Match citeproc-js (`node_text.js:194-196`): a leading `<text term="..."/>`
+        // at the start of a bibliography entry is always `capitalize-first`'d
+        // regardless of style class (`in-text` vs `note`).
+        capitalize_first_term_in_subtree(root, arena, &ctx.format);
+        root
+    }
+}
+
+fn capitalize_first_term_in_subtree<O: OutputFormat>(
+    root: NodeId,
+    arena: &mut IrArena<O>,
+    fmt: &O,
+) {
+    enum Step {
+        Empty,
+        Term(NodeId),
+        Other,
+    }
+    fn walk<O: OutputFormat>(node: NodeId, arena: &IrArena<O>) -> Step {
+        let Some(n) = arena.get(node) else {
+            return Step::Empty;
+        };
+        let (ref ir, gv) = *n.get();
+        match ir {
+            IR::Rendered(None) | IR::YearSuffix(_) => Step::Empty,
+            IR::Rendered(Some(CiteEdgeData::Term(_))) => Step::Term(node),
+            IR::Rendered(Some(_)) | IR::Name(_) | IR::NameCounter(_) => Step::Other,
+            IR::Seq(seq) if !gv.should_render_tree(seq.is_implicit_conditional()) => Step::Empty,
+            IR::ConditionalDisamb(_) | IR::Seq(_) | IR::Substitute => {
+                for child in node.children(arena) {
+                    match walk(child, arena) {
+                        Step::Empty => continue,
+                        found => return found,
+                    }
+                }
+                Step::Empty
+            }
+        }
+    }
+    if let Step::Term(term_node) = walk(root, arena) {
+        if let Some(n) = arena.get_mut(term_node) {
+            if let IR::Rendered(Some(CiteEdgeData::Term(ref mut b))) = n.get_mut().0 {
+                fmt.apply_text_case(
+                    b,
+                    &IngestOptions {
+                        text_case: TextCase::CapitalizeFirst,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -137,7 +188,10 @@ where
                                 affixes: text.affixes.clone(),
                                 display: text.display,
                                 quotes: renderer.quotes_if(text.quotes),
-                                text_case: text.text_case,
+                                // Match citeproc-js (`node_text.js:6-21`, `queue.js`):
+                                // `<text macro="..."/>` expands into a container `group` blob,
+                                // so `text-case` on `<text macro="..."/>` is not applied.
+                                text_case: TextCase::None,
                                 is_english: renderer.is_english(),
                                 locale: renderer.effective_locale(),
                                 strip_periods: text.strip_periods,
@@ -394,7 +448,10 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
                         affixes: text.affixes.clone(),
                         display: text.display,
                         quotes: renderer.quotes_if(text.quotes),
-                        text_case: text.text_case,
+                        // Match citeproc-js (`node_text.js:6-21`, `queue.js`):
+                        // `<text macro="..."/>` expands into a container `group` blob,
+                        // so `text-case` on `<text macro="..."/>` is not applied.
+                        text_case: TextCase::None,
                         is_english: renderer.is_english(),
                         locale: renderer.effective_locale(),
                         strip_periods: text.strip_periods,

@@ -16,11 +16,32 @@ use url::Url;
 pub struct HtmlWriter<'a> {
     dest: &'a mut String,
     options: FormatOptions,
+    after_block: bool,
 }
 
 impl<'a> HtmlWriter<'a> {
     pub fn new(dest: &'a mut String, options: FormatOptions) -> Self {
-        HtmlWriter { dest, options }
+        HtmlWriter {
+            dest,
+            options,
+            after_block: false,
+        }
+    }
+
+    fn flush_after_block_before_text(&mut self, text: &str) {
+        if self.after_block && !text.is_empty() {
+            self.after_block = false;
+            if !text.starts_with(|c: char| c.is_whitespace()) {
+                self.dest.push('\n');
+            }
+        }
+    }
+
+    fn flush_after_block_before_inline_tag(&mut self) {
+        if self.after_block {
+            self.after_block = false;
+            self.dest.push('\n');
+        }
     }
 }
 
@@ -29,10 +50,30 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         self.dest
     }
     fn write_escaped(&mut self, text: &str) {
+        self.flush_after_block_before_text(text);
         write!(self.dest, "{}", escape_html(text)).unwrap();
     }
     fn stack_preorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter() {
+            let is_display = matches!(
+                *cmd,
+                FormatCmd::DisplayBlock
+                    | FormatCmd::DisplayIndent
+                    | FormatCmd::DisplayLeftMargin
+                    | FormatCmd::DisplayRightInline
+            );
+            if is_display {
+                self.after_block = false;
+                if *cmd == FormatCmd::DisplayBlock
+                    && !self.dest.is_empty()
+                    && !self.dest.ends_with('>')
+                    && !self.dest.ends_with(|c: char| c.is_whitespace())
+                {
+                    self.dest.push('\n');
+                }
+            } else {
+                self.flush_after_block_before_inline_tag();
+            }
             let tag = cmd.html_tag(&self.options);
             self.dest.push_str("<");
             self.dest.push_str(tag.0);
@@ -54,6 +95,12 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
             self.dest.push_str("</");
             self.dest.push_str(tag.0);
             self.dest.push_str(">");
+            if matches!(
+                *cmd,
+                FormatCmd::DisplayBlock | FormatCmd::DisplayIndent | FormatCmd::DisplayRightInline
+            ) {
+                self.after_block = true;
+            }
         }
     }
 
@@ -111,7 +158,10 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
                 self.write_inlines(inlines, false);
                 self.write_escaped(localized.closing(*is_inner));
             }
-            Linked(link) => self.write_link(r#"<a href=""#, link, r#"">"#, "</a>", self.options),
+            Linked(link) => {
+                self.flush_after_block_before_inline_tag();
+                self.write_link(r#"<a href=""#, link, r#"">"#, "</a>", self.options)
+            }
         }
     }
 
@@ -356,6 +406,90 @@ mod tests {
         assert_eq!(
             fmt.output(light, false),
             r#"<span style="font-weight:lighter;">light</span>"#
+        );
+    }
+
+    #[test]
+    fn test_tag_nesting_order_matches_citeproc_js() {
+        use csl::{
+            FontStyle, FontVariant, FontWeight, Formatting, TextDecoration, VerticalAlignment,
+        };
+
+        let fmt = Markup::test_html();
+
+        // enfances-familles-generations / societe-francaise-degyptologie:
+        // text-decoration:none wraps outside <i>
+        let td_italic = fmt.with_format(
+            fmt.plain("Proceedings"),
+            Some(Formatting {
+                font_style: Some(FontStyle::Italic),
+                text_decoration: Some(TextDecoration::None),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            fmt.output(td_italic, false),
+            r#"<span style="text-decoration:none;"><i>Proceedings</i></span>"#
+        );
+
+        // Full FORMAT_KEY_SEQUENCE outermost-to-innermost:
+        // vertical-align -> text-decoration -> font-weight -> font-variant -> font-style
+        let all = fmt.with_format(
+            fmt.plain("x"),
+            Some(Formatting {
+                font_style: Some(FontStyle::Italic),
+                font_variant: Some(FontVariant::SmallCaps),
+                font_weight: Some(FontWeight::Bold),
+                text_decoration: Some(TextDecoration::Underline),
+                vertical_alignment: Some(VerticalAlignment::Superscript),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            fmt.output(all, false),
+            r#"<sup><span style="text-decoration:underline;"><b><span style="font-variant:small-caps;"><i>x</i></span></b></span></sup>"#
+        );
+    }
+
+    #[test]
+    fn test_display_block_newline_separation() {
+        use csl::{DisplayMode, FontVariant, Formatting};
+
+        let fmt = Markup::test_html();
+
+        // archeologie-medievale / latin-american-research-review:
+        // csl-block followed by plain text gets a separating newline (not glued)
+        let block = fmt.with_display(
+            fmt.with_format(
+                fmt.plain("Adeyemi T."),
+                Some(Formatting {
+                    font_variant: Some(FontVariant::SmallCaps),
+                    ..Default::default()
+                }),
+            ),
+            Some(DisplayMode::Block),
+            true,
+        );
+        let seq = fmt.seq([block, fmt.plain("2021, ...")]);
+        assert_eq!(
+            fmt.output(seq, false),
+            "<div class=\"csl-block\"><span style=\"font-variant:small-caps;\">Adeyemi T.</span></div>\n2021, ..."
+        );
+
+        // Adjacent display divs do NOT gain an extra newline, and left-margin still trims start
+        let block2 = fmt.with_display(fmt.plain("Aalto, Alan"), Some(DisplayMode::Block), true);
+        let left = fmt.with_display(fmt.plain(" N.d."), Some(DisplayMode::LeftMargin), true);
+        let right = fmt.with_display(fmt.plain("Title."), Some(DisplayMode::RightInline), true);
+        assert_eq!(
+            fmt.output(fmt.seq([block2, left, right]), false),
+            r#"<div class="csl-block">Aalto, Alan</div><div class="csl-left-margin">N.d.</div><div class="csl-right-inline">Title.</div>"#
+        );
+
+        // Plain text followed by csl-block gets a separating newline
+        let trailing_block = fmt.with_display(fmt.plain("http://doi:10.1/x"), Some(DisplayMode::Block), true);
+        assert_eq!(
+            fmt.output(fmt.seq([fmt.plain("(2020)."), trailing_block]), false),
+            "(2020).\n<div class=\"csl-block\">http://doi:10.1/x</div>"
         );
     }
 }

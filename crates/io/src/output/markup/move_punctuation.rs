@@ -81,6 +81,10 @@ fn smash_trim(c: char) -> bool {
 }
 
 fn smash_just_punc(base: &mut String, suff: &mut String) {
+    smash_just_punc_inner(base, suff, false);
+}
+
+fn smash_just_punc_inner(base: &mut String, suff: &mut String, preserve_outer_space: bool) {
     trace!("smash_just_punc {:?} <- {:?}", base, suff);
     let btrim = base.trim_end_matches(smash_trim);
     let mut trimmed_len = btrim.len();
@@ -99,7 +103,9 @@ fn smash_just_punc(base: &mut String, suff: &mut String) {
             .next()
             .map_or(0, char::len_utf8);
         base.truncate(trimmed_len + keep_space_len);
-        if b_spaces > 0 && strim_len > 0 {
+        // Match citeproc-js `queue.js:1167` (`!childDecorations`): do not strip a leading
+        // space on a following sibling across a formatted tag boundary (e.g. `<i>..., </i> ACM`).
+        if !preserve_outer_space && b_spaces > 0 && strim_len > 0 {
             *suff = strim.into();
         }
         return;
@@ -193,6 +199,83 @@ mod smash_tests {
         assert_eq!(base, "Foo\u{a0}");
         assert_eq!(suff, "bar");
     }
+
+    #[test]
+    fn phase7_piq_outside_formatted_and_space_and_left_margin_punc() {
+        use crate::output::markup::Markup;
+        use crate::output::{LocalizedQuotes, OutputFormat};
+        use csl::{DisplayMode, FontStyle, Formatting};
+
+        let fmt = Markup::test_html();
+        let italic = Formatting {
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        };
+
+        // 1. annals-of-the-new-york-academy-of-sciences: period moves inside quotes, OUTSIDE <i>
+        let title = fmt.with_format(
+            fmt.ingest("<i>Elements</i> of philosophy in outline", &Default::default()),
+            Some(italic),
+        );
+        let quoted_title = fmt.quoted(title, LocalizedQuotes::default());
+        let rendered = fmt.output(fmt.seq([quoted_title, fmt.plain(". ")]), true);
+        assert_eq!(
+            rendered,
+            "“<i><span style=\"font-style:normal;\">Elements</span> of philosophy in outline</i>.” "
+        );
+
+        // When inside <i> already ends with punctuation (`?` + `.` -> `?`), keep `?` inside <i>
+        let title_q = fmt.with_format(fmt.plain("Really?"), Some(italic));
+        let quoted_q = fmt.quoted(title_q, LocalizedQuotes::default());
+        assert_eq!(
+            fmt.output(fmt.seq([quoted_q, fmt.plain(".")]), true),
+            "“<i>Really?</i>”"
+        );
+
+        // When inside <i> ends with `.` and outside is `,` -> keep `.` inside <i>, add `,` outside <i>
+        let title_dot = fmt.with_format(fmt.plain("Etc."), Some(italic));
+        let quoted_dot = fmt.quoted(title_dot, LocalizedQuotes::default());
+        assert_eq!(
+            fmt.output(fmt.seq([quoted_dot, fmt.plain(", ")]), true),
+            "“<i>Etc.</i>,” "
+        );
+
+        // 2. aerosol-science-and-technology: space preserved across non-empty formatted boundary
+        let container = fmt.with_format(fmt.plain(", in Proc., "), Some(italic));
+        let rendered_space = fmt.output(fmt.seq([container, fmt.plain(" ACM")]), false);
+        assert_eq!(rendered_space, "<i>, in Proc., </i> ACM");
+
+        // Empty formatting (e.g. stripped orphan normal) still collapses duplicate spaces
+        let unformatted = fmt.with_format(fmt.plain("foo "), Some(Formatting::default()));
+        assert_eq!(
+            fmt.output(fmt.seq([unformatted, fmt.plain(" bar")]), false),
+            "foo bar"
+        );
+
+        // 3. angewandte-chemie: leading comma in csl-right-inline migrates leftward to csl-left-margin
+        let left = fmt.with_display(fmt.plain("32."), Some(DisplayMode::LeftMargin), true);
+        let right = fmt.with_display(
+            fmt.seq([
+                fmt.plain(", "),
+                fmt.with_format(fmt.plain("Data Protection Act 2018"), Some(italic)),
+                fmt.plain(", 2018."),
+            ]),
+            Some(DisplayMode::RightInline),
+            true,
+        );
+        assert_eq!(
+            fmt.output(fmt.seq([left, right]), false),
+            "<div class=\"csl-left-margin\">32.,</div><div class=\"csl-right-inline\"> <i>Data Protection Act 2018</i>, 2018.</div>"
+        );
+
+        // Leading space (not punctuation) in csl-right-inline is untouched
+        let left2 = fmt.with_display(fmt.plain("[1]"), Some(DisplayMode::LeftMargin), true);
+        let right2 = fmt.with_display(fmt.plain(" B. D’Arcus"), Some(DisplayMode::RightInline), true);
+        assert_eq!(
+            fmt.output(fmt.seq([left2, right2]), false),
+            "<div class=\"csl-left-margin\">[1]</div><div class=\"csl-right-inline\"> B. D’Arcus</div>"
+        );
+    }
 }
 
 impl InlineElement {
@@ -252,21 +335,29 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
                         smash_string_push(s, &s2);
                         pop_tail = true;
                     }
-                    (InlineElement::Formatted(children, _), InlineElement::Text(s2)) => {
+                    (InlineElement::Formatted(children, f), InlineElement::Text(s2)) => {
+                        let has_tags = *f != csl::Formatting::default();
                         match children.last_mut().and_then(find_string_right_f) {
-                            Some(s1) => smash_just_punc(s1, s2),
+                            Some(s1) => smash_just_punc_inner(s1, s2, has_tags),
                             None => {}
                         }
                     }
-                    (InlineElement::Formatted(children, _), InlineElement::Micro(ms2)) => {
+                    (InlineElement::Formatted(children, f), InlineElement::Micro(ms2)) => {
                         trace!("formatted, micro");
+                        let has_tags = *f != csl::Formatting::default();
                         match children.last_mut().and_then(find_string_right_f) {
                             Some(s1) => match ms2.first_mut().and_then(find_string_left_micro) {
-                                Some(s2) => smash_just_punc(s1, s2),
+                                Some(s2) => smash_just_punc_inner(s1, s2, has_tags),
                                 None => {}
                             },
                             None => {}
                         }
+                    }
+                    (
+                        InlineElement::Div(csl::DisplayMode::LeftMargin, left),
+                        InlineElement::Div(csl::DisplayMode::RightInline, right),
+                    ) => {
+                        migrate_leftward_punc_into_left_margin(left, right);
                     }
                     (InlineElement::Micro(ref mut ms), InlineElement::Micro(ref mut ms2)) => {
                         // Only join if it doesn't end with a quoted
@@ -436,8 +527,8 @@ fn move_around_quote(els: &mut Vec<InlineElement>, ix: usize, piq: bool) -> Opti
             // Continue onwards
             } else if piq && can_move_in(outside_char) {
                 {
-                    let insert = insertion_point.last_string_mut()?;
-                    insert.push(outside_char);
+                    let mut buf = [0u8; 4];
+                    insertion_point.push_inside(outside_char.encode_utf8(&mut buf));
                 }
                 {
                     let outside = insertion_point.next_string_mut()?;
@@ -475,7 +566,14 @@ fn move_around_quote(els: &mut Vec<InlineElement>, ix: usize, piq: bool) -> Opti
 
         match *result {
             Where::In(in_str) => {
-                {
+                if pop_count == 0 {
+                    insertion_point.push_inside(in_str);
+                } else if pop_count == 1 && in_str.starts_with(inside_char) {
+                    let rest = &in_str[inside_char.len_utf8()..];
+                    if !rest.is_empty() {
+                        insertion_point.push_inside(rest);
+                    }
+                } else {
                     let insert = insertion_point.last_string_mut()?;
                     for _ in 0..pop_count {
                         insert.pop();
@@ -519,7 +617,12 @@ fn move_around_quote(els: &mut Vec<InlineElement>, ix: usize, piq: bool) -> Opti
                 return None;
             }
             Where::Split(inn, out) => {
-                {
+                if pop_count == 0 {
+                    let mut buf = [0u8; 4];
+                    insertion_point.push_inside(inn.encode_utf8(&mut buf));
+                } else if pop_count == 1 && inn == inside_char {
+                    // Existing punctuation inside the quote is unchanged; keep it in its span.
+                } else {
                     let insert = insertion_point.last_string_mut()?;
                     for _ in 0..pop_count {
                         insert.pop();
@@ -599,6 +702,64 @@ fn find_string_right_f_micro(m: &mut MicroNode) -> Option<&mut String> {
         }
         _ => None,
     }
+}
+
+fn find_string_right_unformatted(el: &mut InlineElement) -> Option<&mut String> {
+    match el {
+        InlineElement::Text(ref mut string) => Some(string),
+        InlineElement::Micro(ref mut micros) => match micros.last_mut() {
+            Some(MicroNode::Text(string)) => Some(string),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Match citeproc-js `queue.js` `upward()` + `leftward()` (`src/queue.js:977-982, 1027-1047`):
+/// when an unformatted `csl-left-margin` is immediately followed by a `csl-right-inline` whose
+/// leading unformatted prefix starts with punctuation (e.g. `angewandte-chemie.csl` on an
+/// authorless item: `32.` + `, <i>Title</i>`), migrate/merge that leading punctuation leftward
+/// into `csl-left-margin`.
+fn migrate_leftward_punc_into_left_margin(
+    left: &mut Vec<InlineElement>,
+    right: &mut Vec<InlineElement>,
+) {
+    let s1 = match left.last_mut().and_then(find_string_right_unformatted) {
+        Some(s) if !s.is_empty() && !s.ends_with(smash_trim) => s,
+        _ => return,
+    };
+    let s2 = match right.first_mut().and_then(find_string_left) {
+        Some(s) => s,
+        None => return,
+    };
+    let p = match s2.chars().next() {
+        Some(ch) if is_punc(ch) => ch,
+        _ => return,
+    };
+    let b_last = match s1.chars().rev().next() {
+        Some(ch) => ch,
+        None => return,
+    };
+    if b_last == p {
+        s2.remove(0);
+    } else if is_punc(b_last) {
+        let mut work_area = [0u8; 8];
+        let l1 = b_last.encode_utf8(&mut work_area).len();
+        let l2 = p.encode_utf8(&mut work_area[l1..]).len();
+        let pair = &work_area[..l1 + l2];
+        if let Some(Some(replacement)) = FULL_MONTY_PLAIN.get(pair) {
+            let new_len = s1.len() - l1;
+            s1.truncate(new_len);
+            s1.push_str(replacement);
+        } else {
+            s1.push(p);
+        }
+        s2.remove(0);
+    } else {
+        s1.push(p);
+        s2.remove(0);
+    }
+    remove_empty_left(right, 0);
 }
 
 fn remove_empty_left(els: &mut Vec<InlineElement>, ix: usize) -> usize {
@@ -758,6 +919,33 @@ enum RightQuoteInsertionPoint<'a> {
 }
 
 impl RightQuoteInsertionPoint<'_> {
+    /// Append punctuation moved inside a quote at the outer level of the quoted container
+    /// (after any trailing `Formatted` / `MicroNode::Formatted` span, before the closing quote),
+    /// matching citeproc-js `queue.js:1210` (`swapToTheLeft`).
+    fn push_inside(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        match self {
+            RightQuoteInsertionPoint::InsideInline(inlines, _) => match inlines.last_mut() {
+                Some(InlineElement::Text(last)) => last.push_str(s),
+                Some(InlineElement::Micro(micros))
+                    if matches!(micros.last(), Some(MicroNode::Text(_))) =>
+                {
+                    if let Some(MicroNode::Text(last)) = micros.last_mut() {
+                        last.push_str(s);
+                    }
+                }
+                _ => inlines.push(InlineElement::Text(s.into())),
+            },
+            RightQuoteInsertionPoint::InsideMicro(micros, _) => match micros.last_mut() {
+                Some(MicroNode::Text(last)) => last.push_str(s),
+                _ => micros.push(MicroNode::Text(s.into())),
+            },
+            RightQuoteInsertionPoint::OutsideInline { .. }
+            | RightQuoteInsertionPoint::OutsideMicro { .. } => {}
+        }
+    }
     fn insert_smushed(&mut self, smushed: &str) {
         match self {
             // "quoted" => "quoted,"

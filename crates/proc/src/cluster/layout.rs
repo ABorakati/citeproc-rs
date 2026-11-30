@@ -179,7 +179,22 @@ impl<'a> LayoutStream<'a> {
             Chunk::Suffix(s) => {
                 prev_suffix_ends_delim_punc = ends_delim_punc(&s);
                 if !s.is_empty() {
-                    Some(fmt.ingest(&s, &external))
+                    let ingested = fmt.ingest(&s, &external);
+                    if suffix_allows_leftward_punc_migration(&s) {
+                        Some(ingested)
+                    } else {
+                        // Per citeproc-js (`queue.js:266-277`, `load.js:615`, `queue.js:1033`):
+                        // cite-level suffixes starting with `,` (e.g. `, passim`) or consisting
+                        // solely of terminal punctuation (e.g. `.`) are not lifted into
+                        // `blob.strings.prefix`, so they do not pull inside a preceding closing
+                        // quote. Wrapping in an empty `Formatted` blocks `move_punctuation`'s
+                        // leftward quote pull while emitting no markup tags and preserving
+                        // trailing punctuation merging with the following delimiter.
+                        Some(vec![citeproc_io::output::markup::InlineElement::Formatted(
+                            ingested,
+                            Formatting::default(),
+                        )])
+                    }
                 } else {
                     None
                 }
@@ -234,6 +249,7 @@ impl Default for WhichStream {
 #[derive(Debug, Clone)]
 pub(crate) struct LayoutDelimiters<'a> {
     pub cite_group: &'a str,
+    pub default_cite_group: &'a str,
     pub year_suffix: &'a str,
     pub after_collapse: &'a str,
     pub layout_delim: &'a str,
@@ -247,6 +263,7 @@ pub(crate) struct LayoutDelimiters<'a> {
 pub(crate) enum DelimKind {
     Layout,
     CiteGroup,
+    DefaultCiteGroup,
     AfterCollapse,
     YearSuffix,
     Range,
@@ -257,6 +274,7 @@ impl<'a> LayoutDelimiters<'a> {
     pub(crate) fn delim(&'a self, post: DelimKind) -> Option<&'a str> {
         Some(match post {
             DelimKind::CiteGroup => self.cite_group,
+            DelimKind::DefaultCiteGroup => self.default_cite_group,
             DelimKind::AfterCollapse => self.after_collapse,
             DelimKind::YearSuffix => self.year_suffix,
             DelimKind::Layout => self.layout_delim,
@@ -273,18 +291,17 @@ impl<'a> LayoutDelimiters<'a> {
     ) -> Self {
         let layout_opt = citation.layout.delimiter.as_opt_str();
         // Per citeproc-js (api_cite.js:1034-1039): explicit `cite-group-delimiter` takes
-        // precedence; otherwise in-text styles default to `", "` while note styles fall back
-        // to the layout delimiter.
+        // precedence when names actually matched; otherwise in-text styles default to `", "`
+        // while note styles fall back to the layout delimiter.
+        let default_cite_group = if style_class == csl::StyleClass::InText {
+            ", "
+        } else {
+            layout_opt.unwrap_or("")
+        };
         let cite_group = citation
             .cite_group_delimiter
             .as_opt_str()
-            .unwrap_or_else(|| {
-                if style_class == csl::StyleClass::InText {
-                    ", "
-                } else {
-                    layout_opt.unwrap_or("")
-                }
-            });
+            .unwrap_or(default_cite_group);
         // Per citeproc-js (node_datepart.js:287-293, node_text.js:115-148): `year-suffix-delimiter`
         // falls back to explicit `cite-group-delimiter`, then to `layout/@delimiter`.
         let year_suffix = citation
@@ -303,6 +320,7 @@ impl<'a> LayoutDelimiters<'a> {
         let formatting = citation.layout.formatting.clone();
         Self {
             cite_group,
+            default_cite_group,
             year_suffix,
             after_collapse,
             layout_delim,
@@ -348,6 +366,7 @@ impl<'a> LayoutDelimiters<'a> {
             let formatting = intext_el.layout.formatting.clone();
             citation = Self {
                 cite_group,
+                default_cite_group: citation.default_cite_group,
                 year_suffix: citation.year_suffix,
                 after_collapse,
                 layout_delim,
@@ -359,6 +378,20 @@ impl<'a> LayoutDelimiters<'a> {
         }
         citation
     }
+}
+
+fn suffix_allows_leftward_punc_migration(s: &str) -> bool {
+    // Leading space has no punctuation to pull into a quote and allows
+    // `punctuation-in-quote="false"` to pull inner punctuation out before the space.
+    if s.starts_with(' ') {
+        return true;
+    }
+    // Per citeproc-js (`queue.js:266-277`, `load.js:615`):
+    // `CSL.TERMINAL_PUNCTUATION = [":", ".", ";", "!", "?", " "]` (comma `,` excluded).
+    // Leading terminal punctuation is only promoted to `blob.strings.prefix` when
+    // non-empty text follows it (`if (blobBlobs && blobPrefix)`).
+    let rest = s.trim_start_matches(|c: char| matches!(c, ':' | '.' | ';' | '!' | '?' | ' '));
+    rest.len() < s.len() && !rest.is_empty()
 }
 
 fn is_delim_suppress_punc(c: char) -> bool {
