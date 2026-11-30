@@ -1808,13 +1808,12 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
     let style = db.style();
     let near_note_distance = style.citation.near_note_distance;
 
-    // Backref table for FRNN
-    // No entries for first ref == an in-text reference, only first time it appeared in a
-    // footnote. This makes sense because note styles usually have a near-bibliography level of
-    // detail, but in-text styles are often just author-date or a bibligraphy item number.
-    let mut first_seen: FnvHashMap<Atom, ClusterNumber> = FnvHashMap::default();
-    // Separate last-seen table for `near-note` distance (CSL 1.0.2 & citeproc-js api_cite.js:670-676).
-    let mut last_seen: FnvHashMap<Atom, ClusterNumber> = FnvHashMap::default();
+    // Separate position streams for in-text (`noteIndex == 0`) vs footnote (`noteIndex > 0`)
+    // citations, matching `citeproc-js` (`api_cite.js:270-277, 357-362`, `position_IbidInText`).
+    let mut first_seen_note: FnvHashMap<Atom, ClusterNumber> = FnvHashMap::default();
+    let mut last_seen_note: FnvHashMap<Atom, ClusterNumber> = FnvHashMap::default();
+    let mut first_seen_in_text: FnvHashMap<Atom, u32> = FnvHashMap::default();
+    let mut last_seen_in_text: FnvHashMap<Atom, u32> = FnvHashMap::default();
 
     let mut last_note_num: Option<u32> = None;
     let mut clusters_in_last_note: Vec<ClusterId> = Vec::new();
@@ -1830,8 +1829,8 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
             let this_n = this_intra.note_number();
             if let Some(prev_n) = last_note_num {
                 if this_n < prev_n {
-                    first_seen.clear();
-                    last_seen.clear();
+                    first_seen_note.clear();
+                    last_seen_note.clear();
                     prev_note = None;
                     clusters_in_last_note.clear();
                     last_note_num = None;
@@ -1995,85 +1994,63 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
                     }
                 }
             });
-            let seen = first_seen.get(&cite.ref_id).cloned();
-            match seen {
-                Some(ClusterNumber::Note(first_note_number)) => {
-                    match cluster.number {
-                        ClusterNumber::Note(this_intranote) => {
-                            let first_num = first_note_number.note_number();
-                            // Suppress FRNN when citing in the same note as the first reference
-                            // (citeproc-js api_cite.js:655-657).
-                            let frnn = if this_intranote.note_number() == first_num {
-                                None
-                            } else {
-                                Some(first_num)
-                            };
-                            let last_num = last_seen
-                                .get(&cite.ref_id)
-                                .and_then(|cn| match cn {
-                                    ClusterNumber::Note(intra) => Some(intra.note_number()),
-                                    _ => None,
-                                })
-                                .unwrap_or(first_num);
-                            if let Some(pos) = matching_prev {
-                                map.insert(cite_id, (pos, frnn));
-                            } else if is_near(last_num) {
-                                map.insert(cite_id, (Position::NearNote, frnn));
-                            } else {
-                                map.insert(cite_id, (Position::FarNote, frnn));
-                            }
-                            last_seen.insert(cite.ref_id.clone(), cluster.number);
+            match cluster.number {
+                ClusterNumber::Note(this_intranote) => {
+                    if let Some(ClusterNumber::Note(first_note_number)) =
+                        first_seen_note.get(&cite.ref_id).cloned()
+                    {
+                        let first_num = first_note_number.note_number();
+                        // Suppress FRNN when citing in the same note as the first reference
+                        // (citeproc-js api_cite.js:655-657).
+                        let frnn = if this_intranote.note_number() == first_num {
+                            None
+                        } else {
+                            Some(first_num)
+                        };
+                        let last_num = last_seen_note
+                            .get(&cite.ref_id)
+                            .and_then(|cn| match cn {
+                                ClusterNumber::Note(intra) => Some(intra.note_number()),
+                                _ => None,
+                            })
+                            .unwrap_or(first_num);
+                        if let Some(pos) = matching_prev {
+                            map.insert(cite_id, (pos, frnn));
+                        } else if is_near(last_num) {
+                            map.insert(cite_id, (Position::NearNote, frnn));
+                        } else {
+                            map.insert(cite_id, (Position::FarNote, frnn));
                         }
-                        ClusterNumber::InText(_this_intext) => {
-                            map.insert(cite_id, (Position::First, None));
-                        }
-                        ClusterNumber::OutsideFlow => {
-                            map.insert(cite_id, (Position::First, None));
-                        }
+                        last_seen_note.insert(cite.ref_id.clone(), cluster.number);
+                    } else {
+                        first_seen_note.insert(cite.ref_id.clone(), cluster.number);
+                        last_seen_note.insert(cite.ref_id.clone(), cluster.number);
+                        map.insert(cite_id, (Position::First, None));
                     }
                 }
-                Some(ClusterNumber::InText(seen_in_text_num)) => {
-                    // First seen was an in-text reference. Can be overwritten with a note cluster.
-                    match cluster.number {
-                        ClusterNumber::Note(_) => {
-                            // Overwrite
-                            first_seen.insert(cite.ref_id.clone(), cluster.number);
-                            last_seen.insert(cite.ref_id.clone(), cluster.number);
-                            // First 'full' cite.
-                            map.insert(cite_id, (Position::First, None));
-                        }
-                        ClusterNumber::InText(itnum) => {
-                            let last_in_text = last_seen
-                                .get(&cite.ref_id)
-                                .and_then(|cn| match cn {
-                                    ClusterNumber::InText(n) => Some(*n),
-                                    _ => None,
-                                })
-                                .unwrap_or(seen_in_text_num);
-                            let diff = itnum.wrapping_sub(last_in_text);
-                            let pos = if let Some(pos) = matching_prev {
-                                pos
-                            } else if diff <= near_note_distance {
-                                Position::NearNote
-                            } else {
-                                Position::FarNote
-                            };
-                            map.insert(cite_id, (pos, None));
-                            last_seen.insert(cite.ref_id.clone(), cluster.number);
-                        }
-                        ClusterNumber::OutsideFlow => {
-                            map.insert(cite_id, (Position::First, None));
-                        }
+                ClusterNumber::InText(itnum) => {
+                    if let Some(&seen_in_text_num) = first_seen_in_text.get(&cite.ref_id) {
+                        let last_in_text = last_seen_in_text
+                            .get(&cite.ref_id)
+                            .copied()
+                            .unwrap_or(seen_in_text_num);
+                        let diff = itnum.wrapping_sub(last_in_text);
+                        let pos = if let Some(pos) = matching_prev {
+                            pos
+                        } else if diff <= near_note_distance {
+                            Position::NearNote
+                        } else {
+                            Position::FarNote
+                        };
+                        map.insert(cite_id, (pos, None));
+                        last_seen_in_text.insert(cite.ref_id.clone(), itnum);
+                    } else {
+                        first_seen_in_text.insert(cite.ref_id.clone(), itnum);
+                        last_seen_in_text.insert(cite.ref_id.clone(), itnum);
+                        map.insert(cite_id, (Position::First, None));
                     }
                 }
-                Some(ClusterNumber::OutsideFlow) | None => {
-                    match cluster.number {
-                        ClusterNumber::Note(_) | ClusterNumber::InText(_) => {
-                            first_seen.insert(cite.ref_id.clone(), cluster.number);
-                            last_seen.insert(cite.ref_id.clone(), cluster.number);
-                        }
-                        ClusterNumber::OutsideFlow => {}
-                    }
+                ClusterNumber::OutsideFlow => {
                     map.insert(cite_id, (Position::First, None));
                 }
             }
@@ -2087,18 +2064,13 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
                     clusters_in_last_note.clear();
                 }
                 clusters_in_last_note.push(cluster.id);
+                prev_note = Some(cluster);
             }
-            ClusterNumber::InText(_) => {}
+            ClusterNumber::InText(_) => {
+                prev_in_text = Some(cluster);
+            }
             ClusterNumber::OutsideFlow => {}
         }
-        prev_in_text = match cluster.number {
-            ClusterNumber::InText(_) => Some(cluster),
-            _ => None,
-        };
-        prev_note = match cluster.number {
-            ClusterNumber::Note(_) => Some(cluster),
-            _ => None,
-        };
     }
 
     Arc::new(map)

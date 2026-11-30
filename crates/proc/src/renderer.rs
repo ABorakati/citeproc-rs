@@ -247,9 +247,9 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         } else {
             LocatorType::default()
         };
-        let embedded = if matches!(
+        let embedded = if !matches!(
             number.variable,
-            NumberVariable::Locator | NumberVariable::LocatorExtra
+            NumberVariable::CitationNumber | NumberVariable::PageFirst
         ) {
             crate::number::format_embedded_locator(
                 val.verbatim(),

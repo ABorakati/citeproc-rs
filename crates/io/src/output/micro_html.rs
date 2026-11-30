@@ -44,6 +44,84 @@ fn is_plain_html5_text(fragment: &str) -> bool {
         && !fragment.starts_with('\u{FEFF}')
 }
 
+/// Escape unmatched closing CSL rich-text tags (such as a stray `</i>` with no matching
+/// opening `<i>`) so `html5ever` preserves them as literal text (`&lt;/i&gt;`) instead of
+/// silently discarding them, matching `citeproc-js` (`util_flipflop.js` / `flipflop_ItalicsSimple`).
+fn escape_orphan_csl_closing_tags(fragment: &str) -> std::borrow::Cow<'_, str> {
+    if !fragment.contains("</") {
+        return std::borrow::Cow::Borrowed(fragment);
+    }
+    let bytes = fragment.as_bytes();
+    let len = bytes.len();
+    let mut stack: Vec<&'static str> = Vec::new();
+    let mut orphan_positions: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+
+    fn canonical_csl_tag(raw: &str) -> Option<&'static str> {
+        if raw.eq_ignore_ascii_case("i") {
+            Some("i")
+        } else if raw.eq_ignore_ascii_case("b") {
+            Some("b")
+        } else if raw.eq_ignore_ascii_case("sc") {
+            Some("sc")
+        } else if raw.eq_ignore_ascii_case("sup") {
+            Some("sup")
+        } else if raw.eq_ignore_ascii_case("sub") {
+            Some("sub")
+        } else if raw.eq_ignore_ascii_case("span") {
+            Some("span")
+        } else {
+            None
+        }
+    }
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = fragment[i + 1..].find('>') {
+                let end = i + 1 + rel_end;
+                let inner = fragment[i + 1..end].trim();
+                if let Some(rest) = inner.strip_prefix('/') {
+                    let name = rest.trim();
+                    if let Some(tag) = canonical_csl_tag(name) {
+                        if let Some(pos) = stack.iter().rposition(|&t| t == tag) {
+                            stack.truncate(pos);
+                        } else {
+                            orphan_positions.push((i, end));
+                        }
+                    }
+                } else if !inner.ends_with('/') {
+                    let name = inner
+                        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or("");
+                    if let Some(tag) = canonical_csl_tag(name) {
+                        stack.push(tag);
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if orphan_positions.is_empty() {
+        return std::borrow::Cow::Borrowed(fragment);
+    }
+
+    let mut out = std::string::String::with_capacity(fragment.len() + orphan_positions.len() * 6);
+    let mut cursor = 0;
+    for (start, end) in orphan_positions {
+        out.push_str(&fragment[cursor..start]);
+        out.push_str("&lt;");
+        out.push_str(&fragment[start + 1..end]);
+        out.push_str("&gt;");
+        cursor = end + 1;
+    }
+    out.push_str(&fragment[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
 impl MicroNode {
     pub fn parse(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
         Self::parse_with_sup_sub(fragment, options, true)
@@ -79,7 +157,8 @@ impl MicroNode {
                     to_nodes(&plain)
                 }
             } else {
-                let mut tag_parser = TagParser::new(&fragment);
+                let sanitized = escape_orphan_csl_closing_tags(fragment);
+                let mut tag_parser = TagParser::new(sanitized.as_ref());
                 tag_parser.walk(&MicroHtmlReader {
                     options,
                     decompose_sup_sub,
