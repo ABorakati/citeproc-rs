@@ -384,6 +384,21 @@ function decodeEntities(s: string): string {
 	});
 }
 
+function canonicalizeHtmlEntities(s: string): string {
+	return s.replace(/&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/g, (match, body: string) => {
+		if (body[0] === "#") {
+			const hex = body[1] === "x" || body[1] === "X";
+			const code = hex ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
+			if (code === 38) return "&amp;";
+			if (code === 60) return "&lt;";
+			if (code === 62) return "&gt;";
+			return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+		}
+		if (body === "amp" || body === "lt" || body === "gt") return `&${body};`;
+		return NAMED_ENTITIES[body] ?? match;
+	});
+}
+
 function unifyChars(s: string): string {
 	return s
 		.replace(/[\u2018\u2019\u201a\u201b\u2032]/g, "'")
@@ -394,7 +409,7 @@ function unifyChars(s: string): string {
 }
 
 function normalizeHtml(s: string): string {
-	let t = unifyChars(decodeEntities((s ?? "").replace(/\r\n?/g, "\n")));
+	let t = unifyChars(canonicalizeHtmlEntities((s ?? "").replace(/\r\n?/g, "\n")));
 	t = t.replace(/<div class="csl-bib-body"[^>]*>/g, "\n").replace(/<div class="csl-entry"[^>]*>/g, "\n");
 	let open = 0;
 	t = t.replace(/<div\b[^>]*>|<\/div>/g, (tag) => {
@@ -410,7 +425,7 @@ function normalizeHtml(s: string): string {
 }
 
 function normalizeText(s: string): string {
-	return normalizeHtml((s ?? "").replace(/<[^>]*>/g, ""));
+	return decodeEntities(normalizeHtml((s ?? "").replace(/<[^>]*>/g, "")));
 }
 
 function normalizeLines(s: string): string[] {
@@ -451,6 +466,7 @@ function isIndependentStyleXml(xml: string): boolean {
 
 const FUZZ_PREFERRED_STYLES = [
 	"apa",
+	"vancouver",
 	"elsevier-vancouver",
 	"national-library-of-medicine",
 	"chicago-author-date",
@@ -466,6 +482,7 @@ const FUZZ_PREFERRED_STYLES = [
 	"american-medical-association",
 	"springer-basic-author-date",
 	"springer-vancouver-brackets",
+	"bibtex",
 	"iso690-author-date-en",
 	"american-chemical-society",
 	"angewandte-chemie",
@@ -538,6 +555,17 @@ const CJK_NAMES: Record<string, unknown>[] = [
 	{ family: "陳", given: "小明" },
 	{ family: "鈴木", given: "花子" },
 	{ family: "李", given: "明" },
+];
+
+const RTL_AND_INDIC_NAMES: Record<string, unknown>[] = [
+	{ family: "الحسن", given: "محمد" },
+	{ family: "المنصور", given: "فاطمة" },
+	{ family: "الرازي", given: "أبو بكر" },
+	{ family: "כהן", given: "דוד" },
+	{ family: "לוי", given: "שרה" },
+	{ family: "สุขสม", given: "สมชาย" },
+	{ family: "शर्मा", given: "अमित" },
+	{ family: "वर्मा", given: "प्रिया" },
 ];
 
 const SPECIAL_NAMES: Record<string, unknown>[] = [
@@ -677,14 +705,17 @@ function makeAuthorList(rng: Rng, count: number, flavor: string): Record<string,
 			out.push(structuredClone(rng.pick(INSTITUTIONAL_NAMES)));
 		} else if (flavor === "cjk" && i < 3) {
 			out.push(structuredClone(rng.pick(CJK_NAMES)));
+		} else if (flavor === "rtl-indic" && i < 3) {
+			out.push(structuredClone(rng.pick(RTL_AND_INDIC_NAMES)));
 		} else if (flavor === "special" && i < 3) {
 			out.push(structuredClone(rng.pick(SPECIAL_NAMES)));
 		} else {
 			const r = rng.next();
-			if (r < 0.14) out.push(structuredClone(rng.pick(PARTICLE_NAMES)));
-			else if (r < 0.22) out.push(structuredClone(rng.pick(CJK_NAMES)));
-			else if (r < 0.34) out.push(structuredClone(rng.pick(SPECIAL_NAMES)));
-			else if (r < 0.40 && count <= 2) out.push(structuredClone(rng.pick(INSTITUTIONAL_NAMES)));
+			if (r < 0.13) out.push(structuredClone(rng.pick(PARTICLE_NAMES)));
+			else if (r < 0.21) out.push(structuredClone(rng.pick(CJK_NAMES)));
+			else if (r < 0.28) out.push(structuredClone(rng.pick(RTL_AND_INDIC_NAMES)));
+			else if (r < 0.38) out.push(structuredClone(rng.pick(SPECIAL_NAMES)));
+			else if (r < 0.44 && count <= 2) out.push(structuredClone(rng.pick(INSTITUTIONAL_NAMES)));
 			else {
 				out.push({
 					family: rng.pick(POOL_LAST_NAMES),
@@ -906,6 +937,166 @@ function makeDisambiguationPack(rng: Rng, prefix: string): CslItem[] {
 	];
 }
 
+function makeMultiscriptPack(prefix: string): CslItem[] {
+	return [
+		{
+			id: `${prefix}-ar-1`,
+			type: "article-journal",
+			title: "دراسة سريرية حول الصحة العامة في العربية",
+			author: [
+				{ family: "الحسن", given: "محمد" },
+				{ family: "المنصور", given: "فاطمة" },
+				{ family: "الرازي", given: "أبو بكر" },
+				{ family: "ابن سينا", given: "علي" },
+			],
+			"container-title": "المجلة الطبية العربية",
+			volume: "18",
+			issue: "2",
+			page: "44-59",
+			issued: { "date-parts": [[2023, 5]] },
+			language: "ar",
+		},
+		{
+			id: `${prefix}-he-1`,
+			type: "article-journal",
+			title: "מחקר קליני על בריאות הציבור ורפואה מונעת",
+			author: [
+				{ family: "כהן", given: "דוד" },
+				{ family: "לוי", given: "שרה" },
+			],
+			"container-title": "כתב העת הישראלי לרפואה",
+			volume: "12",
+			page: "101-118",
+			issued: { "date-parts": [[2022, 11]] },
+			language: "he-IL",
+		},
+		{
+			id: `${prefix}-th-1`,
+			type: "article-journal",
+			title: "การศึกษาเชิงคลินิกด้านสาธารณสุขในประเทศไทย",
+			author: [{ family: "สุขสม", given: "สมชาย" }],
+			"container-title": "วารสารสาธารณสุขไทย",
+			volume: "31",
+			issue: "4",
+			page: "220-235",
+			issued: { "date-parts": [[2021, 8]] },
+			language: "th-TH",
+		},
+		{
+			id: `${prefix}-hi-1`,
+			type: "article-journal",
+			title: "सार्वजनिक स्वास्थ्य और नैदानिक अनुसंधान का अध्ययन",
+			author: [
+				{ family: "शर्मा", given: "अमित" },
+				{ family: "वर्मा", given: "प्रिया" },
+			],
+			"container-title": "भारतीय चिकित्सा पत्रिका",
+			volume: "45",
+			issue: "1",
+			page: "12-27",
+			issued: { "date-parts": [[2022, 3]] },
+			language: "hi-IN",
+		},
+		// Pure CJK (non-Romanesque leaf italic suppression)
+		{
+			id: `${prefix}-ja-pure`,
+			type: "article-journal",
+			title: "地域医療における遠隔診療の有効性に関する縦断研究",
+			author: [
+				{ family: "山田", given: "太郎" },
+				{ family: "佐藤", given: "花子" },
+			],
+			"container-title": "日本公衆衛生雑誌",
+			volume: "68",
+			issue: "4",
+			page: "210-219",
+			issued: { "date-parts": [[2021, 4]] },
+			language: "ja-JP",
+		},
+		{
+			id: `${prefix}-zh-pure`,
+			type: "article-journal",
+			title: "基于多中心队列的慢性病风险预测模型研究",
+			author: [
+				{ family: "张", given: "伟" },
+				{ family: "李", given: "敏" },
+				{ family: "陈", given: "浩" },
+			],
+			"container-title": "中华流行病学杂志",
+			volume: "43",
+			issue: "7",
+			page: "1024-1031",
+			issued: { "date-parts": [[2022, 7]] },
+			language: "zh-CN",
+		},
+		{
+			id: `${prefix}-ko-pure`,
+			type: "article-journal",
+			title: "한국 임상역학의 장기 추적 연구",
+			author: [{ family: "김", given: "철수" }],
+			"container-title": "대한예방의학회지",
+			volume: "54",
+			page: "88-96",
+			issued: { "date-parts": [[2021]] },
+			language: "ko-KR",
+		},
+		// Mixed Latin + CJK (contains Romanesque chars -> preserves leaf italic)
+		{
+			id: `${prefix}-ja-mixed`,
+			type: "article-journal",
+			title: "COVID-19 パンデミックにおける遠隔医療の評価",
+			author: [{ family: "鈴木", given: "花子" }],
+			"container-title": "Journal of 日本医学会",
+			volume: "19",
+			page: "33-45",
+			issued: { "date-parts": [[2023]] },
+			language: "ja-JP",
+		},
+		{
+			id: `${prefix}-zh-mixed`,
+			type: "article-journal",
+			title: "CRISPR-Cas9 基因编辑临床应用研究",
+			author: [{ family: "王", given: "伟" }],
+			"container-title": "中国 RNA 研究杂志",
+			volume: "27",
+			page: "150-162",
+			issued: { "date-parts": [[2024]] },
+			language: "zh-CN",
+		},
+	];
+}
+
+function makeNumericCollapseClusters(ids: string[], isNote: boolean): Cluster[] {
+	// Exercise sequential (1–3), two-item adjacent (1,2), mixed non-sequential + ranges (1–3,5,7–9),
+	// gap (1–4,9), and out-of-order inputs ([3,1,2], [9,7,8,5,2,1,3]) on numeric/Vancouver styles.
+	const pick = (idxs: number[]): ClusterItem[] =>
+		idxs
+			.filter((k) => k >= 0 && k < ids.length)
+			.map((k) => ({ id: ids[k]! }));
+
+	const patterns: number[][] = [
+		[0, 1, 2], // 1–3 sequential
+		[0, 1], // 1,2 two-item adjacent (must not collapse to 1–2 under citation-number)
+		[0, 1, 2, 4, 6, 7, 8], // 1–3,5,7–9 mixed ranges + singleton
+		[0, 1, 2, 3, 8], // 1–4,9 range + trailing gap
+		[2, 0, 1], // out-of-order 3,1,2 -> 1–3
+		[8, 6, 7, 4, 1, 0, 2], // out-of-order mixed -> 1–3,5,7–9
+		[3, 5], // non-adjacent pair 4,6
+	];
+
+	const clusters: Cluster[] = [];
+	for (let i = 0; i < patterns.length; i++) {
+		const items = pick(patterns[i]!);
+		if (items.length === 0) continue;
+		clusters.push({
+			id: `c${clusters.length + 1}`,
+			noteIndex: isNote ? clusters.length + 1 : 0,
+			items,
+		});
+	}
+	return clusters;
+}
+
 function makeClustersForJob(
 	rng: Rng,
 	items: CslItem[],
@@ -913,6 +1104,9 @@ function makeClustersForJob(
 	theme: string,
 ): Cluster[] {
 	const ids = items.map((it) => it.id);
+	if (theme === "numeric-collapse") {
+		return makeNumericCollapseClusters(ids, isNote);
+	}
 	const clusterCount = rng.int(4, 10);
 	const clusters: Cluster[] = [];
 
@@ -980,12 +1174,12 @@ function makeClustersForJob(
 		});
 	}
 
-	// Ensure all items in disambiguation packs get cited so disambiguation triggers!
-	if (theme === "disambiguation" && ids.length >= 6) {
+	// Ensure all items in disambiguation or multilingual-scripts packs get cited!
+	if ((theme === "disambiguation" || theme === "multilingual-scripts") && ids.length >= 6) {
 		clusters.push({
 			id: `c${clusterCount + 1}`,
 			noteIndex: isNote ? clusterCount + 1 : 0,
-			items: ids.slice(0, Math.min(6, ids.length)).map((id) => ({ id })),
+			items: ids.slice(0, Math.min(9, ids.length)).map((id) => ({ id })),
 		});
 	}
 
@@ -1002,6 +1196,20 @@ function loadFuzzStyles(cacheDir: string): StyleMeta[] {
 			const xml = readFileSync(join(stylesDir, file), "utf8");
 			if (!isIndependentStyleXml(xml)) continue;
 			loaded.set(slug, parseStyleMeta(slug, file, xml));
+		}
+	}
+
+	// Supplement with standalone vancouver.csl and bibtex.csl when available locally
+	const extraStylePaths: Array<[string, string]> = [
+		["vancouver", "/home/antigravity/zinc/website/word-demo/styles/vancouver.csl"],
+		["bibtex", join(cacheDir, "csl-styles-sample", "bibtex.csl")],
+	];
+	for (const [slug, path] of extraStylePaths) {
+		if (!loaded.has(slug) && existsSync(path)) {
+			const xml = readFileSync(path, "utf8");
+			if (isIndependentStyleXml(xml)) {
+				loaded.set(slug, parseStyleMeta(slug, `${slug}.csl`, xml));
+			}
 		}
 	}
 
@@ -1027,6 +1235,7 @@ function loadFuzzStyles(cacheDir: string): StyleMeta[] {
 function generateFuzzJobs(count: number, seed: number, cacheDir: string): Job[] {
 	const rng = new Rng(seed);
 	const styles = loadFuzzStyles(cacheDir);
+	const numericStyles = styles.filter((s) => s.citationFormat === "numeric");
 	const themes = [
 		"edge-dates",
 		"edge-names",
@@ -1034,17 +1243,30 @@ function generateFuzzJobs(count: number, seed: number, cacheDir: string): Job[] 
 		"edge-strings",
 		"edge-locators-affixes",
 		"malformed-sparse",
+		"multilingual-scripts",
+		"numeric-collapse",
 		"kitchen-sink",
 	] as const;
 
-	const altLocales = ["en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "tr-TR"];
+	const altLocales = [
+		"en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "tr-TR",
+		"ar", "he-IL", "th-TH", "hi-IN", "ja-JP", "zh-CN", "ko-KR",
+	];
+	const multiscriptLocales = ["ar", "he-IL", "th-TH", "hi-IN", "ja-JP", "zh-CN", "ko-KR", "en-US"];
 	const jobs: Job[] = [];
 
 	for (let i = 0; i < count; i++) {
-		// Round-robin through preferred styles first so every key style gets covered, then seeded random
-		const style = i < styles.length ? styles[i]! : rng.pick(styles);
 		const theme = themes[i % themes.length]!;
-		const mode: "citation" | "bibliography" = rng.bool(0.6) ? "citation" : "bibliography";
+		// Round-robin through preferred styles first so every key style gets covered, then seeded random;
+		// for numeric-collapse after the first pass, bias toward numeric styles (vancouver, ieee, nature, etc.).
+		const style =
+			i < styles.length
+				? styles[i]!
+				: theme === "numeric-collapse" && numericStyles.length > 0
+					? rng.pick(numericStyles)
+					: rng.pick(styles);
+		const mode: "citation" | "bibliography" =
+			theme === "numeric-collapse" ? "citation" : rng.bool(0.6) ? "citation" : "bibliography";
 		const isNote = style.styleClass === "note";
 
 		let items: CslItem[];
@@ -1054,6 +1276,13 @@ function generateFuzzJobs(count: number, seed: number, cacheDir: string): Job[] 
 				makeEdgeItem(rng, `f${i}-extra1`, "edge-dates"),
 				makeEdgeItem(rng, `f${i}-extra2`, "edge-names"),
 			];
+		} else if (theme === "multilingual-scripts") {
+			items = makeMultiscriptPack(`f${i}`);
+		} else if (theme === "numeric-collapse") {
+			items = [];
+			for (let j = 0; j < 9; j++) {
+				items.push(makeEdgeItem(rng, `f${i}-n${j + 1}`, "edge-names"));
+			}
 		} else {
 			const itemCount = rng.int(5, 11);
 			items = [];
@@ -1067,10 +1296,12 @@ function generateFuzzJobs(count: number, seed: number, cacheDir: string): Job[] 
 
 		const clusters = makeClustersForJob(rng, items, isNote, theme);
 
-		// Choose locale: if style doesn't hardcode default-locale, occasionally test non-en-US (including tr-TR!)
+		// Choose locale: if style doesn't hardcode default-locale, exercise non-en-US (including RTL/Indic/CJK/tr-TR)
 		let locale = "en-US";
 		if (!style.defaultLocale) {
-			if (theme === "edge-strings" && rng.bool(0.35)) {
+			if (theme === "multilingual-scripts") {
+				locale = rng.pick(multiscriptLocales);
+			} else if (theme === "edge-strings" && rng.bool(0.35)) {
 				locale = "tr-TR";
 			} else if (rng.bool(0.25)) {
 				locale = rng.pick(altLocales);
@@ -1610,6 +1841,7 @@ class CiteprocJsRunner {
 			en: "en-US", de: "de-DE", fr: "fr-FR", es: "es-ES", it: "it-IT",
 			nl: "nl-NL", pt: "pt-PT", ja: "ja-JP", zh: "zh-CN", ru: "ru-RU",
 			pl: "pl-PL", sv: "sv-SE", da: "da-DK", tr: "tr-TR",
+			ar: "ar", he: "he-IL", th: "th-TH", hi: "hi-IN", ko: "ko-KR",
 		};
 		const mapped = primaryFallback[lang.toLowerCase()];
 		if (mapped) {
