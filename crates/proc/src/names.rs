@@ -2495,13 +2495,22 @@ mod phase3_names_tests {
             (
                 ClusterId::new(2),
                 ClusterNumber::Note(IntraNote::Single(2)),
-                vec![Cite::basic("r1"), Cite::basic("r2"), Cite::basic("r3")],
+                vec![Cite::basic("r1"), Cite::basic("r2")],
+            ),
+            (
+                ClusterId::new(3),
+                ClusterNumber::Note(IntraNote::Single(3)),
+                vec![Cite::basic("r3")],
             ),
         ]);
-        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        db.set_clusters_ordered(Arc::new(vec![
+            ClusterId::new(1),
+            ClusterId::new(2),
+            ClusterId::new(3),
+        ]));
 
-        // Cluster 1: suppressed author -> leading `<text term="in"/>` capitalizes to `In:`.
-        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), ", In: First");
+        // Cluster 1: suppressed author keeps exposed `<text term="in"/>` lowercase (matching citeproc-js).
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), ", in: First");
         // Cluster 2: `<text term="note" prefix="see "/>` capitalizes `Note` (not `see`) -> `see Note`.
         assert!(
             db.built_cluster(ClusterId::new(2))
@@ -2509,6 +2518,11 @@ mod phase3_names_tests {
                 .starts_with("see Note;"),
             "got: {}",
             db.built_cluster(ClusterId::new(2))
+        );
+        // Cluster 3: genuinely authorless cite capitalizes leading `<text term="in"/>` -> `In:`.
+        assert_eq!(
+            db.built_cluster(ClusterId::new(3)).as_str(),
+            ", In: Smith v Jones"
         );
 
         let bib = db.get_bibliography_map();

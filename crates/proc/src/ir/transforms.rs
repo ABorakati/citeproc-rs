@@ -672,7 +672,7 @@ pub(crate) fn apply_cite_modes(
             }
             Some(CiteMode::SuppressAuthor) => {
                 let gen4 = Arc::make_mut(&mut cite.gen4);
-                let _discard = gen4.tree_mut().suppress_author();
+                cite.author_suppressed = gen4.tree_mut().suppress_author().is_some();
             }
             None => {}
         }
@@ -713,7 +713,7 @@ pub(crate) fn apply_cluster_mode(
             }
             let suppress_it = |cite: &mut CiteInCluster<Markup>| {
                 let gen4 = Arc::make_mut(&mut cite.gen4);
-                let _discard = gen4.tree_mut().suppress_author();
+                cite.author_suppressed = gen4.tree_mut().suppress_author().is_some();
                 cite.destination = WhichStream::MainToCitation;
             };
 

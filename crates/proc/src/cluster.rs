@@ -150,10 +150,11 @@ pub fn built_cluster_before_output(
     // We capitalize all cites whose prefixes end with full stops.
     if style.class != csl::StyleClass::InText {
         for (ix, cite) in irs.iter_mut().enumerate() {
-            if cite
-                .prefix_parsed
-                .as_ref()
-                .map_or(ix == 0, |pre| fmt.ends_with_full_stop(pre))
+            if !cite.author_suppressed
+                && cite
+                    .prefix_parsed
+                    .as_ref()
+                    .map_or(ix == 0, |pre| fmt.ends_with_full_stop(pre))
             {
                 // dbg!(ix, prefix_parsed);
                 let gen_mut = Arc::make_mut(&mut cite.gen4);
@@ -336,6 +337,7 @@ pub(crate) struct CiteInCluster<O: OutputFormat = Markup> {
     pub renders_citation_number: bool,
     pub is_authorless_group: bool,
     pub clears_have_collapsed: bool,
+    pub author_suppressed: bool,
     pub own_delimiter: Option<DelimKind>,
 }
 
@@ -409,6 +411,7 @@ impl CiteInCluster<Markup> {
             renders_citation_number,
             is_authorless_group: false,
             clears_have_collapsed: false,
+            author_suppressed: false,
             own_delimiter: Some(DelimKind::Layout),
             position,
             cite,
@@ -892,11 +895,24 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
                 .and_then(|node| tree.with_node(node).flatten(fmt, None))
                 .map(|flat| fmt.output(flat, false))
                 .filter(|s| !s.is_empty());
-            if rendered.is_none() && (collapse.is_none() || cites[ix].clears_have_collapsed) {
+            if rendered.is_none() && collapse.is_none() {
                 continue;
             }
             if rendered.is_none() {
                 cites[ix].is_authorless_group = true;
+                if cites[ix].clears_have_collapsed {
+                    // Per citeproc-js (`api_cite.js:1199-1225`, `node_text.js:229-231`):
+                    // `have_collapsed` is checked on the *incoming* cite `ix` being collapsed
+                    // onto the previous cite, so clearing `have_collapsed` prevents cite `ix`
+                    // from collapsing onto an earlier authorless cite, while still allowing a
+                    // subsequent authorless cite with `clears_have_collapsed == false` to
+                    // collapse onto cite `ix` (e.g. legislation followed by anonymous legal_case).
+                    let name_number = Partial::Filled(unique_name);
+                    cites[ix].unique_name_number = name_number;
+                    unique_name += 1;
+                    same_names.insert(None, (ix, true, name_number));
+                    continue;
+                }
             }
             if let Some(&(oix, _, name_number)) = same_names.get(&rendered) {
                 // set the name number on all of them
