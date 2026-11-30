@@ -717,7 +717,11 @@ fn move_around_quote(els: &mut Vec<InlineElement>, ix: usize, piq: bool) -> Opti
             }
         }
 
-        // No panics here because all the punctuation characters are ASCII
+        // The lookup tables only contain pairs of ASCII punctuation. Anything else (notably a
+        // non-ASCII char, which `as u8` would truncate, e.g. U+013A 'ĺ' -> b':') is no match.
+        if !is_punc(inside_char) || !is_punc(outside_char) {
+            return None;
+        }
         let bytes: [u8; 2] = [inside_char as u8, outside_char as u8];
 
         // XXX: this shouldn't examine characters from inside a quote (i.e. in the original field);
@@ -1502,6 +1506,56 @@ pub fn ends_with_full_stop(els: &[InlineElement], top: bool) -> bool {
                     | MicroNode::NoDecor(children)
                     | MicroNode::NoCase(children)
                     | MicroNode::Quoted { children, .. } => micro_ends_fs(children, false),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod non_ascii_tests {
+    use super::*;
+    use crate::output::LocalizedQuotes;
+
+    fn quoted(inner: &str, after: &str) -> Vec<InlineElement> {
+        vec![
+            InlineElement::Quoted {
+                is_inner: false,
+                localized: LocalizedQuotes::simple(),
+                inlines: vec![InlineElement::Text(inner.into())],
+            },
+            InlineElement::Text(after.into()),
+        ]
+    }
+
+    /// `'ĺ' as u8` truncates U+013A to b':'; it must not be treated as a colon.
+    #[test]
+    fn non_ascii_char_before_quote_end_is_not_punctuation() {
+        for piq in [true, false] {
+            for (inner, after) in [
+                ("foo\u{13A}", ";"),
+                ("foo\u{13A}", ":"),
+                ("foo\u{13A}", "."),
+                ("foo.", "\u{12C}"),
+                ("foo;", "\u{12C}"),
+                ("foo\u{22E}", ","),
+            ] {
+                let mut els = quoted(inner, after);
+                let before = els.clone();
+                move_punctuation(&mut els, Some(piq));
+                // Only an ordinary, char-safe move is acceptable; the truncated
+                // byte must never surface as a stray ASCII punctuation mark.
+                let flat = format!("{:?}", els);
+                assert!(
+                    flat.contains('\u{13A}') || !inner.contains('\u{13A}'),
+                    "lost non-ASCII char: {:?} -> {:?}",
+                    before,
+                    els
+                );
+                if !is_punc(inner.chars().last().unwrap())
+                    && !can_move_in(after.chars().next().unwrap())
+                {
+                    assert_eq!(els, before, "piq={} {:?}", piq, before);
                 }
             }
         }
