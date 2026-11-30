@@ -116,6 +116,10 @@ pub struct IrSeq {
     /// Useful for identifying each top-of-cite `<layout>` element, especially when two or more
     /// cites have already been combined into one tree.
     pub is_layout: bool,
+    /// When `second-field-align` is enabled on `<bibliography>`, records whether the first
+    /// top-level `<layout>` element rendered empty so `split_first_field` still wraps the
+    /// remaining elements in `csl-right-inline`.
+    pub first_field_empty: bool,
 }
 
 impl fmt::Debug for IrSeq {
@@ -124,7 +128,7 @@ impl fmt::Debug for IrSeq {
         let Self {
             formatting, affixes, delimiter, display, quotes,
             text_case, is_english, locale, strip_periods,
-            dropped_gv, should_inherit_delim, is_layout,
+            dropped_gv, should_inherit_delim, is_layout, first_field_empty,
         } = self;
         let mut f = f.debug_struct("IrSeq");
         if formatting.is_some() { f.field("formatting", &formatting); }
@@ -139,6 +143,7 @@ impl fmt::Debug for IrSeq {
         if dropped_gv.is_some() { f.field("dropped_gv", &dropped_gv); }
         if *should_inherit_delim { f.field("should_inherit_delim", &should_inherit_delim); }
         if *is_layout { f.field("is_layout", &is_layout); }
+        if *first_field_empty { f.field("first_field_empty", &first_field_empty); }
         f.finish()
     }
 }
@@ -534,6 +539,7 @@ impl IrSeq {
             dropped_gv: _,
             should_inherit_delim,
             is_layout: _,
+            first_field_empty: _,
         } = *self;
         let delim_opt = override_delim
             .filter(|_| should_inherit_delim)
@@ -595,6 +601,7 @@ impl IrSeq {
             dropped_gv: _,
             should_inherit_delim,
             is_layout: _,
+            first_field_empty: _,
         } = *self;
         let delimiter = override_delim
             .filter(|_| should_inherit_delim)

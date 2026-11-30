@@ -395,4 +395,80 @@ fn test_forward_compatible_open_ended_parsing() {
     );
 }
 
+#[test]
+fn test_phase8_date_part_flags_and_nested_display() {
+    let xml = indoc::indoc!(
+        r#"
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <info>
+            <id>http://example.org/phase8</id>
+            <title>Phase 8 Test</title>
+            <updated>2024-01-01T00:00:00</updated>
+          </info>
+          <macro name="m">
+            <text term="in" display="right-inline"/>
+            <date form="numeric" variable="accessed">
+              <date-part name="day"/>
+              <date-part name="month" form="numeric-leading-zeros" strip-periods="true"/>
+              <date-part name="year"/>
+            </date>
+          </macro>
+          <citation>
+            <layout><text variable="title"/></layout>
+          </citation>
+          <bibliography>
+            <layout>
+              <group display="block">
+                <text variable="title" display="left-margin"/>
+              </group>
+              <group>
+                <text macro="m" display="left-margin"/>
+              </group>
+            </layout>
+          </bibliography>
+        </style>
+        "#
+    );
+    let style = Style::parse(xml).expect("style parses");
+    let mac = style.macros.get(&SmartString::from("m")).unwrap();
+    match &mac[0] {
+        Element::Text(t) => assert_eq!(t.display, None),
+        other => panic!("expected Text, got {:?}", other),
+    }
+    match &mac[1] {
+        Element::Date(d) => match d.as_ref() {
+            BodyDate::Local(ld) => {
+                assert!(!ld.date_parts[0].has_explicit_form);
+                assert!(!ld.date_parts[0].has_explicit_strip_periods);
+                assert!(ld.date_parts[1].has_explicit_form);
+                assert!(ld.date_parts[1].has_explicit_strip_periods);
+                assert!(!ld.date_parts[2].has_explicit_form);
+            }
+            other => panic!("expected Local date, got {:?}", other),
+        },
+        other => panic!("expected Date, got {:?}", other),
+    }
+    let bib = style.bibliography.as_ref().unwrap();
+    match &bib.layout.elements[0] {
+        Element::Group(g) => {
+            assert_eq!(g.display, Some(DisplayMode::Block));
+            match &g.elements[0] {
+                Element::Text(t) => assert_eq!(t.display, None),
+                other => panic!("expected Text, got {:?}", other),
+            }
+        }
+        other => panic!("expected Group, got {:?}", other),
+    }
+    match &bib.layout.elements[1] {
+        Element::Group(g) => {
+            assert_eq!(g.display, None);
+            match &g.elements[0] {
+                Element::Text(t) => assert_eq!(t.display, None),
+                other => panic!("expected Text, got {:?}", other),
+            }
+        }
+        other => panic!("expected Group, got {:?}", other),
+    }
+}
+
 

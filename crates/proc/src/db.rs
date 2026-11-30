@@ -134,6 +134,12 @@ pub trait IrDatabase:
     /// citations and bibliography entries (matching `citeproc-js` `api_cite.js:962-965, 1568-1579`).
     fn citation_givenname_levels(&self, ref_id: Atom) -> Arc<Vec<(csl::NameVariable, Vec<u8>)>>;
 
+    /// Per-nameset `citeproc-js` `disambig.names[pos]` counts computed from citation
+    /// `disambiguate-add-names` expansion, mirrored onto bibliography entries whose
+    /// `<bibliography>` enables `et-al` (matching `citeproc-js` `api_cite.js:1561-1567`,
+    /// `util_names_constraints.js:55-76`).
+    fn citation_add_names_counts(&self, ref_id: Atom) -> Arc<Vec<(csl::NameVariable, Option<usize>)>>;
+
     #[salsa::invoke(crate::sort::sorted_refs)]
     fn sorted_refs(&self) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)>;
     #[salsa::input]
@@ -250,6 +256,56 @@ fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable
                 &mut out,
             );
         }
+    }
+    // Also collect sort-key `<names>` configurations (`name-as-sort-order="all"` plus any
+    // `names-min`/`names-use-first`/`names-use-last` overrides from `<key macro="..."/>`)
+    // so global givenname disambiguation (`primary-name*`, `all-names*`) applies during
+    // citation and bibliography macro sorting, matching `citeproc-js` (`util_names_disambig.js`).
+    let mut collect_sort_configs = |sort_opt: Option<&csl::Sort>, base_ctx_name: &NameEl| {
+        let Some(sort) = sort_opt else {
+            return;
+        };
+        for key in &sort.keys {
+            let csl::SortSource::Macro(ref macro_name) = key.sort_source else {
+                continue;
+            };
+            let sort_override = NameEl {
+                et_al_min: key.names_min,
+                et_al_subsequent_min: key.names_min,
+                et_al_use_first: key.names_use_first,
+                et_al_subsequent_use_first: key.names_use_first,
+                et_al_use_last: key.names_use_last,
+                name_as_sort_order: Some(csl::NameAsSortOrder::All),
+                ..Default::default()
+            };
+            let mut key_visited = FnvHashSet::default();
+            let mut key_seen = FnvHashSet::default();
+            let mut key_out = Vec::new();
+            if let Some(mac) = style.macros.get(macro_name) {
+                for el in mac {
+                    collect(
+                        &style,
+                        base_ctx_name,
+                        base_ctx_name,
+                        el,
+                        &mut key_visited,
+                        &mut key_seen,
+                        &mut key_out,
+                    );
+                }
+            }
+            for (var, name_el) in key_out {
+                let merged = name_el.merge(&sort_override);
+                if seen.insert((var, merged.clone())) {
+                    out.push((var, merged));
+                }
+            }
+        }
+    };
+    collect_sort_configs(style.citation.sort.as_ref(), &ctx_name);
+    if let Some(bib) = style.bibliography.as_ref() {
+        let bib_ctx_name = style.name_bibliography();
+        collect_sort_configs(bib.sort.as_ref(), &bib_ctx_name);
     }
     Arc::new(out)
 }
@@ -650,6 +706,113 @@ fn ref_matches_cite_edges(
     false
 }
 
+/// Converts a cite IR tree into a disambiguation `EdgeData` stream, omitting
+/// affixes and formatting tags on `IR::Seq` nodes whose children emit no edges
+/// (such as `<text macro="title-short" prefix=", "/>` wrapping an unresolved
+/// empty `<if disambiguate="true">` branch).
+fn tree_to_edge_stream(tree: IrTreeRef<Markup>, fmt: &Markup) -> Vec<EdgeData> {
+    fn append_node_edges(
+        node: NodeId,
+        arena: &IrArena<Markup>,
+        edges: &mut Vec<EdgeData>,
+        fmt: &Markup,
+        formatting: Formatting,
+        inherit_delim: Option<&str>,
+    ) {
+        let (me, gv) = match arena.get(node) {
+            Some(x) => x.get(),
+            None => return,
+        };
+        let tree = IrTreeRef { node, arena };
+        match me {
+            IR::Rendered(None) => {}
+            IR::Rendered(Some(ed)) => edges.push(ed.to_edge_data(fmt, formatting)),
+            IR::YearSuffix(_ys) => {
+                if !tree.is_empty() {
+                    edges.push(EdgeData::YearSuffix);
+                }
+            }
+            IR::Name(_) | IR::NameCounter(_) | IR::Substitute => {
+                for child in node.children(arena) {
+                    append_node_edges(child, arena, edges, fmt, formatting, None);
+                }
+            }
+            IR::ConditionalDisamb(_) => {
+                for child in node.children(arena) {
+                    append_node_edges(child, arena, edges, fmt, formatting, inherit_delim);
+                }
+            }
+            IR::Seq(seq) => {
+                if !gv.should_render_tree(seq.is_implicit_conditional()) {
+                    return;
+                }
+                if node.children(arena).next().is_none() {
+                    return;
+                }
+                let delimiter = inherit_delim
+                    .filter(|_| seq.should_inherit_delim)
+                    .or(seq.delimiter.as_opt_str());
+                let sub_formatting = seq
+                    .formatting
+                    .map(|mine| formatting.override_with(mine))
+                    .unwrap_or(formatting);
+
+                let mut body = Vec::new();
+                let mut seen = false;
+                let mut sub = Vec::new();
+                for child in node.children(arena) {
+                    append_node_edges(child, arena, &mut sub, fmt, sub_formatting, delimiter);
+                    if !sub.is_empty() {
+                        if seen {
+                            if let Some(delim) = delimiter {
+                                body.push(EdgeData::Output(fmt.output_in_context(
+                                    fmt.plain(delim),
+                                    sub_formatting,
+                                    None,
+                                )));
+                            }
+                        } else {
+                            seen = true;
+                        }
+                        body.extend(sub.drain(..));
+                    }
+                }
+                if body.is_empty() {
+                    return;
+                }
+
+                let stack = fmt.tag_stack(seq.formatting.unwrap_or_default(), seq.display);
+                let mut open_tags = SmartString::new();
+                let mut close_tags = SmartString::new();
+                fmt.stack_preorder(&mut open_tags, &stack);
+                fmt.stack_postorder(&mut close_tags, &stack);
+
+                if let Some(affixes) = seq.affixes.as_ref() {
+                    if !affixes.prefix.is_empty() {
+                        edges.push(EdgeData::Output(affixes.prefix.as_str().into()));
+                    }
+                }
+                if !open_tags.is_empty() {
+                    edges.push(EdgeData::Output(open_tags));
+                }
+                edges.extend(body);
+                if !close_tags.is_empty() {
+                    edges.push(EdgeData::Output(close_tags));
+                }
+                if let Some(affixes) = seq.affixes.as_ref() {
+                    if !affixes.suffix.is_empty() {
+                        edges.push(EdgeData::Output(affixes.suffix.as_str().into()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut edges = Vec::new();
+    append_node_edges(tree.node, tree.arena, &mut edges, fmt, Formatting::default(), None);
+    edges
+}
+
 fn is_unambiguous(
     db: &dyn IrDatabase,
     tree: IrTreeRef,
@@ -661,7 +824,7 @@ fn is_unambiguous(
         return true;
     }
     let fmt = db.get_formatter();
-    let edges = tree.to_edge_stream(&fmt);
+    let edges = tree_to_edge_stream(tree, &fmt);
     let frnn_filter = if edges.contains(&EdgeData::Frnn) {
         cite_frnn_for_disamb(db, None, cite_ctx).map(|n| (n, db.ref_first_note_numbers()))
     } else {
@@ -701,7 +864,7 @@ fn refs_accepting_cite(
     disamb_pass: Option<DisambPass>,
     cite_ctx: Option<&CiteContext<'_, Markup>>,
 ) -> Vec<Atom> {
-    let edges = tree.to_edge_stream(&db.get_formatter());
+    let edges = tree_to_edge_stream(tree, &db.get_formatter());
     let participants = db.disamb_participants();
     let frnn_filter = if edges.contains(&EdgeData::Frnn) {
         cite_frnn_for_disamb(db, cite_id, cite_ctx).map(|n| (n, db.ref_first_note_numbers()))
@@ -906,8 +1069,8 @@ fn disambiguate_add_names(
         }
 
         let total_ambiguity_number = |tree: IrTreeRef<Markup>, cite_ctx: &CiteContext<'_, Markup>| -> u16 {
-            // unlock the nir briefly, so we can access it during to_edge_stream
-            let edges = tree.to_edge_stream(fmt);
+            // unlock the nir briefly, so we can access it during tree_to_edge_stream
+            let edges = tree_to_edge_stream(tree, fmt);
             let count = dfas
                 .iter()
                 .filter(|(k, dfa)| {
@@ -1054,6 +1217,24 @@ fn expand_one_name_ir(
                             min = new_count;
                             ratchet.data = stage_dn.clone();
                             ratchet.iter = iter;
+                            // Track the exact `citeproc-js` `disambig_settings.givens` level
+                            // (`util_names_disambig.js:82-87`, `util_names_render.js:718-757`):
+                            // when `initialize-with` is present (even if `initialize="false"`),
+                            // expanding `form="short"` -> `form="long"` stays at level 1.
+                            ratchet.givenname_level = match next {
+                                NameDisambPass::Initial => ratchet.givenname_level,
+                                NameDisambPass::WithFormLongWithInitials => {
+                                    ratchet.givenname_level.max(1)
+                                }
+                                NameDisambPass::WithFormLong => {
+                                    if stage_dn.el.initialize_with.is_some() {
+                                        ratchet.givenname_level.max(1)
+                                    } else {
+                                        2
+                                    }
+                                }
+                                NameDisambPass::WithInitializeFalse => 2,
+                            };
                         }
                         trace!("nan for {}-th ({:?}) got to {}", n, edge, min);
                     } else {
@@ -1443,10 +1624,13 @@ fn apply_givenname_levels_to_tree(
     for (block_idx, nid) in name_blocks.into_iter().enumerate() {
         let nir = get_nir_mut(nid, &mut tree.arena);
         let var = nir.variable();
+        // Match `citeproc-js` (`util_names_disambig.js:8-10`, `api_cite.js:1571`):
+        // `disambig_settings.givens[pos]` is strictly positional by nameset index `pos`,
+        // so a second `<names>` block in the bibliography (when citation only had 1)
+        // never inherits block 0's expanded givenname level.
         let target_levels = levels
             .get(block_idx)
             .filter(|(v, _)| *v == var)
-            .or_else(|| levels.iter().find(|(v, _)| *v == var))
             .map(|(_, ls)| ls.as_slice());
         let Some(target_levels) = target_levels else {
             continue;
@@ -1516,13 +1700,123 @@ fn citation_givenname_levels(
             let mut levels = Vec::with_capacity(nir.disamb_names.len());
             for dnr in &nir.disamb_names {
                 if let DisambNameRatchet::Person(ratchet) = dnr {
-                    levels.push(ratchet.data.givenname_level());
+                    levels.push(ratchet.givenname_level);
                 }
             }
             out.push((nir.variable(), levels));
         }
     }
     Arc::new(out)
+}
+
+fn citation_add_names_counts(
+    db: &dyn IrDatabase,
+    ref_id: Atom,
+) -> Arc<Vec<(csl::NameVariable, Option<usize>)>> {
+    let style = db.style();
+    if !style.citation.disambiguate_add_names || db.reference(ref_id.clone()).is_none() {
+        return Arc::new(Vec::new());
+    }
+    let cite = db.ghost_cite(ref_id);
+    let ghost_id = db.cite(CiteData::BibliographyGhost { cite });
+    let gen2 = db.ir_gen2_add_given_name(ghost_id);
+    let name_blocks = list_all_name_blocks(gen2.tree_ref());
+    let mut out = Vec::with_capacity(name_blocks.len());
+    for nid in name_blocks {
+        if let Some(IR::Name(nir)) = gen2.tree.arena.get(nid).map(|n| &n.get().0) {
+            let target = if nir.name_counter.bump > 0 {
+                let first = nir.names_inheritance.name.et_al_use_first.unwrap_or(1);
+                let use_first = nir
+                    .names_inheritance
+                    .name
+                    .et_al_subsequent_use_first
+                    .unwrap_or(first) as usize;
+                let expanded = (use_first + nir.name_counter.bump as usize).min(nir.disamb_names.len());
+                Some(expanded)
+            } else {
+                None
+            };
+            out.push((nir.variable(), target));
+        }
+    }
+    Arc::new(out)
+}
+
+fn apply_add_names_counts_to_tree(
+    tree: &mut IrTree,
+    ctx: &CiteContext<'_, Markup>,
+    counts: &[(csl::NameVariable, Option<usize>)],
+) -> bool {
+    if counts.is_empty() || counts.iter().all(|(_, c)| c.is_none()) {
+        return false;
+    }
+    let name_blocks = list_all_name_blocks(tree.tree_ref());
+    let is_sort_key = ctx.sort_key.is_some();
+    let mut changed_any = false;
+    for (block_idx, nid) in name_blocks.into_iter().enumerate() {
+        let nir = get_nir_mut(nid, &mut tree.arena);
+        let var = nir.variable();
+        let Some(target_count) = counts
+            .get(block_idx)
+            .filter(|(v, _)| *v == var)
+            .and_then(|(_, c)| *c)
+        else {
+            continue;
+        };
+        if !nir.names_inheritance.name.enable_et_al() {
+            continue;
+        }
+        let bib_et_al_min = nir
+            .names_inheritance
+            .name
+            .et_al_min
+            .unwrap_or(0) as usize;
+        if bib_et_al_min == 0 || nir.disamb_names.len() < bib_et_al_min {
+            continue;
+        }
+        let bib_use_first = nir.names_inheritance.name.et_al_use_first.unwrap_or(1) as usize;
+        // Match `util_names_constraints.js:55-76`:
+        let clamped_target = if nir.names_inheritance.name.et_al_use_last == Some(true) {
+            target_count.min(bib_et_al_min.saturating_sub(2))
+        } else {
+            target_count
+        };
+        if clamped_target <= bib_use_first {
+            continue;
+        }
+        let desired_bump = (clamped_target - bib_use_first) as u16;
+        if desired_bump <= nir.name_counter.bump {
+            continue;
+        }
+        nir.name_counter.bump = desired_bump;
+        let label_after_name = nir
+            .names_inheritance
+            .label
+            .as_ref()
+            .map_or(false, |x| x.after_name);
+        let built_label = nir.built_label.clone();
+        if let Some(rendered) = nir.intermediate_custom(
+            &ctx.format,
+            ctx.position.0,
+            is_sort_key,
+            None,
+            None,
+        ) {
+            let seq = NameIR::rendered_ntbs_to_node(
+                rendered,
+                &mut tree.arena,
+                is_sort_key,
+                label_after_name,
+                built_label.as_ref(),
+            );
+            tree.replace_single_child(nid, seq);
+            changed_any = true;
+        }
+    }
+    if changed_any {
+        tree.recompute_group_vars();
+    }
+    changed_any
 }
 
 /// Starts with ir_gen0, and disambiguates through add_names and add_givenname
@@ -1847,6 +2141,13 @@ fn bib_item_gen0_acontextual(
             // suppresses implicit `YearSuffixHook::Plain` hooks on date year parts across both
             // citations and bibliography.
             log::debug!("bib_ir_gen0: {}", tree);
+            if ctx.style.citation.disambiguate_add_names {
+                let counts = db.citation_add_names_counts(ref_id.clone());
+                if !counts.is_empty() {
+                    apply_add_names_counts_to_tree(&mut tree, &ctx, &counts);
+                    log::debug!("bib_ir add_names: {}", tree);
+                }
+            }
             if ctx.style.citation.disambiguate_add_givenname
                 && ctx.style.citation.givenname_disambiguation_rule == GNDR::ByCite
             {
@@ -2076,18 +2377,17 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
                 match cluster.number {
                     ClusterNumber::OutsideFlow => None,
                     ClusterNumber::InText(_) => prev_in_text.and_then(|prev_cluster| {
-                        let cites_all_same = prev_cluster
-                            .cites
-                            .iter()
-                            .all(|&pid| pid.lookup(db).ref_id == cite.ref_id);
-                        if cites_all_same {
-                            prev_cluster
-                                .cites
-                                .last()
-                                .map(|&pid| Where::PrevCluster(pid.lookup(db), None))
-                        } else {
-                            None
-                        }
+                        // Match citeproc-js (`api_cite.js:558-566`): all in-text clusters share
+                        // `noteIndex == 0`, so `prevCitation.noteIndex == thisCitation.noteIndex`
+                        // holds and ibid checks the immediately preceding cite (`prev_cluster.cites.last()`).
+                        prev_cluster.cites.last().and_then(|&pid| {
+                            let last_cite = pid.lookup(db);
+                            if last_cite.ref_id == cite.ref_id {
+                                Some(Where::PrevCluster(last_cite, None))
+                            } else {
+                                None
+                            }
+                        })
                     }),
                     ClusterNumber::Note(this_intra) => prev_note.and_then(|prev_cluster| {
                         let prev_n = match prev_cluster.number {
@@ -2977,5 +3277,249 @@ mod phase6_audit_tests {
             "[S Ahmed 2016; O Ahmed 2016]"
         );
     }
+
+    #[test]
+    fn test_by_cite_givenname_mirroring_levels_and_positional_blocks() {
+        // 1. `nys-nydanske-sprogstudier` pattern: `<style initialize-with=".">` + citation
+        // `<name form="short" initialize="false"/>` disambiguates at citeproc-js level 1,
+        // so bibliography `<name/>` (default level 1) remains `Ahmed, O.` rather than `Ahmed, Omar.`.
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" initialize-with=".">
+  <citation disambiguate-add-givenname="true" disambiguate-add-year-suffix="true">
+    <layout prefix="(" suffix=")" delimiter=", ">
+      <group delimiter=" ">
+        <names variable="author"><name form="short" initialize="false"/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <names variable="author"><name name-as-sort-order="first"/></names>
+    </layout>
+  </bibliography>
+</style>"#,
+        );
+        let mk = |id: &str, given: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name
+                .insert(NameVariable::Author, vec![mk_person("Ahmed", given)]);
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2016, 0, 0)));
+            r
+        };
+        db.insert_references(vec![mk("a1", "Sara"), mk("a2", "Omar")]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1"), Cite::basic("a2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Sara Ahmed 2016, Omar Ahmed 2016)"
+        );
+        let bib = db.get_bibliography_map();
+        assert_eq!(bib[&Atom::from("a1")].as_str(), "Ahmed, S.");
+        assert_eq!(bib[&Atom::from("a2")].as_str(), "Ahmed, O.");
+
+        // 2. Positional-only mirroring + level 1 without `initialize-with` on bib block 0
+        // (`leidraad` + `deutsches-archaologisches-institut` pattern):
+        // citation has `initialize-with="."` -> level 1; bib block 0 omits `initialize-with` ->
+        // full given name `Sara Ahmed`, while bib block 1 stays initialized `S. Ahmed`.
+        let mut db2 = MockProcessor::new();
+        db2.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation initialize-with="." disambiguate-add-givenname="true" disambiguate-add-year-suffix="true">
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <names variable="author"><name form="short"/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout>
+      <names variable="author" suffix=" | "><name form="short"/></names>
+      <names variable="author"><name form="long" initialize-with="."/></names>
+    </layout>
+  </bibliography>
+</style>"#,
+        );
+        db2.insert_references(vec![mk("a1", "Sara"), mk("a2", "Omar")]);
+        db2.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1"), Cite::basic("a2")],
+        )]);
+        db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib2 = db2.get_bibliography_map();
+        assert_eq!(bib2[&Atom::from("a1")].as_str(), "Sara Ahmed | S. Ahmed");
+        assert_eq!(bib2[&Atom::from("a2")].as_str(), "Omar Ahmed | O. Ahmed");
+    }
+
+    #[test]
+    fn test_add_names_mirrored_onto_bibliography_with_et_al() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation et-al-min="4" et-al-use-first="1" disambiguate-add-names="true" disambiguate-add-year-suffix="true">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author"><name form="short" delimiter=", "/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography et-al-min="4" et-al-use-first="1">
+    <layout suffix=".">
+      <names variable="author"><name name-as-sort-order="all" initialize-with="." delimiter=", "/></names>
+    </layout>
+  </bibliography>
+</style>"#,
+        );
+        let mk = |id: &str, authors: &[(&str, &str)], year: i32| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name.insert(
+                NameVariable::Author,
+                authors.iter().map(|(f, g)| mk_person(f, g)).collect(),
+            );
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(year, 0, 0)));
+            r
+        };
+        db.insert_references(vec![
+            mk("p1", &[("Patel", "Nisha"), ("Brown", "Alice"), ("Chen", "Li"), ("Davis", "Sam")], 2020),
+            mk("p2", &[("Patel", "Nisha"), ("Green", "Bob"), ("Chen", "Li"), ("Davis", "Sam")], 2020),
+            mk("p3", &[("Smith", "Jane"), ("Brown", "Alice"), ("Chen", "Li"), ("Davis", "Sam")], 2021),
+        ]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("p1"), Cite::basic("p2"), Cite::basic("p3")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Patel, Brown, et al., 2020; Patel, Green, et al., 2020; Smith et al., 2021)"
+        );
+        let bib = db.get_bibliography_map();
+        assert_eq!(bib[&Atom::from("p1")].as_str(), "Patel, N., Brown, A., et al.");
+        assert_eq!(bib[&Atom::from("p2")].as_str(), "Patel, N., Green, B., et al.");
+        assert_eq!(bib[&Atom::from("p3")].as_str(), "Smith, J. et al.");
+    }
+
+    #[test]
+    fn test_intext_ibid_checks_immediately_preceding_cite_in_multi_item_cluster() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation>
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <choose>
+        <if position="ibid-with-locator">
+          <group delimiter=", ">
+            <text term="ibid"/>
+            <text variable="locator" prefix="p. "/>
+          </group>
+        </if>
+        <else>
+          <group delimiter=", ">
+            <text variable="title"/>
+            <text variable="locator" prefix="p. "/>
+          </group>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        db.insert_references(vec![mk_basic_ref("a", "Alpha"), mk_basic_ref("b", "Beta")]);
+        let mut b_p45 = Cite::basic("b");
+        b_p45.locators = Some(Locators::Single(Locator {
+            locator: citeproc_io::NumberLike::Str("45".into()),
+            loc_type: LocatorType::Page,
+        }));
+        let mut b_p48 = Cite::basic("b");
+        b_p48.locators = Some(Locators::Single(Locator {
+            locator: citeproc_io::NumberLike::Str("48".into()),
+            loc_type: LocatorType::Page,
+        }));
+        db.init_clusters(vec![
+            (ClusterId::new(1), ClusterNumber::InText(1), vec![Cite::basic("a"), b_p45]),
+            (ClusterId::new(2), ClusterNumber::InText(2), vec![b_p48]),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(db.built_cluster(ClusterId::new(2)).as_str(), "(ibid., p. 48)");
+    }
+
+    #[test]
+    fn test_affixed_unresolved_disambiguate_true_macro_still_triggers_disambiguation() {
+        // Reproduces `journal-of-political-philosophy`: `<text macro="title-short" prefix=", "/>`
+        // where `title-short` is empty until `disambiguate="true"` must not emit a phantom `", "`
+        // edge before disambiguation.
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <macro name="title-short">
+    <choose>
+      <if disambiguate="true">
+        <text variable="title"/>
+      </if>
+    </choose>
+  </macro>
+  <citation disambiguate-add-givenname="true">
+    <layout suffix="." delimiter="; ">
+      <choose>
+        <if position="subsequent">
+          <names variable="author"><name form="short" and="text"/></names>
+          <text macro="title-short" prefix=", "/>
+          <text value="op. cit." prefix=" "/>
+        </if>
+        <else>
+          <group delimiter=", ">
+            <names variable="author"><name and="text"/></names>
+            <text variable="title"/>
+          </group>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        let mk = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name
+                .insert(NameVariable::Author, vec![mk_person("Brandt", "Lars")]);
+            r.ordinary.insert(Variable::Title, title.into());
+            r
+        };
+        db.insert_references(vec![mk("r1", "Renal outcomes"), mk("r2", "Cardiac outcomes")]);
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![Cite::basic("r1"), Cite::basic("r2")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![Cite::basic("r1")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "Brandt, Renal outcomes op. cit."
+        );
+    }
 }
+
 

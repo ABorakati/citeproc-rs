@@ -392,12 +392,56 @@ where
     for part in &locale_date.date_parts {
         let form = WhichDelim::from_form(&part.form);
         if let Some(localized) = local.date_parts.iter().find(|p| form.matches_form(&p.form)) {
+            let merged_form = match (part.form, localized.form) {
+                (DatePartForm::Year(base_y), DatePartForm::Year(loc_y)) => {
+                    DatePartForm::Year(if localized.has_explicit_form {
+                        loc_y
+                    } else {
+                        base_y
+                    })
+                }
+                (DatePartForm::Month(base_m, base_sp), DatePartForm::Month(loc_m, loc_sp)) => {
+                    DatePartForm::Month(
+                        if localized.has_explicit_form {
+                            loc_m
+                        } else {
+                            base_m
+                        },
+                        if localized.has_explicit_strip_periods {
+                            loc_sp
+                        } else {
+                            base_sp
+                        },
+                    )
+                }
+                (DatePartForm::Day(base_d), DatePartForm::Day(loc_d)) => {
+                    DatePartForm::Day(if localized.has_explicit_form {
+                        loc_d
+                    } else {
+                        base_d
+                    })
+                }
+                _ => part.form,
+            };
+            let merged_formatting = match (part.formatting, localized.formatting) {
+                (Some(base), Some(loc)) => Some(csl::Formatting {
+                    font_style: loc.font_style.or(base.font_style),
+                    font_variant: loc.font_variant.or(base.font_variant),
+                    font_weight: loc.font_weight.or(base.font_weight),
+                    text_decoration: loc.text_decoration.or(base.text_decoration),
+                    vertical_alignment: loc.vertical_alignment.or(base.vertical_alignment),
+                }),
+                (base, loc) => loc.or(base),
+            };
             let merged = DatePart {
-                form: localized.form,
+                form: merged_form,
+                has_explicit_form: localized.has_explicit_form || part.has_explicit_form,
+                has_explicit_strip_periods: localized.has_explicit_strip_periods
+                    || part.has_explicit_strip_periods,
                 // Attributes for affixes are allowed, unless cs:date calls a localized date format.
                 // So localized.affixes should be ignored.
                 affixes: part.affixes.clone(),
-                formatting: localized.formatting.or(part.formatting),
+                formatting: merged_formatting,
                 text_case: localized.text_case.or(part.text_case),
                 range_delimiter: localized
                     .range_delimiter
@@ -759,11 +803,13 @@ impl<'a> DateRangePartsIter<'a> {
             let range_delim = visible[last_diff_idx]
                 .range_delimiter
                 .as_ref()
+                .filter(|rd| !rd.0.is_empty())
                 .or_else(|| {
                     visible[first_diff_idx..=last_diff_idx]
                         .iter()
                         .find(|p| max_diff.matches_form(&p.form))
                         .and_then(|p| p.range_delimiter.as_ref())
+                        .filter(|rd| !rd.0.is_empty())
                 })
                 .map(|rd| rd.0.as_ref())
                 .unwrap_or(default_range_delim);
@@ -1449,6 +1495,23 @@ fn render_year(date: &Date, form: YearForm, locale: &Locale) -> SmartString {
     s
 }
 
+/// Mirrors citeproc-js `queue.js:290-292` (`blob.blobs.replace(/\.([^a-z]|$)/g, "$1")`)
+/// when `strip-periods="true"` is active from an enclosing `<text macro="..." strip-periods="true"/>`.
+fn strip_periods_not_before_lower(s: SmartString) -> SmartString {
+    if !s.contains('.') {
+        return s;
+    }
+    let mut out = SmartString::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '.' && !matches!(chars.peek(), Some('a'..='z')) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
     part: &DatePart,
     ctx: &GenericContext<'c, O, I>,
@@ -1461,7 +1524,12 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
             if date.year == 0 {
                 None
             } else {
-                Some(render_year(date, form, ctx.locale()))
+                let s = render_year(date, form, ctx.locale());
+                Some(if macro_strip_periods {
+                    strip_periods_not_before_lower(s)
+                } else {
+                    s
+                })
             }
         }
         DatePartForm::Month(form, strip_periods) => match form {
@@ -1521,14 +1589,19 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
                     .map(|gender| {
                         // the specific number variable does not matter as the tokens do not
                         // contain any hyphens to pick \u{2013} for
-                        render_ordinal(
+                        let s = render_ordinal(
                             &[NumericToken::Num(date.day)],
                             locale,
                             NumberVariable::Number,
                             None,
                             gender,
                             false,
-                        )
+                        );
+                        if macro_strip_periods {
+                            strip_periods_not_before_lower(s)
+                        } else {
+                            s
+                        }
                     })
             }
             // Numeric or ordinal with limit-day-ordinals-to-day-1
@@ -1578,3 +1651,41 @@ const MONTHS_LONG: &[&str] = &[
     "Autumn",
     "Winter",
 ];
+
+#[cfg(test)]
+mod phase8_date_tests {
+    use super::*;
+
+    #[test]
+    fn empty_range_delimiter_falls_back_to_default() {
+        let parts = vec![
+            DatePart {
+                form: DatePartForm::Day(DayForm::Numeric),
+                range_delimiter: Some(RangeDelimiter("".into())),
+                ..Default::default()
+            },
+            DatePart {
+                form: DatePartForm::Month(MonthForm::Long, false),
+                range_delimiter: Some(RangeDelimiter("".into())),
+                ..Default::default()
+            },
+            DatePart {
+                form: DatePartForm::Year(YearForm::Long),
+                range_delimiter: Some(RangeDelimiter("".into())),
+                ..Default::default()
+            },
+        ];
+        let first = Date::new(2021, 9, 14);
+        let second = Date::new(2021, 9, 17);
+        let tokens: Vec<_> =
+            DateRangePartsIter::new(false, &parts, None, &first, &second, "-").collect();
+        assert!(tokens.contains(&DateToken::RangeDelim("-")));
+    }
+
+    #[test]
+    fn strip_periods_not_before_lower_matches_citeproc_js() {
+        std::assert_eq!(strip_periods_not_before_lower("5.".into()), "5");
+        std::assert_eq!(strip_periods_not_before_lower("100 B.C.".into()), "100 BC");
+        std::assert_eq!(strip_periods_not_before_lower("e.g.".into()), "e.g");
+    }
+}

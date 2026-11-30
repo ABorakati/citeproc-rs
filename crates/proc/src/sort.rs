@@ -637,18 +637,22 @@ fn ctx_sort_items(
     sort: &Sort,
     max_cnum: u32,
 ) -> Demoting {
+    // Match `citeproc-js` (`registry.js:795`): `CSL.getSortKeys(Item, key_type)` calls
+    // `CSL.getCite.call(this, Item)` without a cite-level `item` object, so cite-level
+    // locators/prefixes/suffixes are not visible during citation sort-key evaluation.
+    let basic_cite = citeproc_io::Cite::basic(a_ctx.cite.ref_id.clone());
+    let mut sort_ctx = a_ctx.clone();
+    if cite_or_bib == CiteOrBib::Citation {
+        sort_ctx.cite = &basic_cite;
+    }
+
     let sort_string = |ctx: &mut CiteContext<Markup, Markup>,
                        macro_name: SmartString,
                        key: SortKey,
                        cnum: Option<u32>| {
         ctx.bib_number = cnum;
-        if cite_or_bib == CiteOrBib::Bibliography {
-            ctx.sort_key = Some(key);
-            ctx_sort_string(db, ctx, macro_name)
-        } else {
-            ctx.sort_key = Some(key);
-            ctx_sort_string(db, ctx, macro_name)
-        }
+        ctx.sort_key = Some(key);
+        ctx_sort_string(db, ctx, macro_name)
     };
 
     use std::cell::Cell;
@@ -676,8 +680,12 @@ fn ctx_sort_items(
     for key in sort.keys.iter() {
         let value = match key.sort_source {
             SortSource::Macro(ref macro_name) => {
-                let a_string =
-                    sort_string(a_ctx, macro_name.clone(), key.clone(), a_cnum.cited_only());
+                let a_string = sort_string(
+                    &mut sort_ctx,
+                    macro_name.clone(),
+                    key.clone(),
+                    a_cnum.cited_only(),
+                );
                 let cnum = natural_sort::extract_citation_number(&a_string);
                 let a_nat = NaturalCmp::new(encode_sort_spaces(a_string));
                 SortValue::Macro(cnum, a_nat)
@@ -691,7 +699,7 @@ fn ctx_sort_items(
                     fn strip_markup(s: impl AsRef<str>) -> SmartString {
                         encode_sort_spaces(micro_html_to_string(s.as_ref(), &Default::default()))
                     }
-                    let got = a_ctx
+                    let got = sort_ctx
                         .get_ordinary(v, VariableForm::default())
                         .map(strip_markup);
                     SortValue::OrdinaryVariable(got)
@@ -699,26 +707,57 @@ fn ctx_sort_items(
                 AnyVariable::Number(NumberVariable::CitationNumber) => {
                     SortValue::Cnum(fake_cnum.get().or(a_cnum.cited_only()))
                 }
-                AnyVariable::Number(v) => SortValue::Number(a_ctx.get_number(v).map(Into::into)),
+                AnyVariable::Number(v) => SortValue::Number(sort_ctx.get_number(v).map(Into::into)),
                 AnyVariable::Name(v) => {
-                    let a_strings = crate::names::sort_strings_for_names(
-                        db,
-                        &a_ctx.reference,
-                        v,
-                        key,
-                        cite_or_bib,
-                    )
-                    .map(|v| v.into_iter().map(encode_sort_spaces).collect());
-                    SortValue::Names(a_strings)
+                    if sort_ctx.name_citation.form == Some(NameForm::Short) {
+                        // Match `citeproc-js` (`node_key.js:81-88`): `<key variable="author"/>`
+                        // synthesizes `<names><name name-as-sort-order="all" sort-separator=" "/></names>`
+                        // without overriding `form="long"`, so an inherited `name-form="short"` on
+                        // `<citation>`/`<bibliography>`/`<style>` sorts by surname only.
+                        sort_ctx.bib_number = a_cnum.cited_only();
+                        sort_ctx.sort_key = Some(key.clone());
+                        let synth_names = Names {
+                            variables: vec![v],
+                            name: Some(Name {
+                                name_as_sort_order: Some(NameAsSortOrder::All),
+                                sort_separator: Some(" ".into()),
+                                et_al_min: key.names_min,
+                                et_al_subsequent_min: key.names_min,
+                                et_al_use_first: key.names_use_first,
+                                et_al_subsequent_use_first: key.names_use_first,
+                                et_al_use_last: key.names_use_last,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        let mut walker = SortingWalker::new(db, &sort_ctx);
+                        let (s, _gv) = walker.names(&synth_names);
+                        let encoded = if s.is_empty() {
+                            None
+                        } else {
+                            Some(encode_sort_spaces(s))
+                        };
+                        SortValue::OrdinaryVariable(encoded)
+                    } else {
+                        let a_strings = crate::names::sort_strings_for_names(
+                            db,
+                            &sort_ctx.reference,
+                            v,
+                            key,
+                            cite_or_bib,
+                        )
+                        .map(|v| v.into_iter().map(encode_sort_spaces).collect());
+                        SortValue::Names(a_strings)
+                    }
                 }
                 AnyVariable::Date(v) => {
-                    let a_date = a_ctx.reference.date.get(&v);
+                    let a_date = sort_ctx.reference.date.get(&v);
                     SortValue::Date(a_date.cloned())
                 }
             },
             SortSource::CustomVariable(ref name) => {
                 use citeproc_io::micro_html_to_string;
-                let got = a_ctx
+                let got = sort_ctx
                     .reference
                     .custom(name.as_ref())
                     .filter(|v| !v.is_empty())
@@ -738,6 +777,66 @@ fn ctx_sort_items(
     }
 }
 
+/// Match `citeproc-js` (`xmldom.js:449-459`, `xmljson.js:480-494`): a macro is flagged
+/// `macro-has-date` iff its direct XML subtree contains a `<date>` element (without
+/// recursing into macros invoked via `<text macro="..."/>`).
+fn element_directly_contains_date(el: &Element) -> bool {
+    match el {
+        Element::Date(_) => true,
+        Element::Group(g) => macro_directly_contains_date(&g.elements),
+        Element::Choose(c) => {
+            let csl::style::Choose(ref iff, ref elseifs, ref elsee) = **c;
+            macro_directly_contains_date(&iff.1)
+                || elseifs.iter().any(|ei| macro_directly_contains_date(&ei.1))
+                || macro_directly_contains_date(&elsee.0)
+        }
+        Element::Names(n) => n
+            .substitute
+            .as_ref()
+            .map_or(false, |s| macro_directly_contains_date(&s.0)),
+        _ => false,
+    }
+}
+
+fn macro_directly_contains_date(elements: &[Element]) -> bool {
+    elements.iter().any(element_directly_contains_date)
+}
+
+/// Normalizes `\u{E002}...\u{E003}` sort-number tokens emitted by `renderer.number_sort_string`
+/// so multi-number ranges (e.g. `"77-85"` -> `"\u{E002}00000077,00000085\u{E003}"`) wrap each
+/// 8-digit component individually and non-numeric values (e.g. `"e123"`) remain plain text
+/// instead of causing `natural_sort::TokenIterator` to halt and truncate the rest of the key.
+fn sanitize_num_sort_token(s: SmartString) -> SmartString {
+    if !s.starts_with(natural_sort::NUM_START) || !s.ends_with(natural_sort::NUM_END) {
+        return s;
+    }
+    let inner = &s[natural_sort::NUM_START.len_utf8()..s.len() - natural_sort::NUM_END.len_utf8()];
+    if inner.is_empty() {
+        return SmartString::new();
+    }
+    if inner.len() <= 8 && inner.bytes().all(|b| b.is_ascii_digit()) {
+        return s;
+    }
+    let parts: Vec<&str> = inner.split(',').collect();
+    if parts
+        .iter()
+        .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let mut out = SmartString::new();
+        for (idx, p) in parts.into_iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push(natural_sort::NUM_START);
+            out.push_str(p);
+            out.push(natural_sort::NUM_END);
+        }
+        out
+    } else {
+        SmartString::from(inner)
+    }
+}
+
 /// A walker for producing sort strings. These are encoded with `natural_sort` components, so the
 /// output is destined for comparing with the `NaturalCmp` wrapper.
 ///
@@ -747,10 +846,14 @@ fn ctx_sort_items(
 struct SortingWalker<'a, I: OutputFormat> {
     db: &'a dyn IrDatabase,
     /// the cite is in its original format, but the formatter is PlainText
-    ctx: CiteContext<'a, SortStringFormat, I>,
+    ctx: crate::choose::OwnedCiteCondChecker<'a, SortStringFormat, I>,
     state: IrState,
     /// Use this for generating names and dates, and not creating a new one each time
     arena: IrArena<SortStringFormat>,
+    /// Match `citeproc-js` (`util_nodes.js:80-88, 134-141`, `queue.js:181-188`): while
+    /// evaluating a macro whose direct XML contains `<date>` inside a sort key, only
+    /// `<date>` elements emit output; non-date text/variables/names are suppressed.
+    doing_macro_with_date: bool,
 }
 
 impl<'a, I: OutputFormat> SortingWalker<'a, I> {
@@ -758,20 +861,21 @@ impl<'a, I: OutputFormat> SortingWalker<'a, I> {
         let plain_ctx = ctx.change_format(SortStringFormat);
         SortingWalker {
             db,
-            ctx: plain_ctx,
+            ctx: crate::choose::OwnedCiteCondChecker(plain_ctx),
             state: Default::default(),
             arena: Default::default(),
+            doing_macro_with_date: false,
         }
     }
 
     fn renderer(&'a self) -> Renderer<'a, SortStringFormat, I> {
-        Renderer::gen(GenericContext::Cit(&self.ctx))
+        Renderer::gen(GenericContext::Cit(&self.ctx.0))
     }
 }
 
 impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
     type Output = (SmartString, GroupVars);
-    type Checker = CiteContext<'a, SortStringFormat, O>;
+    type Checker = crate::choose::OwnedCiteCondChecker<'a, SortStringFormat, O>;
 
     fn default(&mut self) -> Self::Output {
         Default::default()
@@ -799,12 +903,17 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
         let out = output.unwrap_or_default();
         let is_empty = out.is_empty();
         match fold_type {
-            WalkerFoldType::Group(_g) => gv_acc.implicit_conditional(out, is_empty),
+            WalkerFoldType::Group(_) | WalkerFoldType::Macro(_) => {
+                gv_acc.implicit_conditional(out, is_empty)
+            }
             _ => (out, gv_acc),
         }
     }
 
     fn text_value(&mut self, text: &TextElement, value: &SmartString) -> Self::Output {
+        if self.doing_macro_with_date {
+            return self.default();
+        }
         let renderer = self.renderer();
         let val = renderer.text_value(text, &value);
         (val.unwrap_or_default(), GroupVars::new())
@@ -816,6 +925,9 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
         sel: TextTermSelector,
         plural: bool,
     ) -> Self::Output {
+        if self.doing_macro_with_date {
+            return self.default();
+        }
         let renderer = self.renderer();
         let val = renderer.text_term(text, sel, plural);
         (val.unwrap_or_default(), GroupVars::new())
@@ -828,6 +940,9 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
         form: TermFormExtended,
         plural: bool,
     ) -> Self::Output {
+        if self.doing_macro_with_date {
+            return self.default();
+        }
         let renderer = self.renderer();
         let val = renderer.text_custom_term(text, name, form, plural);
         (val.unwrap_or_default(), GroupVars::new())
@@ -840,9 +955,12 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
         svar: StandardVariable,
         form: VariableForm,
     ) -> Self::Output {
+        if self.doing_macro_with_date {
+            return self.default();
+        }
         let renderer = self.renderer();
         let res = match svar {
-            StandardVariable::Number(nvar) => self.ctx.get_number(nvar).map(|nval| {
+            StandardVariable::Number(nvar) => self.ctx.0.get_number(nvar).map(|nval| {
                 if nvar == NumberVariable::CitationNumber {
                     renderer.number_sort_string(nvar, NumericForm::Numeric, &nval)
                 } else {
@@ -851,6 +969,7 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
             }),
             StandardVariable::Ordinary(var) => self
                 .ctx
+                .0
                 .get_ordinary(var, form)
                 .map(|val| renderer.text_variable(text, svar, &val)),
         };
@@ -864,9 +983,13 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
         name: &Atom,
         _form: VariableForm,
     ) -> Self::Output {
+        if self.doing_macro_with_date {
+            return self.default();
+        }
         let renderer = self.renderer();
         let res = self
             .ctx
+            .0
             .reference
             .custom(name.as_ref())
             .filter(|v| !v.is_empty())
@@ -877,21 +1000,32 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
 
     // TODO: reinstate variable suppression
     fn number(&mut self, number: &NumberElement) -> Self::Output {
+        if self.doing_macro_with_date {
+            return self.default();
+        }
         let renderer = self.renderer();
         let var = number.variable;
-        let content = self
-            .ctx
-            .get_number(var)
-            .map(|val| renderer.number_sort_string(var, number.form, &val));
+        let content = self.ctx.0.get_number(var).map(|val| {
+            let raw = renderer.number_sort_string(var, number.form, &val);
+            if var == NumberVariable::CitationNumber {
+                raw
+            } else {
+                sanitize_num_sort_token(raw)
+            }
+        });
         let gv = GroupVars::rendered_if(content.is_some());
         (content.unwrap_or_default(), gv)
     }
 
     fn label(&mut self, label: &LabelElement) -> Self::Output {
+        if self.doing_macro_with_date {
+            return self.default();
+        }
         let renderer = self.renderer();
         let var = label.variable;
         let content = self
             .ctx
+            .0
             .get_number(var)
             .and_then(|val| renderer.numeric_label(label, &val));
         (content.unwrap_or_default(), GroupVars::new())
@@ -923,25 +1057,89 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
     //     3. Return count as a {:08} padded number
 
     fn names(&mut self, names: &Names) -> Self::Output {
-        let node =
-            crate::names::intermediate(names, self.db, &mut self.state, &self.ctx, &mut self.arena);
+        if self.doing_macro_with_date {
+            return self.default();
+        }
+        if let Some(subst) = names.substitute.as_ref() {
+            let mut without_sub = names.clone();
+            without_sub.substitute = None;
+            let node = crate::names::intermediate(
+                &without_sub,
+                self.db,
+                &mut self.state,
+                &self.ctx.0,
+                &mut self.arena,
+            );
+            let tree = IrTreeRef::new(node, &self.arena);
+            let gv = tree.get_node().unwrap().get().1;
+            let out = tree.flatten(&self.ctx.0.format, None).unwrap_or_default();
+            if !out.is_empty() {
+                return (out, gv);
+            }
+            // Evaluate `<substitute>` children through `SortingWalker` so nested macro calls
+            // (e.g. `<text macro="title"/>`) respect `doing_macro_with_date` and other sort
+            // walker rules, matching `citeproc-js`.
+            let names_inheritance = self.state.name_override.inherited_names_options(
+                &self.ctx.0.name_citation,
+                &self.ctx.0.names_delimiter,
+                names,
+            );
+            for el in subst.0.iter() {
+                let saved_state = self.state.clone();
+                let old = self
+                    .state
+                    .name_override
+                    .replace_name_overrides_for_substitute(names_inheritance.clone());
+                let (sub_out, sub_gv) = self.element(el);
+                if !sub_out.is_empty() {
+                    self.state.name_override.restore_name_overrides(old);
+                    // Match `citeproc-js` (`util_names_output.js:53`, `node_group.js:309`) and
+                    // `names.rs`: `<names>` attempted a variable (`Missing`), so a substitute
+                    // rendering only a term/value (`Plain`) keeps `Missing` and is suppressed
+                    // by an enclosing macro/group.
+                    return (sub_out, GroupVars::Missing.neighbour(sub_gv));
+                }
+                self.state = saved_state;
+                let blocks_when_empty = matches!(
+                    el,
+                    Element::Text(t)
+                        if matches!(
+                            t.source,
+                            TextSource::Term(..)
+                                | TextSource::CustomTerm(..)
+                                | TextSource::Value(_)
+                        )
+                );
+                if blocks_when_empty {
+                    break;
+                }
+            }
+            return (SmartString::new(), GroupVars::Missing);
+        }
+        let node = crate::names::intermediate(
+            names,
+            self.db,
+            &mut self.state,
+            &self.ctx.0,
+            &mut self.arena,
+        );
         let tree = IrTreeRef::new(node, &self.arena);
         let gv = tree.get_node().unwrap().get().1;
-        (tree.flatten(&self.ctx.format, None).unwrap_or_default(), gv)
+        (tree.flatten(&self.ctx.0.format, None).unwrap_or_default(), gv)
     }
 
     // The spec is not functional. Specificlly, negative/BCE years won't work. So the year must be
     // interpreted as a number, and the rest can still be a string. Hence CmpDate below.
     //
     fn date(&mut self, date: &BodyDate) -> Self::Output {
-        let node = date.intermediate(self.db, &mut self.state, &self.ctx, &mut self.arena);
+        let node = date.intermediate(self.db, &mut self.state, &self.ctx.0, &mut self.arena);
         let tree = IrTreeRef::new(node, &self.arena);
         let gv = tree.get_node().unwrap().get().1;
-        (tree.flatten(&self.ctx.format, None).unwrap_or_default(), gv)
+        (tree.flatten(&self.ctx.0.format, None).unwrap_or_default(), gv)
     }
 
     fn text_macro(&mut self, text: &TextElement, name: &SmartString) -> Self::Output {
-        let style = self.ctx.style;
+        let style = self.ctx.0.style;
         let macro_elements = match style.macros.get(name) {
             Some(els) => els,
             None => {
@@ -950,9 +1148,16 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
             }
         };
 
+        let has_date = macro_directly_contains_date(macro_elements);
+        if has_date {
+            self.doing_macro_with_date = true;
+        }
         self.state.push_macro(name);
         let ret = self.fold(macro_elements, WalkerFoldType::Macro(text));
         self.state.pop_macro(name);
+        if has_date {
+            self.doing_macro_with_date = false;
+        }
         ret
     }
 }
@@ -1032,6 +1237,8 @@ fn test_date_as_macro_strip_delims() {
         </style>
     "#);
 
+    // Match citeproc-js (`doing-macro-with-date`): macros directly containing `<date>`
+    // suppress non-date sibling output (such as `<text variable="title"/>`) during sorting.
     assert_eq!(
         sort_string_bibliography(
             &db,
@@ -1040,7 +1247,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("indep")
         ),
         Some(Arc::new(
-            "title\u{e000}P0000002000_01/P0000000000_00\u{e001}".into()
+            "\u{e000}P0000002000_01/P0000000000_00\u{e001}".into()
         ))
     );
 
@@ -1411,5 +1618,174 @@ mod phase3_sort_tests {
         let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids, vec!["adeyemi", "patel", "sn"]);
     }
+
+    #[test]
+    fn sort_doing_macro_with_date_and_substitute_macro_with_date() {
+        // Reproduces `society-of-biblical-literature-author-date`, `isnad-*`, `le-tapuscrit-*`,
+        // and `politica-tidsskrift-for-politisk-videnskab`: any macro whose direct XML contains
+        // `<date>` suppresses non-date output during sorting (including when invoked via `<substitute>`).
+        let mut db = MockProcessor::new();
+        let mut gallagher = Reference::empty("gal".into(), CslType::Book);
+        gallagher
+            .name
+            .insert(NameVariable::Author, vec![person_with_ndp("Gallagher", "Pat", None)]);
+        gallagher.ordinary.insert(Variable::Title, "Guidance".into());
+        gallagher
+            .date
+            .insert(DateVariable::Issued, DateOrRange::Single(citeproc_io::Date::new(2023, 0, 0)));
+
+        let mut stat = Reference::empty("stat".into(), CslType::Legislation);
+        stat.ordinary
+            .insert(Variable::Title, "Data Protection Act 2018".into());
+        stat.date
+            .insert(DateVariable::Issued, DateOrRange::Single(citeproc_io::Date::new(2018, 0, 0)));
+
+        let mut case = Reference::empty("case".into(), CslType::LegalCase);
+        case.ordinary.insert(Variable::Title, "Smith v Jones".into());
+        case.ordinary
+            .insert(Variable::Authority, "House of Lords".into());
+        case.date
+            .insert(DateVariable::Issued, DateOrRange::Single(citeproc_io::Date::new(2001, 0, 0)));
+
+        db.insert_references(vec![gallagher, stat, case]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="title-with-date-branch">
+                <choose>
+                  <if type="webpage">
+                    <date variable="accessed"><date-part name="year"/></date>
+                  </if>
+                  <else>
+                    <text variable="title"/>
+                  </else>
+                </choose>
+              </macro>
+              <macro name="author-or-title">
+                <names variable="author">
+                  <name name-as-sort-order="all"/>
+                  <substitute>
+                    <text macro="title-with-date-branch"/>
+                  </substitute>
+                </names>
+              </macro>
+              <macro name="issued-with-authority">
+                <choose>
+                  <if type="legal_case">
+                    <text variable="authority" suffix=" "/>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </if>
+                  <else>
+                    <date variable="issued"><date-part name="year"/></date>
+                  </else>
+                </choose>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="author-or-title"/>
+                  <key macro="issued-with-authority"/>
+                </sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["gal", "stat", "case"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        // `gal` sorts first; `case` and `stat` have empty key 0 (demoted) and sort by year 2001 < 2018.
+        assert_eq!(ids, vec!["gal", "case", "stat"]);
+    }
+
+    #[test]
+    fn sort_key_variable_author_inherits_short_form_and_ignores_cite_locator() {
+        // Reproduces `zitierguide` / `antiquity` (`<citation name-form="short">` + `<key variable="author"/>`)
+        // and `leidraad` (citation sort keys ignore cite-level locator).
+        let mut db = MockProcessor::new();
+        let mut s = Reference::empty("sara".into(), CslType::ArticleJournal);
+        s.name
+            .insert(NameVariable::Author, vec![person_with_ndp("Ahmed", "Sara", None)]);
+        s.ordinary.insert(Variable::Title, "Sleep".into());
+        let mut o = Reference::empty("omar".into(), CslType::ArticleJournal);
+        o.name
+            .insert(NameVariable::Author, vec![person_with_ndp("Ahmed", "Omar", None)]);
+        o.ordinary.insert(Variable::Title, "Screen".into());
+        db.insert_references(vec![s, o]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="cite-with-loc">
+                <names variable="author"><name form="short"/></names>
+                <text variable="locator" prefix=", p. "/>
+              </macro>
+              <citation name-form="short">
+                <sort>
+                  <key variable="author"/>
+                  <key macro="cite-with-loc"/>
+                </sort>
+                <layout delimiter="; ">
+                  <names variable="author"><name form="long" initialize-with="."/></names>
+                  <text variable="locator" prefix=", p. "/>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut c_sara = Cite::basic("sara");
+        c_sara.locators = Some(citeproc_io::Locators::Single(citeproc_io::Locator {
+            locator: citeproc_io::NumberLike::Str("45".into()),
+            loc_type: csl::LocatorType::Page,
+        }));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![c_sara, Cite::basic("omar")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        // Both keys tie (`Ahmed` == `Ahmed`, locator ignored), so input order `S. Ahmed; O. Ahmed` is preserved.
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "S. Ahmed, p. 45; O. Ahmed"
+        );
+    }
+
+    #[test]
+    fn sort_multi_number_page_range_in_macro_does_not_truncate() {
+        // Reproduces `hochschule-der-kunste-bern-musikforschung`: `<number variable="page"/>`
+        // with a page range `"77-85"` vs `"86-93"` vs `"e123"` compares numerically without halting.
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, page: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.ordinary.insert(Variable::ContainerTitle, "Journal".into());
+            r.ordinary.insert(Variable::Title, title.into());
+            r.number
+                .insert(NumberVariable::Page, citeproc_io::NumberLike::Str(page.into()));
+            r
+        };
+        db.insert_references(vec![
+            mk("p86", "86-93", "Alpha"),
+            mk("pe", "e123", "Beta"),
+            mk("p77", "77-85", "Zebra"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="sub-sort">
+                <text variable="container-title"/>
+                <number variable="page"/>
+                <text variable="title"/>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort><key macro="sub-sort"/></sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["p86", "pe", "p77"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["p77", "p86", "pe"]);
+    }
 }
+
 

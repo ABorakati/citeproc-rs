@@ -268,12 +268,34 @@ mod smash_tests {
             "<div class=\"csl-left-margin\">32.,</div><div class=\"csl-right-inline\"> <i>Data Protection Act 2018</i>, 2018.</div>"
         );
 
-        // Leading space (not punctuation) in csl-right-inline is untouched
+        // Leading space (not punctuation) in csl-right-inline is untouched when left-margin doesn't end with space
         let left2 = fmt.with_display(fmt.plain("[1]"), Some(DisplayMode::LeftMargin), true);
         let right2 = fmt.with_display(fmt.plain(" B. D’Arcus"), Some(DisplayMode::RightInline), true);
         assert_eq!(
             fmt.output(fmt.seq([left2, right2]), false),
             "<div class=\"csl-left-margin\">[1]</div><div class=\"csl-right-inline\"> B. D’Arcus</div>"
+        );
+
+        // 4. din-1505-2-alphanumeric: duplicate leading space in csl-right-inline stripped when csl-left-margin ends with space
+        let left3 = fmt.with_display(fmt.plain("[Data18] "), Some(DisplayMode::LeftMargin), true);
+        let right3 = fmt.with_display(fmt.plain(" Data Protection Act 2018."), Some(DisplayMode::RightInline), true);
+        assert_eq!(
+            fmt.output(fmt.seq([left3, right3]), false),
+            "<div class=\"csl-left-margin\">[Data18] </div><div class=\"csl-right-inline\">Data Protection Act 2018.</div>"
+        );
+
+        // 5. wolters-kluwerbrede: leading comma after csl-block migrates leftward inside csl-block
+        let blk = fmt.with_display(
+            fmt.seq([
+                fmt.with_format(fmt.plain("Efficient indexing at scale"), Some(italic)),
+                fmt.plain(" 2021"),
+            ]),
+            Some(DisplayMode::Block),
+            true,
+        );
+        assert_eq!(
+            fmt.output(fmt.seq([blk, fmt.plain(", ACM 2021, p. 201-210.")]), false),
+            "<div class=\"csl-block\"><i>Efficient indexing at scale</i> 2021,</div> ACM 2021, p. 201-210."
         );
     }
 }
@@ -353,11 +375,25 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
                             None => {}
                         }
                     }
-                    (
-                        InlineElement::Div(csl::DisplayMode::LeftMargin, left),
-                        InlineElement::Div(csl::DisplayMode::RightInline, right),
-                    ) => {
-                        migrate_leftward_punc_into_left_margin(left, right);
+                    (InlineElement::Div(_, left), InlineElement::Div(_, right)) => {
+                        migrate_leftward_across_div_pair(left, right);
+                    }
+                    (InlineElement::Div(_, left), InlineElement::Text(s2)) => {
+                        migrate_leftward_punc_into_div_str(left, s2);
+                        if s2.is_empty() {
+                            pop_tail = true;
+                        }
+                    }
+                    (InlineElement::Div(_, left), InlineElement::Micro(ms2)) => {
+                        if let Some(s2) = ms2.first_mut().and_then(find_string_left_micro) {
+                            migrate_leftward_punc_into_div_str(left, s2);
+                        }
+                        while matches!(ms2.first(), Some(MicroNode::Text(t)) if t.is_empty()) {
+                            ms2.remove(0);
+                        }
+                        if ms2.is_empty() {
+                            pop_tail = true;
+                        }
                     }
                     (InlineElement::Micro(ref mut ms), InlineElement::Micro(ref mut ms2)) => {
                         // Only join if it doesn't end with a quoted
@@ -715,51 +751,91 @@ fn find_string_right_unformatted(el: &mut InlineElement) -> Option<&mut String> 
     }
 }
 
-/// Match citeproc-js `queue.js` `upward()` + `leftward()` (`src/queue.js:977-982, 1027-1047`):
-/// when an unformatted `csl-left-margin` is immediately followed by a `csl-right-inline` whose
-/// leading unformatted prefix starts with punctuation (e.g. `angewandte-chemie.csl` on an
-/// authorless item: `32.` + `, <i>Title</i>`), migrate/merge that leading punctuation leftward
-/// into `csl-left-margin`.
-fn migrate_leftward_punc_into_left_margin(
+/// Match citeproc-js `queue.js` `upward()` + `leftward()` + `downward()`
+/// (`src/queue.js:977-994, 1027-1047, 1164-1172`):
+/// `@display` is not in `blobHasDecorations`, so:
+/// 1. Leading punctuation on an unformatted following sibling (plain text, micro, or div)
+///    migrates/merges leftward into the preceding display div's suffix (e.g.
+///    `angewandte-chemie`: `32.` + `, <i>Title</i>`, or `wolters-kluwerbrede`:
+///    `<div class="csl-block"><i>Title</i> 2021</div>` + `, ACM`).
+/// 2. When a display div ends with a space (`' '` or `'\u{a0}'`) and the immediately following
+///    display div starts with the exact same space (e.g. `din-1505-2-alphanumeric`:
+///    `[Data18] ` + ` Data Protection...`), strip the duplicate leading space from the right div.
+fn migrate_leftward_across_div_pair(
     left: &mut Vec<InlineElement>,
     right: &mut Vec<InlineElement>,
 ) {
-    let s1 = match left.last_mut().and_then(find_string_right_unformatted) {
-        Some(s) if !s.is_empty() && !s.ends_with(smash_trim) => s,
-        _ => return,
-    };
-    let s2 = match right.first_mut().and_then(find_string_left) {
-        Some(s) => s,
-        None => return,
-    };
+    // Strip duplicate leading space on right div if left div ends with the same space.
+    let left_trailing_space = left
+        .last_mut()
+        .and_then(find_string_right_unformatted)
+        .and_then(|s| s.chars().rev().next())
+        .filter(|&c| smash_trim(c));
+    if let Some(l_space) = left_trailing_space {
+        if let Some(s2) = right.first_mut().and_then(find_string_left) {
+            if s2.starts_with(l_space) {
+                s2.remove(0);
+                remove_empty_left(right, 0);
+                return;
+            }
+        }
+    }
+    if let Some(s2) = right.first_mut().and_then(find_string_left) {
+        migrate_leftward_punc_into_div_str(left, s2);
+    }
+    remove_empty_left(right, 0);
+}
+
+fn migrate_leftward_punc_into_div_str(left: &mut Vec<InlineElement>, s2: &mut String) {
     let p = match s2.chars().next() {
         Some(ch) if is_punc(ch) => ch,
         _ => return,
     };
-    let b_last = match s1.chars().rev().next() {
-        Some(ch) => ch,
-        None => return,
-    };
-    if b_last == p {
-        s2.remove(0);
-    } else if is_punc(b_last) {
-        let mut work_area = [0u8; 8];
-        let l1 = b_last.encode_utf8(&mut work_area).len();
-        let l2 = p.encode_utf8(&mut work_area[l1..]).len();
-        let pair = &work_area[..l1 + l2];
-        if let Some(Some(replacement)) = FULL_MONTY_PLAIN.get(pair) {
-            let new_len = s1.len() - l1;
-            s1.truncate(new_len);
-            s1.push_str(replacement);
+    if let Some(s1) = left.last_mut().and_then(find_string_right_unformatted) {
+        if s1.is_empty() || s1.ends_with(smash_trim) {
+            return;
+        }
+        let b_last = match s1.chars().rev().next() {
+            Some(ch) => ch,
+            None => return,
+        };
+        if b_last == p {
+            s2.remove(0);
+        } else if is_punc(b_last) {
+            let mut work_area = [0u8; 8];
+            let l1 = b_last.encode_utf8(&mut work_area).len();
+            let l2 = p.encode_utf8(&mut work_area[l1..]).len();
+            let pair = &work_area[..l1 + l2];
+            if let Some(Some(replacement)) = FULL_MONTY_PLAIN.get(pair) {
+                let new_len = s1.len() - l1;
+                s1.truncate(new_len);
+                s1.push_str(replacement);
+            } else {
+                s1.push(p);
+            }
+            s2.remove(0);
         } else {
             s1.push(p);
+            s2.remove(0);
         }
-        s2.remove(0);
-    } else {
-        s1.push(p);
-        s2.remove(0);
+    } else if let Some(s1) = left.last_mut().and_then(find_string_right_f) {
+        // Tail inside the div is formatted (e.g. `<i>Title</i>`); in citeproc-js
+        // `child.strings.suffix` renders outside the inner formatting tag and inside `</div>`.
+        if s1.is_empty() || s1.ends_with(smash_trim) {
+            return;
+        }
+        let b_last = match s1.chars().rev().next() {
+            Some(ch) => ch,
+            None => return,
+        };
+        if b_last == p {
+            s2.remove(0);
+        } else {
+            let mut buf = [0u8; 4];
+            left.push(InlineElement::Text(p.encode_utf8(&mut buf).into()));
+            s2.remove(0);
+        }
     }
-    remove_empty_left(right, 0);
 }
 
 fn remove_empty_left(els: &mut Vec<InlineElement>, ix: usize) -> usize {

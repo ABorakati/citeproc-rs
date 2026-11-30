@@ -1195,18 +1195,31 @@ impl FromNode for TextCase {
 impl DatePart {
     fn from_node_dp(node: &Node, full: bool, info: &ParseInfo) -> FromNodeResult<Self> {
         let name: DatePartName = attribute_required(node, "name", info)?;
-        let form = match name {
+        let has_explicit_strip_periods = node.has_attribute("strip-periods");
+        let (form, has_explicit_form) = match name {
             DatePartName::Year => {
-                DatePartForm::Year(attribute_optional_forgiving(node, "form", info))
+                let opt: Option<YearForm> = attribute_option_forgiving(node, "form", info);
+                (DatePartForm::Year(opt.unwrap_or_default()), opt.is_some())
             }
-            DatePartName::Month => DatePartForm::Month(
-                attribute_optional_forgiving(node, "form", info),
-                bool::attribute_default_val(node, "strip-periods", info, false)?,
-            ),
-            DatePartName::Day => DatePartForm::Day(attribute_optional_forgiving(node, "form", info)),
+            DatePartName::Month => {
+                let opt: Option<MonthForm> = attribute_option_forgiving(node, "form", info);
+                (
+                    DatePartForm::Month(
+                        opt.unwrap_or_default(),
+                        bool::attribute_default_val(node, "strip-periods", info, false)?,
+                    ),
+                    opt.is_some(),
+                )
+            }
+            DatePartName::Day => {
+                let opt: Option<DayForm> = attribute_option_forgiving(node, "form", info);
+                (DatePartForm::Day(opt.unwrap_or_default()), opt.is_some())
+            }
         };
         Ok(DatePart {
             form,
+            has_explicit_form,
+            has_explicit_strip_periods,
             // affixes are ignored on locale-date date-parts (matching citeproc-js)
             affixes: if full {
                 Option::from_node(node, info)?
@@ -1898,13 +1911,22 @@ impl Style {
         let locales_res = many_children::<Locale>(node, &parse_info, &mut errors);
         if let Ok(locales) = locales_res {
             for loc in locales {
-                locale_overrides.insert(loc.lang.clone(), loc);
+                locale_overrides
+                    .entry(loc.lang.clone())
+                    .and_modify(|existing: &mut Locale| existing.merge(&loc))
+                    .or_insert(loc);
             }
         }
 
         let macro_res = many_children::<MacroMap>(node, &parse_info, &mut errors);
         if let Ok(macro_maps) = macro_res {
-            for mac in macro_maps {
+            for mut mac in macro_maps {
+                // Mirror citeproc-js (`util_substitute.js:69-100`, `node_text.js:6-20`):
+                // macros always execute wrapped in a group (`render_nesting_level >= 1`), so
+                // `@display` on elements inside macro bodies is ignored.
+                for el in &mut mac.elements {
+                    strip_nested_display(el, false);
+                }
                 macros.insert(mac.name, mac.elements);
             }
         }
@@ -1913,15 +1935,38 @@ impl Style {
             return Err(CslError(errors));
         }
 
+        let mut citation = citation?;
+        for el in &mut citation.layout.elements {
+            strip_nested_display(el, false);
+        }
+        let mut bibliography = bibliography?;
+        if let Some(ref mut bib) = bibliography {
+            // Mirror citeproc-js (`util_substitute.js:69-97`):
+            // - Only top-level layout children (`render_nesting_level === 0`, descending through
+            //   `<choose>` branches) honor `display="..."`.
+            // - When `second-field-align` is set on `<bibliography>`, it takes precedence over
+            //   explicit `display` attributes.
+            let allow_top_level_display = bib.second_field_align.is_none();
+            for el in &mut bib.layout.elements {
+                strip_nested_display(el, allow_top_level_display);
+            }
+        }
+        let mut intext = intext?;
+        if let Some(ref mut it) = intext {
+            for el in &mut it.layout.elements {
+                strip_nested_display(el, false);
+            }
+        }
+
         Ok(Style {
             macros,
             version_req,
             locale_overrides,
             features,
             info: info_block,
-            citation: citation?,
-            bibliography: bibliography?,
-            intext: intext?,
+            citation,
+            bibliography,
+            intext,
             class: attribute_required(node, "class", &parse_info)?,
             default_locale: attribute_option_forgiving(node, "default-locale", &parse_info),
             name_inheritance: Name::from_node(&node, &parse_info)?,
@@ -1939,5 +1984,67 @@ impl Style {
             )?,
             names_delimiter: attribute_option(node, "names-delimiter", &parse_info)?,
         })
+    }
+}
+
+/// Clears `display` attributes on non-top-level elements, matching citeproc-js
+/// (`util_substitute.js:69-100`), where `@display` is only applied when
+/// `state.build.render_nesting_level === 0`. `<choose>`/`<if>`/`<else-if>`/`<else>`
+/// do not increment `render_nesting_level`, whereas `<group>`, `<names>`, `<text>`,
+/// `<date>`, and `<number>` do.
+fn strip_nested_display(el: &mut Element, allow_top_level: bool) {
+    match el {
+        Element::Text(t) => {
+            if !allow_top_level {
+                t.display = None;
+            }
+        }
+        Element::Number(n) => {
+            if !allow_top_level {
+                n.display = None;
+            }
+        }
+        Element::Date(d) => {
+            if !allow_top_level {
+                match std::sync::Arc::make_mut(d) {
+                    BodyDate::Indep(id) => id.display = None,
+                    BodyDate::Local(ld) => ld.display = None,
+                }
+            }
+        }
+        Element::Names(n) => {
+            let names = std::sync::Arc::make_mut(n);
+            if !allow_top_level {
+                names.display = None;
+            }
+            if let Some(ref mut subst) = names.substitute {
+                for child in &mut subst.0 {
+                    strip_nested_display(child, false);
+                }
+            }
+        }
+        Element::Group(g) => {
+            if !allow_top_level {
+                g.display = None;
+            }
+            for child in &mut g.elements {
+                strip_nested_display(child, false);
+            }
+        }
+        Element::Choose(c) => {
+            let choose = std::sync::Arc::make_mut(c);
+            for child in &mut choose.0 .1 {
+                strip_nested_display(child, allow_top_level);
+            }
+            for branch in &mut choose.1 {
+                for child in &mut branch.1 {
+                    strip_nested_display(child, allow_top_level);
+                }
+            }
+            for child in &mut choose.2 .0 {
+                strip_nested_display(child, allow_top_level);
+            }
+        }
+        Element::Label(_) => {}
     }
 }

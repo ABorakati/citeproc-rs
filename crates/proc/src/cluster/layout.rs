@@ -7,6 +7,7 @@
 use super::CiteInCluster;
 use crate::prelude::*;
 use citeproc_io::TrimInPlace;
+use std::borrow::Cow;
 
 #[derive(Debug)]
 pub(crate) struct LayoutStream<'a> {
@@ -76,8 +77,14 @@ impl<'a> LayoutStream<'a> {
         &mut self,
         single: &CiteInCluster<Markup>,
         override_delim_kind: Option<DelimKind>,
+        cite_pos: usize,
+        suppress_author: bool,
     ) {
-        let (pre, built, suf) = flatten_with_affixes(single, self.fmt);
+        let Some((pre, built, suf)) =
+            flatten_with_affixes(single, self.fmt, cite_pos, suppress_author)
+        else {
+            return;
+        };
         self.write_cite(pre, built, suf);
         self.write_delim(override_delim_kind.or(single.own_delimiter));
     }
@@ -215,7 +222,7 @@ impl<'a> LayoutStream<'a> {
             }
         });
         let mut built = fmt.with_format(
-            fmt.affixed(fmt.seq(seq), delimiters.affixes),
+            fmt.affixed(fmt.seq(seq), delimiters.affixes.as_deref()),
             delimiters.formatting,
         );
         if delimiters.flip_flop_parens && has_cite_affix_parens {
@@ -248,12 +255,12 @@ impl Default for WhichStream {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LayoutDelimiters<'a> {
-    pub cite_group: &'a str,
-    pub default_cite_group: &'a str,
-    pub year_suffix: &'a str,
-    pub after_collapse: &'a str,
-    pub layout_delim: &'a str,
-    pub affixes: Option<&'a Affixes>,
+    pub cite_group: Cow<'a, str>,
+    pub default_cite_group: Cow<'a, str>,
+    pub year_suffix: Cow<'a, str>,
+    pub after_collapse: Cow<'a, str>,
+    pub layout_delim: Cow<'a, str>,
+    pub affixes: Option<Cow<'a, Affixes>>,
     pub formatting: Option<Formatting>,
     pub and_last_delimiter: Option<SmartString>,
     pub flip_flop_parens: bool,
@@ -270,14 +277,23 @@ pub(crate) enum DelimKind {
     And,
 }
 
+fn decode_opt_str<'a>(s: Option<&'a str>) -> Option<Cow<'a, str>> {
+    s.map(crate::renderer::decode_xml_numeric_entities)
+}
+
+fn decode_non_empty<'a>(s: Option<&'a str>) -> Option<Cow<'a, str>> {
+    s.filter(|x| !x.is_empty())
+        .map(crate::renderer::decode_xml_numeric_entities)
+}
+
 impl<'a> LayoutDelimiters<'a> {
-    pub(crate) fn delim(&'a self, post: DelimKind) -> Option<&'a str> {
+    pub(crate) fn delim(&self, post: DelimKind) -> Option<&str> {
         Some(match post {
-            DelimKind::CiteGroup => self.cite_group,
-            DelimKind::DefaultCiteGroup => self.default_cite_group,
-            DelimKind::AfterCollapse => self.after_collapse,
-            DelimKind::YearSuffix => self.year_suffix,
-            DelimKind::Layout => self.layout_delim,
+            DelimKind::CiteGroup => self.cite_group.as_ref(),
+            DelimKind::DefaultCiteGroup => self.default_cite_group.as_ref(),
+            DelimKind::AfterCollapse => self.after_collapse.as_ref(),
+            DelimKind::YearSuffix => self.year_suffix.as_ref(),
+            DelimKind::Layout => self.layout_delim.as_ref(),
             DelimKind::Range => "\u{2013}",
             // should not have to observe None here, simply don't write any Ands until you are sure
             // you have and_last_delimiter
@@ -289,34 +305,31 @@ impl<'a> LayoutDelimiters<'a> {
         citation: &'a csl::Citation,
         style_class: csl::StyleClass,
     ) -> Self {
-        let layout_opt = citation.layout.delimiter.as_opt_str();
-        // Per citeproc-js (api_cite.js:1034-1039): explicit `cite-group-delimiter` takes
-        // precedence when names actually matched; otherwise in-text styles default to `", "`
+        let layout_opt = decode_opt_str(citation.layout.delimiter.as_opt_str());
+        // Per citeproc-js (api_cite.js:1034-1039): explicit non-empty `cite-group-delimiter`
+        // takes precedence when names actually matched; otherwise in-text styles default to `", "`
         // while note styles fall back to the layout delimiter.
         let default_cite_group = if style_class == csl::StyleClass::InText {
-            ", "
+            Cow::Borrowed(", ")
         } else {
-            layout_opt.unwrap_or("")
+            layout_opt.clone().unwrap_or(Cow::Borrowed(""))
         };
-        let cite_group = citation
-            .cite_group_delimiter
-            .as_opt_str()
-            .unwrap_or(default_cite_group);
-        // Per citeproc-js (node_datepart.js:287-293, node_text.js:115-148): `year-suffix-delimiter`
-        // falls back to explicit `cite-group-delimiter`, then to `layout/@delimiter`.
-        let year_suffix = citation
-            .year_suffix_delimiter
-            .as_opt_str()
-            .or_else(|| citation.cite_group_delimiter.as_opt_str())
-            .or(layout_opt)
-            .unwrap_or("");
-        let after_collapse = citation
-            .after_collapse_delimiter
-            .as_opt_str()
-            .or(layout_opt)
-            .unwrap_or("");
-        let layout_delim = layout_opt.unwrap_or("");
-        let affixes = citation.layout.affixes.as_ref();
+        let explicit_cite_group = decode_non_empty(citation.cite_group_delimiter.as_opt_str());
+        let cite_group = explicit_cite_group
+            .clone()
+            .unwrap_or_else(|| default_cite_group.clone());
+        // Per citeproc-js (`node_datepart.js:287-293`, `node_text.js:115-131`):
+        // year-suffix `successor_prefix` uses explicit non-empty `cite-group-delimiter` first,
+        // then explicit non-empty `year-suffix-delimiter`, then `layout/@delimiter`.
+        let year_suffix = explicit_cite_group
+            .or_else(|| decode_non_empty(citation.year_suffix_delimiter.as_opt_str()))
+            .or_else(|| layout_opt.clone())
+            .unwrap_or(Cow::Borrowed(""));
+        let after_collapse = decode_opt_str(citation.after_collapse_delimiter.as_opt_str())
+            .or_else(|| layout_opt.clone())
+            .unwrap_or(Cow::Borrowed(""));
+        let layout_delim = layout_opt.unwrap_or(Cow::Borrowed(""));
+        let affixes = crate::renderer::decode_affixes(citation.layout.affixes.as_ref());
         let formatting = citation.layout.formatting.clone();
         Self {
             cite_group,
@@ -342,17 +355,13 @@ impl<'a> LayoutDelimiters<'a> {
         citation.affixes = None;
         citation.flip_flop_parens = false;
         if let Some(intext_el) = intext_el {
-            let layout_opt = intext_el.layout.delimiter.as_opt_str();
-            let cite_group = intext_el
-                .cite_group_delimiter
-                .as_opt_str()
+            let layout_opt = decode_opt_str(intext_el.layout.delimiter.as_opt_str());
+            let cite_group = decode_non_empty(intext_el.cite_group_delimiter.as_opt_str())
                 .unwrap_or(citation.cite_group);
-            let after_collapse = intext_el
-                .after_collapse_delimiter
-                .as_opt_str()
+            let after_collapse = decode_opt_str(intext_el.after_collapse_delimiter.as_opt_str())
                 .unwrap_or(citation.after_collapse);
             let layout_delim = layout_opt.unwrap_or(citation.layout_delim);
-            let affixes = intext_el.layout.affixes.as_ref();
+            let affixes = crate::renderer::decode_affixes(intext_el.layout.affixes.as_ref());
             let and_last_delimiter = intext_el.and.map(|x| match x {
                 csl::NameAnd::Symbol => SmartString::from(" & "),
                 csl::NameAnd::Text => {
@@ -413,9 +422,20 @@ fn starts_punc(string: &str) -> bool {
 pub(crate) fn flatten_with_affixes(
     cite_in_cluster: &CiteInCluster<Markup>,
     fmt: &Markup,
-) -> (Option<SmartString>, MarkupBuild, Option<SmartString>) {
+    cite_pos: usize,
+    suppress_author: bool,
+) -> Option<(Option<SmartString>, MarkupBuild, Option<SmartString>)> {
     let CiteInCluster { gen4, .. } = cite_in_cluster;
-    let flattened = gen4.tree_ref().flatten_or_plain(&fmt, CSL_STYLE_ERROR);
+    // Per citeproc-js (`api_cite.js:1364-1378`): when a cite renders no printed form
+    // and has no cite affixes, only the first cite (`pos == 0`, when not `suppress-author`)
+    // emits `[CSL STYLE ERROR: reference with no printed form.]`; subsequent empty cites
+    // (`pos > 0`) are dropped.
+    let flattened = match gen4.tree_ref().flatten(fmt, None) {
+        Some(built) => built,
+        None if cite_in_cluster.cite.has_affix() => Vec::new(),
+        None if cite_pos == 0 && !suppress_author => fmt.plain(CSL_STYLE_ERROR),
+        None => return None,
+    };
 
     // we treat the None cases as empty strings because we would otherwise need a case
     // explosion for fmt.seq below. When they're empty they stay empty and don't allocate.
@@ -435,5 +455,5 @@ pub(crate) fn flatten_with_affixes(
             suf.insert_str(0, " ");
         }
     }
-    (pre, flattened, suf)
+    Some((pre, flattened, suf))
 }

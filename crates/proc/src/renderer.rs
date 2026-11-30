@@ -448,6 +448,42 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             })
     }
 
+    /// Renders a localized term without outer affixes/formatting/quotes/display so an
+    /// enclosing `IrSeq` can apply them after start-of-citation/entry `capitalize-first`
+    /// runs on the term itself (matching citeproc-js `node_text.js:194-214`).
+    pub fn text_term_bare(
+        &self,
+        text: &TextElement,
+        term_selector: TextTermSelector,
+        plural: bool,
+    ) -> Option<O::Build> {
+        let bare = TextElement {
+            affixes: None,
+            formatting: None,
+            quotes: false,
+            display: None,
+            ..text.clone()
+        };
+        self.text_term(&bare, term_selector, plural)
+    }
+
+    pub fn text_custom_term_bare(
+        &self,
+        text: &TextElement,
+        name: &csl::Atom,
+        form: csl::TermFormExtended,
+        plural: bool,
+    ) -> Option<O::Build> {
+        let bare = TextElement {
+            affixes: None,
+            formatting: None,
+            quotes: false,
+            display: None,
+            ..text.clone()
+        };
+        self.text_custom_term(&bare, name, form, plural)
+    }
+
     fn render_text_el(
         &self,
         string: &str,

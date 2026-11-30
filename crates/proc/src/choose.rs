@@ -261,7 +261,8 @@ where
     I: OutputFormat,
 {
     let IfThen(ref conditions, ref elements) = *branch;
-    let (matched, disambiguate) = eval_conditions(conditions, ctx, /* phony, not used */ 0);
+    let checker = CiteCondChecker(ctx);
+    let (matched, disambiguate) = eval_conditions(conditions, &checker, /* phony, not used */ 0);
     let content = if matched {
         let node = sequence(
             db,
@@ -487,6 +488,147 @@ impl CondChecker for UselessCondChecker {
             };
         };
         &*NO_FEATURES
+    }
+}
+
+/// Conditional checker wrapper around `&CiteContext` that matches `citeproc-js`
+/// (`attributes.js:394-432`) for `<if variable="citation-label">`: only an explicit
+/// `citation-label` field on the item tests true (not the on-demand trigraph fallback).
+pub(crate) struct CiteCondChecker<'a, 'c, O: OutputFormat, I: OutputFormat>(
+    pub(crate) &'a CiteContext<'c, O, I>,
+);
+
+impl<'a, 'c, O: OutputFormat, I: OutputFormat> CondChecker for CiteCondChecker<'a, 'c, O, I> {
+    fn has_variable(&self, var: AnyVariable) -> bool {
+        if var == AnyVariable::Ordinary(csl::Variable::CitationLabel) {
+            return self
+                .0
+                .reference
+                .ordinary
+                .get(&csl::Variable::CitationLabel)
+                .map_or(false, |s| !s.is_empty());
+        }
+        self.0.has_variable(var)
+    }
+    fn is_numeric(&self, var: AnyVariable) -> bool {
+        self.0.is_numeric(var)
+    }
+    fn is_multiple(&self, var: AnyVariable) -> bool {
+        self.0.is_multiple(var)
+    }
+    fn is_plural(&self, var: NameVariable) -> bool {
+        self.0.is_plural(var)
+    }
+    fn context_matches(&self, ctx: Context) -> bool {
+        self.0.context_matches(ctx)
+    }
+    fn matches_jurisdiction(&self, j: &str) -> bool {
+        self.0.matches_jurisdiction(j)
+    }
+    fn matches_country(&self, c: &str) -> bool {
+        self.0.matches_country(c)
+    }
+    fn matches_court_class(&self, cc: &str) -> bool {
+        self.0.matches_court_class(cc)
+    }
+    fn matches_locale(&self, loc: &str) -> bool {
+        self.0.matches_locale(loc)
+    }
+    fn matches_number_cond(&self, n: &str) -> bool {
+        self.0.matches_number_cond(n)
+    }
+    fn matches_page_cond(&self, p: &str) -> bool {
+        self.0.matches_page_cond(p)
+    }
+    fn is_disambiguate(&self, current_count: u32) -> bool {
+        self.0.is_disambiguate(current_count)
+    }
+    fn csl_type(&self) -> CslType {
+        self.0.csl_type()
+    }
+    fn custom_type(&self) -> Option<&str> {
+        self.0.custom_type()
+    }
+    fn get_custom_variable(&self, name: &str) -> Option<&str> {
+        self.0.get_custom_variable(name)
+    }
+    fn locator_type(&self) -> Option<LocatorType> {
+        self.0.locator_type()
+    }
+    fn get_date(&self, dvar: DateVariable) -> Option<&DateOrRange> {
+        self.0.get_date(dvar)
+    }
+    fn position(&self) -> Option<Position> {
+        self.0.position()
+    }
+    fn features(&self) -> &Features {
+        self.0.features()
+    }
+}
+
+/// Owning variant of [`CiteCondChecker`] for walkers whose `StyleWalker::get_checker`
+/// returns a reference.
+pub(crate) struct OwnedCiteCondChecker<'c, O: OutputFormat, I: OutputFormat>(
+    pub(crate) CiteContext<'c, O, I>,
+);
+
+impl<'c, O: OutputFormat, I: OutputFormat> CondChecker for OwnedCiteCondChecker<'c, O, I> {
+    fn has_variable(&self, var: AnyVariable) -> bool {
+        CiteCondChecker(&self.0).has_variable(var)
+    }
+    fn is_numeric(&self, var: AnyVariable) -> bool {
+        self.0.is_numeric(var)
+    }
+    fn is_multiple(&self, var: AnyVariable) -> bool {
+        self.0.is_multiple(var)
+    }
+    fn is_plural(&self, var: NameVariable) -> bool {
+        self.0.is_plural(var)
+    }
+    fn context_matches(&self, ctx: Context) -> bool {
+        self.0.context_matches(ctx)
+    }
+    fn matches_jurisdiction(&self, j: &str) -> bool {
+        self.0.matches_jurisdiction(j)
+    }
+    fn matches_country(&self, c: &str) -> bool {
+        self.0.matches_country(c)
+    }
+    fn matches_court_class(&self, cc: &str) -> bool {
+        self.0.matches_court_class(cc)
+    }
+    fn matches_locale(&self, loc: &str) -> bool {
+        self.0.matches_locale(loc)
+    }
+    fn matches_number_cond(&self, n: &str) -> bool {
+        self.0.matches_number_cond(n)
+    }
+    fn matches_page_cond(&self, p: &str) -> bool {
+        self.0.matches_page_cond(p)
+    }
+    fn is_disambiguate(&self, current_count: u32) -> bool {
+        self.0.is_disambiguate(current_count)
+    }
+    fn csl_type(&self) -> CslType {
+        self.0.csl_type()
+    }
+    fn custom_type(&self) -> Option<&str> {
+        self.0.custom_type()
+    }
+    fn get_custom_variable(&self, name: &str) -> Option<&str> {
+        self.0.get_custom_variable(name)
+    }
+    fn locator_type(&self) -> Option<LocatorType> {
+        self.0.locator_type()
+    }
+    fn get_date(&self, dvar: DateVariable) -> Option<&DateOrRange> {
+        self.0.get_date(dvar)
+    }
+    fn position(&self) -> Option<Position> {
+        self.0.position()
+    }
+    fn features(&self) -> &Features {
+        self.0.features()
     }
 }
 
@@ -960,4 +1102,46 @@ mod phase3_choose_and_locale_tests {
             "Data Protection Act 2018, <i>UK Public General Acts</i>, 2."
         );
     }
+
+    #[test]
+    fn citation_label_variable_condition_only_matches_explicit_field() {
+        // Reproduces `instituto-universitario-militar`: `<if variable="citation-label">`
+        // must evaluate false when `citation-label` is absent on the item (do not treat
+        // the on-demand trigraph generator as a present variable in conditionals).
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Book);
+        r1.ordinary.insert(Variable::Title, "No Explicit Label".into());
+        let mut r2 = Reference::empty("r2".into(), CslType::Book);
+        r2.ordinary.insert(Variable::Title, "Has Explicit Label".into());
+        r2.ordinary.insert(Variable::CitationLabel, "WHO20".into());
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <choose>
+                    <if variable="citation-label">
+                      <text variable="citation-label" prefix="[" suffix="]"/>
+                    </if>
+                    <else>
+                      <text variable="title"/>
+                    </else>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "No Explicit Label | [WHO20]"
+        );
+    }
 }
+

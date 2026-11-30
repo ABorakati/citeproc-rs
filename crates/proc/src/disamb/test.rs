@@ -556,13 +556,16 @@ fn test_subsequent_author_substitute_substituted_names_and_anonymous() {
     db.set_style_text(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <macro name="anon">
+    <text term="anonymous" form="short" text-case="capitalize-first"/>
+  </macro>
   <macro name="author">
     <names variable="author">
       <name name-as-sort-order="first" sort-separator=", "/>
       <label form="short" prefix=" " strip-periods="true"/>
       <substitute>
         <names variable="editor"/>
-        <text term="anonymous" form="short" text-case="capitalize-first"/>
+        <text macro="anon"/>
       </substitute>
     </names>
   </macro>

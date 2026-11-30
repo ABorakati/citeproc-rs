@@ -308,13 +308,13 @@ impl DisambNameData {
         }
     }
 
-    /// Returns the `citeproc-js` givenname expansion level (`util_names_render.js:718-738`):
-    /// `0` = `form="short"` (family only), `1` = `form="long"` with initials,
-    /// `2` = `form="long"` full given name.
-    pub(crate) fn givenname_level(&self) -> u8 {
+    /// Returns the `citeproc-js` default givenname level (`util_names_render.js:718-732`):
+    /// `0` = `form="short"` (family only), `1` = `form="long"` with `initialize-with` set
+    /// (even when `initialize="false"`), `2` = `form="long"` without `initialize-with`.
+    pub(crate) fn default_givenname_level(&self) -> u8 {
         if self.el.form == Some(NameForm::Short) {
             0
-        } else if self.el.initialize_with.is_some() && self.el.initialize != Some(false) {
+        } else if self.el.initialize_with.is_some() {
             1
         } else {
             2
@@ -322,21 +322,24 @@ impl DisambNameData {
     }
 
     /// Raises `self.el` to at least `target_level` (`0 | 1 | 2`) without ever shrinking it,
-    /// matching `citeproc-js` (`util_names_render.js:733-738`, `api_cite.js:1568-1579`).
+    /// matching `citeproc-js` (`util_names_render.js:733-757`, `api_cite.js:1568-1579`).
     /// Returns `true` if `self.el` was modified.
     pub(crate) fn apply_givenname_level(&mut self, target_level: u8) -> bool {
-        let cur = self.givenname_level();
+        let cur = self.default_givenname_level();
         if target_level <= cur {
             return false;
         }
         match target_level {
             1 => {
+                // Match `util_names_render.js:744-750`: in `by-cite` mode, level 1 only
+                // initializes when the target `<name>` has (or inherits) `initialize-with`;
+                // otherwise it renders the uninitialized full given name.
                 self.el.form = Some(NameForm::Long);
-                if self.el.initialize_with.is_none() {
-                    self.el.initialize_with = Some("".into());
-                }
             }
             2 => {
+                if self.el.form != Some(NameForm::Short) && self.el.initialize == Some(false) {
+                    return false;
+                }
                 self.el.form = Some(NameForm::Long);
                 self.el.initialize = Some(false);
             }
@@ -766,14 +769,22 @@ pub struct PersonDisambNameRatchet {
     pub id: DisambName,
     pub data: DisambNameData,
     pub iter: SingleNameDisambIter,
+    /// `citeproc-js` `disambig_settings.givens[pos][i]` level (`0 | 1 | 2`).
+    pub(crate) givenname_level: u8,
 }
 
 impl PersonDisambNameRatchet {
     pub fn new(style: &Style, id: DisambName, data: DisambNameData) -> Self {
         let rule = style.citation.givenname_disambiguation_rule;
         let iter = data.disamb_iter(rule);
+        let givenname_level = data.default_givenname_level();
         // debug!("{} ratchet started with state {:?}", &data.ref_id, iter);
-        PersonDisambNameRatchet { id, iter, data }
+        PersonDisambNameRatchet {
+            id,
+            iter,
+            data,
+            givenname_level,
+        }
     }
 }
 

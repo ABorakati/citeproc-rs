@@ -1498,6 +1498,10 @@ impl PartialOrd for DatePartForm {
 #[derive(Debug, Default, Eq, Clone, PartialEq)]
 pub struct DatePart {
     pub form: DatePartForm,
+    /// True if `form="..."` was explicitly specified on `<date-part>`.
+    pub has_explicit_form: bool,
+    /// True if `strip-periods="..."` was explicitly specified on `<date-part>`.
+    pub has_explicit_strip_periods: bool,
     pub affixes: Option<Affixes>,
     pub formatting: Option<Formatting>,
     pub text_case: Option<TextCase>,

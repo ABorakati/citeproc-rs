@@ -32,14 +32,41 @@ impl<O: OutputFormat> IrTree<O> {
 impl<O: OutputFormat> IrTreeRef<'_, O> {
     // Only `<text term="..."/>` auto-capitalizes at the start of a note citation;
     // `<label>` (LocatorLabel/FrnnLabel) does not auto-capitalize (citeproc-js node_label.js:29).
+    // Walk past empty children (e.g. a suppressed author `<names>` block) so a
+    // subsequent leading `<text term="..."/>` still auto-capitalizes (matching
+    // citeproc-js `state.tmp.term_predecessor`).
     fn find_term_rendered_first(&self) -> Option<NodeId> {
-        match self.arena.get(self.node)?.get().0 {
-            IR::Rendered(Some(CiteEdgeData::Term(_))) => Some(self.node),
-            IR::ConditionalDisamb(_) | IR::Seq(_) | IR::Substitute => self
-                .node
-                .children(self.arena)
-                .next()
-                .and_then(|child| self.with_node(child).find_term_rendered_first()),
+        enum Step {
+            Empty,
+            Term(NodeId),
+            Other,
+        }
+        fn walk<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> Step {
+            let Some(node) = tree.get_node() else {
+                return Step::Empty;
+            };
+            let (ref ir, gv) = *node.get();
+            match ir {
+                IR::Rendered(None) | IR::YearSuffix(_) => Step::Empty,
+                IR::Rendered(Some(CiteEdgeData::Term(_))) => Step::Term(tree.node),
+                IR::Name(_) if tree.is_empty() => Step::Empty,
+                IR::Rendered(Some(_)) | IR::Name(_) | IR::NameCounter(_) => Step::Other,
+                IR::Seq(seq) if !gv.should_render_tree(seq.is_implicit_conditional()) => {
+                    Step::Empty
+                }
+                IR::ConditionalDisamb(_) | IR::Seq(_) | IR::Substitute => {
+                    for child in tree.children() {
+                        match walk(child) {
+                            Step::Empty => continue,
+                            found => return found,
+                        }
+                    }
+                    Step::Empty
+                }
+            }
+        }
+        match walk(*self) {
+            Step::Term(id) => Some(id),
             _ => None,
         }
     }
@@ -53,10 +80,14 @@ impl<O: OutputFormat> IR<O> {
     // If returns Some(id), that ID is the new root node of the whole tree.
     pub fn split_first_field(node: NodeId, arena: &mut IrArena<O>) -> Option<NodeId> {
         // Pull off the first field of self -> [first, ...rest]
-
-        if node.children(arena).take(2).count() != 2 {
+        let child_count = node.children(arena).take(2).count();
+        if child_count == 0 {
             return None;
         }
+        let first_field_empty = match &arena.get(node)?.get().0 {
+            IR::Seq(s) => s.first_field_empty,
+            _ => return None,
+        };
 
         // Steal the top seq's IrSeq configuration
         let orig_top = if let (IR::Seq(s), gv) = arena.get_mut(node)?.get_mut() {
@@ -64,6 +95,69 @@ impl<O: OutputFormat> IR<O> {
         } else {
             return None;
         };
+
+        if first_field_empty {
+            // The first layout element rendered empty (e.g. an authorless entry in a
+            // `second-field-align` bibliography): wrap all remaining elements in
+            // `csl-right-inline` (matching citeproc-js `util_substitute.js:232-252`).
+            let rest = node;
+            let right_config = (
+                IR::Seq(IrSeq {
+                    display: Some(DisplayMode::RightInline),
+                    affixes: orig_top.0.affixes.clone(),
+                    ..Default::default()
+                }),
+                GroupVars::Important,
+            );
+            *arena.get_mut(rest)?.get_mut() = right_config;
+            let top_seq = (
+                IR::Seq(IrSeq {
+                    display: None,
+                    affixes: None,
+                    dropped_gv: None,
+                    first_field_empty: false,
+                    ..orig_top.0
+                }),
+                orig_top.1,
+            );
+            let new_toplevel = arena.new_node(top_seq);
+            rest.detach(arena);
+            new_toplevel.append(rest, arena);
+            return Some(new_toplevel);
+        }
+
+        if child_count == 1 {
+            // Only the first layout element rendered; wrap it in `csl-left-margin`.
+            let first = node.children(arena).next().unwrap();
+            first.detach(arena);
+            let left_gv = arena.get(first)?.get().1;
+            let afpre = orig_top.0.affixes.as_ref().map(|mine| Affixes {
+                prefix: mine.prefix.clone(),
+                suffix: "".into(),
+            });
+            let left = arena.new_node((
+                IR::Seq(IrSeq {
+                    display: Some(DisplayMode::LeftMargin),
+                    affixes: afpre,
+                    ..Default::default()
+                }),
+                left_gv,
+            ));
+            left.append(first, arena);
+            let top_seq = (
+                IR::Seq(IrSeq {
+                    display: None,
+                    affixes: None,
+                    dropped_gv: None,
+                    first_field_empty: false,
+                    ..orig_top.0
+                }),
+                orig_top.1,
+            );
+            let new_toplevel = arena.new_node(top_seq);
+            new_toplevel.append(left, arena);
+            return Some(new_toplevel);
+        }
 
         // Detach the first child
         let first = node.children(arena).next().unwrap();
@@ -121,6 +215,7 @@ impl<O: OutputFormat> IR<O> {
                 display: None,
                 affixes: None,
                 dropped_gv: None,
+                first_field_empty: false,
                 ..orig_top.0
             }),
             orig_top.1,
@@ -784,6 +879,8 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
         .filter(|x| x.relevant(include_et_al));
 
     let cur = arena.get(current_id).unwrap().get().0.unwrap_name_ir();
+    let cur_name_formatting = cur.names_inheritance.name.formatting;
+    let cur_name_affixes = cur.names_inheritance.name.affixes.clone();
     let label_after_name = cur
         .names_inheritance
         .label
@@ -826,13 +923,25 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
                     let empty_node = arena.new_node((IR::Rendered(None), GroupVars::Important));
                     replace_single_child(current_id, empty_node, arena);
                 } else {
+                    let name_formatting = cur_name_formatting;
+                    let name_affixes = cur_name_affixes.as_ref();
+                    let decoded_sas = crate::renderer::decode_xml_numeric_entities(sas);
                     // Remove all children
                     let children: Vec<_> = current_id.children(arena).collect();
                     children.into_iter().for_each(|ch| ch.remove_subtree(arena));
 
-                    // Add the sas ---
+                    // Add the sas --- (preserving `<name>` formatting/affixes when no
+                    // label is present, matching citeproc-js `util_substitute.js:325-332`)
+                    let sas_build = if built_label.is_some() {
+                        fmt.plain(decoded_sas.as_ref())
+                    } else {
+                        fmt.affixed(
+                            fmt.with_format(fmt.plain(decoded_sas.as_ref()), name_formatting),
+                            name_affixes,
+                        )
+                    };
                     let sas_ir = arena.new_node((
-                        IR::Rendered(Some(CiteEdgeData::Output(fmt.plain(sas)))),
+                        IR::Rendered(Some(CiteEdgeData::Output(sas_build))),
                         GroupVars::Important,
                     ));
                     current_id.append(sas_ir, arena);
@@ -943,8 +1052,9 @@ pub fn subsequent_author_substitute_node<O: OutputFormat<Output = SmartString>>(
             let empty_node = arena.new_node((IR::Rendered(None), GroupVars::Important));
             current_id.append(empty_node, arena);
         } else {
+            let decoded_sas = crate::renderer::decode_xml_numeric_entities(sas);
             let sas_ir = arena.new_node((
-                IR::Rendered(Some(CiteEdgeData::Output(fmt.plain(sas)))),
+                IR::Rendered(Some(CiteEdgeData::Output(fmt.plain(decoded_sas.as_ref())))),
                 GroupVars::Important,
             ));
             current_id.append(sas_ir, arena);

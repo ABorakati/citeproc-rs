@@ -209,8 +209,6 @@ where
                 // PageFirst is covered in get_number
                 _ => self.get_number(v).is_some(),
             },
-            // Generated on demand
-            AnyVariable::Ordinary(Variable::CitationLabel) => true,
             _ => ref_has_variable(self.reference, var),
         }
     }

@@ -22,13 +22,19 @@ impl Link {
     }
 }
 
-fn trim_affixes(affixes: &Affixes, trim_end_https: fn(&str) -> Option<&str>) -> Option<Affixes> {
+fn trim_affixes(
+    affixes: &Affixes,
+    trim_end_https: fn(&str) -> Option<(&str, &'static str)>,
+) -> Option<(Affixes, &'static str)> {
     let prefix = &affixes.prefix[..];
-    let trimmed = trim_end_https(prefix);
-    trimmed.map(|p| Affixes {
-        prefix: p.into(),
-        suffix: affixes.suffix.clone(),
-    })
+    let (trimmed, matched_url_prefix) = trim_end_https(prefix)?;
+    Some((
+        Affixes {
+            prefix: trimmed.into(),
+            suffix: affixes.suffix.clone(),
+        },
+        matched_url_prefix,
+    ))
 }
 
 /// Returns a parsed link, and (if necessary) rewritten Affixes with e.g. https://doi.org/ removed
@@ -76,7 +82,7 @@ trait LinkId {
     const UPPER: &'static str;
     const CANONICAL_HTTPS: &'static str;
     fn trim_start(s: &str) -> &str;
-    fn trim_end_https(s: &str) -> Option<&str>;
+    fn trim_end_https(s: &str) -> Option<(&str, &'static str)>;
     fn parse(
         s: &str,
         affixes: Option<&Affixes>,
@@ -88,27 +94,24 @@ trait LinkId {
             return Err(url::ParseError::RelativeUrlWithoutBase);
         }
 
-        // If we do strip `https://...` out of the affixes, then something like this would break if
-        // we turned off link_anchors:
+        // If we do strip `https://...` / `http://...` out of the affixes, then something like this
+        // would break if we turned off link_anchors:
         //
         //   <text prefix="&lt;https://doi.org/" variable="doi" suffix="&gt;" />
         //
-        // So we should rewrite the id as well, to carry the prefix all the way to write_url.
-        //
-        // In a very technical sense, this is incorrect as the prefix should not normally receive
-        // the formatting that the variable content does; however, in this case, the intention is
-        // clear as we only ever add `https://....`. This will also convert any use of HTTP by
-        // *styles* to CANONICAL_HTTPS.
-        let overridden = affixes
-            .map(|a| trim_affixes(a, Self::trim_end_https))
-            .flatten();
-        let id = if overridden.is_some() {
-            let mut id = String::new();
-            id.push_str(Self::CANONICAL_HTTPS);
-            id.push_str(trimmed_id);
-            id
-        } else {
-            trimmed_id.into()
+        // So we carry the matched URL prefix in `Link::Id.id` for non-anchor output while keeping
+        // `Link::Id.url` canonical HTTPS for anchor `href` generation. Preserving the exact matched
+        // prefix (e.g. `http://doi.org/` vs `https://doi.org/`) matches citeproc-js when
+        // `link_anchors == false`.
+        let overridden_pair = affixes.and_then(|a| trim_affixes(a, Self::trim_end_https));
+        let (id, overridden) = match overridden_pair {
+            Some((overridden, matched_prefix)) => {
+                let mut id = String::new();
+                id.push_str(matched_prefix);
+                id.push_str(trimmed_id);
+                (id, Some(overridden))
+            }
+            None => (trimmed_id.into(), None),
         };
         Ok((Link::Id { url, id }, overridden))
     }
@@ -137,9 +140,10 @@ macro_rules! linkid {
                     .unwrap_or(s)
             }
 
-            fn trim_end_https(s: &str) -> Option<&str> {
+            fn trim_end_https(s: &str) -> Option<(&str, &'static str)> {
                 s.strip_suffix(Self::CANONICAL_HTTPS)
-                $(.or(s.strip_suffix($http)))*
+                    .map(|p| (p, Self::CANONICAL_HTTPS))
+                $(.or_else(|| s.strip_suffix($http).map(|p| (p, $http))))*
             }
         }
     };
@@ -181,3 +185,45 @@ linkid!(
         "http://www.ncbi.nlm.nih.gov/labs/pmc/articles/",
     ]
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::markup::Markup;
+    use crate::output::OutputFormat;
+
+    #[test]
+    fn http_doi_prefix_preserved_when_link_anchors_false() {
+        let aff = Affixes {
+            prefix: "DOI: http://doi.org/".into(),
+            suffix: "".into(),
+        };
+        let (link, overridden) =
+            try_link_affixed_opt(Variable::DOI, "10.1000/zinc.0002", Some(&aff)).unwrap();
+        assert_eq!(
+            overridden,
+            Some(Affixes {
+                prefix: "DOI: ".into(),
+                suffix: "".into(),
+            })
+        );
+        // link_anchors = false preserves http://doi.org/
+        let fmt_no_anchors = Markup::test_html();
+        assert_eq!(
+            fmt_no_anchors.output(
+                fmt_no_anchors.affixed(fmt_no_anchors.link(link.clone()), overridden.as_ref()),
+                false
+            ),
+            "DOI: http://doi.org/10.1000/zinc.0002"
+        );
+        // link_anchors = true still uses canonical https://doi.org/
+        let fmt_anchors = Markup::html();
+        assert_eq!(
+            fmt_anchors.output(
+                fmt_anchors.affixed(fmt_anchors.link(link), overridden.as_ref()),
+                false
+            ),
+            r#"DOI: <a href="https://doi.org/10.1000/zinc.0002">https://doi.org/10.1000/zinc.0002</a>"#
+        );
+    }
+}

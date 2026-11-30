@@ -460,8 +460,68 @@ impl Locale {
         ) {
             map.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
+        // When merging a locale of a different primary language over a fallback locale
+        // (e.g. `en-US` <- `sv-SE`), clear stale forms of any term that `with` defines
+        // so target-language form fallback (`short -> long`) is not shadowed by an
+        // unrelated language's `short`/`symbol`/`verb` term (e.g. `sv-SE` defines
+        // `anonymous` long = `anonym` without `short`; it must not inherit `en-US` `anon.`).
+        let is_different_language = match (&self.lang, &with.lang) {
+            (Some(Lang::Iso(l1, _)), Some(Lang::Iso(l2, _))) => l1 != l2,
+            (Some(l1), Some(l2)) => l1 != l2,
+            _ => false,
+        };
         if with.lang.is_some() {
             self.lang = with.lang.clone();
+        }
+        if is_different_language {
+            if !with.simple_terms.is_empty() {
+                use fnv::FnvHashSet;
+                #[derive(Eq, PartialEq, Hash)]
+                enum SimpleBase {
+                    Misc(MiscTerm),
+                    Category(Category),
+                    Quote(QuoteTerm),
+                    Numbered(u8),
+                }
+                let base_of = |sel: &SimpleTermSelector| match *sel {
+                    SimpleTermSelector::Misc(t, _) => SimpleBase::Misc(t),
+                    SimpleTermSelector::Category(t, _) => SimpleBase::Category(t),
+                    SimpleTermSelector::Quote(t) => SimpleBase::Quote(t),
+                    SimpleTermSelector::Numbered(n, _) => SimpleBase::Numbered(n),
+                };
+                let defined: FnvHashSet<_> = with.simple_terms.keys().map(base_of).collect();
+                self.simple_terms.retain(|k, _| !defined.contains(&base_of(k)));
+            }
+            if !with.gendered_terms.is_empty() {
+                use fnv::FnvHashSet;
+                #[derive(Eq, PartialEq, Hash)]
+                enum GenderedBase {
+                    Number(NumberVariable),
+                    Locator(LocatorType),
+                    Month(MonthTerm),
+                    Season(SeasonTerm),
+                }
+                let base_of = |sel: &GenderedTermSelector| match *sel {
+                    GenderedTermSelector::Number(v, _) => GenderedBase::Number(v),
+                    GenderedTermSelector::Locator(l, _) => GenderedBase::Locator(l),
+                    GenderedTermSelector::Month(m, _) => GenderedBase::Month(m),
+                    GenderedTermSelector::Season(s, _) => GenderedBase::Season(s),
+                };
+                let defined: FnvHashSet<_> = with.gendered_terms.keys().map(base_of).collect();
+                self.gendered_terms.retain(|k, _| !defined.contains(&base_of(k)));
+            }
+            if !with.role_terms.is_empty() {
+                use fnv::FnvHashSet;
+                let defined: FnvHashSet<_> = with.role_terms.keys().map(|k| k.0).collect();
+                self.role_terms.retain(|k, _| !defined.contains(&k.0));
+            }
+            if !with.custom_terms.is_empty() {
+                use fnv::FnvHashSet;
+                let defined: FnvHashSet<_> =
+                    with.custom_terms.keys().map(|(name, _)| name.clone()).collect();
+                self.custom_terms
+                    .retain(|(name, _), _| !defined.contains(name));
+            }
         }
         extend(&mut self.simple_terms, &with.simple_terms);
         extend(&mut self.gendered_terms, &with.gendered_terms);
@@ -574,5 +634,65 @@ mod merge_tests {
         assert!(base
             .ordinal_terms
             .contains_key(&OrdinalTermSelector(OrdinalTerm::LongOrdinal01, Gender::Neuter)));
+    }
+
+    #[test]
+    fn merge_different_language_clears_stale_short_form_from_en_us() {
+        let mut base = Locale::parse(EN_US).expect("EN_US parses cleanly");
+        assert_eq!(
+            base.get_text_term(
+                TextTermSelector::Simple(SimpleTermSelector::Misc(
+                    MiscTerm::Anonymous,
+                    TermFormExtended::Short
+                )),
+                false,
+            ),
+            Some("anon.")
+        );
+
+        // Swedish locale defines `anonymous` long="anonym" with no short form
+        let sv = Locale::parse(
+            r#"<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="sv-SE">
+                <terms>
+                    <term name="anonymous">anonym</term>
+                    <term name="page">sida</term>
+                    <term name="page" form="short">s.</term>
+                </terms>
+            </locale>"#,
+        )
+        .unwrap();
+        base.merge(&sv);
+        // Must fall back to Swedish long form "anonym", NOT stale English "anon."
+        assert_eq!(
+            base.get_text_term(
+                TextTermSelector::Simple(SimpleTermSelector::Misc(
+                    MiscTerm::Anonymous,
+                    TermFormExtended::Short
+                )),
+                false,
+            ),
+            Some("anonym")
+        );
+
+        // Same-language inline override defining only `page` long must keep `page` short = "s."
+        let sv_inline = Locale::parse(
+            r#"<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="sv-SE">
+                <terms>
+                    <term name="page">sid.</term>
+                </terms>
+            </locale>"#,
+        )
+        .unwrap();
+        base.merge(&sv_inline);
+        assert_eq!(
+            base.get_text_term(
+                TextTermSelector::Gendered(GenderedTermSelector::Locator(
+                    LocatorType::Page,
+                    TermForm::Short
+                )),
+                false,
+            ),
+            Some("s.")
+        );
     }
 }

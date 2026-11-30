@@ -257,8 +257,14 @@ where
                 _ => self.get_number(v).is_some(),
             },
             AnyVariable::Ordinary(v) => match v {
-                // Generated on demand
-                Variable::CitationLabel => true,
+                // Match citeproc-js (`attributes.js:394-432`): `<if variable="citation-label">`
+                // checks only for an explicit `citation-label` field on the item, not the
+                // on-demand trigraph fallback used when rendering `<text variable="citation-label"/>`.
+                Variable::CitationLabel => self
+                    .reference
+                    .ordinary
+                    .get(&Variable::CitationLabel)
+                    .map_or(false, |s| !s.is_empty()),
                 Variable::Hereinafter => false,
                 Variable::YearSuffix => self.year_suffix,
                 _ => self.get_ordinary(v, VariableForm::Long).is_some(),

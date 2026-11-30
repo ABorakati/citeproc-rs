@@ -258,18 +258,66 @@ impl Disambiguation<Markup> for Element {
                     (RefIR::Edge(content), GroupVars::new())
                 }
                 TextSource::Term(term_selector, plural) => {
-                    let content = renderer
-                        .text_term(text, term_selector, plural)
-                        .map(|x| fmt.output_in_context(x, stack, None))
-                        .map(EdgeData::Output);
                     let gv = if term_selector == csl::MiscTerm::NoDate {
                         GroupVars::Important // Make this Important (same for element.rs) to have no-date act as a variable
                     } else {
                         GroupVars::Plain
                     };
+                    let has_outer_wrapper = text.text_case == TextCase::None
+                        && (text.affixes.is_some()
+                            || text.formatting.is_some()
+                            || text.quotes
+                            || text.display.is_some());
+                    if has_outer_wrapper {
+                        let child_stack = text
+                            .formatting
+                            .map_or(stack, |mine| stack.override_with(mine));
+                        if let Some(inner) = renderer.text_term_bare(text, term_selector, plural) {
+                            let edge =
+                                EdgeData::Output(fmt.output_in_context(inner, child_stack, None));
+                            let seq = RefIrSeq {
+                                contents: vec![RefIR::Edge(Some(edge))],
+                                affixes: text.affixes.clone(),
+                                formatting: text.formatting,
+                                quotes: renderer.quotes_if(text.quotes),
+                                ..Default::default()
+                            };
+                            return (RefIR::Seq(seq), gv);
+                        }
+                        return (RefIR::Edge(None), GroupVars::Plain);
+                    }
+                    let content = renderer
+                        .text_term(text, term_selector, plural)
+                        .map(|x| fmt.output_in_context(x, stack, None))
+                        .map(EdgeData::Output);
                     (RefIR::Edge(content), gv)
                 }
                 TextSource::CustomTerm(ref name, form, plural) => {
+                    let has_outer_wrapper = text.text_case == TextCase::None
+                        && (text.affixes.is_some()
+                            || text.formatting.is_some()
+                            || text.quotes
+                            || text.display.is_some());
+                    if has_outer_wrapper {
+                        let child_stack = text
+                            .formatting
+                            .map_or(stack, |mine| stack.override_with(mine));
+                        if let Some(inner) =
+                            renderer.text_custom_term_bare(text, name, form, plural)
+                        {
+                            let edge =
+                                EdgeData::Output(fmt.output_in_context(inner, child_stack, None));
+                            let seq = RefIrSeq {
+                                contents: vec![RefIR::Edge(Some(edge))],
+                                affixes: text.affixes.clone(),
+                                formatting: text.formatting,
+                                quotes: renderer.quotes_if(text.quotes),
+                                ..Default::default()
+                            };
+                            return (RefIR::Seq(seq), GroupVars::Plain);
+                        }
+                        return (RefIR::Edge(None), GroupVars::Plain);
+                    }
                     let content = renderer
                         .text_custom_term(text, name, form, plural)
                         .map(|x| fmt.output_in_context(x, stack, None))

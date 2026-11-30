@@ -76,21 +76,61 @@ where
         // Unlike cite, we will apply affixes and formatting in the seq, so that they go inside
         // any second-field-align content.
         let layout = &self.layout;
-        let root = sequence(
-            db,
-            state,
-            ctx,
-            arena,
-            &layout.elements,
-            false,
-            // no such thing as layout delimiters in a bibliography
-            Some(&|| IrSeq {
-                formatting: layout.formatting,
-                affixes: layout.affixes.clone(),
-                is_layout: true,
-                ..Default::default()
-            }),
-        );
+        let root = if self.second_field_align.is_some() && !layout.elements.is_empty() {
+            // Match citeproc-js (`util_substitute.js:77-87, 232-252`):
+            // `second-field-align` always designates `layout.elements[0]` as the
+            // left-margin field and `layout.elements[1..]` as the right-inline field,
+            // even when `layout.elements[0]` renders empty (e.g. an authorless entry).
+            let mut overall_gv = GroupVars::Plain;
+            let self_node = arena.new_node((IR::Rendered(None), GroupVars::Plain));
+            let first = layout.elements[0].intermediate(db, state, ctx, arena);
+            let (first_empty, first_gv) = {
+                let (ref ch_ir, ch_gv) = *arena.get(first).unwrap().get();
+                let empty = matches!(ch_ir, IR::Rendered(None) if !ch_gv.is_unresolved());
+                (empty, ch_gv)
+            };
+            if !first_empty {
+                self_node.append(first, arena);
+            }
+            overall_gv = overall_gv.neighbour(first_gv);
+            for el in &layout.elements[1..] {
+                let child = el.intermediate(db, state, ctx, arena);
+                let (ref ch_ir, ch_gv) = *arena.get(child).unwrap().get();
+                if !matches!(ch_ir, IR::Rendered(None) if !ch_gv.is_unresolved()) {
+                    self_node.append(child, arena);
+                }
+                overall_gv = overall_gv.neighbour(ch_gv);
+            }
+            let ir = if self_node.children(arena).next().is_none() {
+                IR::Rendered(None)
+            } else {
+                IR::Seq(IrSeq {
+                    formatting: layout.formatting,
+                    affixes: layout.affixes.clone(),
+                    is_layout: true,
+                    first_field_empty: first_empty,
+                    ..Default::default()
+                })
+            };
+            *arena.get_mut(self_node).unwrap().get_mut() = (ir, overall_gv);
+            self_node
+        } else {
+            sequence(
+                db,
+                state,
+                ctx,
+                arena,
+                &layout.elements,
+                false,
+                // no such thing as layout delimiters in a bibliography
+                Some(&|| IrSeq {
+                    formatting: layout.formatting,
+                    affixes: layout.affixes.clone(),
+                    is_layout: true,
+                    ..Default::default()
+                }),
+            )
+        };
         // Match citeproc-js (`node_text.js:194-196`): a leading `<text term="..."/>`
         // at the start of a bibliography entry is always `capitalize-first`'d
         // regardless of style class (`in-text` vs `note`).
@@ -117,6 +157,7 @@ fn capitalize_first_term_in_subtree<O: OutputFormat>(
         match ir {
             IR::Rendered(None) | IR::YearSuffix(_) => Step::Empty,
             IR::Rendered(Some(CiteEdgeData::Term(_))) => Step::Term(node),
+            IR::Name(_) if IrTree::is_empty(node, arena) => Step::Empty,
             IR::Rendered(Some(_)) | IR::Name(_) | IR::NameCounter(_) => Step::Other,
             IR::Seq(seq) if !gv.should_render_tree(seq.is_implicit_conditional()) => Step::Empty,
             IR::ConditionalDisamb(_) | IR::Seq(_) | IR::Substitute => {
@@ -275,6 +316,40 @@ where
                         arena.new_node((IR::Rendered(content), gv))
                     }
                     TextSource::Term(term_selector, plural) => {
+                        let has_outer_wrapper = text.text_case == TextCase::None
+                            && (text.affixes.is_some()
+                                || text.formatting.is_some()
+                                || text.quotes
+                                || text.display.is_some());
+                        if has_outer_wrapper {
+                            if let Some(inner) = renderer.text_term_bare(text, term_selector, plural)
+                            {
+                                let gv = if term_selector == csl::MiscTerm::NoDate {
+                                    GroupVars::Important
+                                } else {
+                                    GroupVars::Plain
+                                };
+                                let leaf = arena.new_node((
+                                    IR::Rendered(Some(CiteEdgeData::Term(inner))),
+                                    gv,
+                                ));
+                                let seq = IrSeq {
+                                    formatting: text.formatting,
+                                    affixes: text.affixes.clone(),
+                                    quotes: renderer.quotes_if(text.quotes),
+                                    display: if ctx.in_bibliography {
+                                        text.display
+                                    } else {
+                                        None
+                                    },
+                                    ..Default::default()
+                                };
+                                let seq_node = arena.new_node((IR::Seq(seq), gv));
+                                seq_node.append(leaf, arena);
+                                return seq_node;
+                            }
+                            return arena.new_node((IR::Rendered(None), GroupVars::Plain));
+                        }
                         let edge = if text.text_case != TextCase::None {
                             CiteEdgeData::Output
                         } else {
@@ -296,6 +371,36 @@ where
                         arena.new_node((IR::Rendered(content), gv))
                     }
                     TextSource::CustomTerm(ref name, form, plural) => {
+                        let has_outer_wrapper = text.text_case == TextCase::None
+                            && (text.affixes.is_some()
+                                || text.formatting.is_some()
+                                || text.quotes
+                                || text.display.is_some());
+                        if has_outer_wrapper {
+                            if let Some(inner) =
+                                renderer.text_custom_term_bare(text, name, form, plural)
+                            {
+                                let leaf = arena.new_node((
+                                    IR::Rendered(Some(CiteEdgeData::Term(inner))),
+                                    GroupVars::Plain,
+                                ));
+                                let seq = IrSeq {
+                                    formatting: text.formatting,
+                                    affixes: text.affixes.clone(),
+                                    quotes: renderer.quotes_if(text.quotes),
+                                    display: if ctx.in_bibliography {
+                                        text.display
+                                    } else {
+                                        None
+                                    },
+                                    ..Default::default()
+                                };
+                                let seq_node = arena.new_node((IR::Seq(seq), GroupVars::Plain));
+                                seq_node.append(leaf, arena);
+                                return seq_node;
+                            }
+                            return arena.new_node((IR::Rendered(None), GroupVars::Plain));
+                        }
                         let edge = if text.text_case != TextCase::None {
                             CiteEdgeData::Output
                         } else {
