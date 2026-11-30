@@ -1290,5 +1290,58 @@ mod phase4_renderer_tests {
             "日本公衆衛生雑誌 | <i>COVID-19 日本語研究</i> | <i>日本公衆衛生雑誌</i> | §"
         );
     }
+
+    #[test]
+    fn seasons_multi_hyphen_number_and_language_variable() {
+        let mut db = MockProcessor::new();
+        let mut item = Reference::empty("s1".into(), CslType::Report);
+        item.ordinary
+            .insert(Variable::Title, "Seasonal report".into());
+        item.number
+            .insert(NumberVariable::Number, NumberLike::Str("2022-4-7890".into()));
+        item.language = Some(csl::Lang::parse("sv-SE").unwrap());
+        item.date.insert(
+            csl::DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2021, 14, 0)),
+        );
+        db.insert_references(vec![item]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="pt-BR">
+              <locale xml:lang="pt-BR">
+                <terms>
+                  <term name="season-02">Verão</term>
+                </terms>
+              </locale>
+              <citation>
+                <layout>
+                  <group delimiter=" | ">
+                    <date variable="issued">
+                      <date-part name="month" form="short" suffix=" "/>
+                      <date-part name="year"/>
+                    </date>
+                    <date variable="issued">
+                      <date-part name="month" form="numeric-leading-zeros" suffix="."/>
+                      <date-part name="year"/>
+                    </date>
+                    <number variable="number"/>
+                    <text variable="language"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("s1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "Verão 2021 | Verão.2021 | 2022–4-7890 | sv-SE"
+        );
+    }
 }
 

@@ -1535,28 +1535,30 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
             }
         }
         DatePartForm::Month(form, strip_periods) => match form {
-            MonthForm::Numeric => {
-                if date.month == 0 || date.month > 12 {
-                    None
-                } else {
-                    Some(smart_format!("{}", date.month))
-                }
+            MonthForm::Numeric if date.month >= 1 && date.month <= 12 => {
+                Some(smart_format!("{}", date.month))
             }
-            MonthForm::NumericLeadingZeros => {
-                if date.month == 0 || date.month > 12 {
-                    None
-                } else {
-                    Some(smart_format!("{:02}", date.month))
-                }
+            MonthForm::NumericLeadingZeros if date.month >= 1 && date.month <= 12 => {
+                Some(smart_format!("{:02}", date.month))
             }
             _ => {
-                let sel = GenderedTermSelector::from_month_u32(date.month, form)?;
+                if date.month == 0 {
+                    return None;
+                }
+                // Match citeproc-js (`node_datepart.js`): seasons (`13..=16`) always render
+                // as localized season terms even when `<date-part name="month"/>` requests
+                // `numeric` or `numeric-leading-zeros`, and `short` falls back to `long`
+                // in the active locale via `get_gendered_term`.
+                let term_form = match form {
+                    MonthForm::Short => MonthForm::Short,
+                    _ => MonthForm::Long,
+                };
+                let sel = GenderedTermSelector::from_month_u32(date.month, term_form)?;
                 let string: SmartString = locale
-                    .gendered_terms
-                    .get(&sel)
+                    .get_gendered_term(sel)
                     .map(|gt| gt.0.singular().into())
                     .unwrap_or_else(|| {
-                        let fallback = if form == MonthForm::Short {
+                        let fallback = if term_form == MonthForm::Short {
                             MONTHS_SHORT
                         } else {
                             MONTHS_LONG

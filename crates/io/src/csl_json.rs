@@ -31,7 +31,7 @@ use std::marker::PhantomData;
 struct LanguageVisitor;
 
 impl<'de> Visitor<'de> for LanguageVisitor {
-    type Value = Option<Lang>;
+    type Value = (Option<Lang>, Option<String>);
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("a language code string")
@@ -42,13 +42,14 @@ impl<'de> Visitor<'de> for LanguageVisitor {
         E: de::Error,
     {
         if key.trim().is_empty() {
-            return Ok(None);
+            return Ok((None, None));
         }
+        let raw = Some(key.to_owned());
         match Lang::parse(key) {
-            Ok(lang) => Ok(Some(lang)),
-            Err((_garbage, Some(half_parsed))) => Ok(Some(half_parsed)),
+            Ok(lang) => Ok((Some(lang), raw)),
+            Err((_garbage, Some(half_parsed))) => Ok((Some(half_parsed), raw)),
             // For non-English garbage parses, see locale_TitleCaseGarbageLangEmptyLocale
-            Err((_remain, None)) => Ok(Some(Lang::klingon())),
+            Err((_remain, None)) => Ok((Some(Lang::klingon()), raw)),
         }
     }
 
@@ -56,42 +57,42 @@ impl<'de> Visitor<'de> for LanguageVisitor {
     where
         E: de::Error,
     {
-        Ok(None)
+        Ok((None, None))
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(None)
+        Ok((None, None))
     }
 
     fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(None)
+        Ok((None, None))
     }
 
     fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(None)
+        Ok((None, None))
     }
 
     fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(None)
+        Ok((None, None))
     }
 
     fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(None)
+        Ok((None, None))
     }
 
     fn visit_seq<V>(self, mut seq: V) -> Result<Self::Value, V::Error>
@@ -99,7 +100,7 @@ impl<'de> Visitor<'de> for LanguageVisitor {
         V: SeqAccess<'de>,
     {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(None)
+        Ok((None, None))
     }
 
     fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
@@ -107,13 +108,13 @@ impl<'de> Visitor<'de> for LanguageVisitor {
         V: MapAccess<'de>,
     {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
+        Ok((None, None))
     }
 }
 
 pub struct MaybeDate(Option<DateOrRange>);
 
-pub struct WrapLang(Option<Lang>);
+pub struct WrapLang(Option<Lang>, Option<String>);
 
 impl<'de> Deserialize<'de> for WrapLang {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -122,7 +123,7 @@ impl<'de> Deserialize<'de> for WrapLang {
     {
         deserializer
             .deserialize_any(LanguageVisitor)
-            .map(WrapLang)
+            .map(|(lang, raw)| WrapLang(lang, raw))
     }
 }
 
@@ -614,6 +615,9 @@ impl<'de> Deserialize<'de> for Reference {
                         Field::Language => {
                             let wrap: WrapLang = map.next_value()?;
                             language = wrap.0;
+                            if let Some(raw) = wrap.1 {
+                                ordinary.insert(Variable::Language, raw);
+                            }
                         }
                         Field::Custom => {
                             let CustomObject(entries) = map.next_value()?;

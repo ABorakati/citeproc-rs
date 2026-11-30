@@ -168,6 +168,8 @@ pub trait RenderContext {
                 Cow::Borrowed(s) => shorten_url(s),
                 Cow::Owned(s) => Cow::Owned(shorten_url(&s).into_owned()),
             }),
+            (Variable::Language, _) => get(Variable::Language)
+                .or_else(|| refr.language.as_ref().map(|l| Cow::Owned(l.to_string()))),
             _ => get(var),
         }
     }
@@ -186,6 +188,9 @@ pub trait RenderContext {
 // testing variables that only exist on the Cite.
 fn ref_has_variable(refr: &Reference, var: AnyVariable) -> bool {
     match var {
+        AnyVariable::Ordinary(Variable::Language) => {
+            refr.ordinary.contains_key(&Variable::Language) || refr.language.is_some()
+        }
         AnyVariable::Ordinary(v) => refr.ordinary.contains_key(&v),
         AnyVariable::Number(v) => refr.number.contains_key(&v),
         AnyVariable::Name(v) => refr.name.contains_key(&v),

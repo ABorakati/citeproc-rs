@@ -198,7 +198,12 @@ fn tokens_to_string_wrapped(
     let mut state = State::Normal;
     for t in ts {
         state = match *t {
-            Hyphen => state.see_hyphen(),
+            Hyphen => {
+                if matches!(state, State::Normal) {
+                    s.push('-');
+                }
+                state.see_hyphen()
+            }
             Num(i) => {
                 let (_, cropped, hyphen, newstate) = state.crop(prf, i, false, "", "");
                 hyphen.write(&mut s, locale, variable);
@@ -704,7 +709,12 @@ fn tokens_to_string_with_slugs(
     while let Some(t) = iter.next() {
         // eprintln!("{:?}\n -  {:?}", state, t);
         state = match *t {
-            Hyphen => state.see_hyphen(),
+            Hyphen => {
+                if matches!(state, State::Normal) {
+                    s.push('-');
+                }
+                state.see_hyphen()
+            }
             Num(i) => {
                 let (_, cropped, hyphen, newstate) = state.crop(prf, i, false, "", "");
                 hyphen.write(&mut s, locale, variable);
