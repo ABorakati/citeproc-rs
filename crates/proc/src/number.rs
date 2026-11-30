@@ -91,12 +91,26 @@ pub fn lookup_locator_term<'a>(
         .filter(|s| !s.is_empty())
 }
 
+fn is_locator_symbol(raw_label: &str) -> bool {
+    matches!(raw_label, "§" | "§§" | "¶" | "¶¶")
+}
+
+/// Returns `true` when `seg` carries a textual (non-symbol) embedded locator label.
+///
+/// Upstream `citeproc-js` (`load.js:75-78`) only recognizes textual embedded labels
+/// (`vol.`, `ch.`, `sec.`, `p.`, `para.`, `fol.`, `art.`, etc.) and preserves literal
+/// `§`/`¶` symbols inside the locator value (e.g. `label="section", locator="§4(a)(2)"`
+/// renders `sec. §4(a)(2)`).
+fn is_effective_embedded_label(seg: &citeproc_parse::number::LocatorSegment) -> bool {
+    seg.explicit_label && !seg.raw_label.as_deref().map_or(false, is_locator_symbol)
+}
+
 /// Returns `true` when `raw` starts with an explicit embedded locator label
 /// (e.g. `"vol. 1, fol. 186"`, `"art. 105-110"`, `"ch. 10"`, `"p. 5"`).
 pub fn locator_has_leading_explicit_label(raw: &str) -> bool {
     citeproc_parse::number::parse_locator_labels(raw, None)
         .first()
-        .map_or(false, |seg| seg.explicit_label)
+        .map_or(false, is_effective_embedded_label)
 }
 
 /// Inspect a raw locator string for embedded locator labels, returning
@@ -104,11 +118,11 @@ pub fn locator_has_leading_explicit_label(raw: &str) -> bool {
 /// embedded label is present.
 pub fn embedded_locator_label_override(raw: &str) -> Option<(Option<LocatorType>, bool)> {
     let segs = citeproc_parse::number::parse_locator_labels(raw, None);
-    if !segs.iter().any(|s| s.explicit_label) {
+    if !segs.iter().any(is_effective_embedded_label) {
         return None;
     }
     let first = segs.first()?;
-    let loc_type = if first.explicit_label {
+    let loc_type = if is_effective_embedded_label(first) {
         first
             .label
             .as_deref()
@@ -117,10 +131,6 @@ pub fn embedded_locator_label_override(raw: &str) -> Option<(Option<LocatorType>
         None
     };
     Some((loc_type, first.is_plural))
-}
-
-fn is_locator_symbol(raw_label: &str) -> bool {
-    matches!(raw_label, "§" | "§§" | "¶" | "¶¶")
 }
 
 /// Check whether `raw_label` in `raw` was followed directly by a non-whitespace character
@@ -347,23 +357,32 @@ pub fn format_embedded_locator(
     include_first_label: bool,
 ) -> Option<SmartString> {
     let segs = citeproc_parse::number::parse_locator_labels(raw, None);
-    if !segs.iter().any(|s| s.explicit_label) {
+    if !segs.iter().any(is_effective_embedded_label) {
         return None;
     }
 
     let mut out = SmartString::new();
-    let master_label = segs.first().and_then(|s| s.label.as_deref());
+    let master_label = segs
+        .first()
+        .filter(|s| is_effective_embedded_label(s))
+        .and_then(|s| s.label.as_deref());
 
     for (idx, seg) in segs.iter().enumerate() {
-        let seg_loc_type = seg
-            .label
-            .as_deref()
-            .and_then(|name| LocatorType::from_str(name).ok())
-            .unwrap_or(default_loc_type);
+        let seg_is_effective = is_effective_embedded_label(seg);
+        let seg_is_symbol = seg.explicit_label && !seg_is_effective;
+
+        let seg_loc_type = if seg_is_effective {
+            seg.label
+                .as_deref()
+                .and_then(|name| LocatorType::from_str(name).ok())
+                .unwrap_or(default_loc_type)
+        } else {
+            default_loc_type
+        };
 
         // Apply page-range-format ONLY to page segments (not article/chapter/paragraph/etc.).
-        let seg_prf = if (idx == 0 && !seg.explicit_label)
-            || seg.label.as_deref() == Some("page")
+        let seg_prf = if (idx == 0 && !seg_is_effective)
+            || (seg_is_effective && seg.label.as_deref() == Some("page"))
         {
             prf
         } else {
@@ -372,7 +391,7 @@ pub fn format_embedded_locator(
 
         // Per citeproc-js (util_number.js:580), numeric form (ordinal/roman) applies only
         // to the master label group, not secondary embedded segments.
-        let seg_form = if idx == 0 || (seg.label.as_deref() == master_label && master_label.is_some()) {
+        let seg_form = if idx == 0 || (seg_is_effective && seg.label.as_deref() == master_label && master_label.is_some()) {
             form
         } else {
             NumericForm::Numeric
@@ -381,7 +400,14 @@ pub fn format_embedded_locator(
         let mut wrap: Option<(&str, &str)> = None;
         let mut suffix_after_value: Option<&str> = None;
 
-        if seg.explicit_label {
+        if seg_is_symbol {
+            if let Some(raw_lbl) = seg.raw_label.as_deref() {
+                out.push_str(raw_lbl);
+                if !raw_lbl.ends_with(char::is_whitespace) && symbol_label_had_space(raw, raw_lbl) {
+                    out.push(' ');
+                }
+            }
+        } else if seg_is_effective {
             let seg_label_form = if idx == 0 { label_form } else { TermForm::Short };
             let localized = seg
                 .label
@@ -986,6 +1012,40 @@ mod embedded_locator_tests {
         assert_eq!(
             arabic_number(&val, &loc, NumberVariable::Locator, None),
             "367\u{2013}368, fig. 333"
+        );
+    }
+
+    #[test]
+    fn test_symbol_locator_not_stripped_as_embedded_label() {
+        let loc = test_locale("");
+        assert!(!locator_has_leading_explicit_label("§4(a)(2)"));
+        assert!(embedded_locator_label_override("§4(a)(2)").is_none());
+        assert!(format_embedded_locator(
+            "§4(a)(2)",
+            &loc,
+            NumberVariable::Locator,
+            None,
+            NumericForm::Numeric,
+            LocatorType::Section,
+            TermForm::Short,
+            false,
+        )
+        .is_none());
+
+        // When combined with a genuine textual embedded label, the literal § symbol is preserved
+        assert_eq!(
+            format_embedded_locator(
+                "vol. 1, §4(a)(2)",
+                &loc,
+                NumberVariable::Locator,
+                None,
+                NumericForm::Numeric,
+                LocatorType::Page,
+                TermForm::Short,
+                true,
+            )
+            .unwrap(),
+            "vol. 1, §4(a)(2)"
         );
     }
 }

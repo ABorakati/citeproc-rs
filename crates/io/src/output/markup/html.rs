@@ -9,7 +9,6 @@ use crate::output::micro_html::MicroNode;
 use crate::output::FormatCmd;
 use crate::String;
 use core::fmt::{self, Write};
-use csl::Formatting;
 use url::Url;
 
 #[derive(Debug)]
@@ -307,11 +306,11 @@ impl fmt::Display for HtmlAttrEscaper<'_> {
     }
 }
 
-fn escape_html_attribute(attr_inner: &str) -> HtmlAttrEscaper {
+fn escape_html_attribute(attr_inner: &str) -> HtmlAttrEscaper<'_> {
     HtmlAttrEscaper { attr_inner }
 }
 
-fn escape_html(text: &str) -> HtmlEscaper {
+fn escape_html(text: &str) -> HtmlEscaper<'_> {
     HtmlEscaper { text }
 }
 

@@ -19,7 +19,9 @@ use crate::disamb::{
 use crate::prelude::*;
 use crate::sort::BibNumber;
 use crate::{CiteContext, DisambPass, IrState, Proc, IR};
-use citeproc_db::{CiteData, ClusterData, ClusterId, ClusterNumber, IntraNote};
+use citeproc_db::{CiteData, ClusterData, ClusterId, ClusterNumber};
+#[cfg(test)]
+use citeproc_db::IntraNote;
 use citeproc_io::output::{markup::Markup, OutputFormat};
 use citeproc_io::{Cite, Name, Reference};
 use csl::GivenNameDisambiguationRule as GNDR;
@@ -518,7 +520,7 @@ fn ref_bib_number(bib_numbers: &FnvHashMap<Atom, BibNumber>, ref_id: &Atom) -> u
             ref_id
         );
         // Let's not fail, just give it one after the rest.
-        std::u32::MAX
+        u32::MAX
     }
 }
 
@@ -552,7 +554,7 @@ impl IrGen {
     pub(crate) fn tree(&self) -> &IrTree {
         &self.tree
     }
-    pub(crate) fn tree_ref(&self) -> IrTreeRef {
+    pub(crate) fn tree_ref(&self) -> IrTreeRef<'_> {
         self.tree.tree_ref()
     }
     pub(crate) fn tree_mut(&mut self) -> &mut IrTree {
@@ -1188,7 +1190,7 @@ fn expand_one_name_ir(
     use crate::disamb::names::MatchKey;
 
     let name_ambiguity_number =
-        |edge: &EdgeData, match_key: Option<&MatchKey>, slot: &[NameVariantMatcher]| -> u32 {
+        |edge: &EdgeData, _match_key: Option<&MatchKey>, slot: &[NameVariantMatcher]| -> u32 {
             slot.iter()
                 .filter(|matcher| matcher.accepts(edge, None))
                 .count() as u32

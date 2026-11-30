@@ -694,7 +694,7 @@ pub(crate) fn apply_cluster_mode(
         let take = if suppress_first > 0 {
             suppress_first as usize
         } else {
-            core::usize::MAX
+            usize::MAX
         };
         by_name.take(take).flatten()
     }
@@ -903,7 +903,7 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
                     // let nir handle it
                     // u32::MAX so ALL names get --- treatment
                     if let Some(rebuilt) =
-                        current_nir.subsequent_author_substitute(fmt, std::u32::MAX, sas)
+                        current_nir.subsequent_author_substitute(fmt, u32::MAX, sas)
                     {
                         let node = NameIR::rendered_ntbs_to_node(
                             rebuilt,

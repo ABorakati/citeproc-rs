@@ -467,7 +467,7 @@ impl<'a, O: OutputFormat> StyleWalker for DisambCounter<'a, O> {
             // Run with a count of MAX so that eval_true means "true even without disambiguate set to
             // true", hence still works as a circuit-breaking "stop counting" mechanism.
             let (eval_true, is_disambiguate) =
-                crate::choose::eval_conditions(&branch.0, self.ctx, std::u32::MAX);
+                crate::choose::eval_conditions(&branch.0, self.ctx, u32::MAX);
             if is_disambiguate {
                 sum = sum.saturating_add(1);
             }

@@ -24,7 +24,6 @@ fn smash_string_push(base: &mut String, suff: &str) {
     let b_spaces = base.len() - btrim.len();
     let mut trimmed_len = btrim.len();
     let strim = suff.trim_start_matches(smash_trim);
-    let s_spaces = suff.len() - strim.len();
     let b_ends_punc = btrim.chars().rev().nth(0).map_or(false, is_punc);
     let s_starts_punc = strim.chars().nth(0).map_or(false, is_punc);
     if !b_ends_punc || !s_starts_punc {
@@ -70,6 +69,11 @@ fn smash_string_push(base: &mut String, suff: &str) {
             base.truncate(trimmed_len);
             base.push_str(replacement);
             base.push_str(suff_rest);
+        } else if b_spaces > 0 && matches!(last_and_first, b".," | b"!," | b"?,") {
+            // Sentence-ending punctuation followed by space (e.g. `vol. 489. `) before
+            // a comma-prefixed sibling (`, p. 143`) drops the redundant comma (`vol. 489. p. 143`)
+            // while preserving abbreviation periods with no space (`ed.` + `, ` -> `ed., `).
+            base.push_str(suff_rest.trim_start_matches(smash_trim));
         } else {
             base.push_str(suff);
         }
@@ -80,6 +84,7 @@ fn smash_trim(c: char) -> bool {
     c == ' ' || c == '\u{a0}'
 }
 
+#[cfg(test)]
 fn smash_just_punc(base: &mut String, suff: &mut String) {
     smash_just_punc_inner(base, suff, false);
 }
@@ -142,6 +147,8 @@ fn smash_just_punc_inner(base: &mut String, suff: &mut String, preserve_outer_sp
             base.truncate(trimmed_len);
             base.push_str(replacement);
             *suff = suff[strim_len..].into();
+        } else if b_spaces > 0 && matches!(last_and_first, b".," | b"!," | b"?,") {
+            *suff = suff[strim_len..].trim_start_matches(smash_trim).into();
         }
     }
 }
@@ -198,6 +205,28 @@ mod smash_tests {
         smash_just_punc(&mut base, &mut suff);
         assert_eq!(base, "Foo\u{a0}");
         assert_eq!(suff, "bar");
+    }
+
+    #[test]
+    fn smash_sentence_ending_punc_drops_redundant_comma() {
+        let mut base = String::from("vol. 489. ");
+        smash_string_push(&mut base, ", p. 143");
+        assert_eq!(base, "vol. 489. p. 143");
+
+        let mut base = String::from("What? ");
+        smash_string_push(&mut base, ", p. 12");
+        assert_eq!(base, "What? p. 12");
+
+        // Abbreviation period with no trailing space must preserve the comma (`ed., `)
+        let mut base = String::from("ed.");
+        smash_string_push(&mut base, ", ");
+        assert_eq!(base, "ed., ");
+
+        let mut base = String::from("vol. 489. ");
+        let mut suff = String::from(", p. 143");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!(base, "vol. 489. ");
+        assert_eq!(suff, "p. 143");
     }
 
     #[test]
@@ -386,7 +415,6 @@ impl InlineElement {
             let len = m.len();
             if len == 1 {
                 if let Some(text) = m.first_mut().unwrap().take_text() {
-                    drop(m);
                     *self = InlineElement::Text(text);
                     return Some(Vec::new());
                 }
@@ -417,14 +445,12 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
         let mut pop_tail = false;
         if let Some(head) = slice.get_mut(ix) {
             if let Some(before_head) = head.normalise_micro_single_text() {
-                drop(head);
                 drop(slice.splice(ix..ix, before_head.into_iter()));
                 continue;
             }
         }
         if let Some(tail_head) = slice.get_mut(ix + 1) {
             if let Some(before) = tail_head.normalise_micro_single_text() {
-                drop(tail_head);
                 drop(slice.splice(ix + 1..ix + 1, before.into_iter()));
                 continue;
             }
@@ -632,7 +658,6 @@ fn move_around_quote(els: &mut Vec<InlineElement>, ix: usize, piq: bool) -> Opti
             } else {
                 // the string is empty! let's fix it just because;
                 warn!("found empty string in move_punctuation");
-                drop(suffix);
                 return None;
             }
         };

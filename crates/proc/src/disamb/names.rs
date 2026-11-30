@@ -850,7 +850,7 @@ where
             label_variable,
             disamb_names: ratchets,
             name_counter: NameCounter::default(),
-            achieved_at: (std::u16::MAX, NameCounter::default()),
+            achieved_at: (u16::MAX, NameCounter::default()),
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
             etal_term,
