@@ -212,7 +212,9 @@ where
                                 return arena.new_node((IR::Rendered(None), GroupVars::Plain));
                             }
                         };
-                        state.push_macro(name);
+                        if !state.push_macro(name) {
+                            return arena.new_node((IR::Rendered(None), GroupVars::Plain));
+                        }
                         if text.strip_periods {
                             state.push_strip_periods();
                         }

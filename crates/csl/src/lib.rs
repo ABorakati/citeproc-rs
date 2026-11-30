@@ -163,6 +163,7 @@ impl Style {
         };
         let doc = Document::parse(xml_str)?;
         let node = &doc.root_element();
+        check_nesting_depth(node)?;
 
         if node.tag_name().name() != "style" {
             return Err(StyleError::Invalid(CslError(vec![InvalidCsl {
@@ -1822,20 +1823,145 @@ impl FromNode for Features {
     const CHILD_DESC: &'static str = "features";
 }
 
-// type MacroDict = HashMap<SmartString, Vec<Element>>;
-// fn check_recursion(macros: &MacroDict, layout: &Layout, cite_or_bib_node: &Node) -> FromNodeResult<()> {
-//     let mut stack: Vec<SmartString> = Vec::new();
-//     let mut check_element = |macros: &MacroDict, element: &Element| -> bool {
-//         if let Element::Text(TextElement { source: TextSource::Macro(m), .. }) = &element {
-//             if stack.contains(m) {
-//                 Err(InvalidCsl::new(cite_or_bib_node, format!("Macros cannot be mutually recursive {:?}", stack)))
-//             } else {
-//                 stack.push(m.clone());
-//                 Ok(())
-//             }
-//         }
-//     };
-// }
+/// Maximum element nesting depth accepted in style/locale XML. Real-world CSL styles nest a
+/// few dozen levels at most; the cap stops pathological input from overflowing the stack in
+/// the recursive `FromNode` conversion (and later in rendering).
+pub const MAX_XML_NESTING_DEPTH: usize = 128;
+
+/// Maximum length of a chain of macros calling macros. Rendering recurses once per macro call.
+pub const MAX_MACRO_CALL_DEPTH: usize = 128;
+
+/// Returns an error if any element in the document under `root` is nested deeper than
+/// [`MAX_XML_NESTING_DEPTH`]. Iterative, so it is itself safe on arbitrarily deep input.
+pub(crate) fn check_nesting_depth(root: &Node) -> Result<(), StyleError> {
+    let mut stack: Vec<(Node, usize)> = vec![(*root, 1)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_XML_NESTING_DEPTH {
+            return Err(StyleError::Invalid(CslError(vec![InvalidCsl::new(
+                &node,
+                format!(
+                    "XML elements are nested too deeply (more than {} levels)",
+                    MAX_XML_NESTING_DEPTH
+                ),
+            )])));
+        }
+        for child in node.children().filter(|c| c.is_element()) {
+            stack.push((child, depth + 1));
+        }
+    }
+    Ok(())
+}
+
+/// Names of macros directly referenced (via `<text macro="..."/>`) from `elements`, in
+/// document order, without duplicates.
+fn macro_refs(elements: &[Element]) -> Vec<&SmartString> {
+    let mut out: Vec<&SmartString> = Vec::new();
+    let mut stack: Vec<&Element> = elements.iter().rev().collect();
+    while let Some(el) = stack.pop() {
+        match el {
+            Element::Text(TextElement {
+                source: TextSource::Macro(m),
+                ..
+            }) => {
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+            Element::Group(g) => stack.extend(g.elements.iter().rev()),
+            Element::Choose(c) => {
+                let Choose(if_, else_ifs, else_) = &**c;
+                stack.extend(else_.0.iter().rev());
+                for branch in else_ifs.iter().rev() {
+                    stack.extend(branch.1.iter().rev());
+                }
+                stack.extend(if_.1.iter().rev());
+            }
+            Element::Names(n) => {
+                if let Some(subst) = &n.substitute {
+                    stack.extend(subst.0.iter().rev());
+                }
+            }
+            Element::Text(_) | Element::Label(_) | Element::Number(_) | Element::Date(_) => {}
+        }
+    }
+    out
+}
+
+/// Detects macro cycles (`a -> a`, `a -> b -> a`, ...) and over-long macro call chains.
+/// Returns the offending macro name and a human-readable message.
+fn check_macro_graph(
+    macros: &FnvHashMap<SmartString, Vec<Element>>,
+) -> Result<(), (SmartString, String)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        OnPath,
+        Done(usize),
+    }
+    let mut names: Vec<&SmartString> = macros.keys().collect();
+    names.sort();
+    let callees: HashMap<&SmartString, Vec<&SmartString>> = names
+        .iter()
+        .map(|&n| {
+            let refs = macro_refs(&macros[n])
+                .into_iter()
+                .filter(|r| macros.contains_key(*r))
+                .collect();
+            (n, refs)
+        })
+        .collect();
+
+    let mut marks: HashMap<&SmartString, Mark> = HashMap::with_capacity(names.len());
+    for &start in &names {
+        if marks.contains_key(start) {
+            continue;
+        }
+        // Iterative DFS: (macro, index of next callee to visit, deepest callee chain so far).
+        let mut path: Vec<(&SmartString, usize, usize)> = vec![(start, 0, 0)];
+        marks.insert(start, Mark::OnPath);
+        while let Some(top) = path.last_mut() {
+            let (name, next, deepest) = *top;
+            if let Some(&callee) = callees[name].get(next) {
+                top.1 += 1;
+                match marks.get(callee) {
+                    Some(Mark::OnPath) => {
+                        let from = path.iter().position(|(n, ..)| *n == callee).unwrap_or(0);
+                        let mut cycle: Vec<String> = path[from..]
+                            .iter()
+                            .map(|(n, ..)| format!("`{}`", n))
+                            .collect();
+                        cycle.push(format!("`{}`", callee));
+                        return Err((
+                            callee.clone(),
+                            format!("macro recursion is not allowed: {}", cycle.join(" -> ")),
+                        ));
+                    }
+                    Some(Mark::Done(d)) => top.2 = deepest.max(*d),
+                    None => {
+                        marks.insert(callee, Mark::OnPath);
+                        path.push((callee, 0, 0));
+                    }
+                }
+            } else {
+                let depth = deepest + 1;
+                if depth > MAX_MACRO_CALL_DEPTH {
+                    return Err((
+                        name.clone(),
+                        format!(
+                            "macro `{}` starts a chain of more than {} nested macro calls",
+                            name, MAX_MACRO_CALL_DEPTH
+                        ),
+                    ));
+                }
+                marks.insert(name, Mark::Done(depth));
+                path.pop();
+                if let Some(parent) = path.last_mut() {
+                    parent.2 = parent.2.max(depth);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 impl Style {
     fn from_node_custom(
@@ -1929,6 +2055,14 @@ impl Style {
                 }
                 macros.insert(mac.name, mac.elements);
             }
+        }
+
+        if let Err((name, message)) = check_macro_graph(&macros) {
+            let macro_node = node
+                .children()
+                .find(|c| c.has_tag_name("macro") && c.attribute("name") == Some(name.as_str()))
+                .unwrap_or(*node);
+            errors.push(InvalidCsl::new(&macro_node, message));
         }
 
         if !errors.is_empty() {

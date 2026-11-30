@@ -472,3 +472,123 @@ fn test_phase8_date_part_flags_and_nested_display() {
 }
 
 
+
+fn style_with_macros(macros: &str) -> String {
+    format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">{}<citation><layout><text macro="a"/></layout></citation></style>"#,
+        macros
+    )
+}
+
+fn parse_err_message(xml: &str) -> String {
+    match Style::parse_for_test(xml, None) {
+        Err(StyleError::Invalid(CslError(errs))) => errs
+            .iter()
+            .map(|e| e.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("expected invalid style error, got {:?}", other),
+    }
+}
+
+#[test]
+fn self_recursive_macro_is_rejected() {
+    let msg = parse_err_message(&style_with_macros(
+        r#"<macro name="a"><text macro="a"/></macro>"#,
+    ));
+    assert!(
+        msg.contains("macro recursion is not allowed: `a` -> `a`"),
+        "{}",
+        msg
+    );
+}
+
+#[test]
+fn mutually_recursive_macros_are_rejected() {
+    let msg = parse_err_message(&style_with_macros(
+        r#"<macro name="a"><group><text macro="b"/></group></macro>
+           <macro name="b"><names variable="author"><substitute><text macro="c"/></substitute></names></macro>
+           <macro name="c"><choose><if type="book"><text value="x"/></if><else-if type="thesis"><text macro="a"/></else-if></choose></macro>"#,
+    ));
+    assert!(
+        msg.contains("macro recursion is not allowed: `a` -> `b` -> `c` -> `a`"),
+        "{}",
+        msg
+    );
+}
+
+#[test]
+fn shared_acyclic_macros_are_accepted() {
+    // Diamond: a -> b, a -> c, b -> d, c -> d. Not a cycle.
+    let xml = style_with_macros(
+        r#"<macro name="a"><text macro="b"/><text macro="c"/><text macro="d"/></macro>
+           <macro name="b"><text macro="d"/></macro>
+           <macro name="c"><text macro="d"/><text macro="d"/></macro>
+           <macro name="d"><text variable="title"/></macro>"#,
+    );
+    Style::parse_for_test(&xml, None).expect("acyclic macros parse");
+}
+
+#[test]
+fn overlong_macro_chain_is_rejected() {
+    let n = MAX_MACRO_CALL_DEPTH + 5;
+    let mut macros = String::new();
+    for i in 0..n {
+        let name = if i == 0 {
+            "a".to_string()
+        } else {
+            format!("m{}", i)
+        };
+        if i + 1 < n {
+            macros.push_str(&format!(
+                r#"<macro name="{}"><text macro="m{}"/></macro>"#,
+                name,
+                i + 1
+            ));
+        } else {
+            macros.push_str(&format!(
+                r#"<macro name="{}"><text value="x"/></macro>"#,
+                name
+            ));
+        }
+    }
+    let msg = parse_err_message(&style_with_macros(&macros));
+    assert!(msg.contains("nested macro calls"), "{}", msg);
+}
+
+#[test]
+fn deeply_nested_style_is_rejected_without_overflow() {
+    let depth = 100_000;
+    let xml = format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"><citation><layout>{}<text value="x"/>{}</layout></citation></style>"#,
+        "<group>".repeat(depth),
+        "</group>".repeat(depth)
+    );
+    // Run on a small-stack thread so an unbounded recursive descent would fail loudly.
+    let msg = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || parse_err_message(&xml))
+        .unwrap()
+        .join()
+        .expect("no stack overflow / panic");
+    assert!(msg.contains("nested too deeply"), "{}", msg);
+
+    // Moderately nested styles are still fine.
+    let ok = format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"><citation><layout>{}<text value="x"/>{}</layout></citation></style>"#,
+        "<group>".repeat(40),
+        "</group>".repeat(40)
+    );
+    Style::parse_for_test(&ok, None).expect("40-deep style parses");
+}
+
+#[test]
+fn deeply_nested_locale_is_rejected() {
+    let depth = 10_000;
+    let xml = format!(
+        r#"<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">{}{}</locale>"#,
+        "<terms>".repeat(depth),
+        "</terms>".repeat(depth)
+    );
+    assert!(Locale::parse(&xml).is_err());
+}

@@ -1331,11 +1331,13 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
             }
         };
 
+        if !self.state.push_macro(name) {
+            return self.default();
+        }
         let has_date = macro_directly_contains_date(macro_elements);
         if has_date {
             self.doing_macro_with_date = true;
         }
-        self.state.push_macro(name);
         let ret = self.fold(macro_elements, WalkerFoldType::Macro(text));
         self.state.pop_macro(name);
         if has_date {

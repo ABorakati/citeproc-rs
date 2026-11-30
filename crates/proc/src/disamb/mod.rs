@@ -148,8 +148,10 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
             }
         };
 
+        if !self.state.push_macro(name) {
+            return self.default();
+        }
         self.active_macros.push(name.clone());
-        self.state.push_macro(name);
         let ret = self.fold(macro_elements, WalkerFoldType::Macro(text));
         self.state.pop_macro(name);
         self.active_macros.pop();

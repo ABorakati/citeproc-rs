@@ -94,6 +94,7 @@ impl Locale {
             xml
         };
         let doc = Document::parse(xml_str)?;
+        crate::check_nesting_depth(&doc.root_element())?;
         let info = ParseInfo::default();
         let locale = Locale::from_node(&doc.root_element(), &info)?;
         Ok(locale)

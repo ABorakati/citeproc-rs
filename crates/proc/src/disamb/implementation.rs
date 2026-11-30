@@ -346,7 +346,9 @@ impl Disambiguation<Markup> for Element {
                     let child_stack = text
                         .formatting
                         .map_or(stack, |mine| stack.override_with(mine));
-                    state.push_macro(name);
+                    if !state.push_macro(name) {
+                        return (RefIR::Edge(None), GroupVars::Plain);
+                    }
                     let (seq, group_vars) = ref_sequence_with_stack(
                         db,
                         state,

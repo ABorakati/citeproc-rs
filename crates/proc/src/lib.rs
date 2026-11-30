@@ -394,14 +394,23 @@ impl IrState {
         IrState::default()
     }
 
-    pub fn push_macro(&mut self, macro_name: &SmartString) {
+    /// Marks `macro_name` as being expanded. Returns `false` (and changes nothing) if the
+    /// macro is already being expanded, i.e. the style is recursive. Callers must then render
+    /// nothing for this macro and must not call [`IrState::pop_macro`].
+    ///
+    /// `csl` rejects recursive styles at parse time, so this is a last line of defence: it
+    /// must not panic because `catch_unwind` is unavailable on wasm32.
+    #[must_use]
+    pub fn push_macro(&mut self, macro_name: &SmartString) -> bool {
         if self.macro_stack.contains(macro_name) {
-            panic!(
-                "foiled macro recursion: {} called from within itself; exiting",
+            log::error!(
+                "macro recursion: {} called from within itself; rendering nothing",
                 macro_name
             );
+            return false;
         }
         self.macro_stack.insert(macro_name.clone());
+        true
     }
 
     pub fn pop_macro(&mut self, macro_name: &SmartString) {
@@ -418,5 +427,23 @@ impl IrState {
 
     pub fn pop_strip_periods(&mut self) {
         self.strip_periods_depth = self.strip_periods_depth.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod macro_stack_tests {
+    use super::*;
+
+    #[test]
+    fn push_macro_refuses_recursion_without_panicking() {
+        let mut state = IrState::new();
+        let a: SmartString = "a".into();
+        let b: SmartString = "b".into();
+        assert!(state.push_macro(&a));
+        assert!(state.push_macro(&b));
+        assert!(!state.push_macro(&a));
+        assert!(!state.push_macro(&b));
+        state.pop_macro(&b);
+        assert!(state.push_macro(&b));
     }
 }
