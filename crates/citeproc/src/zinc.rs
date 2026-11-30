@@ -182,6 +182,10 @@ impl ZincCiteCache {
 
     /// Retrieves a cached parsed `Arc<Style>` or parses and caches `xml`.
     pub fn get_or_parse_style(&self, xml: &str) -> Result<Arc<Style>, ZincError> {
+        run_panic_safe(|| self.get_or_parse_style_inner(xml))
+    }
+
+    fn get_or_parse_style_inner(&self, xml: &str) -> Result<Arc<Style>, ZincError> {
         let hash = fnv1a_64(xml.as_bytes());
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,7 +254,14 @@ impl ZincCiteCache {
 
     /// Formats a list of items as a bibliography or citation in the requested formats
     /// (`"html"`, `"text"`/`"plain"`, `"rtf"`).
+    ///
+    /// Panic-safe: an unexpected panic inside the engine is returned as [`ZincError::Internal`]
+    /// (on targets with unwinding; wasm32 aborts instead).
     pub fn format_items(&self, req: ZincFormatRequest) -> Result<ZincFormatResponse, ZincError> {
+        run_panic_safe(|| self.format_items_inner(req))
+    }
+
+    fn format_items_inner(&self, req: ZincFormatRequest) -> Result<ZincFormatResponse, ZincError> {
         let style = self.get_or_parse_style(&req.style_xml)?;
         let fetcher = self.build_fetcher(&req.locales);
         let lang = non_empty_lang(&req.lang);
@@ -261,11 +272,15 @@ impl ZincCiteCache {
             requested_formats.push(parse_zinc_format(fmt)?);
         }
 
+        // Duplicate ids collapse to the first occurrence (as in `preview_items`): the engine
+        // keys references by id, so later duplicates would otherwise silently replace it.
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(req.items.len());
         let refs: Vec<Reference> = req
             .items
             .iter()
-            .enumerate()
-            .map(|(i, v)| csl_json_value_to_reference(v, &format!("item_{}", i)))
+            .zip(resolve_item_ids(&req.items))
+            .filter(|(_, id)| seen_ids.insert(id.clone()))
+            .map(|(v, id)| csl_json_value_to_reference_with_id(v, &id))
             .collect();
 
         let mut resp = ZincFormatResponse::default();
@@ -362,7 +377,16 @@ impl ZincCiteCache {
     }
 
     /// Generates an HTML style preview (sequential citations + bibliography) for `req.items`.
+    ///
+    /// Panic-safe like [`ZincCiteCache::format_items`].
     pub fn preview_items(&self, req: ZincPreviewRequest) -> Result<ZincPreviewResponse, ZincError> {
+        run_panic_safe(|| self.preview_items_inner(req))
+    }
+
+    fn preview_items_inner(
+        &self,
+        req: ZincPreviewRequest,
+    ) -> Result<ZincPreviewResponse, ZincError> {
         let style = self.get_or_parse_style(&req.style_xml)?;
         let is_note = style.class == StyleClass::Note;
 
@@ -380,12 +404,10 @@ impl ZincCiteCache {
         let mut seen_ids: HashSet<String> = HashSet::with_capacity(req.items.len());
         let mut unique_refs: Vec<Reference> = Vec::with_capacity(req.items.len());
         let mut seq_ids: Vec<String> = Vec::with_capacity(req.items.len());
-        for (i, v) in req.items.iter().enumerate() {
-            let refr = csl_json_value_to_reference(v, &format!("item_{}", i));
-            let key = refr.id.to_string();
+        for (v, key) in req.items.iter().zip(resolve_item_ids(&req.items)) {
             seq_ids.push(key.clone());
-            if seen_ids.insert(key) {
-                unique_refs.push(refr);
+            if seen_ids.insert(key.clone()) {
+                unique_refs.push(csl_json_value_to_reference_with_id(v, &key));
             }
         }
 
@@ -429,7 +451,16 @@ impl ZincCiteCache {
 
     /// Formats an entire Word/LibreOffice document's citations in document order and its
     /// bibliography (including `ZincBibMeta` with Word/LibreOffice twip formatting parameters).
+    ///
+    /// Panic-safe like [`ZincCiteCache::format_items`].
     pub fn format_doc(&self, req: ZincFormatDocRequest) -> Result<ZincFormatDocResponse, ZincError> {
+        run_panic_safe(|| self.format_doc_inner(req))
+    }
+
+    fn format_doc_inner(
+        &self,
+        req: ZincFormatDocRequest,
+    ) -> Result<ZincFormatDocResponse, ZincError> {
         let style = self.get_or_parse_style(&req.style_xml)?;
         let is_note = style.class == StyleClass::Note;
 
@@ -614,7 +645,8 @@ impl ZincCiteCache {
 
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.preview_sample_inner(style_xml, locale, items, clusters)
-        }));
+        }))
+        .map_err(|payload| panic_message(&*payload));
 
         #[cfg(not(target_arch = "wasm32"))]
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
@@ -632,21 +664,12 @@ impl ZincCiteCache {
                 error: Some(err.to_string()),
                 ..Default::default()
             },
-            Err(payload) => {
-                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                    (*s).to_owned()
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "unexpected panic in citation processor".to_owned()
-                };
-                ZincEnginePreviewSnapshot {
-                    engine: "citeproc-rs".to_owned(),
-                    ms: elapsed_ms,
-                    error: Some(format!("panic: {}", msg)),
-                    ..Default::default()
-                }
-            }
+            Err(msg) => ZincEnginePreviewSnapshot {
+                engine: "citeproc-rs".to_owned(),
+                ms: elapsed_ms,
+                error: Some(format!("panic: {}", msg)),
+                ..Default::default()
+            },
         }
     }
 
@@ -674,12 +697,10 @@ impl ZincCiteCache {
         let mut seen_ids: HashSet<String> = HashSet::with_capacity(items.len());
         let mut unique_refs: Vec<Reference> = Vec::with_capacity(items.len());
         let mut seq_ids: Vec<String> = Vec::with_capacity(items.len());
-        for (i, v) in items.iter().enumerate() {
-            let refr = csl_json_value_to_reference(v, &format!("item_{}", i));
-            let key = refr.id.to_string();
+        for (v, key) in items.iter().zip(resolve_item_ids(items)) {
             seq_ids.push(key.clone());
-            if seen_ids.insert(key) {
-                unique_refs.push(refr);
+            if seen_ids.insert(key.clone()) {
+                unique_refs.push(csl_json_value_to_reference_with_id(v, &key));
             }
         }
 
@@ -1191,22 +1212,25 @@ pub fn wrap_rtf_document(body: &str) -> String {
     out
 }
 
-fn run_panic_safe<F>(f: F) -> Result<String, ZincError>
+/// Runs `f`, converting a panic into [`ZincError::Internal`].
+///
+/// Note: `catch_unwind` cannot catch anything on `wasm32-unknown-unknown` (panics abort), so
+/// the engine itself must avoid panicking on user input; this is a native-only safety net.
+fn run_panic_safe<T, F>(f: F) -> Result<T, ZincError>
 where
-    F: FnOnce() -> Result<String, ZincError>,
+    F: FnOnce() -> Result<T, ZincError>,
 {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(res) => res,
-        Err(payload) => {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unexpected panic in citation processor".to_owned()
-            };
-            Err(ZincError::Internal(msg))
-        }
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|payload| Err(ZincError::Internal(panic_message(&*payload))))
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic in citation processor".to_owned()
     }
 }
 
@@ -1276,18 +1300,38 @@ fn render_bib_body_rtf(entries: &[crate::api::BibEntry]) -> String {
     out
 }
 
-/// Converts a `serde_json::Value` representing CSL-JSON into a `Reference`, synthesizing
-/// `fallback_id` when `"id"` is missing or empty, normalizing lenient field types, and never panicking.
-fn csl_json_value_to_reference(val: &Value, fallback_id: &str) -> Reference {
-    let id = val
-        .get("id")
-        .and_then(|v| match v {
-            Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
+/// The item's own CSL-JSON `"id"` (non-blank string or number), if any.
+fn explicit_item_id(val: &Value) -> Option<String> {
+    match val.get("id")? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Resolves one id per item: the item's own id, or a synthesized `item_{index}` for items
+/// without one. Synthesized ids never collide with any explicit id or with each other (a
+/// `_N` suffix is appended until unique). Explicit duplicates are kept as-is; callers
+/// de-duplicate.
+fn resolve_item_ids(items: &[Value]) -> Vec<String> {
+    let explicit: Vec<Option<String>> = items.iter().map(explicit_item_id).collect();
+    let mut taken: HashSet<String> = explicit.iter().flatten().cloned().collect();
+    explicit
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            id.unwrap_or_else(|| {
+                let base = format!("item_{}", i);
+                let mut candidate = base.clone();
+                let mut n = 1usize;
+                while !taken.insert(candidate.clone()) {
+                    candidate = format!("{}_{}", base, n);
+                    n += 1;
+                }
+                candidate
+            })
         })
-        .unwrap_or_else(|| fallback_id.to_owned());
-    csl_json_value_to_reference_with_id(val, &id)
+        .collect()
 }
 
 fn csl_json_value_to_reference_with_id(val: &Value, id: &str) -> Reference {
@@ -1779,5 +1823,118 @@ mod tests {
         assert_eq!(snap.citations_plain.len(), 2);
         assert_eq!(snap.citations_plain[0], "(Smith & Jones, 2020)");
         assert_eq!(snap.citations_plain[1], "(Schwartz, 2019)");
+    }
+
+    fn style_with_macros(macros: &str, layout: &str) -> String {
+        format!(
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">{}<citation><layout>{}</layout></citation><bibliography><layout>{}</layout></bibliography></style>"#,
+            macros, layout, layout
+        )
+    }
+
+    #[test]
+    fn zinc_recursive_macro_styles_return_errors_not_panics() {
+        let self_rec = style_with_macros(
+            r#"<macro name="a"><text macro="a"/></macro>"#,
+            r#"<text macro="a"/>"#,
+        );
+        let cycle = style_with_macros(
+            r#"<macro name="a"><group><text macro="b"/></group></macro><macro name="b"><choose><if type="book"><text variable="title"/></if><else><text macro="a"/></else></choose></macro>"#,
+            r#"<text macro="a"/>"#,
+        );
+        for style_xml in [self_rec, cycle] {
+            for mode in ["citation", "bibliography"] {
+                let req = ZincFormatRequest {
+                    style_xml: style_xml.clone(),
+                    locales: HashMap::new(),
+                    lang: String::new(),
+                    items: vec![sample_article()],
+                    mode: mode.into(),
+                    formats: vec!["html".into()],
+                };
+                let err = zinc_format_items(req).unwrap_err();
+                assert!(matches!(err, ZincError::InvalidInput(_)), "{:?}", err);
+                assert!(err.to_string().contains("macro recursion"), "{}", err);
+            }
+            let preview = zinc_preview_items(ZincPreviewRequest {
+                style_xml: style_xml.clone(),
+                locales: HashMap::new(),
+                lang: String::new(),
+                items: vec![sample_article()],
+            });
+            assert!(preview.is_err());
+            let snap = zinc_preview_sample(&style_xml, None, &[sample_article()], &[]);
+            assert!(snap.error.unwrap().contains("macro recursion"));
+        }
+    }
+
+    #[test]
+    fn zinc_run_panic_safe_converts_panics_to_internal_errors() {
+        let res: Result<u32, ZincError> = run_panic_safe(|| panic!("boom {}", 42));
+        match res {
+            Err(ZincError::Internal(msg)) => assert_eq!(msg, "boom 42"),
+            other => panic!("expected Internal error, got {:?}", other),
+        }
+        let res: Result<u32, ZincError> = run_panic_safe(|| panic!("static boom"));
+        assert!(matches!(res, Err(ZincError::Internal(ref m)) if m == "static boom"));
+        assert_eq!(run_panic_safe(|| Ok::<_, ZincError>(7)).unwrap(), 7);
+    }
+
+    #[test]
+    fn zinc_resolve_item_ids_never_collides() {
+        let items = vec![
+            json!({ "title": "no id 0" }),
+            json!({ "id": "item_0", "title": "explicit item_0" }),
+            json!({ "id": "  ", "title": "blank id 2" }),
+            json!({ "id": "item_2", "title": "explicit item_2" }),
+            json!({ "id": "item_2_1" }),
+            json!({ "id": 5 }),
+            json!({ "id": "dup" }),
+            json!({ "id": "dup" }),
+        ];
+        let ids = resolve_item_ids(&items);
+        assert_eq!(
+            ids,
+            vec!["item_0_1", "item_0", "item_2_2", "item_2", "item_2_1", "5", "dup", "dup"]
+        );
+    }
+
+    #[test]
+    fn zinc_format_items_dedupes_ids_and_keeps_id_less_items() {
+        let mut other = sample_book();
+        other["id"] = json!("item_1");
+        let mut no_id = sample_article();
+        no_id.as_object_mut().unwrap().remove("id");
+        let mut dup = sample_article();
+        dup["title"] = json!("Duplicate that must be ignored");
+        // `no_id` sits at index 1 and would get fallback `item_1`, colliding with `other`.
+        let req = ZincFormatRequest {
+            style_xml: SAMPLE_APA_STYLE.into(),
+            locales: HashMap::new(),
+            lang: String::new(),
+            items: vec![sample_article(), no_id, other, dup],
+            mode: "bibliography".into(),
+            formats: vec!["text".into()],
+        };
+        let text = zinc_format_items(req.clone()).unwrap().text.unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 3, "{}", text);
+        assert_eq!(
+            text.matches("Enhanced recovery after surgery").count(),
+            2,
+            "{}",
+            text
+        );
+        assert!(!text.contains("Duplicate that must be ignored"), "{}", text);
+        assert!(text.contains("Schwartz"), "{}", text);
+
+        let cite = zinc_format_items(ZincFormatRequest {
+            mode: "citation".into(),
+            ..req
+        })
+        .unwrap()
+        .text
+        .unwrap();
+        assert_eq!(cite.matches("Smith").count(), 2, "{}", cite);
     }
 }
