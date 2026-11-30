@@ -131,7 +131,10 @@ pub fn initialize<'n>(
                     State::AfterInitial
                 }
                 HyphenSegment(ref n) => {
-                    let starts_lowercase = n.chars().next().map_or(true, |c| c.is_lowercase());
+                    let first_char = n.chars().next();
+                    let starts_lowercase = first_char.map_or(true, |c| c.is_lowercase());
+                    let starts_initial =
+                        first_char.is_some_and(citeproc_unicode::is_name_initial_start);
                     if starts_lowercase {
                         if !initialize {
                             if initialize_with_hyphens {
@@ -160,6 +163,20 @@ pub fn initialize<'n>(
                             // name_LowercaseSurnameSuffix.txt: "Guo-ping" => "G"
                             state
                         }
+                    } else if !starts_initial {
+                        // Non-initializable segment (e.g. Hebrew vav `דוד-ויקטור` -> `ד.-ויקטור`
+                        // or non-Romanesque script): preserve intact.
+                        if initialize_with_hyphens {
+                            build.truncate(build.trim_end().len());
+                            build.push('-');
+                        } else if state != State::Start {
+                            build.truncate(build.trim_end().len());
+                            build.push(' ');
+                        }
+                        build.push_str(open);
+                        build.push_str(n);
+                        build.push_str(close);
+                        State::AfterName
                     } else if initialize {
                         if initialize_with_hyphens {
                             // Trim trailing whitespace from the previous with, as you don't want
@@ -265,8 +282,8 @@ fn trailing_close_tags(inp: &str) -> (&str, &str) {
     (&inp[..consumed], rem)
 }
 
-fn uppercase_char(inp: &str) -> IResult<&str, &str> {
-    take_while_m_n(1, 1, |c: char| c.is_uppercase())(inp)
+fn initial_start_char(inp: &str) -> IResult<&str, &str> {
+    take_while_m_n(1, 1, citeproc_unicode::is_name_initial_start)(inp)
 }
 
 fn normal(c: char) -> bool {
@@ -279,8 +296,8 @@ fn normal(c: char) -> bool {
 // "Ph."  => ["Ph"]
 fn without_dot(inp: &str) -> IResult<&str, &str> {
     alt((
-        recognize(tuple((uppercase_char, take_while(normal)))),
-        uppercase_char,
+        recognize(tuple((initial_start_char, take_while(normal)))),
+        initial_start_char,
     ))(inp)
 }
 
@@ -304,10 +321,10 @@ fn initial_with_dot(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     )(inp)
 }
 
-// Anything starting with uppercase and no dots/hyphens/tags in it.
+// Anything starting with an initializable character and no dots/hyphens/tags in it.
 fn name(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
     map(
-        recognize(tuple((uppercase_char, take_while1(normal)))),
+        recognize(tuple((initial_start_char, take_while1(normal)))),
         GivenNameToken::Name,
     )(inp)
 }
@@ -611,5 +628,51 @@ fn test_unicode_whitespace_splitting() {
         initialize("<b>John</b>\tQuiggly", true, Some(". "), true),
         "<b>J.</b> Q."
     );
+}
+
+#[test]
+fn test_multilingual_script_initialization() {
+    // Arabic: caseless Romanesque — single-word, multi-word, harakat combining marks, hyphenated
+    assert_eq!(initialize("محمد", true, Some(". "), true), "م.");
+    assert_eq!(initialize("محمد", true, Some(""), true), "م");
+    assert_eq!(initialize("محمد", false, Some(". "), true), "محمد");
+    assert_eq!(initialize("مُحَمَّد", true, Some(". "), true), "م.");
+    assert_eq!(initialize("أبو بكر", true, Some(". "), true), "أ. ب.");
+    assert_eq!(initialize("أبو بكر", true, Some(""), true), "أب");
+    assert_eq!(initialize("عبد-الله", true, Some(". "), true), "ع.-ا.");
+    assert_eq!(initialize("عبد-الله", true, Some(""), true), "ع-ا");
+    assert_eq!(initialize("أبو ب", false, Some(". "), true), "أبو ب.");
+    assert_eq!(initialize("<b>محمد</b>", true, Some(". "), true), "<b>م.</b>");
+
+    // Hebrew: caseless Romanesque, except U+05D5 Vav (excluded by citeproc-js)
+    assert_eq!(initialize("דוד", true, Some(". "), true), "ד.");
+    assert_eq!(initialize("דוד", true, Some(""), true), "ד");
+    assert_eq!(initialize("דוד", false, Some(". "), true), "דוד");
+    assert_eq!(initialize("שרה", true, Some(". "), true), "ש.");
+    assert_eq!(initialize("דוד בן", true, Some(". "), true), "ד. ב.");
+    assert_eq!(initialize("דוד-יוסף", true, Some(". "), true), "ד.-י.");
+    assert_eq!(initialize("ויקטור", true, Some(". "), true), "ויקטור");
+    assert_eq!(initialize("דוד ויקטור", true, Some(". "), true), "ד. ויקטור");
+    assert_eq!(initialize("דוד ויקטור", true, Some(""), true), "ד ויקטור");
+    assert_eq!(initialize("דוד-ויקטור", true, Some(". "), true), "ד.-ויקטור");
+    assert_eq!(initialize("דוד-ויקטור", true, Some(""), true), "ד-ויקטור");
+
+    // Thai: caseless Romanesque (including leading vowels U+0E40..U+0E44)
+    assert_eq!(initialize("สมชาย", true, Some(". "), true), "ส.");
+    assert_eq!(initialize("สมชาย", true, Some(""), true), "ส");
+    assert_eq!(initialize("สมชาย", false, Some(". "), true), "สมชาย");
+    assert_eq!(initialize("เกียรติศักดิ์", true, Some(". "), true), "เ.");
+    assert_eq!(initialize("สมชาย พงษ์", true, Some(". "), true), "ส. พ.");
+    assert_eq!(initialize("สมชาย พงษ์", true, Some(""), true), "สพ");
+    assert_eq!(initialize("ส. ช.", true, Some(". "), true), "ส. ช.");
+
+    // Devanagari & CJK: non-Romanesque — never initialized
+    assert_eq!(initialize("अमित", true, Some(". "), true), "अमित");
+    assert_eq!(initialize("अमित", true, Some(""), true), "अमित");
+    assert_eq!(initialize("अमित कुमार", true, Some(". "), true), "अमित कुमार");
+    assert_eq!(initialize("प्रिया", true, Some(". "), true), "प्रिया");
+    assert_eq!(initialize("太郎", true, Some(". "), true), "太郎");
+    assert_eq!(initialize("철수", true, Some(". "), true), "철수");
+    assert_eq!(initialize("小明", true, Some(""), true), "小明");
 }
 

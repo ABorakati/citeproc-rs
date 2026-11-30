@@ -13,13 +13,11 @@ pub fn char_is_latin_cyrillic(c: char) -> bool {
         || COMMON.contains_char(c)
         || CYRILLIC.contains_char(c)
         || GREEK.contains_char(c)
-        // bugreports_ArabicLocale.txt -- apparently Arabic should be on this list.
-        // Citeproc-js uses
-        // STARTSWITH_ROMANESQUE_REGEXP:
-        // /^[&a-zA-Z\u0e01-\u0e5b\u00c0-\u017f\u0370-\u03ff\u0400-\u052f\u0590-\u05d4\u05d6-\u05ff
-        //    ... \u1f00-\u1fff\u0600-\u06ff\u200c\u200d\u200e\u0218\u0219\u021a\u021b\u202a-\u202e]/,
-        // which tests true for the Arabic locale's "et-al" term (tested below)
         || ARABIC.contains_char(c)
+        // Match citeproc-js `CSL.ROMANESQUE_REGEXP` (includes Hebrew [excluding U+05D5 Vav],
+        // Arabic marks/letters, Thai, Romanian Ș/Ț, and bidi controls, while excluding
+        // Devanagari and CJK).
+        || citeproc_unicode::is_romanesque_char(c)
 }
 
 pub fn is_latin_cyrillic(s: &str) -> bool {
@@ -33,12 +31,16 @@ fn test_is_latin_cyrillic() {
     assert!(is_latin_cyrillic("'҇ԯ")); // Cyrillic only
     assert!(is_latin_cyrillic("ÀÖ '҇ԯ@ ")); // Latin and Cyrillic and Common
 
-    // Extras that should be latin
+    // Extras that should be Romanesque
     assert!(is_latin_cyrillic("ἀἕἘ")); // Greek
     assert!(is_latin_cyrillic("Άγρας")); // Greek
     assert!(is_latin_cyrillic("وآخرون")); // Arabic
+    assert!(is_latin_cyrillic("مُحَمَّد")); // Arabic with combining marks (harakat)
+    assert!(is_latin_cyrillic("כהן")); // Hebrew
+    assert!(is_latin_cyrillic("สุขสม")); // Thai
 
-    // Non-Latin
+    // Non-Romanesque
+    assert!(!is_latin_cyrillic("शर्मा")); // Devanagari
     assert!(!is_latin_cyrillic("⺙⺛⻳")); // Han
     assert!(!is_latin_cyrillic("⺙.⺛⻳")); // Han with common
     assert!(!is_latin_cyrillic("휴전 상태를 유지해야 한다")); // Hangeul with common

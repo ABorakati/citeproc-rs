@@ -1520,30 +1520,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     }
 }
 
-/// Match citeproc-js `CSL.STARTSWITH_ROMANESQUE_REGEXP` (`load.js:685`):
-/// `/^[&a-zA-Z\u0e01-\u0e5b\u00c0-\u017f\u0370-\u03ff\u0400-\u052f\u0590-\u05d4\u05d6-\u05ff\u1f00-\u1fff\u0600-\u06ff\u200c\u200d\u200e\u0218\u0219\u021a\u021b\u202a-\u202e]/`
-/// Note: `\u05d5` (Hebrew vav) and ASCII space/punctuation (other than `&`) are excluded.
-fn starts_with_romanesque(s: &str) -> bool {
-    let Some(c) = s.chars().next() else {
-        return false;
-    };
-    matches!(
-        c,
-        '&' | 'a'..='z'
-            | 'A'..='Z'
-            | '\u{00c0}'..='\u{017f}'
-            | '\u{0218}'..='\u{021b}'
-            | '\u{0370}'..='\u{03ff}'
-            | '\u{0400}'..='\u{052f}'
-            | '\u{0590}'..='\u{05d4}'
-            | '\u{05d6}'..='\u{05ff}'
-            | '\u{0600}'..='\u{06ff}'
-            | '\u{0e01}'..='\u{0e5b}'
-            | '\u{1f00}'..='\u{1fff}'
-            | '\u{200c}'..='\u{200e}'
-            | '\u{202a}'..='\u{202e}'
-    )
-}
+use citeproc_unicode::starts_with_romanesque;
 
 #[derive(Debug)]
 pub enum NameTokenBuilt<B> {
@@ -2706,6 +2683,152 @@ mod phase3_names_tests {
         assert_eq!(
             db3.built_cluster(ClusterId::new(2)).as_str(),
             "Brandt et al.: Cardiac outcomes."
+        );
+    }
+
+    #[test]
+    fn multilingual_romanesque_name_formatting_and_initialization() {
+        let make_refs = || {
+            let mut ar = Reference::empty("ar".into(), CslType::ArticleJournal);
+            ar.name.insert(
+                NameVariable::Author,
+                vec![
+                    Name::Person(PersonName::from_family_given("الحسن", "محمد")),
+                    Name::Person(PersonName::from_family_given("المنصور", "فاطمة")),
+                    Name::Person(PersonName::from_family_given("الرازي", "أبو بكر")),
+                ],
+            );
+            let mut he = Reference::empty("he".into(), CslType::ArticleJournal);
+            he.name.insert(
+                NameVariable::Author,
+                vec![
+                    Name::Person(PersonName::from_family_given("כהן", "דוד")),
+                    Name::Person(PersonName::from_family_given("לוי", "שרה")),
+                    Name::Person(PersonName::from_family_given("וייס", "ויקטור")),
+                ],
+            );
+            let mut th = Reference::empty("th".into(), CslType::ArticleJournal);
+            th.name.insert(
+                NameVariable::Author,
+                vec![Name::Person(PersonName::from_family_given(
+                    "สุขสม",
+                    "สมชาย",
+                ))],
+            );
+            let mut hi = Reference::empty("hi".into(), CslType::ArticleJournal);
+            hi.name.insert(
+                NameVariable::Author,
+                vec![
+                    Name::Person(PersonName::from_family_given("शर्मा", "अमित")),
+                    Name::Person(PersonName::from_family_given("वर्मा", "प्रिया")),
+                ],
+            );
+            let mut cjk = Reference::empty("cjk".into(), CslType::ArticleJournal);
+            cjk.name.insert(
+                NameVariable::Author,
+                vec![
+                    Name::Person(PersonName::from_family_given("山田", "太郎")),
+                    Name::Person(PersonName::from_family_given("김", "철수")),
+                    Name::Person(PersonName::from_family_given("张", "伟")),
+                ],
+            );
+            vec![ar, he, th, hi, cjk]
+        };
+
+        // 1. IEEE-style (given-first, initialize-with=". ")
+        let mut db_ieee = MockProcessor::new();
+        db_ieee.insert_references(make_refs());
+        db_ieee.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <names variable="author">
+                    <name initialize-with=". " delimiter=", "/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db_ieee.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("ar"),
+                Cite::basic("he"),
+                Cite::basic("th"),
+                Cite::basic("hi"),
+                Cite::basic("cjk"),
+            ],
+        )]);
+        db_ieee.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db_ieee.built_cluster(ClusterId::new(1)).as_str(),
+            "م. الحسن, ف. المنصور, أ. ب. الرازي | ד. כהן, ש. לוי, ויקטור וייס | ส. สุขสม | शर्माअमित, वर्माप्रिया | 山田太郎, 김철수, 张伟"
+        );
+
+        // 2. BMJ/Vancouver-style (name-as-sort-order="all", sort-separator=" ", initialize-with="")
+        let mut db_bmj = MockProcessor::new();
+        db_bmj.insert_references(make_refs());
+        db_bmj.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <names variable="author">
+                    <name name-as-sort-order="all" sort-separator=" " initialize-with="" delimiter=", "/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db_bmj.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("ar"),
+                Cite::basic("he"),
+                Cite::basic("th"),
+                Cite::basic("hi"),
+                Cite::basic("cjk"),
+            ],
+        )]);
+        db_bmj.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db_bmj.built_cluster(ClusterId::new(1)).as_str(),
+            "الحسن م, المنصور ف, الرازي أب | כהן ד, לוי ש, וייס ויקטור | สุขสม ส | शर्माअमित, वर्माप्रिया | 山田太郎, 김철수, 张伟"
+        );
+
+        // 3. Uninitialized full display (spacing & order without initialize-with)
+        let mut db_full = MockProcessor::new();
+        db_full.insert_references(make_refs());
+        db_full.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <names variable="author">
+                    <name delimiter=", "/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db_full.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("ar"),
+                Cite::basic("he"),
+                Cite::basic("th"),
+                Cite::basic("hi"),
+                Cite::basic("cjk"),
+            ],
+        )]);
+        db_full.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db_full.built_cluster(ClusterId::new(1)).as_str(),
+            "محمد الحسن, فاطمة المنصور, أبو بكر الرازي | דוד כהן, שרה לוי, ויקטור וייס | สมชาย สุขสม | शर्माअमित, वर्माप्रिया | 山田太郎, 김철수, 张伟"
         );
     }
 }

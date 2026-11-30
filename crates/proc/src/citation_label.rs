@@ -49,23 +49,9 @@ const SKIP_WORDS: &[&str] = &[
 ];
 
 /// Matches the negated character class of `CSL.ROMANESQUE_NOT_REGEXP` in citeproc-js (`load.js`).
+#[inline]
 fn is_romanesque(c: char) -> bool {
-    matches!(
-        c,
-        'a'..='z'
-            | 'A'..='Z'
-            | '\u{00c0}'..='\u{017f}'
-            | '\u{0218}'..='\u{021b}'
-            | '\u{0370}'..='\u{03ff}'
-            | '\u{0400}'..='\u{052f}'
-            | '\u{0590}'..='\u{05d4}'
-            | '\u{05d6}'..='\u{05ff}'
-            | '\u{0600}'..='\u{06ff}'
-            | '\u{0e01}'..='\u{0e5b}'
-            | '\u{1f00}'..='\u{1fff}'
-            | '\u{200c}'..='\u{200e}'
-            | '\u{202a}'..='\u{202e}'
-    )
+    citeproc_unicode::is_romanesque_core(c)
 }
 
 /// Strip a leading lowercase particle prefix matching `/^([ '\u2019a-z]+\s+)/`.

@@ -110,7 +110,7 @@ impl From<NameInput> for Name {
             // the Rust API directly, so this has to be
             // removed at some point.
             NameInput::Literal { literal } => Name::Person(PersonName {
-                is_latin_cyrillic: is_latin_cyrillic(&literal),
+                is_latin_cyrillic: citeproc_unicode::has_romanesque_char(&literal),
                 family: Some(literal),
                 ..Default::default()
             }),
@@ -447,36 +447,65 @@ fn replace_apostrophes_mut(s: &mut String, strip_outer_quotes: bool) {
     *s = replaced.into_owned();
 }
 
-use crate::unicode::is_latin_cyrillic;
-
+/// Match `citeproc-js` `CSL.NameOutput.prototype._isRomanesque`:
+/// a personal name is Romanesque when its family name contains at least one
+/// `CSL.ROMANESQUE_REGEXP` character (Latin, Cyrillic, Greek, Arabic, Hebrew [excluding Vav],
+/// and Thai — excluding Devanagari and CJK). When `family` is absent/blank, fall back to `given`.
 fn pn_is_latin_cyrillic(pn: &PersonNameInput) -> bool {
-    pn.family.as_ref().map_or(true, |s| is_latin_cyrillic(s))
-        && pn.given.as_ref().map_or(true, |s| is_latin_cyrillic(s))
-        && pn.suffix.as_ref().map_or(true, |s| is_latin_cyrillic(s))
-        && pn
-            .non_dropping_particle
-            .as_ref()
-            .map_or(true, |s| is_latin_cyrillic(s))
-        && pn
-            .dropping_particle
-            .as_ref()
-            .map_or(true, |s| is_latin_cyrillic(s))
+    if let Some(family) = pn.family.as_deref().filter(|s| !s.trim().is_empty()) {
+        citeproc_unicode::has_romanesque_char(family)
+    } else if let Some(given) = pn.given.as_deref().filter(|s| !s.trim().is_empty()) {
+        citeproc_unicode::has_romanesque_char(given)
+    } else {
+        true
+    }
 }
 
 #[test]
 fn test_is_latin() {
-    let pn = PersonNameInput {
-        family: Some("강".into()),
-        given: Some("소라".into()),
-        ..Default::default()
-    };
-    assert!(!pn_is_latin_cyrillic(&pn));
-    let pn = PersonNameInput {
-        family: Some("Kang".into()),
-        given: Some("So-ra".into()),
-        ..Default::default()
-    };
-    assert!(pn_is_latin_cyrillic(&pn));
+    // Non-Romanesque: Korean, Japanese, Chinese, Devanagari
+    for (family, given) in [
+        ("강", "소라"),
+        ("山田", "太郎"),
+        ("张", "伟"),
+        ("शर्मा", "अमित"),
+        ("वर्मा", "प्रिया"),
+    ] {
+        let pn = PersonNameInput {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            ..Default::default()
+        };
+        assert!(
+            !pn_is_latin_cyrillic(&pn),
+            "expected non-Romanesque for {family} / {given}"
+        );
+    }
+
+    // Romanesque: Latin, Arabic (incl. harakat), Hebrew (incl. vav-initial), Thai, Greek, Cyrillic
+    for (family, given) in [
+        ("Kang", "So-ra"),
+        ("الحسن", "محمد"),
+        ("الحسن", "مُحَمَّد"),
+        ("الرازي", "أبو بكر"),
+        ("כהן", "דוד"),
+        ("לוי", "שרה"),
+        ("וייס", "ויקטור"),
+        ("สุขสม", "สมชาย"),
+        ("Ράις", "Μυρτώ"),
+        ("Иванов", "Иван"),
+        ("Nguyễn", "Văn Minh"),
+    ] {
+        let pn = PersonNameInput {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            ..Default::default()
+        };
+        assert!(
+            pn_is_latin_cyrillic(&pn),
+            "expected Romanesque for {family} / {given}"
+        );
+    }
 }
 
 #[test]

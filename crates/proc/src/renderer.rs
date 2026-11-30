@@ -731,29 +731,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
     }
 }
 
-/// Match citeproc-js `CSL.ROMANESQUE_REGEXP` (`load.js:683`):
-/// `[-0-9a-zA-Z\u0e01-\u0e5b\u00c0-\u017f\u0370-\u03ff\u0400-\u052f\u0590-\u05d4\u05d6-\u05ff\u1f00-\u1fff\u0600-\u06ff\u200c\u200d\u200e\u0218\u0219\u021a\u021b\u202a-\u202e]`.
-pub(crate) fn has_romanesque_char(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c,
-            '-' | '0'..='9'
-                | 'a'..='z'
-                | 'A'..='Z'
-                | '\u{00c0}'..='\u{017f}'
-                | '\u{0218}'..='\u{021b}'
-                | '\u{0370}'..='\u{03ff}'
-                | '\u{0400}'..='\u{052f}'
-                | '\u{0590}'..='\u{05d4}'
-                | '\u{05d6}'..='\u{05ff}'
-                | '\u{0600}'..='\u{06ff}'
-                | '\u{0e01}'..='\u{0e5b}'
-                | '\u{1f00}'..='\u{1fff}'
-                | '\u{200c}'..='\u{200e}'
-                | '\u{202a}'..='\u{202e}'
-        )
-    })
-}
+pub(crate) use citeproc_unicode::has_romanesque_char;
 
 /// Match citeproc-js (`queue.js:297-301`): strip `@font-style` (e.g. `italic`/`oblique`)
 /// on leaf text blobs containing no Romanesque characters (e.g. pure CJK titles/journals
@@ -1288,6 +1266,54 @@ mod phase4_renderer_tests {
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
             "日本公衆衛生雑誌 | <i>COVID-19 日本語研究</i> | <i>日本公衆衛生雑誌</i> | §"
+        );
+    }
+
+    #[test]
+    fn multilingual_scripts_leaf_italic_behavior() {
+        let mut db = MockProcessor::new();
+        let make = |id: &str, journal: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.ordinary.insert(Variable::ContainerTitle, journal.into());
+            r
+        };
+        db.insert_references(vec![
+            make("ar", "المجلة الطبية العربية"),
+            make("he", "כתב העת הישראלי לרפואה"),
+            make("th", "วารสารสาธารณสุขไทย"),
+            make("hi", "भारतीय चिकित्सा पत्रिका"),
+            make("zh", "中华流行病学杂志"),
+            make("ko", "대한예방의학회지"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <text variable="container-title" font-style="italic"/>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("ar"),
+                Cite::basic("he"),
+                Cite::basic("th"),
+                Cite::basic("hi"),
+                Cite::basic("zh"),
+                Cite::basic("ko"),
+            ],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        // Arabic, Hebrew, and Thai are Romanesque -> preserve leaf `<i>`.
+        // Devanagari, Chinese, and Korean are non-Romanesque -> suppress leaf `<i>`.
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "<i>المجلة الطبية العربية</i> | <i>כתב העת הישראלי לרפואה</i> | <i>วารสารสาธารณสุขไทย</i> | भारतीय चिकित्सा पत्रिका | 中华流行病学杂志 | 대한예방의학회지"
         );
     }
 
