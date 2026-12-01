@@ -332,26 +332,14 @@ fn merged_locale(db: &dyn LocaleDatabase, key: Lang) -> Arc<Locale> {
 
 use std::panic::RefUnwindSafe;
 
-cfg_if::cfg_if! {
-    if #[cfg(feature = "parallel")] {
-        /// Must be RefUnwindSafe because LocaleFetcher is typically stored in an Arc, and we want
-        /// to have citeproc::Processor be unwind safe as well. RefUnwindSafe basically means
-        /// safe to have a reference to in an Arc that crosses a catch_panic boundary.
-        pub trait LocaleFetcher: Send + Sync + RefUnwindSafe {
-            fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError>;
-            fn fetch_locale(&self, lang: &Lang) -> Option<Locale> {
-                let s = self.fetch_string(lang).ok()??;
-                Some((*parse_locale_cached(&s).ok()?).clone())
-            }
-        }
-    } else {
-        pub trait LocaleFetcher: RefUnwindSafe {
-            fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError>;
-            fn fetch_locale(&self, lang: &Lang) -> Option<Locale> {
-                let s = self.fetch_string(lang).ok()??;
-                Some((*parse_locale_cached(&s).ok()?).clone())
-            }
-        }
+/// Must be `Send + Sync + RefUnwindSafe` because `LocaleFetcher` is stored in an `Arc` inside
+/// `citeproc::Processor`, which must be `Send` (so document sessions can live in a `Mutex` shared
+/// across threads) and unwind-safe across `catch_unwind` boundaries.
+pub trait LocaleFetcher: Send + Sync + RefUnwindSafe {
+    fn fetch_string(&self, lang: &Lang) -> Result<Option<String>, LocaleFetchError>;
+    fn fetch_locale(&self, lang: &Lang) -> Option<Locale> {
+        let s = self.fetch_string(lang).ok()??;
+        Some((*parse_locale_cached(&s).ok()?).clone())
     }
 }
 

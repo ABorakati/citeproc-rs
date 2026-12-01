@@ -26,9 +26,9 @@ pub use self::zinc::{
     wrap_rtf_document, zinc_clear_cache, zinc_format_doc, zinc_format_doc_json, zinc_format_items,
     zinc_format_json, zinc_preview_items, zinc_preview_json, ZincBibMeta, ZincBibStyleFormat,
     ZincCiteCache, ZincDocBibEntryOut, ZincDocBibliographyOut, ZincDocCitationInput,
-    ZincDocCitationItemInput, ZincError, ZincFormatDocRequest, ZincFormatDocResponse,
-    ZincFormatRequest, ZincFormatResponse, ZincPreviewRequest, ZincPreviewResponse,
-    ZINC_RTF_HEADER,
+    ZincDocCitationItemInput, ZincDocSession, ZincDocUpdate, ZincError, ZincFormatDocRequest,
+    ZincFormatDocResponse, ZincFormatRequest, ZincFormatResponse, ZincPreviewRequest,
+    ZincPreviewResponse, ZINC_RTF_HEADER,
 };
 
 pub mod prelude {

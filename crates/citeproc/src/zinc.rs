@@ -12,17 +12,19 @@
 //!
 //! 100% pure Rust, zero filesystem access, and `wasm32-unknown-unknown`-compatible.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::TryFrom;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use citeproc_io::Reference;
+use citeproc_io::output::markup::Markup;
+use citeproc_io::{Cite, Reference};
+use citeproc_proc::db::ImplementationDetails;
 use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Style, StyleClass};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::SecondFieldAlign;
+use crate::api::{Cluster, ClusterPosition, SecondFieldAlign};
 use crate::engine::{
     BibliographyParams, ChainedLocaleFetcher, CiteInput, ClusterInput, Engine, EngineError,
     OutputFormatKind,
@@ -461,100 +463,36 @@ impl ZincCiteCache {
         &self,
         req: ZincFormatDocRequest,
     ) -> Result<ZincFormatDocResponse, ZincError> {
+        let opened = self.open_doc_engines(&req)?;
+        Ok(opened.response)
+    }
+
+    fn open_doc_engines(&self, req: &ZincFormatDocRequest) -> Result<OpenedDoc, ZincError> {
         let style = self.get_or_parse_style(&req.style_xml)?;
         let is_note = style.class == StyleClass::Note;
 
         // Reject duplicate citationIDs (matching `zn-cite/src/driver.rs`).
-        {
-            let mut seen_ids: HashSet<&str> = HashSet::with_capacity(req.citations.len());
-            for c in &req.citations {
-                if !seen_ids.insert(c.citation_id.as_str()) {
-                    return Err(ZincError::InvalidInput(format!(
-                        "duplicate citationID: {}",
-                        c.citation_id
-                    )));
-                }
-            }
-        }
+        validate_unique_citation_ids(req.citations.iter().map(|c| c.citation_id.as_str()))?;
 
         let fetcher = self.build_fetcher(&req.locales);
         let lang = non_empty_lang(&req.lang);
 
         // Convert all supplied items once, keyed by their exact CSL id from the map.
-        let mut refs_vec: Vec<Reference> = Vec::with_capacity(req.items.len());
-        let mut known_ids: HashSet<&str> = HashSet::with_capacity(req.items.len());
-        let mut item_keys: Vec<&String> = req.items.keys().collect();
-        item_keys.sort();
-        for id in item_keys {
-            let v = &req.items[id];
-            refs_vec.push(csl_json_value_to_reference_with_id(v, id));
-            known_ids.insert(id.as_str());
-        }
-
-        let mut clusters: Vec<ClusterInput> = Vec::with_capacity(req.citations.len());
-        let mut unsorted_cluster_ids: HashSet<String> = HashSet::new();
-        let mut cited_ids: HashSet<String> = HashSet::new();
-        let mut last_note: u32 = 0;
-
-        for c in &req.citations {
-            let mut c_items: Vec<CiteInput> = Vec::with_capacity(c.items.len());
-            for ci in &c.items {
-                if !known_ids.contains(ci.id.as_str()) {
-                    continue;
-                }
-                cited_ids.insert(ci.id.clone());
-                c_items.push(CiteInput {
-                    id: ci.id.clone(),
-                    locator: ci.locator.clone(),
-                    label: ci.label.clone(),
-                    prefix: ci.prefix.clone(),
-                    suffix: ci.suffix.clone(),
-                    suppress_author: ci.suppress_author && !ci.author_only,
-                    author_only: ci.author_only,
-                });
-            }
-            if c_items.is_empty() {
-                continue;
-            }
-
-            let note_index = if is_note {
-                let n = if c.note_index > 0 {
-                    c.note_index
-                } else {
-                    last_note + 1
-                };
-                last_note = last_note.max(n);
-                n
-            } else {
-                0
-            };
-
-            if c.unsorted {
-                unsorted_cluster_ids.insert(c.citation_id.clone());
-            }
-
-            let mut cluster = ClusterInput::new(Some(c.citation_id.clone()), c_items, note_index);
-            cluster.properties.unsorted = c.unsorted;
-            clusters.push(cluster);
-        }
+        let (refs_vec, known_ids) = convert_doc_items(&req.items);
+        let prepared = prepare_doc_clusters(&req.citations, &known_ids, is_note);
 
         // Deduplicated uncited items present in req.items and not already cited.
-        let mut uncited_filtered: Vec<String> = Vec::new();
-        if req.want_bibliography && style.bibliography.is_some() {
-            let mut seen_uncited: HashSet<&str> = HashSet::new();
-            for id in &req.uncited {
-                if !cited_ids.contains(id)
-                    && known_ids.contains(id.as_str())
-                    && seen_uncited.insert(id.as_str())
-                {
-                    uncited_filtered.push(id.clone());
-                }
-            }
-        }
+        let uncited_filtered = filter_doc_uncited(
+            &req.uncited,
+            &prepared.cited_ids,
+            &known_ids,
+            req.want_bibliography && style.bibliography.is_some(),
+        );
 
-        let need_unsorted = style.citation.sort.is_some() && !unsorted_cluster_ids.is_empty();
+        let need_unsorted =
+            style.citation.sort.is_some() && !prepared.unsorted_cluster_ids.is_empty();
         let unsorted_clusters = if need_unsorted {
-            Some(clusters.clone())
+            Some(prepared.clusters.clone())
         } else {
             None
         };
@@ -573,58 +511,57 @@ impl ZincCiteCache {
         engine.set_output_format(OutputFormatKind::Html);
         engine.update_items(refs_vec);
 
-        let rebuilt = engine.rebuild_processor_state(clusters, Some(&uncited_filtered))?;
+        let rebuilt =
+            engine.rebuild_processor_state(prepared.clusters, Some(&uncited_filtered))?;
         let mut citations_out: BTreeMap<String, String> = BTreeMap::new();
         for (cid, _, html) in rebuilt {
             citations_out.insert(cid, html);
         }
 
         // Handle per-citation `unsorted: true` when the style defines `<citation><sort>`.
-        if let (Some(u_clusters), Some(u_refs)) = (unsorted_clusters, unsorted_refs) {
-            let mut unsorted_style = (*style).clone();
-            unsorted_style.citation.sort = None;
-            let mut u_engine =
-                Engine::from_parsed_style(Arc::new(unsorted_style), lang, false, Some(fetcher))?;
-            u_engine.set_output_format(OutputFormatKind::Html);
-            u_engine.update_items(u_refs);
-            let u_rebuilt =
-                u_engine.rebuild_processor_state(u_clusters, Some(&uncited_filtered))?;
-            for (cid, _, html) in u_rebuilt {
-                if unsorted_cluster_ids.contains(&cid) {
-                    citations_out.insert(cid, html);
+        let unsorted_engine =
+            if let (Some(u_clusters), Some(u_refs)) = (unsorted_clusters, unsorted_refs) {
+                let mut u_engine = Engine::from_parsed_style(
+                    make_unsorted_style(&style),
+                    lang,
+                    false,
+                    Some(Arc::clone(&fetcher)),
+                )?;
+                u_engine.set_output_format(OutputFormatKind::Html);
+                u_engine.update_items(u_refs);
+                let u_rebuilt =
+                    u_engine.rebuild_processor_state(u_clusters, Some(&uncited_filtered))?;
+                for (cid, _, html) in u_rebuilt {
+                    if prepared.unsorted_cluster_ids.contains(&cid) {
+                        citations_out.insert(cid, html);
+                    }
                 }
-            }
-        }
+                Some(u_engine)
+            } else {
+                None
+            };
 
         let bibliography = if req.want_bibliography {
-            match engine.make_bibliography(None) {
-                Some(bib) if !bib.entries.is_empty() => {
-                    let bib_entries: Vec<ZincDocBibEntryOut> = bib
-                        .params
-                        .entry_ids
-                        .iter()
-                        .zip(bib.entries.iter())
-                        .map(|(ids, html)| ZincDocBibEntryOut {
-                            ids: ids.clone(),
-                            html: html.trim().to_owned(),
-                        })
-                        .collect();
-
-                    let params = ZincBibMeta::from_params(&bib.params);
-                    Some(ZincDocBibliographyOut {
-                        entries: bib_entries,
-                        params,
-                    })
-                }
-                _ => None,
-            }
+            build_doc_bibliography(&mut engine)
         } else {
             None
         };
 
-        Ok(ZincFormatDocResponse {
-            citations: citations_out,
-            bibliography,
+        Ok(OpenedDoc {
+            style,
+            is_note,
+            lang: lang.map(str::to_owned),
+            fetcher,
+            engine,
+            unsorted_engine,
+            known_ids,
+            active_clusters: prepared.active_clusters,
+            unsorted_cluster_ids: prepared.unsorted_cluster_ids,
+            applied_uncited: uncited_filtered,
+            response: ZincFormatDocResponse {
+                citations: citations_out,
+                bibliography,
+            },
         })
     }
 
@@ -1135,6 +1072,923 @@ impl ZincStylePreviewSample {
     pub fn insert_snapshot(&mut self, snapshot: ZincEnginePreviewSnapshot) {
         self.engines.insert(snapshot.engine.clone(), snapshot);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Document Session (Incremental Word-Processor Formatting)
+// ---------------------------------------------------------------------------
+
+/// What an edit changed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ZincDocUpdate {
+    /// citationID -> formatted HTML, in exactly the form `ZincFormatDocResponse.citations` uses,
+    /// for the citations whose text changed (the inserted/replaced one always included).
+    pub citations: HashMap<String, String>,
+    /// The whole bibliography when `want_bibliography` was true (same form as
+    /// `ZincFormatDocResponse.bibliography`), else None.
+    pub bibliography: Option<ZincDocBibliographyOut>,
+}
+
+/// A document kept open between edits: one engine, fed one change at a time.
+pub struct ZincDocSession {
+    /// `None` after a panic poisoned the session; all subsequent calls fail cleanly so
+    /// the caller can discard and rebuild the session from scratch.
+    inner: Option<SessionInner>,
+}
+
+#[allow(dead_code)]
+fn _assert_send() {
+    fn f<T: Send>() {}
+    f::<ZincDocSession>();
+}
+
+impl ZincDocSession {
+    /// Open a document: same input and same output as `zinc_format_doc(req)`, plus the session.
+    pub fn open(
+        req: ZincFormatDocRequest,
+    ) -> Result<(ZincDocSession, ZincFormatDocResponse), ZincError> {
+        run_panic_safe(|| Self::open_inner(req))
+    }
+
+    /// Insert a new citation or replace an existing one (matched by citationID), then put the
+    /// document's citations in `order`: every citationID in document order with its note index
+    /// (0 for in-text styles), the changed one included. `items`: item data (CSL-JSON, keyed by
+    /// id as in ZincFormatDocRequest.items) that is new or changed; insert/replace those references.
+    pub fn update_citation(
+        &mut self,
+        citation: ZincDocCitationInput,
+        order: &[(String, u32)],
+        items: HashMap<String, Value>,
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        self.with_inner(|inner| inner.update_citation(citation, order, items, want_bibliography))
+    }
+
+    /// Remove citations by citationID; `order` is the remaining citations as above.
+    pub fn remove_citations(
+        &mut self,
+        ids: &[String],
+        order: &[(String, u32)],
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        self.with_inner(|inner| inner.remove_citations(ids, order, want_bibliography))
+    }
+
+    /// Item data changed (or new items): replace those references; every citation whose text
+    /// changed is reported.
+    pub fn update_items(
+        &mut self,
+        items: HashMap<String, Value>,
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        self.with_inner(|inner| inner.update_items(items, want_bibliography))
+    }
+
+    /// Replace the list of item ids shown in the bibliography without being cited.
+    pub fn set_uncited(
+        &mut self,
+        uncited: Vec<String>,
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        self.with_inner(|inner| inner.set_uncited(uncited, want_bibliography))
+    }
+
+    /// The current bibliography (same form as in ZincFormatDocResponse).
+    pub fn bibliography(&mut self) -> Option<ZincDocBibliographyOut> {
+        let mut inner = self.inner.take()?;
+        match catch_unwind(AssertUnwindSafe(|| inner.bibliography())) {
+            Ok(bib) => {
+                self.inner = Some(inner);
+                bib
+            }
+            Err(_) => {
+                // Leave poisoned (`self.inner = None`) so later calls fail cleanly.
+                None
+            }
+        }
+    }
+
+    fn open_inner(
+        req: ZincFormatDocRequest,
+    ) -> Result<(ZincDocSession, ZincFormatDocResponse), ZincError> {
+        let opened = global_cache().open_doc_engines(&req)?;
+        let order: Vec<(String, u32)> = req
+            .citations
+            .iter()
+            .map(|c| (c.citation_id.clone(), c.note_index))
+            .collect();
+        let citations: HashMap<String, ZincDocCitationInput> = req
+            .citations
+            .into_iter()
+            .map(|c| (c.citation_id.clone(), c))
+            .collect();
+        let last_rendered: HashMap<String, String> = opened
+            .response
+            .citations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let inner = SessionInner {
+            style: opened.style,
+            is_note: opened.is_note,
+            lang: opened.lang,
+            fetcher: opened.fetcher,
+            engine: opened.engine,
+            unsorted_engine: opened.unsorted_engine,
+            known_ids: opened.known_ids,
+            citations,
+            active_clusters: opened.active_clusters,
+            unsorted_cluster_ids: opened.unsorted_cluster_ids,
+            order,
+            raw_uncited: req.uncited,
+            bibliography_active: req.want_bibliography,
+            applied_uncited: opened.applied_uncited,
+            last_rendered,
+        };
+        Ok((
+            ZincDocSession { inner: Some(inner) },
+            opened.response,
+        ))
+    }
+
+    /// Runs `f` on the live session state. A normal `Err` leaves the session usable; a panic
+    /// drops the potentially half-mutated engine and poisons the session for subsequent calls.
+    fn with_inner<T, F>(&mut self, f: F) -> Result<T, ZincError>
+    where
+        F: FnOnce(&mut SessionInner) -> Result<T, ZincError>,
+    {
+        let mut inner = self.inner.take().ok_or_else(|| {
+            ZincError::Internal("document session is poisoned after a previous panic".into())
+        })?;
+        match catch_unwind(AssertUnwindSafe(|| f(&mut inner))) {
+            Ok(result) => {
+                self.inner = Some(inner);
+                result
+            }
+            Err(payload) => Err(ZincError::Internal(panic_message(&*payload))),
+        }
+    }
+}
+
+struct OpenedDoc {
+    style: Arc<Style>,
+    is_note: bool,
+    lang: Option<String>,
+    fetcher: Arc<dyn citeproc_db::LocaleFetcher>,
+    engine: Engine,
+    unsorted_engine: Option<Engine>,
+    known_ids: BTreeSet<String>,
+    active_clusters: HashSet<String>,
+    unsorted_cluster_ids: HashSet<String>,
+    applied_uncited: Vec<String>,
+    response: ZincFormatDocResponse,
+}
+
+struct PreparedDocClusters {
+    clusters: Vec<ClusterInput>,
+    active_clusters: HashSet<String>,
+    unsorted_cluster_ids: HashSet<String>,
+    cited_ids: HashSet<String>,
+}
+
+struct SessionInner {
+    style: Arc<Style>,
+    is_note: bool,
+    lang: Option<String>,
+    fetcher: Arc<dyn citeproc_db::LocaleFetcher>,
+    engine: Engine,
+    /// Secondary engine with `style.citation.sort = None`, lazily created and kept in sync
+    /// incrementally only while `style.citation.sort.is_some()` and at least one active
+    /// citation has `unsorted: true`.
+    unsorted_engine: Option<Engine>,
+    /// Sorted set of all item IDs currently loaded into the engine(s).
+    known_ids: BTreeSet<String>,
+    /// Raw citation inputs keyed by `citationID`, retained so newly arriving items can
+    /// activate previously filtered citations and so `unsorted_engine` can be initialized lazily.
+    citations: HashMap<String, ZincDocCitationInput>,
+    /// Subset of `citations` that currently have at least one item in `known_ids` and are
+    /// inserted in the engine(s).
+    active_clusters: HashSet<String>,
+    /// Subset of `active_clusters` with `unsorted: true`.
+    unsorted_cluster_ids: HashSet<String>,
+    /// Current document order as `(citationID, raw_note_index)`.
+    order: Vec<(String, u32)>,
+    /// Raw uncited item IDs supplied by `open` or `set_uncited`.
+    raw_uncited: Vec<String>,
+    /// Whether uncited items are active in the engine(s). Starts equal to `req.want_bibliography`
+    /// on `open` (matching `format_doc_inner`) and stays `true` once `set_uncited`,
+    /// `bibliography()`, or any edit with `want_bibliography = true` runs.
+    bibliography_active: bool,
+    /// Filtered uncited list currently applied to the engine(s), used to avoid redundant
+    /// `update_uncited_items` calls.
+    applied_uncited: Vec<String>,
+    /// Last rendered HTML emitted for each active `citationID`.
+    last_rendered: HashMap<String, String>,
+}
+
+impl SessionInner {
+    fn need_unsorted_engine(&self) -> bool {
+        self.style.citation.sort.is_some() && !self.unsorted_cluster_ids.is_empty()
+    }
+
+    fn uses_unsorted_engine(&self, citation_id: &str) -> bool {
+        self.style.citation.sort.is_some() && self.unsorted_cluster_ids.contains(citation_id)
+    }
+
+    fn update_citation(
+        &mut self,
+        citation: ZincDocCitationInput,
+        order: &[(String, u32)],
+        items: HashMap<String, Value>,
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        let target_id = citation.citation_id.clone();
+
+        // Validate `order` up front so invalid input leaves engine state untouched.
+        validate_unique_citation_ids(order.iter().map(|(id, _)| id.as_str()))?;
+        let mut order_has_target = false;
+        for (cid_str, _) in order {
+            if cid_str == &target_id {
+                order_has_target = true;
+            } else if !self.citations.contains_key(cid_str) {
+                return Err(ZincError::InvalidInput(format!(
+                    "unknown citationID in order: {}",
+                    cid_str
+                )));
+            }
+        }
+        if !order_has_target {
+            return Err(ZincError::InvalidInput(format!(
+                "order must include updated citationID: {}",
+                target_id
+            )));
+        }
+
+        // 1. Insert/replace any new or updated references before resolving the citation.
+        let (mut force_ids, _) = self.upsert_items(items, Some(target_id.as_str()));
+
+        // 2. Insert or replace the target citation cluster.
+        let c_items = build_doc_cite_inputs(&citation.items, &self.known_ids);
+        let is_unsorted = citation.unsorted;
+        self.citations.insert(target_id.clone(), citation);
+
+        if c_items.is_empty() {
+            self.unsorted_cluster_ids.remove(&target_id);
+            self.last_rendered.remove(&target_id);
+            if self.active_clusters.remove(&target_id) {
+                self.engine.processor_mut().remove_cluster_str(&target_id);
+                if let Some(ref mut u_engine) = self.unsorted_engine {
+                    u_engine.processor_mut().remove_cluster_str(&target_id);
+                }
+            }
+        } else {
+            let cites: Vec<Cite<Markup>> = c_items.iter().map(CiteInput::to_cite).collect();
+            if let Some(ref mut u_engine) = self.unsorted_engine {
+                insert_cluster_into_engine(u_engine, &target_id, cites.clone());
+            }
+            insert_cluster_into_engine(&mut self.engine, &target_id, cites);
+            self.active_clusters.insert(target_id.clone());
+            if is_unsorted {
+                self.unsorted_cluster_ids.insert(target_id.clone());
+            } else {
+                self.unsorted_cluster_ids.remove(&target_id);
+            }
+            force_ids.push(target_id);
+        }
+
+        // 3. Remove any citations omitted from `order`, and drop `unsorted_engine` if no longer needed.
+        self.prune_omitted_from_order(order);
+        let need_unsorted = self.need_unsorted_engine();
+        if !need_unsorted {
+            self.unsorted_engine = None;
+        }
+
+        // 4. Put active clusters in document order with resolved note numbers.
+        self.order = order.to_vec();
+        apply_order_to_engine(
+            &mut self.engine,
+            &self.order,
+            &self.active_clusters,
+            self.is_note,
+        )?;
+        if let Some(ref mut u_engine) = self.unsorted_engine {
+            apply_order_to_engine(u_engine, &self.order, &self.active_clusters, self.is_note)?;
+        }
+
+        // 5. Sync uncited list.
+        if want_bibliography {
+            self.bibliography_active = true;
+        }
+        self.sync_uncited();
+
+        // 6. Lazily spin up `unsorted_engine` if this edit introduced the first unsorted citation.
+        let freshly_built_unsorted = if need_unsorted && self.unsorted_engine.is_none() {
+            Some(self.init_unsorted_engine()?)
+        } else {
+            None
+        };
+
+        // 7. Compute incremental citation diffs and optionally build the bibliography.
+        let citations = self.collect_citation_diffs(freshly_built_unsorted, &force_ids);
+        let bibliography = if want_bibliography {
+            build_doc_bibliography(&mut self.engine)
+        } else {
+            None
+        };
+
+        Ok(ZincDocUpdate {
+            citations,
+            bibliography,
+        })
+    }
+
+    fn remove_citations(
+        &mut self,
+        ids: &[String],
+        order: &[(String, u32)],
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        validate_unique_citation_ids(order.iter().map(|(id, _)| id.as_str()))?;
+        let removed_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        for (cid_str, _) in order {
+            if removed_set.contains(cid_str.as_str()) {
+                return Err(ZincError::InvalidInput(format!(
+                    "removed citationID still present in order: {}",
+                    cid_str
+                )));
+            }
+            if !self.citations.contains_key(cid_str) {
+                return Err(ZincError::InvalidInput(format!(
+                    "unknown citationID in order: {}",
+                    cid_str
+                )));
+            }
+        }
+
+        for id in ids {
+            self.remove_single_citation(id);
+        }
+        self.prune_omitted_from_order(order);
+
+        if !self.need_unsorted_engine() {
+            self.unsorted_engine = None;
+        }
+
+        self.order = order.to_vec();
+        apply_order_to_engine(
+            &mut self.engine,
+            &self.order,
+            &self.active_clusters,
+            self.is_note,
+        )?;
+        if let Some(ref mut u_engine) = self.unsorted_engine {
+            apply_order_to_engine(u_engine, &self.order, &self.active_clusters, self.is_note)?;
+        }
+
+        if want_bibliography {
+            self.bibliography_active = true;
+        }
+        self.sync_uncited();
+
+        let citations = self.collect_citation_diffs(None, &[]);
+        let bibliography = if want_bibliography {
+            build_doc_bibliography(&mut self.engine)
+        } else {
+            None
+        };
+
+        Ok(ZincDocUpdate {
+            citations,
+            bibliography,
+        })
+    }
+
+    fn update_items(
+        &mut self,
+        items: HashMap<String, Value>,
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        let (newly_activated, need_reorder) = self.upsert_items(items, None);
+
+        if need_reorder {
+            apply_order_to_engine(
+                &mut self.engine,
+                &self.order,
+                &self.active_clusters,
+                self.is_note,
+            )?;
+            if let Some(ref mut u_engine) = self.unsorted_engine {
+                apply_order_to_engine(u_engine, &self.order, &self.active_clusters, self.is_note)?;
+            }
+        }
+
+        if want_bibliography {
+            self.bibliography_active = true;
+        }
+        self.sync_uncited();
+
+        let freshly_built_unsorted =
+            if self.need_unsorted_engine() && self.unsorted_engine.is_none() {
+                Some(self.init_unsorted_engine()?)
+            } else {
+                None
+            };
+
+        let citations = self.collect_citation_diffs(freshly_built_unsorted, &newly_activated);
+        let bibliography = if want_bibliography {
+            build_doc_bibliography(&mut self.engine)
+        } else {
+            None
+        };
+
+        Ok(ZincDocUpdate {
+            citations,
+            bibliography,
+        })
+    }
+
+    fn set_uncited(
+        &mut self,
+        uncited: Vec<String>,
+        want_bibliography: bool,
+    ) -> Result<ZincDocUpdate, ZincError> {
+        self.raw_uncited = uncited;
+        self.bibliography_active = true;
+        self.sync_uncited();
+
+        let citations = self.collect_citation_diffs(None, &[]);
+        let bibliography = if want_bibliography {
+            build_doc_bibliography(&mut self.engine)
+        } else {
+            None
+        };
+
+        Ok(ZincDocUpdate {
+            citations,
+            bibliography,
+        })
+    }
+
+    fn bibliography(&mut self) -> Option<ZincDocBibliographyOut> {
+        if !self.bibliography_active
+            && !self.raw_uncited.is_empty()
+            && self.style.bibliography.is_some()
+        {
+            self.bibliography_active = true;
+            self.sync_uncited();
+        }
+        build_doc_bibliography(&mut self.engine)
+    }
+
+    /// Inserts or replaces references in the engine(s) and refreshes any existing citations
+    /// that referenced an item ID that was previously missing from `known_ids`.
+    ///
+    /// Returns `(newly_activated_citation_ids, need_reorder)`.
+    fn upsert_items(
+        &mut self,
+        items: HashMap<String, Value>,
+        skip_citation_id: Option<&str>,
+    ) -> (Vec<String>, bool) {
+        if items.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        let mut item_keys: Vec<&String> = items.keys().collect();
+        item_keys.sort();
+
+        let mut new_refs: Vec<Reference> = Vec::with_capacity(item_keys.len());
+        let mut newly_added_ids: HashSet<String> = HashSet::new();
+        for id in item_keys {
+            let v = &items[id];
+            new_refs.push(csl_json_value_to_reference_with_id(v, id));
+            if self.known_ids.insert(id.clone()) {
+                newly_added_ids.insert(id.clone());
+            }
+        }
+
+        if let Some(ref mut u_engine) = self.unsorted_engine {
+            u_engine.processor_mut().extend_references(new_refs.clone());
+        }
+        self.engine.processor_mut().extend_references(new_refs);
+
+        if newly_added_ids.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        let mut newly_activated: Vec<String> = Vec::new();
+        let mut need_reorder = false;
+
+        let affected_cids: Vec<String> = self
+            .citations
+            .iter()
+            .filter(|(cid_str, stored)| {
+                skip_citation_id != Some(cid_str.as_str())
+                    && stored
+                        .items
+                        .iter()
+                        .any(|ci| newly_added_ids.contains(&ci.id))
+            })
+            .map(|(cid_str, _)| cid_str.clone())
+            .collect();
+
+        for cid_str in affected_cids {
+            if let Some(stored) = self.citations.get(&cid_str) {
+                let c_items = build_doc_cite_inputs(&stored.items, &self.known_ids);
+                if c_items.is_empty() {
+                    continue;
+                }
+                let cites: Vec<Cite<Markup>> = c_items.iter().map(CiteInput::to_cite).collect();
+                if let Some(ref mut u_engine) = self.unsorted_engine {
+                    insert_cluster_into_engine(u_engine, &cid_str, cites.clone());
+                }
+                insert_cluster_into_engine(&mut self.engine, &cid_str, cites);
+                if self.active_clusters.insert(cid_str.clone()) {
+                    need_reorder = true;
+                    newly_activated.push(cid_str.clone());
+                }
+                if stored.unsorted {
+                    self.unsorted_cluster_ids.insert(cid_str);
+                }
+            }
+        }
+
+        (newly_activated, need_reorder)
+    }
+
+    fn prune_omitted_from_order(&mut self, order: &[(String, u32)]) {
+        let keep: HashSet<&str> = order.iter().map(|(id, _)| id.as_str()).collect();
+        let to_remove: Vec<String> = self
+            .citations
+            .keys()
+            .filter(|id| !keep.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in to_remove {
+            self.remove_single_citation(&id);
+        }
+    }
+
+    fn remove_single_citation(&mut self, id: &str) {
+        self.citations.remove(id);
+        self.unsorted_cluster_ids.remove(id);
+        self.last_rendered.remove(id);
+        if self.active_clusters.remove(id) {
+            self.engine.processor_mut().remove_cluster_str(id);
+            if let Some(ref mut u_engine) = self.unsorted_engine {
+                u_engine.processor_mut().remove_cluster_str(id);
+            }
+        }
+    }
+
+    fn current_cited_ids(&self) -> HashSet<String> {
+        let mut cited = HashSet::new();
+        for (cid_str, _) in &self.order {
+            if !self.active_clusters.contains(cid_str) {
+                continue;
+            }
+            if let Some(stored) = self.citations.get(cid_str) {
+                for ci in &stored.items {
+                    if self.known_ids.contains(ci.id.as_str()) {
+                        cited.insert(ci.id.clone());
+                    }
+                }
+            }
+        }
+        cited
+    }
+
+    fn sync_uncited(&mut self) {
+        let enabled = self.bibliography_active && self.style.bibliography.is_some();
+        let cited_ids = if enabled && !self.raw_uncited.is_empty() {
+            self.current_cited_ids()
+        } else {
+            HashSet::new()
+        };
+        let filtered =
+            filter_doc_uncited(&self.raw_uncited, &cited_ids, &self.known_ids, enabled);
+        if filtered != self.applied_uncited {
+            self.engine.update_uncited_items(&filtered);
+            if let Some(ref mut u_engine) = self.unsorted_engine {
+                u_engine.update_uncited_items(&filtered);
+            }
+            self.applied_uncited = filtered;
+        }
+    }
+
+    /// Lazily builds the secondary unsorted engine from references already loaded in the
+    /// primary engine and primes its diff baseline so subsequent edits stay incremental.
+    fn init_unsorted_engine(&mut self) -> Result<Vec<(String, u32, String)>, ZincError> {
+        let mut u_engine = Engine::from_parsed_style(
+            make_unsorted_style(&self.style),
+            self.lang.as_deref(),
+            false,
+            Some(Arc::clone(&self.fetcher)),
+        )?;
+        u_engine.set_output_format(OutputFormatKind::Html);
+
+        let mut u_refs = Vec::with_capacity(self.known_ids.len());
+        for id in &self.known_ids {
+            if let Some(refr) = self.engine.processor().get_reference(Atom::from(id.as_str())) {
+                u_refs.push((*refr).clone());
+            }
+        }
+        u_engine.update_items(u_refs);
+
+        let mut u_clusters = Vec::with_capacity(self.active_clusters.len());
+        let mut last_note: u32 = 0;
+        for (cid_str, raw_note) in &self.order {
+            if !self.active_clusters.contains(cid_str) {
+                continue;
+            }
+            if let Some(stored) = self.citations.get(cid_str) {
+                let c_items = build_doc_cite_inputs(&stored.items, &self.known_ids);
+                if c_items.is_empty() {
+                    continue;
+                }
+                let note_index = resolve_doc_note_index(self.is_note, *raw_note, &mut last_note);
+                let mut cluster = ClusterInput::new(Some(cid_str.clone()), c_items, note_index);
+                cluster.properties.unsorted = stored.unsorted;
+                u_clusters.push(cluster);
+            }
+        }
+
+        let u_rebuilt =
+            u_engine.rebuild_processor_state(u_clusters, Some(&self.applied_uncited))?;
+        self.unsorted_engine = Some(u_engine);
+        Ok(u_rebuilt)
+    }
+
+    fn collect_citation_diffs(
+        &mut self,
+        freshly_built_unsorted: Option<Vec<(String, u32, String)>>,
+        force_include_ids: &[String],
+    ) -> HashMap<String, String> {
+        let mut changed: HashMap<String, String> = HashMap::new();
+        let force_set: HashSet<&str> = force_include_ids.iter().map(String::as_str).collect();
+
+        // 1. Primary engine incremental diff (all citations rendered by the sorted style).
+        let primary_delta = compute_engine_deltas(&self.engine);
+        for (key, rendered) in primary_delta {
+            if !self.uses_unsorted_engine(&key) {
+                let is_forced = force_set.contains(key.as_str());
+                if is_forced || self.last_rendered.get(&key) != Some(&rendered) {
+                    self.last_rendered.insert(key.clone(), rendered.clone());
+                    changed.insert(key, rendered);
+                }
+            }
+        }
+
+        // 2. Unsorted engine diff (citations with `unsorted: true` when style sorts cites).
+        if let Some(rebuilt) = freshly_built_unsorted {
+            for (key, _, rendered) in rebuilt {
+                if self.uses_unsorted_engine(&key) {
+                    let is_forced = force_set.contains(key.as_str());
+                    if is_forced || self.last_rendered.get(&key) != Some(&rendered) {
+                        self.last_rendered.insert(key.clone(), rendered.clone());
+                        changed.insert(key, rendered);
+                    }
+                }
+            }
+        } else if let Some(u_delta) = self.unsorted_engine.as_ref().map(compute_engine_deltas) {
+            for (key, rendered) in u_delta {
+                if self.uses_unsorted_engine(&key) {
+                    let is_forced = force_set.contains(key.as_str());
+                    if is_forced || self.last_rendered.get(&key) != Some(&rendered) {
+                        self.last_rendered.insert(key.clone(), rendered.clone());
+                        changed.insert(key, rendered);
+                    }
+                }
+            }
+        }
+
+        // 3. Always include forced citation IDs (the inserted/replaced citation or newly
+        //    activated citations) if active, even when their HTML did not change or they
+        //    switched between the sorted and unsorted engines.
+        for target in force_include_ids {
+            if self.active_clusters.contains(target) && !changed.contains_key(target) {
+                let html = if self.uses_unsorted_engine(target) {
+                    self.unsorted_engine
+                        .as_ref()
+                        .and_then(|eng| eng.processor().get_cluster_str(target))
+                } else {
+                    self.engine.processor().get_cluster_str(target)
+                };
+                if let Some(html) = html {
+                    let rendered = html.as_str().to_owned();
+                    self.last_rendered.insert(target.clone(), rendered.clone());
+                    changed.insert(target.clone(), rendered);
+                }
+            }
+        }
+
+        changed
+    }
+}
+
+fn validate_unique_citation_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Result<(), ZincError> {
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            return Err(ZincError::InvalidInput(format!(
+                "duplicate citationID: {}",
+                id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn convert_doc_items(items: &HashMap<String, Value>) -> (Vec<Reference>, BTreeSet<String>) {
+    let mut refs_vec: Vec<Reference> = Vec::with_capacity(items.len());
+    let mut known_ids: BTreeSet<String> = BTreeSet::new();
+    let mut item_keys: Vec<&String> = items.keys().collect();
+    item_keys.sort();
+    for id in item_keys {
+        let v = &items[id];
+        refs_vec.push(csl_json_value_to_reference_with_id(v, id));
+        known_ids.insert(id.clone());
+    }
+    (refs_vec, known_ids)
+}
+
+fn build_doc_cite_inputs(
+    items: &[ZincDocCitationItemInput],
+    known_ids: &BTreeSet<String>,
+) -> Vec<CiteInput> {
+    let mut c_items: Vec<CiteInput> = Vec::with_capacity(items.len());
+    for ci in items {
+        if !known_ids.contains(ci.id.as_str()) {
+            continue;
+        }
+        c_items.push(CiteInput {
+            id: ci.id.clone(),
+            locator: ci.locator.clone(),
+            label: ci.label.clone(),
+            prefix: ci.prefix.clone(),
+            suffix: ci.suffix.clone(),
+            suppress_author: ci.suppress_author && !ci.author_only,
+            author_only: ci.author_only,
+        });
+    }
+    c_items
+}
+
+fn resolve_doc_note_index(is_note: bool, raw_note: u32, last_note: &mut u32) -> u32 {
+    if is_note {
+        let n = if raw_note > 0 {
+            raw_note
+        } else {
+            *last_note + 1
+        };
+        *last_note = (*last_note).max(n);
+        n
+    } else {
+        0
+    }
+}
+
+fn prepare_doc_clusters(
+    citations: &[ZincDocCitationInput],
+    known_ids: &BTreeSet<String>,
+    is_note: bool,
+) -> PreparedDocClusters {
+    let mut clusters: Vec<ClusterInput> = Vec::with_capacity(citations.len());
+    let mut active_clusters: HashSet<String> = HashSet::with_capacity(citations.len());
+    let mut unsorted_cluster_ids: HashSet<String> = HashSet::new();
+    let mut cited_ids: HashSet<String> = HashSet::new();
+    let mut last_note: u32 = 0;
+
+    for c in citations {
+        let c_items = build_doc_cite_inputs(&c.items, known_ids);
+        if c_items.is_empty() {
+            continue;
+        }
+        for ci in &c_items {
+            cited_ids.insert(ci.id.clone());
+        }
+        let note_index = resolve_doc_note_index(is_note, c.note_index, &mut last_note);
+        active_clusters.insert(c.citation_id.clone());
+        if c.unsorted {
+            unsorted_cluster_ids.insert(c.citation_id.clone());
+        }
+        let mut cluster = ClusterInput::new(Some(c.citation_id.clone()), c_items, note_index);
+        cluster.properties.unsorted = c.unsorted;
+        clusters.push(cluster);
+    }
+
+    PreparedDocClusters {
+        clusters,
+        active_clusters,
+        unsorted_cluster_ids,
+        cited_ids,
+    }
+}
+
+fn filter_doc_uncited(
+    uncited: &[String],
+    cited_ids: &HashSet<String>,
+    known_ids: &BTreeSet<String>,
+    enabled: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if !enabled {
+        return out;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for id in uncited {
+        if !cited_ids.contains(id)
+            && known_ids.contains(id.as_str())
+            && seen.insert(id.as_str())
+        {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+fn make_unsorted_style(style: &Style) -> Arc<Style> {
+    let mut unsorted_style = style.clone();
+    unsorted_style.citation.sort = None;
+    Arc::new(unsorted_style)
+}
+
+fn build_doc_bibliography(engine: &mut Engine) -> Option<ZincDocBibliographyOut> {
+    match engine.make_bibliography(None) {
+        Some(bib) if !bib.entries.is_empty() => {
+            let bib_entries: Vec<ZincDocBibEntryOut> = bib
+                .params
+                .entry_ids
+                .iter()
+                .zip(bib.entries.iter())
+                .map(|(ids, html)| ZincDocBibEntryOut {
+                    ids: ids.clone(),
+                    html: html.trim().to_owned(),
+                })
+                .collect();
+
+            let params = ZincBibMeta::from_params(&bib.params);
+            Some(ZincDocBibliographyOut {
+                entries: bib_entries,
+                params,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn doc_cluster_position(cid: citeproc_db::ClusterId, note_index: u32) -> ClusterPosition {
+    if note_index == 0 {
+        ClusterPosition::in_text(cid)
+    } else {
+        ClusterPosition::note(cid, note_index)
+    }
+}
+
+fn insert_cluster_into_engine(
+    engine: &mut Engine,
+    citation_id: &str,
+    cites: Vec<Cite<Markup>>,
+) {
+    let cid = engine.processor().cluster_id(citation_id);
+    engine
+        .processor_mut()
+        .insert_cluster(Cluster::new(cid, cites, None));
+}
+
+fn apply_order_to_engine(
+    engine: &mut Engine,
+    order: &[(String, u32)],
+    active_clusters: &HashSet<String>,
+    is_note: bool,
+) -> Result<(), ZincError> {
+    let mut positions = Vec::with_capacity(active_clusters.len());
+    let mut last_note: u32 = 0;
+    for (cid_str, raw_note) in order {
+        if !active_clusters.contains(cid_str) {
+            continue;
+        }
+        let note_index = resolve_doc_note_index(is_note, *raw_note, &mut last_note);
+        let cid = engine.processor().cluster_id(cid_str);
+        positions.push(doc_cluster_position(cid, note_index));
+    }
+    engine
+        .processor_mut()
+        .set_cluster_order_forgiving(&positions)
+        .map_err(EngineError::from)?;
+    Ok(())
+}
+
+/// Runs `Processor::compute()` (avoiding bibliography rendering when `want_bibliography` is false)
+/// and resolves each changed `ClusterId` back to its `citationID` string.
+fn compute_engine_deltas(engine: &Engine) -> Vec<(String, String)> {
+    let proc = engine.processor();
+    proc.compute()
+        .into_iter()
+        .filter_map(|(cid, html)| {
+            let cid_str = ImplementationDetails::lookup_cluster_id(proc, cid)?;
+            Some((cid_str.as_str().to_owned(), html.as_str().to_owned()))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1936,5 +2790,451 @@ mod tests {
         .text
         .unwrap();
         assert_eq!(cite.matches("Smith").count(), 2, "{}", cite);
+    }
+
+    const SAMPLE_DISAMB_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info>
+    <title>Mini Disamb</title>
+    <id>http://example.com/mini-disamb</id>
+    <updated>2026-01-01T00:00:00Z</updated>
+  </info>
+  <citation disambiguate-add-year-suffix="true">
+    <sort>
+      <key variable="author"/>
+    </sort>
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author">
+          <name form="short" and="symbol"/>
+        </names>
+        <date variable="issued">
+          <date-part name="year"/>
+        </date>
+      </group>
+    </layout>
+  </citation>
+  <bibliography hanging-indent="true" entry-spacing="0" line-spacing="2">
+    <sort>
+      <key variable="author"/>
+      <key variable="issued"/>
+      <key variable="title"/>
+    </sort>
+    <layout suffix=".">
+      <group delimiter=". ">
+        <names variable="author">
+          <name name-as-sort-order="all"/>
+        </names>
+        <date variable="issued" prefix="(" suffix=")">
+          <date-part name="year"/>
+        </date>
+        <text variable="title"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#;
+
+    const SAMPLE_NOTE_IBID_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <info>
+    <title>Mini Note Ibid</title>
+    <id>http://example.com/mini-note-ibid</id>
+    <updated>2026-01-01T00:00:00Z</updated>
+  </info>
+  <citation>
+    <layout delimiter="; " suffix=".">
+      <choose>
+        <if position="ibid">
+          <text value="Ibid"/>
+        </if>
+        <else-if position="subsequent">
+          <group delimiter=", ">
+            <names variable="author"><name form="short"/></names>
+            <text variable="title"/>
+            <text variable="first-reference-note-number" prefix="n "/>
+          </group>
+        </else-if>
+        <else>
+          <group delimiter=", ">
+            <names variable="author"><name/></names>
+            <text variable="title"/>
+          </group>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+
+    fn make_doc_cite(
+        citation_id: &str,
+        item_ids: &[&str],
+        note_index: u32,
+        unsorted: bool,
+    ) -> ZincDocCitationInput {
+        ZincDocCitationInput {
+            citation_id: citation_id.to_owned(),
+            note_index,
+            unsorted,
+            items: item_ids
+                .iter()
+                .map(|id| ZincDocCitationItemInput {
+                    id: (*id).to_owned(),
+                    locator: None,
+                    label: None,
+                    prefix: None,
+                    suffix: None,
+                    suppress_author: false,
+                    author_only: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn apply_doc_update(
+        rendered: &mut BTreeMap<String, String>,
+        removed: &[String],
+        update: &ZincDocUpdate,
+    ) {
+        for id in removed {
+            rendered.remove(id);
+        }
+        for (k, v) in &update.citations {
+            rendered.insert(k.clone(), v.clone());
+        }
+    }
+
+    #[test]
+    fn zinc_doc_session_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ZincDocSession>();
+    }
+
+    #[test]
+    fn zinc_doc_session_incremental_edits_match_format_doc() {
+        let mut all_items: HashMap<String, Value> = HashMap::new();
+        all_items.insert("ART01".into(), sample_article());
+        all_items.insert("BOOK01".into(), sample_book());
+
+        let c1 = make_doc_cite("c1", &["ART01"], 0, false);
+        let open_req = ZincFormatDocRequest {
+            style_xml: SAMPLE_DISAMB_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1.clone()],
+            items: all_items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: true,
+        };
+        let expected_open = zinc_format_doc(open_req.clone()).unwrap();
+        let (mut session, open_resp) = ZincDocSession::open(open_req).unwrap();
+        assert_eq!(open_resp, expected_open);
+
+        let mut rendered = open_resp.citations;
+
+        // 1. Insert c2 citing a second Smith & Jones 2020 paper -> triggers year suffixes on both c1 and c2.
+        let mut art02 = sample_article();
+        art02["id"] = json!("ART02");
+        art02["title"] = json!("Second paper on surgery");
+        all_items.insert("ART02".into(), art02.clone());
+
+        let c2 = make_doc_cite("c2", &["ART02"], 0, false);
+        let mut delta_items = HashMap::new();
+        delta_items.insert("ART02".into(), art02.clone());
+        let order_12 = vec![("c1".to_owned(), 0), ("c2".to_owned(), 0)];
+        let upd1 = session
+            .update_citation(c2.clone(), &order_12, delta_items, true)
+            .unwrap();
+        assert!(upd1.citations.contains_key("c1"));
+        assert!(upd1.citations.contains_key("c2"));
+        apply_doc_update(&mut rendered, &[], &upd1);
+
+        let fresh1 = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_DISAMB_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1.clone(), c2.clone()],
+            items: all_items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .unwrap();
+        assert_eq!(rendered, fresh1.citations);
+        assert_eq!(upd1.bibliography, fresh1.bibliography);
+
+        // 2. Replacing c2 with unchanged content still reports c2, and skips bibliography when false.
+        let upd_noop = session
+            .update_citation(c2.clone(), &order_12, HashMap::new(), false)
+            .unwrap();
+        assert_eq!(upd_noop.citations.len(), 1);
+        assert_eq!(upd_noop.citations.get("c2"), rendered.get("c2"));
+        assert!(upd_noop.bibliography.is_none());
+
+        // 3. Updating ART02's year removes year-suffix disambiguation on both citations.
+        let mut art02_2021 = art02;
+        art02_2021["issued"] = json!({ "date-parts": [[2021]] });
+        all_items.insert("ART02".into(), art02_2021.clone());
+        let mut changed_items = HashMap::new();
+        changed_items.insert("ART02".into(), art02_2021);
+        let upd2 = session.update_items(changed_items, true).unwrap();
+        assert!(upd2.citations.contains_key("c1"));
+        assert!(upd2.citations.contains_key("c2"));
+        apply_doc_update(&mut rendered, &[], &upd2);
+
+        let fresh2 = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_DISAMB_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1.clone(), c2.clone()],
+            items: all_items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .unwrap();
+        assert_eq!(rendered, fresh2.citations);
+        assert_eq!(upd2.bibliography, fresh2.bibliography);
+
+        // 4. Add uncited BOOK01 and verify both update.bibliography and session.bibliography().
+        let upd3 = session
+            .set_uncited(vec!["BOOK01".to_owned()], true)
+            .unwrap();
+        apply_doc_update(&mut rendered, &[], &upd3);
+        let fresh3 = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_DISAMB_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1.clone(), c2],
+            items: all_items.clone(),
+            uncited: vec!["BOOK01".to_owned()],
+            want_bibliography: true,
+        })
+        .unwrap();
+        assert_eq!(rendered, fresh3.citations);
+        assert_eq!(upd3.bibliography, fresh3.bibliography);
+        assert_eq!(session.bibliography(), fresh3.bibliography);
+
+        // 5. Remove c2 -> bibliography keeps ART01 (cited) + BOOK01 (uncited) and drops ART02.
+        let removed = vec!["c2".to_owned()];
+        let upd4 = session
+            .remove_citations(&removed, &[("c1".to_owned(), 0)], true)
+            .unwrap();
+        apply_doc_update(&mut rendered, &removed, &upd4);
+        let fresh4 = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_DISAMB_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1],
+            items: all_items,
+            uncited: vec!["BOOK01".to_owned()],
+            want_bibliography: true,
+        })
+        .unwrap();
+        assert_eq!(rendered, fresh4.citations);
+        assert_eq!(upd4.bibliography, fresh4.bibliography);
+    }
+
+    #[test]
+    fn zinc_doc_session_numeric_renumbering_and_note_ibid() {
+        let mut items: HashMap<String, Value> = HashMap::new();
+        items.insert("ART01".into(), sample_article());
+        items.insert("BOOK01".into(), sample_book());
+
+        // Numeric style: inserting at front renumbers existing citations.
+        let c1 = make_doc_cite("c1", &["ART01"], 0, false);
+        let c2 = make_doc_cite("c2", &["BOOK01"], 0, false);
+        let (mut num_session, open_num) = ZincDocSession::open(ZincFormatDocRequest {
+            style_xml: SAMPLE_NUMERIC_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1.clone(), c2.clone()],
+            items: items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .unwrap();
+        let mut num_rendered = open_num.citations;
+        let c0 = make_doc_cite("c0", &["BOOK01"], 0, false);
+        let num_upd = num_session
+            .update_citation(
+                c0.clone(),
+                &[
+                    ("c0".to_owned(), 0),
+                    ("c1".to_owned(), 0),
+                    ("c2".to_owned(), 0),
+                ],
+                HashMap::new(),
+                true,
+            )
+            .unwrap();
+        apply_doc_update(&mut num_rendered, &[], &num_upd);
+        let fresh_num = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_NUMERIC_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c0, c1, c2],
+            items: items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .unwrap();
+        assert_eq!(num_rendered, fresh_num.citations);
+        assert_eq!(num_upd.bibliography, fresh_num.bibliography);
+
+        // Note style: inserting between n1 and n2 breaks ibid on n2; removing restores ibid.
+        let n1 = make_doc_cite("n1", &["ART01"], 1, false);
+        let n2 = make_doc_cite("n2", &["ART01"], 2, false);
+        let (mut note_session, open_note) = ZincDocSession::open(ZincFormatDocRequest {
+            style_xml: SAMPLE_NOTE_IBID_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![n1.clone(), n2.clone()],
+            items: items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: false,
+        })
+        .unwrap();
+        assert_eq!(open_note.citations.get("n2").map(String::as_str), Some("Ibid."));
+        let mut note_rendered = open_note.citations;
+
+        let n_mid = make_doc_cite("n_mid", &["BOOK01"], 2, false);
+        let upd_mid = note_session
+            .update_citation(
+                n_mid.clone(),
+                &[
+                    ("n1".to_owned(), 1),
+                    ("n_mid".to_owned(), 2),
+                    ("n2".to_owned(), 3),
+                ],
+                HashMap::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!upd_mid.citations.contains_key("n1"));
+        assert!(upd_mid.citations.contains_key("n_mid"));
+        assert!(upd_mid.citations.contains_key("n2"));
+        apply_doc_update(&mut note_rendered, &[], &upd_mid);
+
+        let n2_shifted = make_doc_cite("n2", &["ART01"], 3, false);
+        let fresh_note_mid = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_NOTE_IBID_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![n1.clone(), n_mid, n2_shifted],
+            items: items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: false,
+        })
+        .unwrap();
+        assert_eq!(note_rendered, fresh_note_mid.citations);
+
+        let removed_mid = vec!["n_mid".to_owned()];
+        let upd_back = note_session
+            .remove_citations(
+                &removed_mid,
+                &[("n1".to_owned(), 1), ("n2".to_owned(), 2)],
+                false,
+            )
+            .unwrap();
+        assert!(!upd_back.citations.contains_key("n1"));
+        assert_eq!(upd_back.citations.get("n2").map(String::as_str), Some("Ibid."));
+        apply_doc_update(&mut note_rendered, &removed_mid, &upd_back);
+        let fresh_note_back = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_NOTE_IBID_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![n1, n2],
+            items,
+            uncited: Vec::new(),
+            want_bibliography: false,
+        })
+        .unwrap();
+        assert_eq!(note_rendered, fresh_note_back.citations);
+    }
+
+    #[test]
+    fn zinc_doc_session_unsorted_toggle_and_validation_errors() {
+        let mut items: HashMap<String, Value> = HashMap::new();
+        items.insert("ART01".into(), sample_article());
+        items.insert("BOOK01".into(), sample_book());
+
+        // Sorted style: Schwartz comes before Smith when sorted, Smith first when unsorted.
+        let c1_sorted = make_doc_cite("c1", &["ART01", "BOOK01"], 0, false);
+        let (mut session, open_resp) = ZincDocSession::open(ZincFormatDocRequest {
+            style_xml: SAMPLE_DISAMB_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1_sorted.clone()],
+            items: items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .unwrap();
+        let sorted_html = open_resp.citations["c1"].clone();
+        assert!(sorted_html.find("Schwartz").unwrap() < sorted_html.find("Smith").unwrap());
+
+        let c1_unsorted = make_doc_cite("c1", &["ART01", "BOOK01"], 0, true);
+        let upd_unsorted = session
+            .update_citation(
+                c1_unsorted.clone(),
+                &[("c1".to_owned(), 0)],
+                HashMap::new(),
+                true,
+            )
+            .unwrap();
+        let fresh_unsorted = zinc_format_doc(ZincFormatDocRequest {
+            style_xml: SAMPLE_DISAMB_STYLE.into(),
+            locales: HashMap::new(),
+            lang: "en-US".into(),
+            citations: vec![c1_unsorted],
+            items: items.clone(),
+            uncited: Vec::new(),
+            want_bibliography: true,
+        })
+        .unwrap();
+        assert_eq!(
+            upd_unsorted.citations.get("c1"),
+            fresh_unsorted.citations.get("c1")
+        );
+        let unsorted_html = upd_unsorted.citations["c1"].clone();
+        assert!(unsorted_html.find("Smith").unwrap() < unsorted_html.find("Schwartz").unwrap());
+
+        // Toggle back to sorted.
+        let upd_resorted = session
+            .update_citation(
+                c1_sorted.clone(),
+                &[("c1".to_owned(), 0)],
+                HashMap::new(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(upd_resorted.citations.get("c1"), Some(&sorted_html));
+
+        // Validation errors do not poison the session.
+        let dup_err = session
+            .update_citation(
+                c1_sorted.clone(),
+                &[("c1".to_owned(), 0), ("c1".to_owned(), 0)],
+                HashMap::new(),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(dup_err, ZincError::InvalidInput(_)));
+
+        let unknown_err = session
+            .update_citation(
+                c1_sorted,
+                &[("c1".to_owned(), 0), ("missing".to_owned(), 0)],
+                HashMap::new(),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(unknown_err, ZincError::InvalidInput(_)));
+
+        // Session remains usable after validation errors.
+        assert!(session.bibliography().is_some());
     }
 }
