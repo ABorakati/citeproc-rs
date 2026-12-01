@@ -79,7 +79,7 @@ pub use names::{DisambName, DisambNameData};
 pub use ref_context::{RefContext, MAX_DISAMB_COUNT};
 
 pub use finite_automata::{
-    CachedNfa, Dfa, EdgeData, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES,
+    CachedNfa, Dfa, EdgeData, FirstEdges, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES,
 };
 
 use crate::choose::CondChecker;

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::cluster;
 use crate::disamb::names::NameDisambPass;
 use crate::disamb::{
-    CachedNfa, Dfa, DirectNfaKey, DisambName, DisambNameData, EdgeData, FreeCondSets,
+    CachedNfa, Dfa, DirectNfaKey, DisambName, DisambNameData, EdgeData, FirstEdges, FreeCondSets,
     StyleDirectDeps,
 };
 use crate::prelude::*;
@@ -46,6 +46,13 @@ pub trait IrDatabase:
     fn ref_dfa(&self, key: Atom) -> Option<Arc<Dfa>>;
     #[salsa::transparent]
     fn all_ref_dfas(&self) -> Arc<FnvHashMap<Atom, Arc<Dfa>>>;
+    /// For every disambiguation participant, what a cite's first edge must be for its DFA to
+    /// accept the cite. Matching a cite against every reference (`is_unambiguous`,
+    /// `refs_accepting_cite`) skips the references that fail this test, which is most of them, so
+    /// a document of N references no longer runs N full matches per cite.
+    fn ref_first_edges(&self) -> Arc<FnvHashMap<Atom, FirstEdges>>;
+    /// Whether any participant's DFA exceeded its budget (asked once per cite otherwise).
+    fn any_ref_dfa_exceeded(&self) -> bool;
 
     /// Static summary of dynamic citation-context dependencies and whether any
     /// `disambiguate="true"`/`"false"` condition exists in `<citation>` or `<bibliography>`.
@@ -378,6 +385,27 @@ fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     } else {
         None
     }
+}
+
+fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, FirstEdges>> {
+    let map = db
+        .disamb_participants()
+        .iter()
+        .filter_map(|key| db.ref_dfa(key.clone()).map(|d| (key.clone(), d.first_edges())))
+        .collect();
+    Arc::new(map)
+}
+
+fn any_ref_dfa_exceeded(db: &dyn IrDatabase) -> bool {
+    db.disamb_participants()
+        .iter()
+        .any(|k| db.ref_dfa(k.clone()).map_or(false, |d| d.exceeded_budget))
+}
+
+/// Whether reference `k` passes the first-edge test for a cite whose stream starts with `first`.
+/// A reference with no DFA never matches (`ref_matches_cite_edges` returns false for it).
+fn may_match(first_edges: &FnvHashMap<Atom, FirstEdges>, k: &Atom, first: Option<&EdgeData>) -> bool {
+    first_edges.get(k).map_or(false, |fe| fe.may_start(first))
 }
 
 fn all_ref_dfas(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<Dfa>>> {
@@ -832,6 +860,8 @@ fn is_unambiguous(
     } else {
         None
     };
+    let first_edges = db.ref_first_edges();
+    let first = edges.first();
 
     for k in participants.iter() {
         if k == self_id {
@@ -841,6 +871,9 @@ fn is_unambiguous(
             if !first_notes.get(k).map_or(false, |ns| ns.contains(&frnn)) {
                 continue;
             }
+        }
+        if !may_match(&first_edges, k, first) {
+            continue;
         }
         if ref_matches_cite_edges(db, k, &edges, cite_ctx) {
             return false;
@@ -873,6 +906,8 @@ fn refs_accepting_cite(
     } else {
         None
     };
+    let first_edges = db.ref_first_edges();
+    let first = edges.first();
 
     let ret: Vec<Atom> = participants
         .iter()
@@ -883,6 +918,9 @@ fn refs_accepting_cite(
                         return None;
                     }
                 }
+            }
+            if !may_match(&first_edges, k, first) {
+                return None;
             }
             let acc = ref_matches_cite_edges(db, k, &edges, cite_ctx);
             if log_enabled!(log::Level::Trace) && k != ref_id && acc {
@@ -1520,10 +1558,7 @@ fn ir_gen2_matching_refs(db: &dyn IrDatabase, id: CiteId) -> Arc<Vec<Atom>> {
     let gndr = style.citation.givenname_disambiguation_rule;
     let cite = id.lookup(db);
     let gen2 = db.ir_gen2_add_given_name(id);
-    let any_exceeded = db
-        .disamb_participants()
-        .iter()
-        .any(|k| db.ref_dfa(k.clone()).map_or(false, |d| d.exceeded_budget));
+    let any_exceeded = db.any_ref_dfa_exceeded();
     let refs = if any_exceeded {
         let locale = db.default_locale();
         let position = match db.lookup_cite(id) {

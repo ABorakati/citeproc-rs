@@ -174,6 +174,76 @@ pub struct Dfa {
     pub exceeded_budget: bool,
 }
 
+/// What a cite's first edge must look like for [`Dfa::accepts_data`] to accept it: a cheap test
+/// that rules out most references before the full match.
+///
+/// `accepts_data` reads the first edge of the stream against the edges leaving the start state.
+/// An `Output(t)` edge is consumed by an `Output(w)` edge with `w == t`, or by a non-empty `w`
+/// that `t` starts with; any other edge only by an equal edge. An empty stream is accepted only
+/// when the start state accepts. So a reference whose start edges cannot consume the first edge
+/// can never accept the stream (in an author-date style: a reference whose names cannot begin the
+/// cite's text, such as "Jones" for a cite reading "Smith").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FirstEdges {
+    /// The text of the `Output` edges leaving the start state.
+    outputs: Vec<String>,
+    /// The other (non-`Output`) edges leaving the start state.
+    tokens: Vec<EdgeData>,
+    /// Matching does not go through the DFA's start edges (fallback NFA, over budget, accepting
+    /// start state): every stream must get the full test.
+    always: bool,
+}
+
+impl FirstEdges {
+    /// False only when no stream starting with `first` can be accepted: exactly the first step of
+    /// [`Dfa::accepts_data`].
+    pub fn may_start(&self, first: Option<&EdgeData>) -> bool {
+        if self.always {
+            return true;
+        }
+        match first {
+            // empty stream: only an accepting start state accepts it, which sets `always`
+            None => false,
+            Some(EdgeData::Output(t)) => {
+                let t = t.as_str();
+                self.outputs
+                    .iter()
+                    .any(|w| w == t || (!w.is_empty() && t.starts_with(w.as_str())))
+            }
+            Some(other) => self.tokens.contains(other),
+        }
+    }
+}
+
+impl Dfa {
+    /// See [`FirstEdges`].
+    pub fn first_edges(&self) -> FirstEdges {
+        let mut fe = FirstEdges::default();
+        if self.fallback_nfa.is_some()
+            || self.exceeded_budget
+            || self.accepting.contains(&self.start)
+        {
+            fe.always = true;
+            return fe;
+        }
+        for edge in self.graph.edges(self.start) {
+            match edge.weight() {
+                EdgeData::Output(w) => {
+                    if !fe.outputs.iter().any(|o| o == w.as_str()) {
+                        fe.outputs.push(w.as_str().to_owned());
+                    }
+                }
+                other => {
+                    if !fe.tokens.contains(other) {
+                        fe.tokens.push(other.clone());
+                    }
+                }
+            }
+        }
+        fe
+    }
+}
+
 /// We have to have an Eq impl so Dfa can be returned from a salsa query.
 /// this compares each graph bit-for-bit.
 impl std::cmp::Eq for Dfa {}
