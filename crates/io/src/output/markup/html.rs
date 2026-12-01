@@ -6,6 +6,7 @@
 
 use super::{FormatOptions, InlineElement, MarkupWriter, MaybeTrimStart};
 use crate::output::micro_html::MicroNode;
+use crate::output::superscript::citeproc_js_superscript;
 use crate::output::FormatCmd;
 use crate::String;
 use core::fmt::{self, Write};
@@ -15,7 +16,6 @@ use url::Url;
 pub struct HtmlWriter<'a> {
     dest: &'a mut String,
     options: FormatOptions,
-    after_block: bool,
     depth: usize,
     trim_trailing_div_space: bool,
 }
@@ -25,26 +25,20 @@ impl<'a> HtmlWriter<'a> {
         HtmlWriter {
             dest,
             options,
-            after_block: false,
             depth: 0,
             trim_trailing_div_space: false,
         }
     }
+}
 
-    fn flush_after_block_before_text(&mut self, text: &str) {
-        if self.after_block && !text.is_empty() {
-            self.after_block = false;
-            if !text.starts_with(|c: char| c.is_whitespace()) {
-                self.dest.push('\n');
-            }
-        }
-    }
-
-    fn flush_after_block_before_inline_tag(&mut self) {
-        if self.after_block {
-            self.after_block = false;
-            self.dest.push('\n');
-        }
+/// The whitespace citeproc-js's HTML format writes around each display div
+/// (`CSL.Output.Formats.html["@display/*"]`), as (before the open tag, after the close tag).
+fn display_whitespace(cmd: FormatCmd) -> (&'static str, &'static str) {
+    match cmd {
+        FormatCmd::DisplayBlock => ("\n\n    ", "\n"),
+        FormatCmd::DisplayLeftMargin => ("\n    ", ""),
+        FormatCmd::DisplayRightInline | FormatCmd::DisplayIndent => ("", "\n  "),
+        _ => ("", ""),
     }
 }
 
@@ -53,30 +47,11 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         self.dest
     }
     fn write_escaped(&mut self, text: &str) {
-        self.flush_after_block_before_text(text);
         write!(self.dest, "{}", escape_html(text)).unwrap();
     }
     fn stack_preorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter() {
-            let is_display = matches!(
-                *cmd,
-                FormatCmd::DisplayBlock
-                    | FormatCmd::DisplayIndent
-                    | FormatCmd::DisplayLeftMargin
-                    | FormatCmd::DisplayRightInline
-            );
-            if is_display {
-                self.after_block = false;
-                if *cmd == FormatCmd::DisplayBlock
-                    && !self.dest.is_empty()
-                    && !self.dest.ends_with('>')
-                    && !self.dest.ends_with(|c: char| c.is_whitespace())
-                {
-                    self.dest.push('\n');
-                }
-            } else {
-                self.flush_after_block_before_inline_tag();
-            }
+            self.dest.push_str(display_whitespace(*cmd).0);
             let tag = cmd.html_tag(&self.options);
             self.dest.push_str("<");
             self.dest.push_str(tag.0);
@@ -98,12 +73,7 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
             self.dest.push_str("</");
             self.dest.push_str(tag.0);
             self.dest.push_str(">");
-            if matches!(
-                *cmd,
-                FormatCmd::DisplayBlock | FormatCmd::DisplayIndent | FormatCmd::DisplayRightInline
-            ) {
-                self.after_block = true;
-            }
+            self.dest.push_str(display_whitespace(*cmd).1);
         }
     }
 
@@ -194,7 +164,6 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
                 self.write_escaped(localized.closing(*is_inner));
             }
             Linked(link) => {
-                self.flush_after_block_before_inline_tag();
                 self.write_link(r#"<a href=""#, link, r#"">"#, "</a>", self.options)
             }
         }
@@ -255,11 +224,6 @@ enum Encodable<'a> {
 
 /// Try to gobble up as many non-escaping characters as possible.
 fn scan_encodable_attr<'a>(remain: &'a str) -> IResult<&'a str, Encodable<'a>> {
-    scan_encodable(remain)
-}
-
-/// Try to gobble up as many non-escaping characters as possible.
-fn scan_encodable<'a>(remain: &'a str) -> IResult<&'a str, Encodable<'a>> {
     nbc::take_till1(|x| matches!(x, '<' | '>' | '&' | '"' | '\''))
         .map(Encodable::Chunk)
         .or(nbc::tag("<").map(|_| Encodable::Esc("&lt;")))
@@ -274,14 +238,36 @@ struct HtmlEscaper<'a> {
     text: &'a str,
 }
 
+/// JavaScript's `\s` (ECMAScript WhiteSpace and LineTerminator).
+fn is_js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
+    )
+}
+
+/// Escapes text exactly as citeproc-js's HTML `text_escape` does: `&`, `<` and `>` become
+/// the numeric entities `&#38;`, `&#60;` and `&#62;`, quote marks stay as they are, and each
+/// pair of whitespace characters (`/\s\s/g`, left to right) becomes a no-break space and a space,
+/// and each Unicode superscript character in citeproc-js's table becomes its own `<sup>` element.
 impl fmt::Display for HtmlEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut remain = self.text;
-        while let Ok((rest, chunk)) = scan_encodable(remain) {
-            remain = rest;
-            match chunk {
-                Encodable::Chunk(s) => f.write_str(s)?,
-                Encodable::Esc(s) => f.write_str(s)?,
+        let mut chars = self.text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '&' => f.write_str("&#38;")?,
+                '<' => f.write_str("&#60;")?,
+                '>' => f.write_str("&#62;")?,
+                c if is_js_space(c) && chars.peek().copied().map_or(false, is_js_space) => {
+                    chars.next();
+                    f.write_str("\u{A0} ")?;
+                }
+                c => match citeproc_js_superscript(c) {
+                    Some(sup) => write!(f, "<sup>{}</sup>", sup)?,
+                    None => f.write_char(c)?,
+                },
             }
         }
         Ok(())
@@ -333,16 +319,35 @@ mod tests {
         );
         assert_eq!(
             fmt.output(built, false),
-            "[En ligne]. &lt;http://zotero.org/support/quick_start_guide&gt;. "
+            "[En ligne]. &#60;http://zotero.org/support/quick_start_guide&#62;. "
         );
 
         // Pre-encoded entities in micro-HTML text are decoded by html5ever and
-        // encoded once on HTML output (never `&amp;lt;`).
+        // encoded once on HTML output (never `&#38;#60;`), as citeproc-js's numeric entities.
         let ingested = fmt.ingest("&lt;tag&gt; &amp; &#60;ok&#62;", &Default::default());
         assert_eq!(
             fmt.output(ingested, false),
-            "&lt;tag&gt; &amp; &lt;ok&gt;"
+            "&#60;tag&#62; &#38; &#60;ok&#62;"
         );
+    }
+
+    #[test]
+    fn test_text_escape_matches_citeproc_js() {
+        let fmt = Markup::test_html();
+        // citeproc-js text_escape: numeric entities for & < >, quotes untouched,
+        // each pair of whitespace characters becomes a no-break space and a space.
+        assert_eq!(
+            fmt.output(fmt.plain("Smith & Jones <x> \"q\" O'Brien"), false),
+            "Smith &#38; Jones &#60;x&#62; \"q\" O'Brien"
+        );
+        assert_eq!(fmt.output(fmt.plain("a  b   c"), false), "a\u{A0} b\u{A0}  c");
+        // Superscript characters become one <sup> each (fields and terms alike); subscripts stay.
+        let ingested = fmt.ingest("1ʳᵉ édition H₂O x²³ ᶜ", &Default::default());
+        assert_eq!(
+            fmt.output(ingested, false),
+            "1<sup>r</sup><sup>e</sup> édition H₂O x<sup>2</sup><sup>3</sup> ᶜ"
+        );
+        assert_eq!(fmt.output(fmt.plain("1ᵉʳ"), false), "1<sup>e</sup><sup>r</sup>");
     }
 
     #[test]
@@ -385,26 +390,26 @@ mod tests {
         let block = fmt.with_display(fmt.plain("DOI 10.1000/zinc.0025. "), Some(DisplayMode::Block), true);
         assert_eq!(
             fmt.output(block, false),
-            r#"<div class="csl-block">DOI 10.1000/zinc.0025.</div>"#
+            "\n\n    <div class=\"csl-block\">DOI 10.1000/zinc.0025.</div>\n"
         );
 
         let indent = fmt.with_display(fmt.plain("Note text. "), Some(DisplayMode::Indent), true);
         assert_eq!(
             fmt.output(indent, false),
-            r#"<div class="csl-indent">Note text.</div>"#
+            "<div class=\"csl-indent\">Note text.</div>\n  "
         );
 
         let right = fmt.with_display(fmt.plain("Right text. "), Some(DisplayMode::RightInline), true);
         assert_eq!(
             fmt.output(right, false),
-            r#"<div class="csl-right-inline">Right text.</div>"#
+            "<div class=\"csl-right-inline\">Right text.</div>\n  "
         );
 
         // `csl-left-margin` preserves trailing space (e.g. `1. `)
         let left = fmt.with_display(fmt.plain("1. "), Some(DisplayMode::LeftMargin), true);
         assert_eq!(
             fmt.output(left, false),
-            r#"<div class="csl-left-margin">1. </div>"#
+            "\n    <div class=\"csl-left-margin\">1. </div>"
         );
     }
 
@@ -415,11 +420,12 @@ mod tests {
         let fmt = Markup::html();
 
         // URL with query `&` must escape `&` in both href attribute and visible text
+        // (visible text as citeproc-js's text_escape does)
         let (url_link, _) =
             try_link_affixed_opt(Variable::URL, "https://example.com/?a=1&b=2", None).unwrap();
         assert_eq!(
             fmt.output(fmt.link(url_link), false),
-            r#"<a href="https://example.com/?a=1&amp;b=2">https://example.com/?a=1&amp;b=2</a>"#
+            r#"<a href="https://example.com/?a=1&amp;b=2">https://example.com/?a=1&#38;b=2</a>"#
         );
 
         // DOI Link::Id with `&` must escape `&` in both href and visible link text (in_attr: false)
@@ -427,7 +433,7 @@ mod tests {
             try_link_affixed_opt(Variable::DOI, "10.1000/a&b", None).unwrap();
         assert_eq!(
             fmt.output(fmt.link(doi_link), false),
-            r#"<a href="https://doi.org/10.1000/a&amp;b">https://doi.org/10.1000/a&amp;b</a>"#
+            r#"<a href="https://doi.org/10.1000/a&amp;b">https://doi.org/10.1000/a&#38;b</a>"#
         );
 
         // FontWeight::Light emits valid CSS `font-weight:lighter;`
@@ -493,7 +499,7 @@ mod tests {
         let fmt = Markup::test_html();
 
         // archeologie-medievale / latin-american-research-review:
-        // csl-block followed by plain text gets a separating newline (not glued)
+        // citeproc-js writes "\n\n    " before a csl-block and "\n" after it
         let block = fmt.with_display(
             fmt.with_format(
                 fmt.plain("Adeyemi T."),
@@ -508,23 +514,23 @@ mod tests {
         let seq = fmt.seq([block, fmt.plain("2021, ...")]);
         assert_eq!(
             fmt.output(seq, false),
-            "<div class=\"csl-block\"><span style=\"font-variant:small-caps;\">Adeyemi T.</span></div>\n2021, ..."
+            "\n\n    <div class=\"csl-block\"><span style=\"font-variant:small-caps;\">Adeyemi T.</span></div>\n2021, ..."
         );
 
-        // Adjacent display divs do NOT gain an extra newline, and left-margin still trims start
+        // Adjacent display divs get citeproc-js's fixed whitespace, and left-margin still trims start
         let block2 = fmt.with_display(fmt.plain("Aalto, Alan"), Some(DisplayMode::Block), true);
         let left = fmt.with_display(fmt.plain(" N.d."), Some(DisplayMode::LeftMargin), true);
         let right = fmt.with_display(fmt.plain("Title."), Some(DisplayMode::RightInline), true);
         assert_eq!(
             fmt.output(fmt.seq([block2, left, right]), false),
-            r#"<div class="csl-block">Aalto, Alan</div><div class="csl-left-margin">N.d.</div><div class="csl-right-inline">Title.</div>"#
+            "\n\n    <div class=\"csl-block\">Aalto, Alan</div>\n\n    <div class=\"csl-left-margin\">N.d.</div><div class=\"csl-right-inline\">Title.</div>\n  "
         );
 
-        // Plain text followed by csl-block gets a separating newline
+        // Plain text followed by csl-block
         let trailing_block = fmt.with_display(fmt.plain("http://doi:10.1/x"), Some(DisplayMode::Block), true);
         assert_eq!(
             fmt.output(fmt.seq([fmt.plain("(2020)."), trailing_block]), false),
-            "(2020).\n<div class=\"csl-block\">http://doi:10.1/x</div>"
+            "(2020).\n\n    <div class=\"csl-block\">http://doi:10.1/x</div>\n"
         );
     }
 
@@ -538,12 +544,12 @@ mod tests {
         let first_block = fmt.with_display(fmt.plain(" 2001"), Some(DisplayMode::Block), true);
         assert_eq!(
             fmt.output(fmt.seq([first_block, fmt.plain("Title.")]), false),
-            "<div class=\"csl-block\">2001</div>\nTitle."
+            "\n\n    <div class=\"csl-block\">2001</div>\nTitle."
         );
         let first_indent = fmt.with_display(fmt.plain(" 2018(b)."), Some(DisplayMode::Indent), true);
         assert_eq!(
             fmt.output(first_indent, false),
-            "<div class=\"csl-indent\">2018(b).</div>"
+            "<div class=\"csl-indent\">2018(b).</div>\n  "
         );
 
         // Non-first csl-indent preserves leading space (e.g. journal-of-juridical-sciences)
@@ -551,7 +557,7 @@ mod tests {
         let second_indent = fmt.with_display(fmt.plain(" 2021."), Some(DisplayMode::Indent), true);
         assert_eq!(
             fmt.output(fmt.seq([author_block, second_indent]), false),
-            "<div class=\"csl-block\">ADEYEMI T</div><div class=\"csl-indent\"> 2021.</div>"
+            "\n\n    <div class=\"csl-block\">ADEYEMI T</div>\n<div class=\"csl-indent\"> 2021.</div>\n  "
         );
 
         // Non-last csl-block preserves trailing space (e.g. l-homme, indiana)
@@ -559,7 +565,7 @@ mod tests {
         let left_m = fmt.with_display(fmt.plain("2021 Title."), Some(DisplayMode::LeftMargin), true);
         assert_eq!(
             fmt.output(fmt.seq([block_sp, left_m]), false),
-            "<div class=\"csl-block\">Adeyemi, Tunde </div><div class=\"csl-left-margin\">2021 Title.</div>"
+            "\n\n    <div class=\"csl-block\">Adeyemi, Tunde </div>\n\n    <div class=\"csl-left-margin\">2021 Title.</div>"
         );
     }
 }

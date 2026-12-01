@@ -6,6 +6,7 @@
 
 use super::{FormatOptions, InlineElement, MarkupWriter, MaybeTrimStart};
 use crate::output::micro_html::MicroNode;
+use crate::output::superscript::citeproc_js_superscript;
 use crate::output::FormatCmd;
 use crate::String;
 use core::fmt::{self, Write};
@@ -201,6 +202,11 @@ impl fmt::Display for RtfEscaper<'_> {
             match chunk {
                 Encodable::Chunk(s) => f.write_str(s)?,
                 Encodable::Esc(s) => f.write_str(s)?,
+                // Unicode superscripts (citeproc-js's table) are written as a superscript group.
+                Encodable::Unicode(c) if citeproc_js_superscript(c).is_some() => {
+                    let sup = citeproc_js_superscript(c).unwrap_or_default();
+                    write!(f, "{{\\super {}}}", rtf_escape(sup))?;
+                }
                 Encodable::Unicode(c) => {
                     let slice = c.encode_utf16(&mut utf16_buffer);
                     for &u16c in slice.iter() {

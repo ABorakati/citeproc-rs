@@ -1,140 +1,57 @@
-use super::micro_html::MicroNode;
-use super::FormatCmd;
-use crate::String;
+//! Unicode superscript characters, handled the way citeproc-js handles them.
+//!
+//! citeproc-js leaves field text as it is and converts superscript characters only when it writes
+//! the output (`text_escape` with `CSL.SUPERSCRIPTS_REGEXP`): in HTML each character becomes its own
+//! `<sup>` element, in RTF a `\super` group, and plain text keeps the character. Subscript
+//! characters (`H₂O`) are never converted. This covers terms and affixes too (French ordinals `ᵉ`).
 
-#[derive(Debug, Copy, Clone)]
-enum SupSub {
-    Super(&'static str),
-    Sub(&'static str),
-    Normal,
-}
+use crate::unicode::sup_sub::lookup_decomposition;
 
-/// Takes a string slice with unicode superscript or subscript characters in it, and turns each subslice of them
-/// into an superscript or subscript tag, with the contents being the decomposed characters without the sup/sub
-/// property. So you can take input like '1ʳᵉ' and get `["1", "<sup>re</sup>"]` as a list of
-/// `MicroNode`.
-pub fn parse_sup_sub(slice: &str) -> Vec<MicroNode> {
-    let mut stack = Vec::new();
-    #[derive(Debug, Clone)]
-    enum Current {
-        // start, len
-        Normal(usize, usize),
-        // start, len
-        Super(String),
-        // start, len
-        Sub(String),
+/// The characters in citeproc-js's `CSL.SUPERSCRIPTS` table, as inclusive ranges.
+const CITEPROC_JS_SUPERSCRIPTS: &[(char, char)] = &[
+    ('\u{AA}', '\u{AA}'),
+    ('\u{B2}', '\u{B3}'),
+    ('\u{B9}', '\u{BA}'),
+    ('\u{2B0}', '\u{2B8}'),
+    ('\u{2C0}', '\u{2C1}'),
+    ('\u{2E0}', '\u{2E4}'),
+    ('\u{6E5}', '\u{6E6}'),
+    ('\u{1D2C}', '\u{1D2E}'),
+    ('\u{1D30}', '\u{1D3A}'),
+    ('\u{1D3C}', '\u{1D4D}'),
+    ('\u{1D4F}', '\u{1D61}'),
+    ('\u{2070}', '\u{2071}'),
+    ('\u{2074}', '\u{207F}'),
+    ('\u{2120}', '\u{2120}'),
+    ('\u{2122}', '\u{2122}'),
+    ('\u{3192}', '\u{319F}'),
+];
+
+/// If citeproc-js writes `c` as a superscript, the text it puts inside the superscript
+/// (`'ʳ'` gives `"r"`, `'™'` gives `"TM"`).
+pub fn citeproc_js_superscript(c: char) -> Option<&'static str> {
+    if (c as u32) < 0xAA {
+        return None;
     }
-
-    let mut eject = |cur: Current| {
-        let s = |start, len| slice[start..start + len].into();
-        let node = match cur {
-            Current::Normal(start, len) => MicroNode::Text(s(start, len)),
-            Current::Super(sup) => MicroNode::Formatted(
-                vec![MicroNode::Text(sup)],
-                FormatCmd::VerticalAlignmentSuperscript,
-            ),
-            Current::Sub(sub) => MicroNode::Formatted(
-                vec![MicroNode::Text(sub)],
-                FormatCmd::VerticalAlignmentSubscript,
-            ),
-        };
-        stack.push(node);
-    };
-
-    let mut current = None;
-    for (ix, ch) in slice.char_indices() {
-        current = match to_sup_sub(ch) {
-            SupSub::Normal => match current {
-                Some(Current::Normal(_, ref mut len)) => {
-                    *len += ch.len_utf8();
-                    continue;
-                }
-                Some(cur @ Current::Super(_)) | Some(cur @ Current::Sub(_)) => {
-                    eject(cur);
-                    Some(Current::Normal(ix, ch.len_utf8()))
-                }
-                None => Some(Current::Normal(ix, ch.len_utf8())),
-            },
-            SupSub::Super(c) => match current {
-                Some(Current::Super(ref mut s)) => {
-                    s.push_str(c);
-                    continue;
-                }
-                Some(cur @ Current::Sub(_)) | Some(cur @ Current::Normal(..)) => {
-                    eject(cur);
-                    Some(Current::Super(c.into()))
-                }
-                None => Some(Current::Super(c.into())),
-            },
-            SupSub::Sub(c) => match current {
-                Some(Current::Sub(ref mut s)) => {
-                    s.push_str(c);
-                    continue;
-                }
-                Some(cur @ Current::Super(_)) | Some(cur @ Current::Normal(..)) => {
-                    eject(cur);
-                    Some(Current::Sub(c.into()))
-                }
-                None => Some(Current::Sub(c.into())),
-            },
-        }
-    }
-    if let Some(last) = current {
-        eject(last);
-    }
-    stack
+    CITEPROC_JS_SUPERSCRIPTS
+        .iter()
+        .any(|&(from, upto)| c >= from && c <= upto)
+        .then(|| lookup_decomposition(c))
 }
 
 #[test]
-fn mixed() {
-    let mixed = "normalʳᵉ₉";
-    assert_eq!(
-        parse_sup_sub(mixed),
-        vec![
-            MicroNode::Text("normal".into()),
-            MicroNode::Formatted(
-                vec![MicroNode::Text("re".into())],
-                FormatCmd::VerticalAlignmentSuperscript
-            ),
-            MicroNode::Formatted(
-                vec![MicroNode::Text("9".into())],
-                FormatCmd::VerticalAlignmentSubscript
-            ),
-        ]
-    );
-}
-
-#[test]
-fn french() {
-    let re = "ʳᵉ";
-    assert_eq!(
-        parse_sup_sub(re),
-        vec![MicroNode::Formatted(
-            vec![MicroNode::Text("re".into())],
-            FormatCmd::VerticalAlignmentSuperscript
-        )]
-    );
-}
-
-fn to_sup_sub(c: char) -> SupSub {
-    use crate::unicode::sup_sub::{
-        lookup_decomposition, SUBSCRIPT_MEMBERSHIP, SUPERSCRIPT_MEMBERSHIP,
-    };
-
-    fn is_in_ranges(c: char, ranges: &[(char, char)]) -> bool {
-        for (from, upto) in ranges {
-            if c >= *from && c <= *upto {
-                return true;
-            }
-        }
-        false
-    }
-
-    if is_in_ranges(c, SUPERSCRIPT_MEMBERSHIP) {
-        SupSub::Super(lookup_decomposition(c))
-    } else if is_in_ranges(c, SUBSCRIPT_MEMBERSHIP) {
-        SupSub::Sub(lookup_decomposition(c))
-    } else {
-        SupSub::Normal
-    }
+fn superscripts_match_citeproc_js() {
+    assert_eq!(citeproc_js_superscript('ʳ'), Some("r"));
+    assert_eq!(citeproc_js_superscript('ᵉ'), Some("e"));
+    assert_eq!(citeproc_js_superscript('²'), Some("2"));
+    assert_eq!(citeproc_js_superscript('™'), Some("TM"));
+    // Not in citeproc-js's table: subscripts and the newer superscript letters.
+    assert_eq!(citeproc_js_superscript('₂'), None);
+    assert_eq!(citeproc_js_superscript('ᶜ'), None);
+    assert_eq!(citeproc_js_superscript('a'), None);
+    let count: u32 = CITEPROC_JS_SUPERSCRIPTS
+        .iter()
+        .map(|&(a, b)| b as u32 - a as u32 + 1)
+        .sum();
+    assert_eq!(count, 104);
 }

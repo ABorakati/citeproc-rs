@@ -123,23 +123,11 @@ fn escape_orphan_csl_closing_tags(fragment: &str) -> std::borrow::Cow<'_, str> {
 }
 
 impl MicroNode {
+    /// Unicode superscript characters stay as they are: like citeproc-js, the output writers
+    /// convert them (see `superscript::citeproc_js_superscript`).
     pub fn parse(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
-        Self::parse_with_sup_sub(fragment, options, true)
-    }
-
-    pub fn parse_plain(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
-        Self::parse_with_sup_sub(fragment, options, false)
-    }
-
-    fn parse_with_sup_sub(
-        fragment: &str,
-        options: &IngestOptions,
-        decompose_sup_sub: bool,
-    ) -> Vec<MicroNode> {
         let to_nodes = |plain: &str| {
-            if decompose_sup_sub {
-                super::superscript::parse_sup_sub(plain)
-            } else if plain.is_empty() {
+            if plain.is_empty() {
                 Vec::new()
             } else {
                 vec![MicroNode::Text(plain.into())]
@@ -159,10 +147,7 @@ impl MicroNode {
             } else {
                 let sanitized = escape_orphan_csl_closing_tags(fragment);
                 let mut tag_parser = TagParser::new(sanitized.as_ref());
-                tag_parser.walk(&MicroHtmlReader {
-                    options,
-                    decompose_sup_sub,
-                })
+                tag_parser.walk(&MicroHtmlReader { options })
             };
             if options.no_parse_quotes {
                 result
@@ -170,6 +155,11 @@ impl MicroNode {
                 super::parse_quotes::parse_quotes(result, options)
             }
         }
+    }
+
+    /// The same as [`MicroNode::parse`]; kept for the plain-text format's callers.
+    pub fn parse_plain(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
+        Self::parse(fragment, options)
     }
 }
 
@@ -256,7 +246,6 @@ impl HtmlReader<String> for PlainHtmlReader {
 
 struct MicroHtmlReader<'a> {
     options: &'a IngestOptions,
-    decompose_sup_sub: bool,
 }
 
 impl HtmlReader<MicroNode> for MicroHtmlReader<'_> {
@@ -282,9 +271,7 @@ impl HtmlReader<MicroNode> for MicroHtmlReader<'_> {
 
     fn plain<'input>(&self, s: &'input str) -> Option<Vec<MicroNode>> {
         let plain = self.options.plain(s);
-        if self.decompose_sup_sub {
-            Some(super::superscript::parse_sup_sub(&plain))
-        } else if plain.is_empty() {
+        if plain.is_empty() {
             Some(Vec::new())
         } else {
             Some(vec![MicroNode::Text(plain.into_owned())])
@@ -343,10 +330,7 @@ mod fast_path_equivalence_tests {
 
     fn parse_via_tag_parser(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
         let mut tag_parser = TagParser::new(fragment);
-        let result: Vec<MicroNode> = tag_parser.walk(&MicroHtmlReader {
-            options,
-            decompose_sup_sub: true,
-        });
+        let result: Vec<MicroNode> = tag_parser.walk(&MicroHtmlReader { options });
         if options.no_parse_quotes {
             result
         } else {

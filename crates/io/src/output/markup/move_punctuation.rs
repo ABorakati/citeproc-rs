@@ -294,7 +294,7 @@ mod smash_tests {
         );
         assert_eq!(
             fmt.output(fmt.seq([left, right]), false),
-            "<div class=\"csl-left-margin\">32.,</div><div class=\"csl-right-inline\"> <i>Data Protection Act 2018</i>, 2018.</div>"
+            "\n    <div class=\"csl-left-margin\">32.,</div><div class=\"csl-right-inline\"> <i>Data Protection Act 2018</i>, 2018.</div>\n  "
         );
 
         // Leading space (not punctuation) in csl-right-inline is untouched when left-margin doesn't end with space
@@ -381,7 +381,7 @@ mod smash_tests {
         let left_link = fmt.with_display(fmt.link(url_link), Some(DisplayMode::LeftMargin), true);
         assert_eq!(
             fmt.output(fmt.seq([left_link, fmt.plain(".")]), false),
-            "<div class=\"csl-left-margin\">https://example.org/guidance/data-sharing.</div>"
+            "\n    <div class=\"csl-left-margin\">https://example.org/guidance/data-sharing.</div>"
         );
 
         // 4. Leading duplicate period inside display block after text ending in period is suppressed
