@@ -15,6 +15,9 @@ pub mod zinc;
 #[cfg(test)]
 mod test;
 
+#[cfg(test)]
+mod max_offset_tests;
+
 pub use self::api::*;
 pub use self::engine::{
     BibFilterCondition, BibFilterValue, BibSectionFilter, BibliographyParams, BibliographyResult,

@@ -35,6 +35,13 @@ pub trait ImplementationDetails {
     fn lookup_cluster_id(&self, symbol: ClusterId) -> Option<SmartString>;
 }
 
+/// The bibliography as rendered for output: each entry's text, and its offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedBibliography {
+    pub entries: Arc<FnvHashMap<Atom, Arc<MarkupOutput>>>,
+    pub offsets: Arc<FnvHashMap<Atom, usize>>,
+}
+
 // trait ParallelIrDatabase {
 //     fn snapshot(&self) -> salsa::Snapshot<&(dyn IrDatabase + 'static)>;
 // }
@@ -85,6 +92,10 @@ pub trait IrDatabase:
     fn bib_item_gen0(&self, ref_id: Atom) -> Option<Arc<IrGen>>;
     fn bib_item(&self, ref_id: Atom) -> Arc<MarkupOutput>;
     fn get_bibliography_map(&self) -> Arc<FnvHashMap<Atom, Arc<MarkupOutput>>>;
+    /// The offset (the length of the left margin, as `citeproc-js` counts it) of each entry in
+    /// [`IrDatabase::get_bibliography_map`].
+    fn get_bibliography_offsets(&self) -> Arc<FnvHashMap<Atom, usize>>;
+    fn bibliography_rendered(&self) -> RenderedBibliography;
 
     fn branch_runs(&self) -> Arc<FreeCondSets>;
 
@@ -2345,11 +2356,23 @@ fn first_cite_used_disambiguate_true(db: &dyn IrDatabase, ref_id: Atom) -> bool 
 }
 
 fn get_bibliography_map(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<MarkupOutput>>> {
+    db.bibliography_rendered().entries
+}
+
+fn get_bibliography_offsets(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>> {
+    db.bibliography_rendered().offsets
+}
+
+fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
     let fmt = db.get_formatter();
     let style = db.style();
     let sorted_refs = db.sorted_refs();
     let mut m =
         FnvHashMap::with_capacity_and_hasher(sorted_refs.0.len(), fnv::FnvBuildHasher::default());
+    let mut offsets = FnvHashMap::with_capacity_and_hasher(
+        sorted_refs.0.len(),
+        fnv::FnvBuildHasher::default(),
+    );
     let mut prev: Option<(NodeId, Arc<IrGen>)> = None;
     for key in sorted_refs.0.iter() {
         // TODO: put Nones in there so they can be updated
@@ -2384,14 +2407,18 @@ fn get_bibliography_map(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<MarkupO
                 .tree_ref()
                 .flatten(&fmt, None)
                 .unwrap_or_else(|| fmt.plain(""));
-            let string = fmt.output(flat, get_piq(db));
+            let (string, offset) = fmt.output_bib_entry(flat, get_piq(db));
             if !string.is_empty() {
                 m.insert(key.clone(), Arc::new(string));
+                offsets.insert(key.clone(), offset);
             }
             prev = current.map(|cur| (cur, unmutated_gen0));
         }
     }
-    Arc::new(m)
+    RenderedBibliography {
+        entries: Arc::new(m),
+        offsets: Arc::new(offsets),
+    }
 }
 
 // See https://github.com/jgm/pandoc-citeproc/blob/e36c73ac45c54dec381920e92b199787601713d1/src/Text/CSL/Reference.hs#L910
