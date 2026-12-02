@@ -154,12 +154,19 @@ pub trait IrDatabase:
     #[salsa::input]
     fn bibliography_no_sort(&self) -> bool;
 
+    /// `citeproc-js` `setSuppressTrailingPunctuation`: when set, citation clusters are built
+    /// without the `<citation><layout suffix>` (`CSL.getCitationCluster`, citeproc_commonjs.js
+    /// 8045-8053 and 8238).
+    #[salsa::input]
+    fn suppress_trailing_punctuation(&self) -> bool;
+
     #[salsa::invoke(crate::sort::bib_number)]
     fn bib_number(&self, id: CiteId) -> Option<BibNumber>;
 }
 
 pub fn safe_default(db: &mut dyn IrDatabase) {
     db.set_bibliography_no_sort_with_durability(false, salsa::Durability::HIGH);
+    db.set_suppress_trailing_punctuation_with_durability(false, salsa::Durability::LOW);
 }
 
 fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable, csl::Name)>> {

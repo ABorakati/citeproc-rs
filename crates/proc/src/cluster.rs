@@ -167,7 +167,10 @@ pub fn built_cluster_before_output(
     }
 
     let default_locale = db.default_locale();
-    let citation_delims = layout::LayoutDelimiters::from_citation(&style.citation, style.class);
+    let mut citation_delims = layout::LayoutDelimiters::from_citation(&style.citation, style.class);
+    if db.suppress_trailing_punctuation() {
+        citation_delims.suppress_layout_suffix();
+    }
     let intext_delimiters = layout::LayoutDelimiters::from_intext(
         style.intext.as_ref(),
         &style.citation,

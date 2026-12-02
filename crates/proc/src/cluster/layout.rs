@@ -287,6 +287,16 @@ fn decode_non_empty<'a>(s: Option<&'a str>) -> Option<Cow<'a, str>> {
 }
 
 impl<'a> LayoutDelimiters<'a> {
+    /// Drops the layout suffix, as `citeproc-js` does when `suppressTrailingPunctuation` is set:
+    /// it skips assigning the suffix to the last cite (`CSL.getCitationCluster`,
+    /// citeproc_commonjs.js:8238) and leaves the layout prefix, delimiters and cite affixes alone.
+    pub(crate) fn suppress_layout_suffix(&mut self) {
+        if let Some(affixes) = self.affixes.as_mut() {
+            if !affixes.suffix.is_empty() {
+                affixes.to_mut().suffix = Default::default();
+            }
+        }
+    }
     pub(crate) fn delim(&self, post: DelimKind) -> Option<&str> {
         Some(match post {
             DelimKind::CiteGroup => self.cite_group.as_ref(),
