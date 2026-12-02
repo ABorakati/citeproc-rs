@@ -1209,6 +1209,50 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         self.render_person_name_with_locale(pn, seen_one, false, true, None)
     }
 
+    /// A literal (institutional) name, as citeproc-js renders it.
+    ///
+    /// A `cs:names` without `cs:institution` gets a default one with a `long` `institution-part`
+    /// that takes `font-style`, `font-variant`, `font-weight`, `text-decoration` and `text-case`
+    /// from `cs:name` and then from `cs:name-part name="family"`, which wins
+    /// (`CSL.XmlJSON.prototype.addInstitutionNodes`, citeproc_commonjs.js:1967-2023, with
+    /// `CSL.INSTITUTION_KEYS`, :1088). `_renderInstitutionName` (:13416-13507) never applies the
+    /// affixes of `cs:name` or `cs:name-part`, and does not apply vertical-align.
+    fn render_literal_name(
+        &self,
+        pn: &PersonName,
+        is_english: bool,
+        locale: Option<&csl::Atom>,
+    ) -> O::Build {
+        let fmt = self.fmt;
+        let family_part = self.name_el.name_part_family.as_ref();
+        let name_fmt = self.name_el.formatting.unwrap_or_default();
+        let family_fmt = family_part.and_then(|p| p.formatting).unwrap_or_default();
+        let formatting = Formatting {
+            font_style: family_fmt.font_style.or(name_fmt.font_style),
+            font_variant: family_fmt.font_variant.or(name_fmt.font_variant),
+            font_weight: family_fmt.font_weight.or(name_fmt.font_weight),
+            text_decoration: family_fmt.text_decoration.or(name_fmt.text_decoration),
+            vertical_alignment: None,
+        };
+        let literal = pn.family.as_deref().unwrap_or("");
+        let options = IngestOptions {
+            no_parse_quotes: true,
+            is_english,
+            locale: locale.cloned(),
+            text_case: family_part.map_or_else(Default::default, |p| p.text_case),
+            ..Default::default()
+        };
+        let formatting = if formatting == Formatting::default() {
+            None
+        } else {
+            Some(formatting)
+        };
+        fmt.with_format(
+            fmt.ingest(literal, &options),
+            crate::renderer::strip_non_romanesque_font_style(literal, formatting),
+        )
+    }
+
     fn render_person_name_with_locale(
         &self,
         pn: &PersonName,
@@ -1217,6 +1261,9 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         is_english: bool,
         locale: Option<&csl::Atom>,
     ) -> O::Build {
+        if pn.is_literal {
+            return self.render_literal_name(pn, is_english, locale);
+        }
         let fmt = self.fmt;
         let demote = if is_sort_key
             && self.demote_non_dropping_particle == DemoteNonDroppingParticle::SortOnly

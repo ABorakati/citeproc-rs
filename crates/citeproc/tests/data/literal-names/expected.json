@@ -1,0 +1,63 @@
+{
+ "citeprocJs": "1.4.61",
+ "family-suffix": {
+  "citation": "National Cancer Inst. Co.|T",
+  "bibliography": "<div class=\"csl-entry\">National Cancer Inst. Co.|T</div>"
+ },
+ "family-prefix-and-suffix": {
+  "citation": "National Cancer Inst. Co.",
+  "bibliography": "<div class=\"csl-entry\">National Cancer Inst. Co.</div>"
+ },
+ "family-suffix-in-affixed-names": {
+  "citation": "(National Cancer Inst. Co.)",
+  "bibliography": "<div class=\"csl-entry\">(National Cancer Inst. Co.)</div>"
+ },
+ "name-prefix-and-suffix": {
+  "citation": "National Cancer Inst. Co.",
+  "bibliography": "<div class=\"csl-entry\">National Cancer Inst. Co.</div>"
+ },
+ "name-delimiter-and-family-suffix": {
+  "citation": "National Cancer Inst. Co.",
+  "bibliography": "<div class=\"csl-entry\">National Cancer Inst. Co.</div>"
+ },
+ "given-suffix": {
+  "citation": "National Cancer Inst. Co.",
+  "bibliography": "<div class=\"csl-entry\">National Cancer Inst. Co.</div>"
+ },
+ "names-affixes": {
+  "citation": "(National Cancer Inst. Co.), T",
+  "bibliography": "<div class=\"csl-entry\">(National Cancer Inst. Co.), T</div>"
+ },
+ "family-italic": {
+  "citation": "<i>National Cancer Inst. Co.</i>",
+  "bibliography": "<div class=\"csl-entry\"><i>National Cancer Inst. Co.</i></div>"
+ },
+ "family-uppercase": {
+  "citation": "NATIONAL CANCER INST. CO.",
+  "bibliography": "<div class=\"csl-entry\">NATIONAL CANCER INST. CO.</div>"
+ },
+ "name-italic": {
+  "citation": "<i>National Cancer Inst. Co.</i>",
+  "bibliography": "<div class=\"csl-entry\"><i>National Cancer Inst. Co.</i></div>"
+ },
+ "names-italic": {
+  "citation": "<i>National Cancer Inst. Co.</i>",
+  "bibliography": "<div class=\"csl-entry\"><i>National Cancer Inst. Co.</i></div>"
+ },
+ "name-italic-family-bold": {
+  "citation": "<b><i>National Cancer Inst. Co.</i></b>",
+  "bibliography": "<div class=\"csl-entry\"><b><i>National Cancer Inst. Co.</i></b></div>"
+ },
+ "name-italic-family-normal": {
+  "citation": "National Cancer Inst. Co.",
+  "bibliography": "<div class=\"csl-entry\">National Cancer Inst. Co.</div>"
+ },
+ "family-small-caps-and-suffix": {
+  "citation": "<span style=\"font-variant:small-caps;\">National Cancer Inst. Co.</span>T",
+  "bibliography": "<div class=\"csl-entry\"><span style=\"font-variant:small-caps;\">National Cancer Inst. Co.</span>T</div>"
+ },
+ "name-superscript": {
+  "citation": "National Cancer Inst. Co.",
+  "bibliography": "<div class=\"csl-entry\">National Cancer Inst. Co.</div>"
+ }
+}

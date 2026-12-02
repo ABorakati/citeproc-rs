@@ -1,0 +1,7 @@
+{
+ "id": "ITEM-1",
+ "type": "book",
+ "title": "T",
+ "author": [{ "literal": "National Cancer Inst. Co." }],
+ "issued": { "date-parts": [[1965]] }
+}

@@ -1,0 +1,24 @@
+# name|||layout body|||layout attributes. item.json has one literal (institutional) author. Every case
+# runs as a citation and as a bibliography entry. expected.json holds the citeproc-js output of each.
+#
+# citeproc-js renders a literal name through a default cs:institution whose long institution-part takes
+# font-style, font-variant, font-weight and text-decoration from cs:name and then from
+# cs:name-part name="family" (CSL.XmlJSON.addInstitutionNodes). No affixes of cs:name or cs:name-part
+# apply, and neither does a name-part given.
+family-suffix|||<names variable="author"><name><name-part name="family" suffix=", "/></name></names><text variable="title" prefix="|"/>
+family-prefix-and-suffix|||<names variable="author"><name><name-part name="family" prefix="[" suffix="]"/></name></names>
+family-suffix-in-affixed-names|||<names variable="author" prefix="(" suffix=")"><name><name-part name="family" suffix=", "/></name></names>
+name-prefix-and-suffix|||<names variable="author"><name prefix="[" suffix="]"/></names>
+name-delimiter-and-family-suffix|||<names variable="author"><name and="text" delimiter=", "><name-part name="family" suffix=", "/></name></names>
+given-suffix|||<names variable="author"><name><name-part name="given" suffix=", "/></name></names>
+names-affixes|||<names variable="author" prefix="(" suffix="), "><name/></names><text variable="title"/>
+#
+# Formatting.
+family-italic|||<names variable="author"><name><name-part name="family" font-style="italic"/></name></names>
+family-uppercase|||<names variable="author"><name><name-part name="family" text-case="uppercase"/></name></names>
+name-italic|||<names variable="author"><name font-style="italic"/></names>
+names-italic|||<names variable="author" font-style="italic"><name/></names>
+name-italic-family-bold|||<names variable="author"><name font-style="italic"><name-part name="family" font-weight="bold"/></name></names>
+name-italic-family-normal|||<names variable="author"><name font-style="italic"><name-part name="family" font-style="normal"/></name></names>
+family-small-caps-and-suffix|||<names variable="author"><name><name-part name="family" font-variant="small-caps" suffix=", "/></name></names><text variable="title"/>
+name-superscript|||<names variable="author"><name vertical-align="sup"/></names>
