@@ -24,7 +24,7 @@ use crate::api::{
     Cluster, ClusterPosition, IncludeUncited, PreviewCluster, PreviewPosition, ReorderingError,
     SecondFieldAlign, SupportedFormat,
 };
-use crate::processor::{compute_max_offset_for_entries, Processor};
+use crate::processor::Processor;
 
 // ---------------------------------------------------------------------------
 // Locale Fetchers (pure Rust, zero FS, wasm32-compatible)
@@ -1079,11 +1079,9 @@ impl Engine {
             kept_entries.push(entry);
         }
 
-        let max_offset = compute_max_offset_for_entries(
-            kept_entries.iter().map(|e| e.value.as_str()),
-            bib_spec.second_field_align.as_ref(),
-            self.format.into(),
-        );
+        let max_offset = self
+            .processor
+            .bibliography_max_offset(kept_entries.iter().map(|e| &e.id));
 
         let (bibstart, bibend) = match self.format {
             OutputFormatKind::Html => ("<div class=\"csl-bib-body\">\n".to_owned(), "</div>".to_owned()),
@@ -2043,30 +2041,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!(preview, "(Roe 2019");
-    }
-
-    #[test]
-    fn max_offset_does_not_strip_plain_braces_or_backslashes() {
-        let sfa = csl::style::SecondFieldAlign::Flush;
-        let plain_entries = ["{1\\a} Title text"];
-        // In Plain mode, `{1\a} ` has 6 visible chars (NOT stripped as RTF!).
-        assert_eq!(
-            compute_max_offset_for_entries(
-                plain_entries.iter().copied(),
-                Some(&sfa),
-                SupportedFormat::Plain
-            ),
-            6
-        );
-        // In RTF mode, `{\b 1.} Title` strips `{\b ` and `}` -> `1. ` = 3 chars.
-        let rtf_entries = [r"{\b 1.} Title"];
-        assert_eq!(
-            compute_max_offset_for_entries(
-                rtf_entries.iter().copied(),
-                Some(&sfa),
-                SupportedFormat::Rtf
-            ),
-            3
-        );
     }
 }

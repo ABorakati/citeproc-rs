@@ -310,27 +310,70 @@ impl Markup {
         }
     }
 
+    fn flip_flopped(
+        &self,
+        intermediate: &<Self as OutputFormat>::Build,
+        initial_state: FlipFlopState,
+        punctuation_in_quote: Option<bool>,
+    ) -> Vec<InlineElement> {
+        let mut flipped = initial_state.flip_flop_inlines(intermediate);
+        move_punctuation(&mut flipped, punctuation_in_quote);
+        flipped
+    }
+
+    fn write_flipped(&self, flipped: &[InlineElement]) -> <Self as OutputFormat>::Output {
+        let mut dest = String::new();
+        match *self {
+            Markup::Html(options) => {
+                HtmlWriter::new(&mut dest, options).write_inlines(flipped, false)
+            }
+            Markup::Rtf(options) => RtfWriter::new(&mut dest, options).write_inlines(flipped, false),
+            Markup::Plain(options) => {
+                PlainWriter::new(&mut dest, options).write_inlines(flipped, false)
+            }
+        }
+        dest
+    }
+
     fn output_with_state(
         &self,
         intermediate: <Self as OutputFormat>::Build,
         initial_state: FlipFlopState,
         punctuation_in_quote: Option<bool>,
     ) -> <Self as OutputFormat>::Output {
-        let mut flipped = initial_state.flip_flop_inlines(&intermediate);
-        move_punctuation(&mut flipped, punctuation_in_quote);
-        let mut dest = String::new();
-        match *self {
-            Markup::Html(options) => {
-                HtmlWriter::new(&mut dest, options).write_inlines(&flipped, false)
+        let flipped = self.flip_flopped(&intermediate, initial_state, punctuation_in_quote);
+        self.write_flipped(&flipped)
+    }
+
+    /// Renders a bibliography entry like [`OutputFormat::output`] and also returns its offset:
+    /// the number of characters in its left margin (the `csl-left-margin` display), which
+    /// citeproc-js reports as `maxoffset` once maximised over the entries. It is counted after
+    /// punctuation has moved, as citeproc-js does, and is 0 for an entry without a left margin.
+    pub fn output_bib_entry(
+        &self,
+        intermediate: <Self as OutputFormat>::Build,
+        punctuation_in_quote: bool,
+    ) -> (<Self as OutputFormat>::Output, usize) {
+        let flipped = self.flip_flopped(
+            &intermediate,
+            FlipFlopState::default(),
+            Some(punctuation_in_quote),
+        );
+        let offset = find_left_margin(&flipped).map_or(0, |left| {
+            let mut scratch = String::new();
+            match *self {
+                Markup::Html(options) => {
+                    HtmlWriter::new(&mut scratch, options).escaped_text_len(left)
+                }
+                Markup::Rtf(options) => {
+                    RtfWriter::new(&mut scratch, options).escaped_text_len(left)
+                }
+                Markup::Plain(options) => {
+                    PlainWriter::new(&mut scratch, options).escaped_text_len(left)
+                }
             }
-            Markup::Rtf(options) => {
-                RtfWriter::new(&mut dest, options).write_inlines(&flipped, false)
-            }
-            Markup::Plain(options) => {
-                PlainWriter::new(&mut dest, options).write_inlines(&flipped, false)
-            }
-        }
-        dest
+        });
+        (self.write_flipped(&flipped), offset)
     }
 }
 
@@ -433,6 +476,48 @@ pub trait MarkupWriter {
             seen = true;
         }
     }
+
+    /// The length of `text` once escaped for this format, in UTF-16 code units (JavaScript's
+    /// `String.length`).
+    fn escaped_len(&mut self, text: &str) -> usize {
+        self.buf().clear();
+        self.write_escaped(text);
+        self.buf().encode_utf16().count()
+    }
+    fn micros_text_len(&mut self, micros: &[MicroNode]) -> usize {
+        micros
+            .iter()
+            .map(|micro| match micro {
+                MicroNode::Text(text) => self.escaped_len(text),
+                MicroNode::Quoted { children, .. } => self.micros_text_len(children),
+                MicroNode::Formatted(nodes, _)
+                | MicroNode::NoCase(nodes)
+                | MicroNode::NoDecor(nodes) => self.micros_text_len(nodes),
+            })
+            .sum()
+    }
+    /// Counts the characters of text under `inlines` the way citeproc-js's
+    /// `CSL.Output.Queue.string` counts `offset_characters` for the first field of a
+    /// `second-field-align` entry: only the escaped text of each node, so no tags, no
+    /// decorations and no quotation marks.
+    fn escaped_text_len(&mut self, inlines: &[InlineElement]) -> usize {
+        let mut len = 0;
+        for inline in inlines {
+            len += match inline {
+                Text(text) => self.escaped_len(text),
+                Micro(micros) => self.micros_text_len(micros),
+                Formatted(inner, _) | Div(_, inner) | Quoted { inlines: inner, .. } => {
+                    self.escaped_text_len(inner)
+                }
+                Linked(link) => {
+                    self.buf().clear();
+                    self.write_link("", link, "", "", FormatOptions { link_anchors: false });
+                    self.buf().encode_utf16().count()
+                }
+            };
+        }
+        len
+    }
 }
 
 fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<FormatCmd> {
@@ -478,6 +563,17 @@ fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<Format
         _ => {}
     }
     stack
+}
+
+/// The contents of the first `csl-left-margin` display in `inlines`.
+fn find_left_margin(inlines: &[InlineElement]) -> Option<&[InlineElement]> {
+    inlines.iter().find_map(|inline| match inline {
+        Div(DisplayMode::LeftMargin, inner) => Some(inner.as_slice()),
+        Div(_, inner) | Formatted(inner, _) | Quoted { inlines: inner, .. } => {
+            find_left_margin(inner)
+        }
+        Micro(_) | Text(_) | Linked(_) => None,
+    })
 }
 
 trait MaybeTrimStart {

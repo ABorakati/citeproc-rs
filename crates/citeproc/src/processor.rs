@@ -619,22 +619,9 @@ impl Processor {
     pub fn get_bibliography_meta(&self) -> Option<BibliographyMeta> {
         let style = self.get_style();
         style.bibliography.as_ref().map(|bib| {
-            let bib_map = self.get_bibliography_map();
-            let sorted = self.sorted_refs();
-            let format = match self.formatter {
-                Markup::Html(_) => SupportedFormat::Html,
-                Markup::Rtf(_) => SupportedFormat::Rtf,
-                Markup::Plain(_) => SupportedFormat::Plain,
-            };
-            let max_offset = compute_max_offset_for_entries(
-                sorted
-                    .0
-                    .iter()
-                    .filter_map(|k| bib_map.get(k).map(|v| v.as_str())),
-                bib.second_field_align.as_ref(),
-                format,
-            )
-            .min(u32::MAX as usize) as u32;
+            let max_offset = self
+                .bibliography_max_offset(self.sorted_refs().0.iter())
+                .min(u32::MAX as usize) as u32;
             BibliographyMeta {
                 max_offset,
                 entry_spacing: bib.entry_spacing,
@@ -648,6 +635,16 @@ impl Processor {
                 format_meta: self.get_formatter().meta(),
             }
         })
+    }
+
+    /// `citeproc-js`'s `maxoffset` for the bibliography entries `ids`: the largest offset of
+    /// an entry's left margin (see `IrDatabase::get_bibliography_offsets`).
+    pub fn bibliography_max_offset<'a>(&self, ids: impl IntoIterator<Item = &'a Atom>) -> usize {
+        let offsets = self.get_bibliography_offsets();
+        ids.into_iter()
+            .filter_map(|id| offsets.get(id).copied())
+            .max()
+            .unwrap_or(0)
     }
 
     fn save_and_diff_bibliography(&self) -> Option<BibliographyUpdate> {
@@ -1142,229 +1139,4 @@ impl Processor {
         self.set_clusters_ordered(Arc::new(new_clusters_ordered));
         Ok(())
     }
-}
-
-/// Computes `max_offset` (matching `citeproc-js`'s `params.maxoffset`) as the maximum Unicode
-/// scalar value count of the stripped visible text in the first field / `csl-left-margin`
-/// across all bibliography entries.
-pub(crate) fn compute_max_offset_for_entries<'a>(
-    entries: impl Iterator<Item = &'a str>,
-    second_field_align: Option<&csl::style::SecondFieldAlign>,
-    format: SupportedFormat,
-) -> usize {
-    let mut max_offset = 0usize;
-    let mut saw_left_margin = false;
-    let mut fallback_max = 0usize;
-
-    for entry in entries {
-        if matches!(format, SupportedFormat::Html) {
-            if let Some(len) = extract_left_margin_text_len(entry) {
-                saw_left_margin = true;
-                max_offset = max_offset.max(len);
-                continue;
-            }
-        }
-        if second_field_align.is_some() {
-            // Fallback when running in Plain/RTF mode or `second-field-align="margin"`
-            // where `<div class="csl-left-margin">` was not emitted into the string:
-            // measure the leading first-field token (e.g. `1. ` or `[12] `).
-            let first_len = match format {
-                SupportedFormat::Html => first_field_token_len(&strip_html_to_visible(entry)),
-                SupportedFormat::Rtf => first_field_token_len(&strip_rtf_to_visible(entry)),
-                SupportedFormat::Plain => first_field_token_len(entry),
-            };
-            fallback_max = fallback_max.max(first_len);
-        }
-    }
-
-    if saw_left_margin {
-        max_offset
-    } else if second_field_align.is_some() {
-        fallback_max
-    } else {
-        0
-    }
-}
-
-/// Extracts the inner HTML of the first `<div class="csl-left-margin">...</div>` element
-/// (tracking nested `<div>` tags safely) and returns the Unicode scalar length of its
-/// stripped, entity-decoded visible text.
-pub(crate) fn extract_left_margin_text_len(html: &str) -> Option<usize> {
-    const MARKER: &str = r#"<div class="csl-left-margin">"#;
-    let start_idx = html.find(MARKER)?;
-    let content_start = start_idx + MARKER.len();
-    let rest = &html[content_start..];
-
-    let mut depth = 1usize;
-    let mut cursor = 0usize;
-    let bytes = rest.as_bytes();
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'<' {
-            let tail = &rest[cursor..];
-            if tail.starts_with("<div")
-                && tail
-                    .as_bytes()
-                    .get(4)
-                    .map_or(false, |&b| b == b'>' || b.is_ascii_whitespace())
-            {
-                depth += 1;
-                cursor += 4;
-                continue;
-            } else if tail.starts_with("</div>") {
-                depth -= 1;
-                if depth == 0 {
-                    let inner = &rest[..cursor];
-                    return Some(strip_html_to_visible(inner).chars().count());
-                }
-                cursor += 6;
-                continue;
-            }
-        }
-        cursor += 1;
-    }
-
-    // Unclosed div: gracefully measure whatever remains.
-    Some(strip_html_to_visible(rest).chars().count())
-}
-
-/// Strips HTML tags and decodes common named and numeric HTML entities into plain visible text.
-pub(crate) fn strip_html_to_visible(html: &str) -> String {
-    let mut stripped = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => stripped.push(ch),
-            _ => {}
-        }
-    }
-    decode_html_entities(&stripped)
-}
-
-pub(crate) fn decode_html_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            if semi <= 10 {
-                let entity = &after_amp[..semi];
-                let decoded = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some('\u{00A0}'),
-                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if entity.starts_with('#') => {
-                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    rest = &after_amp[semi + 1..];
-                    continue;
-                }
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn strip_rtf_to_visible(s: &str) -> String {
-    if !s.contains('\\') && !s.contains('{') {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' | '}' => {}
-            '\\' => match chars.peek().copied() {
-                Some('\\') | Some('{') | Some('}') => {
-                    if let Some(esc) = chars.next() {
-                        out.push(esc);
-                    }
-                }
-                Some(c) if c.is_ascii_alphabetic() => {
-                    let mut word = String::new();
-                    while let Some(&c2) = chars.peek() {
-                        if c2.is_ascii_alphabetic() {
-                            word.push(c2);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    // Optional signed numeric parameter
-                    if matches!(chars.peek(), Some('-')) {
-                        chars.next();
-                    }
-                    let mut num = String::new();
-                    while let Some(&c2) = chars.peek() {
-                        if c2.is_ascii_digit() {
-                            num.push(c2);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    // Consume single trailing delimiter space
-                    if matches!(chars.peek(), Some(' ')) {
-                        chars.next();
-                    }
-                    if word == "tab" {
-                        out.push('\t');
-                    } else if word == "u" {
-                        if let Ok(code) = num.parse::<u32>() {
-                            if let Some(uc) = char::from_u32(code) {
-                                out.push(uc);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn first_field_token_len(visible: &str) -> usize {
-    let trimmed = visible.trim_start();
-    if trimmed.is_empty() {
-        return 0;
-    }
-    if let Some(tab_pos) = trimmed.find('\t') {
-        return trimmed[..tab_pos].chars().count();
-    }
-    // Count leading non-whitespace token plus one trailing space if followed by text
-    // (matches `1. ` -> 3, `[12] ` -> 5).
-    let mut count = 0usize;
-    let mut iter = trimmed.chars().peekable();
-    while let Some(ch) = iter.next() {
-        if ch.is_whitespace() {
-            if iter.peek().is_some() {
-                count += 1;
-            }
-            break;
-        }
-        count += 1;
-    }
-    count
 }

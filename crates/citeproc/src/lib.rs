@@ -20,6 +20,9 @@ mod punctuation_tests;
 #[cfg(test)]
 mod french_orthography_tests;
 
+#[cfg(test)]
+mod max_offset_tests;
+
 pub use self::api::*;
 pub use self::engine::{
     BibFilterCondition, BibFilterValue, BibSectionFilter, BibliographyParams, BibliographyResult,
