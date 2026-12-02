@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>right-inline-f-italicinner</title><id>http://example.org/right-inline-f-italicinner</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <citation><layout><text variable="citation-number"/></layout></citation>
+  <bibliography>
+    <layout>
+<text variable="citation-number" display="left-margin" suffix=". "/><group display="right-inline"><text variable="title" font-style="italic" suffix=" "/></group>
+    </layout>
+  </bibliography>
+</style>

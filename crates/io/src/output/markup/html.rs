@@ -62,11 +62,16 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter().rev() {
+            // citeproc-js's `upward()` (`CSL.Output.Queue.adjust`) migrates one trailing space
+            // out of the last child of a display div: it lands after the closing tag and its
+            // trailing whitespace instead of inside the div.
+            let mut moved_space = false;
             if *cmd == FormatCmd::DisplayRightInline
                 || (self.trim_trailing_div_space
                     && matches!(*cmd, FormatCmd::DisplayBlock | FormatCmd::DisplayIndent))
             {
                 let tlen = self.dest.trim_end_matches(' ').len();
+                moved_space = tlen < self.dest.len();
                 self.dest.truncate(tlen)
             }
             let tag = cmd.html_tag(&self.options);
@@ -74,6 +79,9 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
             self.dest.push_str(tag.0);
             self.dest.push_str(">");
             self.dest.push_str(display_whitespace(*cmd).1);
+            if moved_space {
+                self.dest.push(' ');
+            }
         }
     }
 
@@ -383,26 +391,26 @@ mod tests {
     }
 
     #[test]
-    fn test_display_block_trims_trailing_space() {
+    fn test_display_div_moves_trailing_space_out_of_the_div() {
         use csl::DisplayMode;
         let fmt = Markup::test_html();
 
         let block = fmt.with_display(fmt.plain("DOI 10.1000/zinc.0025. "), Some(DisplayMode::Block), true);
         assert_eq!(
             fmt.output(block, false),
-            "\n\n    <div class=\"csl-block\">DOI 10.1000/zinc.0025.</div>\n"
+            "\n\n    <div class=\"csl-block\">DOI 10.1000/zinc.0025.</div>\n "
         );
 
         let indent = fmt.with_display(fmt.plain("Note text. "), Some(DisplayMode::Indent), true);
         assert_eq!(
             fmt.output(indent, false),
-            "<div class=\"csl-indent\">Note text.</div>\n  "
+            "<div class=\"csl-indent\">Note text.</div>\n   "
         );
 
         let right = fmt.with_display(fmt.plain("Right text. "), Some(DisplayMode::RightInline), true);
         assert_eq!(
             fmt.output(right, false),
-            "<div class=\"csl-right-inline\">Right text.</div>\n  "
+            "<div class=\"csl-right-inline\">Right text.</div>\n   "
         );
 
         // `csl-left-margin` preserves trailing space (e.g. `1. `)

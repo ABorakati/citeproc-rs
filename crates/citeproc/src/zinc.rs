@@ -3238,3 +3238,7 @@ mod tests {
         assert!(session.bibliography().is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "zinc_whitespace_tests.rs"]
+mod whitespace_tests;

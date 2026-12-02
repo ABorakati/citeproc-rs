@@ -1,0 +1,994 @@
+{
+ "citeprocJs": "1.4.61",
+ "styles": {
+  "apa": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">Adeyemi, T. (2014). <i>Immunosuppression in renal transplant recipients</i> [PhD thesis]. University of Lagos.</div>\n",
+     "  <div class=\"csl-entry\">Cho, S., Mohan, S., Husain, S. A., &#38; Natarajan, K. (2018). Expanding transplant outcomes research opportunities through the use of a common data model. <i>American Journal of Transplantation</i>, <i>18</i>(6), 1321–1328. https://doi.org/10.1111/ajt.14690</div>\n",
+     "  <div class=\"csl-entry\">Lee, A. (2017). Kidney allocation. In T. Brown (Ed.), <i>Handbook of Transplantation</i> (pp. 45–60). Springer.</div>\n",
+     "  <div class=\"csl-entry\">Nguyen, L., &#38; Okafor, C. (2016). Deep models for graft survival. <i>Proceedings of the Transplant Congress</i>, 112–119. https://doi.org/10.1000/conf.2016.1</div>\n",
+     "  <div class=\"csl-entry\">O’Neil, F. M., Chen, W., Park, J.-H., Silva, R., Ito, K., Haas, U., Moore, D., &#38; Lund, E. (2022). Short note on titers: a study. <i>Transplantation</i>, <i>106</i>(2), e55. https://doi.org/10.1097/TP.0000000000004000</div>\n",
+     "  <div class=\"csl-entry\">Organ Procurement Network. (2015). <i>Annual data report</i> (TR-15). Health Resources Administration. https://example.org/report</div>\n",
+     "  <div class=\"csl-entry\">Quinn, P. (2021, March 9). New trial begins. <i>The Daily Chronicle</i>, A4. https://example.com/news/trial</div>\n",
+     "  <div class=\"csl-entry\">Rivera, M. (2020, May 4). <i>Transplant statistics overview</i>. Organ Registry. https://example.org/stats/overview</div>\n",
+     "  <div class=\"csl-entry\">Schwartz, S. (2019). <i>Principles of Surgery</i> (11th ed.). McGraw-Hill.</div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "Adeyemi, T. (2014). Immunosuppression in renal transplant recipients [PhD thesis]. University of Lagos.\n",
+     "Cho, S., Mohan, S., Husain, S. A., & Natarajan, K. (2018). Expanding transplant outcomes research opportunities through the use of a common data model. American Journal of Transplantation, 18(6), 1321–1328. https://doi.org/10.1111/ajt.14690\n",
+     "Lee, A. (2017). Kidney allocation. In T. Brown (Ed.), Handbook of Transplantation (pp. 45–60). Springer.\n",
+     "Nguyen, L., & Okafor, C. (2016). Deep models for graft survival. Proceedings of the Transplant Congress, 112–119. https://doi.org/10.1000/conf.2016.1\n",
+     "O’Neil, F. M., Chen, W., Park, J.-H., Silva, R., Ito, K., Haas, U., Moore, D., & Lund, E. (2022). Short note on titers: a study. Transplantation, 106(2), e55. https://doi.org/10.1097/TP.0000000000004000\n",
+     "Organ Procurement Network. (2015). Annual data report (TR-15). Health Resources Administration. https://example.org/report\n",
+     "Quinn, P. (2021, March 9). New trial begins. The Daily Chronicle, A4. https://example.com/news/trial\n",
+     "Rivera, M. (2020, May 4). Transplant statistics overview. Organ Registry. https://example.org/stats/overview\n",
+     "Schwartz, S. (2019). Principles of Surgery (11th ed.). McGraw-Hill.\n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "Adeyemi, T. (2014). {\\i{}Immunosuppression in renal transplant recipients} [PhD thesis]. University of Lagos.",
+     "Cho, S., Mohan, S., Husain, S. A., & Natarajan, K. (2018). Expanding transplant outcomes research opportunities through the use of a common data model. {\\i{}American Journal of Transplantation}, {\\i{}18}(6), 1321\\uc0\\u8211{}1328. https://doi.org/10.1111/ajt.14690",
+     "Lee, A. (2017). Kidney allocation. In T. Brown (Ed.), {\\i{}Handbook of Transplantation} (pp. 45\\uc0\\u8211{}60). Springer.",
+     "Nguyen, L., & Okafor, C. (2016). Deep models for graft survival. {\\i{}Proceedings of the Transplant Congress}, 112\\uc0\\u8211{}119. https://doi.org/10.1000/conf.2016.1",
+     "O\\uc0\\u8217{}Neil, F. M., Chen, W., Park, J.-H., Silva, R., Ito, K., Haas, U., Moore, D., & Lund, E. (2022). Short note on titers: a study. {\\i{}Transplantation}, {\\i{}106}(2), e55. https://doi.org/10.1097/TP.0000000000004000",
+     "Organ Procurement Network. (2015). {\\i{}Annual data report} (TR-15). Health Resources Administration. https://example.org/report",
+     "Quinn, P. (2021, March 9). New trial begins. {\\i{}The Daily Chronicle}, A4. https://example.com/news/trial",
+     "Rivera, M. (2020, May 4). {\\i{}Transplant statistics overview}. Organ Registry. https://example.org/stats/overview",
+     "Schwartz, S. (2019). {\\i{}Principles of Surgery} (11th ed.). McGraw-Hill."
+    ]
+   }
+  },
+  "nature": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1.</div><div class=\"csl-right-inline\">Cho, S., Mohan, S., Husain, S. A. &#38; Natarajan, K. Expanding transplant outcomes research opportunities through the use of a common data model. <i>American Journal of Transplantation</i> <b>18</b>, 1321–1328 (2018).</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2.</div><div class=\"csl-right-inline\">Rivera, M. Transplant statistics overview. <i>Organ Registry</i> https://example.org/stats/overview (2020).</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3.</div><div class=\"csl-right-inline\">Schwartz, S. <i>Principles of Surgery</i>. (McGraw-Hill, New York, 2019).</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4.</div><div class=\"csl-right-inline\">Lee, A. Kidney allocation. in <i>Handbook of Transplantation</i> (ed. Brown, T.) 45–60 (Springer, Berlin, 2017).</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5.</div><div class=\"csl-right-inline\">Nguyen, L. &#38; Okafor, C. Deep models for graft survival. in <i>Proceedings of the Transplant Congress</i> 112–119 (Wiley, Boston, 2016). doi:10.1000/conf.2016.1.</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6.</div><div class=\"csl-right-inline\">Organ Procurement Network. <i>Annual Data Report</i>. https://example.org/report (2015).</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7.</div><div class=\"csl-right-inline\">Adeyemi, T. Immunosuppression in renal transplant recipients. (University of Lagos, 2014).</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8.</div><div class=\"csl-right-inline\">Quinn, P. New trial begins. <i>The Daily Chronicle</i> A4 (2021).</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9.</div><div class=\"csl-right-inline\">O’Neil, F. M. <i>et al.</i> Short note on titers: a study. <i>Transplantation</i> <b>106</b>, e55 (2022).</div>\n  </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1. Cho, S., Mohan, S., Husain, S. A. & Natarajan, K. Expanding transplant outcomes research opportunities through the use of a common data model. American Journal of Transplantation 18, 1321–1328 (2018).\n",
+     "2. Rivera, M. Transplant statistics overview. Organ Registry https://example.org/stats/overview (2020).\n",
+     "3. Schwartz, S. Principles of Surgery. (McGraw-Hill, New York, 2019).\n",
+     "4. Lee, A. Kidney allocation. in Handbook of Transplantation (ed. Brown, T.) 45–60 (Springer, Berlin, 2017).\n",
+     "5. Nguyen, L. & Okafor, C. Deep models for graft survival. in Proceedings of the Transplant Congress 112–119 (Wiley, Boston, 2016). doi:10.1000/conf.2016.1.\n",
+     "6. Organ Procurement Network. Annual Data Report. https://example.org/report (2015).\n",
+     "7. Adeyemi, T. Immunosuppression in renal transplant recipients. (University of Lagos, 2014).\n",
+     "8. Quinn, P. New trial begins. The Daily Chronicle A4 (2021).\n",
+     "9. O’Neil, F. M. et al. Short note on titers: a study. Transplantation 106, e55 (2022).\n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1.\\tab Cho, S., Mohan, S., Husain, S. A. & Natarajan, K. Expanding transplant outcomes research opportunities through the use of a common data model. {\\i{}American Journal of Transplantation} {\\b{}18}, 1321\\uc0\\u8211{}1328 (2018).\r\n",
+     "2.\\tab Rivera, M. Transplant statistics overview. {\\i{}Organ Registry} https://example.org/stats/overview (2020).\r\n",
+     "3.\\tab Schwartz, S. {\\i{}Principles of Surgery}. (McGraw-Hill, New York, 2019).\r\n",
+     "4.\\tab Lee, A. Kidney allocation. in {\\i{}Handbook of Transplantation} (ed. Brown, T.) 45\\uc0\\u8211{}60 (Springer, Berlin, 2017).\r\n",
+     "5.\\tab Nguyen, L. & Okafor, C. Deep models for graft survival. in {\\i{}Proceedings of the Transplant Congress} 112\\uc0\\u8211{}119 (Wiley, Boston, 2016). doi:10.1000/conf.2016.1.\r\n",
+     "6.\\tab Organ Procurement Network. {\\i{}Annual Data Report}. https://example.org/report (2015).\r\n",
+     "7.\\tab Adeyemi, T. Immunosuppression in renal transplant recipients. (University of Lagos, 2014).\r\n",
+     "8.\\tab Quinn, P. New trial begins. {\\i{}The Daily Chronicle} A4 (2021).\r\n",
+     "9.\\tab O\\uc0\\u8217{}Neil, F. M. {\\i{}et al.} Short note on titers: a study. {\\i{}Transplantation} {\\b{}106}, e55 (2022).\r\n"
+    ]
+   }
+  },
+  "transplantation": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Cho S, Mohan S, Husain SA, Natarajan K</span>. Expanding transplant outcomes research opportunities through the use of a common data model. <i><i>American Journal of Transplantation</i> </i>2018; 18: 1321.</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Rivera M</span>. Transplant statistics overview [Internet]. <i>Organ Registry</i>2020; [cited 2024 Nov 2] Available from: https://example.org/stats/overview</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Schwartz S</span>. Principles of Surgery. 11th ed. New York: McGraw-Hill, 2019.</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Lee A</span>. Kidney allocation. In: Brown T, ed. Handbook of Transplantation. Berlin: Springer, 2017: 45.</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Nguyen L, Okafor C</span>. Deep models for graft survival. In: Proceedings of the Transplant Congress. Boston: Wiley, 2016: 112.</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Organ Procurement Network</span>. Annual data report [Internet]. Rockville: Health Resources Administration, 2015.Available from: https://example.org/report</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Adeyemi T</span>. Immunosuppression in renal transplant recipients. 2014;</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8. </div><div class=\"csl-right-inline\"><span style=\"baseline\">Quinn P</span>. New trial begins [Internet]. <i>The Daily Chronicle</i>2021; [cited 2022 Jan 5] : A4. Available from: https://example.com/news/trial</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9. </div><div class=\"csl-right-inline\"><span style=\"baseline\">O’Neil FM, Chen W, Park J-H et al.</span> Short note on titers: a study. <i><i>Transplantation</i> </i>2022; 106: e55.</div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1.  Cho S, Mohan S, Husain SA, Natarajan K. Expanding transplant outcomes research opportunities through the use of a common data model. American Journal of Transplantation 2018; 18: 1321. \n",
+     "2.  Rivera M. Transplant statistics overview [Internet]. Organ Registry2020; [cited 2024 Nov 2] Available from: https://example.org/stats/overview\n",
+     "3.  Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill, 2019.\n",
+     "4.  Lee A. Kidney allocation. In: Brown T, ed. Handbook of Transplantation. Berlin: Springer, 2017: 45.\n",
+     "5.  Nguyen L, Okafor C. Deep models for graft survival. In: Proceedings of the Transplant Congress. Boston: Wiley, 2016: 112.\n",
+     "6.  Organ Procurement Network. Annual data report [Internet]. Rockville: Health Resources Administration, 2015.Available from: https://example.org/report\n",
+     "7.  Adeyemi T. Immunosuppression in renal transplant recipients. 2014;\n",
+     "8.  Quinn P. New trial begins [Internet]. The Daily Chronicle2021; [cited 2022 Jan 5] : A4. Available from: https://example.com/news/trial\n",
+     "9.  O’Neil FM, Chen W, Park J-H et al. Short note on titers: a study. Transplantation 2022; 106: e55. \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1. \\tab Cho S, Mohan S, Husain SA, Natarajan K. Expanding transplant outcomes research opportunities through the use of a common data model. {\\i{}{\\i{}American Journal of Transplantation} }2018; 18: 1321.\r\n ",
+     "2. \\tab Rivera M. Transplant statistics overview [Internet]. {\\i{}Organ Registry}2020; [cited 2024 Nov 2] Available from: https://example.org/stats/overview\r\n",
+     "3. \\tab Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill, 2019.\r\n",
+     "4. \\tab Lee A. Kidney allocation. In: Brown T, ed. Handbook of Transplantation. Berlin: Springer, 2017: 45.\r\n",
+     "5. \\tab Nguyen L, Okafor C. Deep models for graft survival. In: Proceedings of the Transplant Congress. Boston: Wiley, 2016: 112.\r\n",
+     "6. \\tab Organ Procurement Network. Annual data report [Internet]. Rockville: Health Resources Administration, 2015.Available from: https://example.org/report\r\n",
+     "7. \\tab Adeyemi T. Immunosuppression in renal transplant recipients. 2014;\r\n",
+     "8. \\tab Quinn P. New trial begins [Internet]. {\\i{}The Daily Chronicle}2021; [cited 2022 Jan 5] : A4. Available from: https://example.com/news/trial\r\n",
+     "9. \\tab O\\uc0\\u8217{}Neil FM, Chen W, Park J-H et al. Short note on titers: a study. {\\i{}{\\i{}Transplantation} }2022; 106: e55.\r\n "
+    ]
+   }
+  },
+  "vancouver": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1.</div><div class=\"csl-right-inline\">Cho S, Mohan S, Husain SA, Natarajan K. Expanding transplant outcomes research opportunities through the use of a common data model. American Journal of Transplantation. 2018 Jun;18(6):1321–8. doi:10.1111/ajt.14690</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2.</div><div class=\"csl-right-inline\">Rivera M. Organ Registry [Internet]. 2020 [cited 2024 Nov 2]. Transplant statistics overview. Available from: https://example.org/stats/overview</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3.</div><div class=\"csl-right-inline\">Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill; 2019.</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4.</div><div class=\"csl-right-inline\">Lee A. Kidney allocation. In: Brown T, editor. Handbook of Transplantation. Berlin: Springer; 2017. p. 45–60.</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5.</div><div class=\"csl-right-inline\">Nguyen L, Okafor C. Deep models for graft survival. In: Proceedings of the Transplant Congress. Boston: Wiley; 2016. p. 112–9. doi:10.1000/conf.2016.1</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6.</div><div class=\"csl-right-inline\">Organ Procurement Network. Annual data report [Internet]. Rockville: Health Resources Administration; 2015. Report TR-15. Available from: https://example.org/report</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7.</div><div class=\"csl-right-inline\">Adeyemi T. Immunosuppression in renal transplant recipients [PhD thesis]. University of Lagos; 2014.</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8.</div><div class=\"csl-right-inline\">Quinn P. New trial begins. The Daily Chronicle [Internet]. 2021 Mar 9 [cited 2022 Jan 5]:A4. Available from: https://example.com/news/trial</div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9.</div><div class=\"csl-right-inline\">O’Neil FM, Chen W, Park JH, Silva R, Ito K, Haas U, et al. Short note on titers: a study. Transplantation. 2022 Feb;106(2):e55. doi:10.1097/TP.0000000000004000 PubMed PMID: 12345.</div>\n  </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1. Cho S, Mohan S, Husain SA, Natarajan K. Expanding transplant outcomes research opportunities through the use of a common data model. American Journal of Transplantation. 2018 Jun;18(6):1321–8. doi:10.1111/ajt.14690\n",
+     "2. Rivera M. Organ Registry [Internet]. 2020 [cited 2024 Nov 2]. Transplant statistics overview. Available from: https://example.org/stats/overview\n",
+     "3. Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill; 2019.\n",
+     "4. Lee A. Kidney allocation. In: Brown T, editor. Handbook of Transplantation. Berlin: Springer; 2017. p. 45–60.\n",
+     "5. Nguyen L, Okafor C. Deep models for graft survival. In: Proceedings of the Transplant Congress. Boston: Wiley; 2016. p. 112–9. doi:10.1000/conf.2016.1\n",
+     "6. Organ Procurement Network. Annual data report [Internet]. Rockville: Health Resources Administration; 2015. Report TR-15. Available from: https://example.org/report\n",
+     "7. Adeyemi T. Immunosuppression in renal transplant recipients [PhD thesis]. University of Lagos; 2014.\n",
+     "8. Quinn P. New trial begins. The Daily Chronicle [Internet]. 2021 Mar 9 [cited 2022 Jan 5]:A4. Available from: https://example.com/news/trial\n",
+     "9. O’Neil FM, Chen W, Park JH, Silva R, Ito K, Haas U, et al. Short note on titers: a study. Transplantation. 2022 Feb;106(2):e55. doi:10.1097/TP.0000000000004000 PubMed PMID: 12345.\n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1.\\tab Cho S, Mohan S, Husain SA, Natarajan K. Expanding transplant outcomes research opportunities through the use of a common data model. American Journal of Transplantation. 2018 Jun;18(6):1321\\uc0\\u8211{}8. doi:10.1111/ajt.14690\r\n",
+     "2.\\tab Rivera M. Organ Registry [Internet]. 2020 [cited 2024 Nov 2]. Transplant statistics overview. Available from: https://example.org/stats/overview\r\n",
+     "3.\\tab Schwartz S. Principles of Surgery. 11th ed. New York: McGraw-Hill; 2019.\r\n",
+     "4.\\tab Lee A. Kidney allocation. In: Brown T, editor. Handbook of Transplantation. Berlin: Springer; 2017. p. 45\\uc0\\u8211{}60.\r\n",
+     "5.\\tab Nguyen L, Okafor C. Deep models for graft survival. In: Proceedings of the Transplant Congress. Boston: Wiley; 2016. p. 112\\uc0\\u8211{}9. doi:10.1000/conf.2016.1\r\n",
+     "6.\\tab Organ Procurement Network. Annual data report [Internet]. Rockville: Health Resources Administration; 2015. Report TR-15. Available from: https://example.org/report\r\n",
+     "7.\\tab Adeyemi T. Immunosuppression in renal transplant recipients [PhD thesis]. University of Lagos; 2014.\r\n",
+     "8.\\tab Quinn P. New trial begins. The Daily Chronicle [Internet]. 2021 Mar 9 [cited 2022 Jan 5]:A4. Available from: https://example.com/news/trial\r\n",
+     "9.\\tab O\\uc0\\u8217{}Neil FM, Chen W, Park JH, Silva R, Ito K, Haas U, et al. Short note on titers: a study. Transplantation. 2022 Feb;106(2):e55. doi:10.1097/TP.0000000000004000 PubMed PMID: 12345.\r\n"
+    ]
+   }
+  }
+ },
+ "display": {
+  "block-a-groupsuffix": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Transplant statistics overview</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Principles of Surgery</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Kidney allocation</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Deep models for graft survival</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Annual data report</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Immunosuppression in renal transplant recipients</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">New trial begins</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Short note on titers: a study</div>\n </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nExpanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nTransplant statistics overview \n",
+     "\nPrinciples of Surgery \n",
+     "\nKidney allocation \n",
+     "\nDeep models for graft survival \n",
+     "\nAnnual data report \n",
+     "\nImmunosuppression in renal transplant recipients \n",
+     "\nNew trial begins \n",
+     "\nShort note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}Expanding transplant outcomes research opportunities through the use of a common data model\\line\r\n ",
+     "\\line{}Transplant statistics overview\\line\r\n ",
+     "\\line{}Principles of Surgery\\line\r\n ",
+     "\\line{}Kidney allocation\\line\r\n ",
+     "\\line{}Deep models for graft survival\\line\r\n ",
+     "\\line{}Annual data report\\line\r\n ",
+     "\\line{}Immunosuppression in renal transplant recipients\\line\r\n ",
+     "\\line{}New trial begins\\line\r\n ",
+     "\\line{}Short note on titers: a study\\line\r\n "
+    ]
+   }
+  },
+  "block-f-italicinner": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Expanding transplant outcomes research opportunities through the use of a common data model</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Transplant statistics overview</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Principles of Surgery</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Kidney allocation</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Deep models for graft survival</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Annual data report</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Immunosuppression in renal transplant recipients</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>New trial begins</i></div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Short note on titers: a study</i></div>\n </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nExpanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nTransplant statistics overview \n",
+     "\nPrinciples of Surgery \n",
+     "\nKidney allocation \n",
+     "\nDeep models for graft survival \n",
+     "\nAnnual data report \n",
+     "\nImmunosuppression in renal transplant recipients \n",
+     "\nNew trial begins \n",
+     "\nShort note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}{\\i{}Expanding transplant outcomes research opportunities through the use of a common data model}\\line\r\n ",
+     "\\line{}{\\i{}Transplant statistics overview}\\line\r\n ",
+     "\\line{}{\\i{}Principles of Surgery}\\line\r\n ",
+     "\\line{}{\\i{}Kidney allocation}\\line\r\n ",
+     "\\line{}{\\i{}Deep models for graft survival}\\line\r\n ",
+     "\\line{}{\\i{}Annual data report}\\line\r\n ",
+     "\\line{}{\\i{}Immunosuppression in renal transplant recipients}\\line\r\n ",
+     "\\line{}{\\i{}New trial begins}\\line\r\n ",
+     "\\line{}{\\i{}Short note on titers: a study}\\line\r\n "
+    ]
+   }
+  },
+  "block-g-italicgroup": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Expanding transplant outcomes research opportunities through the use of a common data model </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Transplant statistics overview </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Principles of Surgery </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Kidney allocation </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Deep models for graft survival </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Annual data report </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Immunosuppression in renal transplant recipients </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>New trial begins </i></div>\n</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\"><i>Short note on titers: a study </i></div>\n</div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nExpanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nTransplant statistics overview \n",
+     "\nPrinciples of Surgery \n",
+     "\nKidney allocation \n",
+     "\nDeep models for graft survival \n",
+     "\nAnnual data report \n",
+     "\nImmunosuppression in renal transplant recipients \n",
+     "\nNew trial begins \n",
+     "\nShort note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}{\\i{}Expanding transplant outcomes research opportunities through the use of a common data model }\\line\r\n",
+     "\\line{}{\\i{}Transplant statistics overview }\\line\r\n",
+     "\\line{}{\\i{}Principles of Surgery }\\line\r\n",
+     "\\line{}{\\i{}Kidney allocation }\\line\r\n",
+     "\\line{}{\\i{}Deep models for graft survival }\\line\r\n",
+     "\\line{}{\\i{}Annual data report }\\line\r\n",
+     "\\line{}{\\i{}Immunosuppression in renal transplant recipients }\\line\r\n",
+     "\\line{}{\\i{}New trial begins }\\line\r\n",
+     "\\line{}{\\i{}Short note on titers: a study }\\line\r\n"
+    ]
+   }
+  },
+  "block-h-layoutsuffix": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Transplant statistics overview</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Principles of Surgery</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Kidney allocation</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Deep models for graft survival</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Annual data report</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Immunosuppression in renal transplant recipients</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">New trial begins</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Short note on titers: a study</div>\n </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nExpanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nTransplant statistics overview \n",
+     "\nPrinciples of Surgery \n",
+     "\nKidney allocation \n",
+     "\nDeep models for graft survival \n",
+     "\nAnnual data report \n",
+     "\nImmunosuppression in renal transplant recipients \n",
+     "\nNew trial begins \n",
+     "\nShort note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}Expanding transplant outcomes research opportunities through the use of a common data model\\line\r\n ",
+     "\\line{}Transplant statistics overview\\line\r\n ",
+     "\\line{}Principles of Surgery\\line\r\n ",
+     "\\line{}Kidney allocation\\line\r\n ",
+     "\\line{}Deep models for graft survival\\line\r\n ",
+     "\\line{}Annual data report\\line\r\n ",
+     "\\line{}Immunosuppression in renal transplant recipients\\line\r\n ",
+     "\\line{}New trial begins\\line\r\n ",
+     "\\line{}Short note on titers: a study\\line\r\n "
+    ]
+   }
+  },
+  "block-k-nestedboth": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Transplant statistics overview</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Principles of Surgery</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Kidney allocation</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Deep models for graft survival</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Annual data report</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Immunosuppression in renal transplant recipients</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">New trial begins</div>\n </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Short note on titers: a study</div>\n </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nExpanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nTransplant statistics overview \n",
+     "\nPrinciples of Surgery \n",
+     "\nKidney allocation \n",
+     "\nDeep models for graft survival \n",
+     "\nAnnual data report \n",
+     "\nImmunosuppression in renal transplant recipients \n",
+     "\nNew trial begins \n",
+     "\nShort note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}Expanding transplant outcomes research opportunities through the use of a common data model\\line\r\n ",
+     "\\line{}Transplant statistics overview\\line\r\n ",
+     "\\line{}Principles of Surgery\\line\r\n ",
+     "\\line{}Kidney allocation\\line\r\n ",
+     "\\line{}Deep models for graft survival\\line\r\n ",
+     "\\line{}Annual data report\\line\r\n ",
+     "\\line{}Immunosuppression in renal transplant recipients\\line\r\n ",
+     "\\line{}New trial begins\\line\r\n ",
+     "\\line{}Short note on titers: a study\\line\r\n "
+    ]
+   }
+  },
+  "block-n-nonlast": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Expanding transplant outcomes research opportunities through the use of a common data model </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Transplant statistics overview </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Principles of Surgery </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Kidney allocation </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Deep models for graft survival </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Annual data report </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Immunosuppression in renal transplant recipients </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">New trial begins </div>\nTAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">Short note on titers: a study </div>\nTAIL</div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nExpanding transplant outcomes research opportunities through the use of a common data model TAIL\n",
+     "\nTransplant statistics overview TAIL\n",
+     "\nPrinciples of Surgery TAIL\n",
+     "\nKidney allocation TAIL\n",
+     "\nDeep models for graft survival TAIL\n",
+     "\nAnnual data report TAIL\n",
+     "\nImmunosuppression in renal transplant recipients TAIL\n",
+     "\nNew trial begins TAIL\n",
+     "\nShort note on titers: a study TAIL\n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}Expanding transplant outcomes research opportunities through the use of a common data model \\line\r\nTAIL",
+     "\\line{}Transplant statistics overview \\line\r\nTAIL",
+     "\\line{}Principles of Surgery \\line\r\nTAIL",
+     "\\line{}Kidney allocation \\line\r\nTAIL",
+     "\\line{}Deep models for graft survival \\line\r\nTAIL",
+     "\\line{}Annual data report \\line\r\nTAIL",
+     "\\line{}Immunosuppression in renal transplant recipients \\line\r\nTAIL",
+     "\\line{}New trial begins \\line\r\nTAIL",
+     "\\line{}Short note on titers: a study \\line\r\nTAIL"
+    ]
+   }
+  },
+  "indent-a-groupsuffix": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Transplant statistics overview</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Principles of Surgery</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Kidney allocation</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Deep models for graft survival</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Annual data report</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Immunosuppression in renal transplant recipients</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">New trial begins</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Short note on titers: a study</div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nAUTHOR\n    Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nAUTHOR\n    Transplant statistics overview \n",
+     "\nAUTHOR\n    Principles of Surgery \n",
+     "\nAUTHOR\n    Kidney allocation \n",
+     "\nAUTHOR\n    Deep models for graft survival \n",
+     "\nAUTHOR\n    Annual data report \n",
+     "\nAUTHOR\n    Immunosuppression in renal transplant recipients \n",
+     "\nAUTHOR\n    New trial begins \n",
+     "\nAUTHOR\n    Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}AUTHOR\\line\r\n\n\\tab Expanding transplant outcomes research opportunities through the use of a common data model\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Transplant statistics overview\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Principles of Surgery\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Kidney allocation\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Deep models for graft survival\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Annual data report\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Immunosuppression in renal transplant recipients\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab New trial begins\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Short note on titers: a study\\line\r\n "
+    ]
+   }
+  },
+  "indent-f-italicinner": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Expanding transplant outcomes research opportunities through the use of a common data model</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Transplant statistics overview</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Principles of Surgery</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Kidney allocation</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Deep models for graft survival</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Annual data report</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Immunosuppression in renal transplant recipients</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>New trial begins</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Short note on titers: a study</i></div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nAUTHOR\n    Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nAUTHOR\n    Transplant statistics overview \n",
+     "\nAUTHOR\n    Principles of Surgery \n",
+     "\nAUTHOR\n    Kidney allocation \n",
+     "\nAUTHOR\n    Deep models for graft survival \n",
+     "\nAUTHOR\n    Annual data report \n",
+     "\nAUTHOR\n    Immunosuppression in renal transplant recipients \n",
+     "\nAUTHOR\n    New trial begins \n",
+     "\nAUTHOR\n    Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Expanding transplant outcomes research opportunities through the use of a common data model}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Transplant statistics overview}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Principles of Surgery}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Kidney allocation}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Deep models for graft survival}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Annual data report}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Immunosuppression in renal transplant recipients}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}New trial begins}\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Short note on titers: a study}\\line\r\n "
+    ]
+   }
+  },
+  "indent-g-italicgroup": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Expanding transplant outcomes research opportunities through the use of a common data model </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Transplant statistics overview </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Principles of Surgery </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Kidney allocation </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Deep models for graft survival </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Annual data report </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Immunosuppression in renal transplant recipients </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>New trial begins </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\"><i>Short note on titers: a study </i></div>\n  </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nAUTHOR\n    Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nAUTHOR\n    Transplant statistics overview \n",
+     "\nAUTHOR\n    Principles of Surgery \n",
+     "\nAUTHOR\n    Kidney allocation \n",
+     "\nAUTHOR\n    Deep models for graft survival \n",
+     "\nAUTHOR\n    Annual data report \n",
+     "\nAUTHOR\n    Immunosuppression in renal transplant recipients \n",
+     "\nAUTHOR\n    New trial begins \n",
+     "\nAUTHOR\n    Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Expanding transplant outcomes research opportunities through the use of a common data model }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Transplant statistics overview }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Principles of Surgery }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Kidney allocation }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Deep models for graft survival }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Annual data report }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Immunosuppression in renal transplant recipients }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}New trial begins }\\line\r\n",
+     "\\line{}AUTHOR\\line\r\n\n\\tab {\\i{}Short note on titers: a study }\\line\r\n"
+    ]
+   }
+  },
+  "indent-h-layoutsuffix": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Transplant statistics overview</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Principles of Surgery</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Kidney allocation</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Deep models for graft survival</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Annual data report</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Immunosuppression in renal transplant recipients</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">New trial begins</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Short note on titers: a study</div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nAUTHOR\n    Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nAUTHOR\n    Transplant statistics overview \n",
+     "\nAUTHOR\n    Principles of Surgery \n",
+     "\nAUTHOR\n    Kidney allocation \n",
+     "\nAUTHOR\n    Deep models for graft survival \n",
+     "\nAUTHOR\n    Annual data report \n",
+     "\nAUTHOR\n    Immunosuppression in renal transplant recipients \n",
+     "\nAUTHOR\n    New trial begins \n",
+     "\nAUTHOR\n    Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}AUTHOR\\line\r\n\n\\tab Expanding transplant outcomes research opportunities through the use of a common data model\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Transplant statistics overview\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Principles of Surgery\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Kidney allocation\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Deep models for graft survival\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Annual data report\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Immunosuppression in renal transplant recipients\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab New trial begins\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Short note on titers: a study\\line\r\n "
+    ]
+   }
+  },
+  "indent-k-nestedboth": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Transplant statistics overview</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Principles of Surgery</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Kidney allocation</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Deep models for graft survival</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Annual data report</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Immunosuppression in renal transplant recipients</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">New trial begins</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Short note on titers: a study</div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nAUTHOR\n    Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "\nAUTHOR\n    Transplant statistics overview \n",
+     "\nAUTHOR\n    Principles of Surgery \n",
+     "\nAUTHOR\n    Kidney allocation \n",
+     "\nAUTHOR\n    Deep models for graft survival \n",
+     "\nAUTHOR\n    Annual data report \n",
+     "\nAUTHOR\n    Immunosuppression in renal transplant recipients \n",
+     "\nAUTHOR\n    New trial begins \n",
+     "\nAUTHOR\n    Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}AUTHOR\\line\r\n\n\\tab Expanding transplant outcomes research opportunities through the use of a common data model\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Transplant statistics overview\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Principles of Surgery\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Kidney allocation\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Deep models for graft survival\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Annual data report\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Immunosuppression in renal transplant recipients\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab New trial begins\\line\r\n ",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Short note on titers: a study\\line\r\n "
+    ]
+   }
+  },
+  "indent-n-nonlast": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Expanding transplant outcomes research opportunities through the use of a common data model </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Transplant statistics overview </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Principles of Surgery </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Kidney allocation </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Deep models for graft survival </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Annual data report </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Immunosuppression in renal transplant recipients </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">New trial begins </div>\n  TAIL</div>\n",
+     "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">AUTHOR</div>\n<div class=\"csl-indent\">Short note on titers: a study </div>\n  TAIL</div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "\nAUTHOR\n    Expanding transplant outcomes research opportunities through the use of a common data model TAIL\n",
+     "\nAUTHOR\n    Transplant statistics overview TAIL\n",
+     "\nAUTHOR\n    Principles of Surgery TAIL\n",
+     "\nAUTHOR\n    Kidney allocation TAIL\n",
+     "\nAUTHOR\n    Deep models for graft survival TAIL\n",
+     "\nAUTHOR\n    Annual data report TAIL\n",
+     "\nAUTHOR\n    Immunosuppression in renal transplant recipients TAIL\n",
+     "\nAUTHOR\n    New trial begins TAIL\n",
+     "\nAUTHOR\n    Short note on titers: a study TAIL\n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "\\line{}AUTHOR\\line\r\n\n\\tab Expanding transplant outcomes research opportunities through the use of a common data model \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Transplant statistics overview \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Principles of Surgery \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Kidney allocation \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Deep models for graft survival \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Annual data report \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Immunosuppression in renal transplant recipients \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab New trial begins \\line\r\nTAIL",
+     "\\line{}AUTHOR\\line\r\n\n\\tab Short note on titers: a study \\line\r\nTAIL"
+    ]
+   }
+  },
+  "right-inline-a-groupsuffix": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Transplant statistics overview</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3. </div><div class=\"csl-right-inline\">Principles of Surgery</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4. </div><div class=\"csl-right-inline\">Kidney allocation</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5. </div><div class=\"csl-right-inline\">Deep models for graft survival</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6. </div><div class=\"csl-right-inline\">Annual data report</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7. </div><div class=\"csl-right-inline\">Immunosuppression in renal transplant recipients</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8. </div><div class=\"csl-right-inline\">New trial begins</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9. </div><div class=\"csl-right-inline\">Short note on titers: a study</div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1.  Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "2.  Transplant statistics overview \n",
+     "3.  Principles of Surgery \n",
+     "4.  Kidney allocation \n",
+     "5.  Deep models for graft survival \n",
+     "6.  Annual data report \n",
+     "7.  Immunosuppression in renal transplant recipients \n",
+     "8.  New trial begins \n",
+     "9.  Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1. \\tab Expanding transplant outcomes research opportunities through the use of a common data model\r\n ",
+     "2. \\tab Transplant statistics overview\r\n ",
+     "3. \\tab Principles of Surgery\r\n ",
+     "4. \\tab Kidney allocation\r\n ",
+     "5. \\tab Deep models for graft survival\r\n ",
+     "6. \\tab Annual data report\r\n ",
+     "7. \\tab Immunosuppression in renal transplant recipients\r\n ",
+     "8. \\tab New trial begins\r\n ",
+     "9. \\tab Short note on titers: a study\r\n "
+    ]
+   }
+  },
+  "right-inline-f-italicinner": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><i>Expanding transplant outcomes research opportunities through the use of a common data model</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\"><i>Transplant statistics overview</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3. </div><div class=\"csl-right-inline\"><i>Principles of Surgery</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4. </div><div class=\"csl-right-inline\"><i>Kidney allocation</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5. </div><div class=\"csl-right-inline\"><i>Deep models for graft survival</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6. </div><div class=\"csl-right-inline\"><i>Annual data report</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7. </div><div class=\"csl-right-inline\"><i>Immunosuppression in renal transplant recipients</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8. </div><div class=\"csl-right-inline\"><i>New trial begins</i></div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9. </div><div class=\"csl-right-inline\"><i>Short note on titers: a study</i></div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1.  Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "2.  Transplant statistics overview \n",
+     "3.  Principles of Surgery \n",
+     "4.  Kidney allocation \n",
+     "5.  Deep models for graft survival \n",
+     "6.  Annual data report \n",
+     "7.  Immunosuppression in renal transplant recipients \n",
+     "8.  New trial begins \n",
+     "9.  Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1. \\tab {\\i{}Expanding transplant outcomes research opportunities through the use of a common data model}\r\n ",
+     "2. \\tab {\\i{}Transplant statistics overview}\r\n ",
+     "3. \\tab {\\i{}Principles of Surgery}\r\n ",
+     "4. \\tab {\\i{}Kidney allocation}\r\n ",
+     "5. \\tab {\\i{}Deep models for graft survival}\r\n ",
+     "6. \\tab {\\i{}Annual data report}\r\n ",
+     "7. \\tab {\\i{}Immunosuppression in renal transplant recipients}\r\n ",
+     "8. \\tab {\\i{}New trial begins}\r\n ",
+     "9. \\tab {\\i{}Short note on titers: a study}\r\n "
+    ]
+   }
+  },
+  "right-inline-g-italicgroup": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\"><i>Expanding transplant outcomes research opportunities through the use of a common data model </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\"><i>Transplant statistics overview </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3. </div><div class=\"csl-right-inline\"><i>Principles of Surgery </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4. </div><div class=\"csl-right-inline\"><i>Kidney allocation </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5. </div><div class=\"csl-right-inline\"><i>Deep models for graft survival </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6. </div><div class=\"csl-right-inline\"><i>Annual data report </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7. </div><div class=\"csl-right-inline\"><i>Immunosuppression in renal transplant recipients </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8. </div><div class=\"csl-right-inline\"><i>New trial begins </i></div>\n  </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9. </div><div class=\"csl-right-inline\"><i>Short note on titers: a study </i></div>\n  </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1.  Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "2.  Transplant statistics overview \n",
+     "3.  Principles of Surgery \n",
+     "4.  Kidney allocation \n",
+     "5.  Deep models for graft survival \n",
+     "6.  Annual data report \n",
+     "7.  Immunosuppression in renal transplant recipients \n",
+     "8.  New trial begins \n",
+     "9.  Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1. \\tab {\\i{}Expanding transplant outcomes research opportunities through the use of a common data model }\r\n",
+     "2. \\tab {\\i{}Transplant statistics overview }\r\n",
+     "3. \\tab {\\i{}Principles of Surgery }\r\n",
+     "4. \\tab {\\i{}Kidney allocation }\r\n",
+     "5. \\tab {\\i{}Deep models for graft survival }\r\n",
+     "6. \\tab {\\i{}Annual data report }\r\n",
+     "7. \\tab {\\i{}Immunosuppression in renal transplant recipients }\r\n",
+     "8. \\tab {\\i{}New trial begins }\r\n",
+     "9. \\tab {\\i{}Short note on titers: a study }\r\n"
+    ]
+   }
+  },
+  "right-inline-h-layoutsuffix": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Transplant statistics overview</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3. </div><div class=\"csl-right-inline\">Principles of Surgery</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4. </div><div class=\"csl-right-inline\">Kidney allocation</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5. </div><div class=\"csl-right-inline\">Deep models for graft survival</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6. </div><div class=\"csl-right-inline\">Annual data report</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7. </div><div class=\"csl-right-inline\">Immunosuppression in renal transplant recipients</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8. </div><div class=\"csl-right-inline\">New trial begins</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9. </div><div class=\"csl-right-inline\">Short note on titers: a study</div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1.  Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "2.  Transplant statistics overview \n",
+     "3.  Principles of Surgery \n",
+     "4.  Kidney allocation \n",
+     "5.  Deep models for graft survival \n",
+     "6.  Annual data report \n",
+     "7.  Immunosuppression in renal transplant recipients \n",
+     "8.  New trial begins \n",
+     "9.  Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1. \\tab Expanding transplant outcomes research opportunities through the use of a common data model\r\n ",
+     "2. \\tab Transplant statistics overview\r\n ",
+     "3. \\tab Principles of Surgery\r\n ",
+     "4. \\tab Kidney allocation\r\n ",
+     "5. \\tab Deep models for graft survival\r\n ",
+     "6. \\tab Annual data report\r\n ",
+     "7. \\tab Immunosuppression in renal transplant recipients\r\n ",
+     "8. \\tab New trial begins\r\n ",
+     "9. \\tab Short note on titers: a study\r\n "
+    ]
+   }
+  },
+  "right-inline-k-nestedboth": {
+   "html": {
+    "bibstart": "<div class=\"csl-bib-body\">\n",
+    "bibend": "</div>",
+    "entries": [
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\">Expanding transplant outcomes research opportunities through the use of a common data model</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">2. </div><div class=\"csl-right-inline\">Transplant statistics overview</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">3. </div><div class=\"csl-right-inline\">Principles of Surgery</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">4. </div><div class=\"csl-right-inline\">Kidney allocation</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">5. </div><div class=\"csl-right-inline\">Deep models for graft survival</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">6. </div><div class=\"csl-right-inline\">Annual data report</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">7. </div><div class=\"csl-right-inline\">Immunosuppression in renal transplant recipients</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">8. </div><div class=\"csl-right-inline\">New trial begins</div>\n   </div>\n",
+     "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">9. </div><div class=\"csl-right-inline\">Short note on titers: a study</div>\n   </div>\n"
+    ]
+   },
+   "text": {
+    "bibstart": "",
+    "bibend": "",
+    "entries": [
+     "1.  Expanding transplant outcomes research opportunities through the use of a common data model \n",
+     "2.  Transplant statistics overview \n",
+     "3.  Principles of Surgery \n",
+     "4.  Kidney allocation \n",
+     "5.  Deep models for graft survival \n",
+     "6.  Annual data report \n",
+     "7.  Immunosuppression in renal transplant recipients \n",
+     "8.  New trial begins \n",
+     "9.  Short note on titers: a study \n"
+    ]
+   },
+   "rtf": {
+    "bibstart": "{\\rtf ",
+    "bibend": "}",
+    "entries": [
+     "1. \\tab Expanding transplant outcomes research opportunities through the use of a common data model\r\n ",
+     "2. \\tab Transplant statistics overview\r\n ",
+     "3. \\tab Principles of Surgery\r\n ",
+     "4. \\tab Kidney allocation\r\n ",
+     "5. \\tab Deep models for graft survival\r\n ",
+     "6. \\tab Annual data report\r\n ",
+     "7. \\tab Immunosuppression in renal transplant recipients\r\n ",
+     "8. \\tab New trial begins\r\n ",
+     "9. \\tab Short note on titers: a study\r\n "
+    ]
+   }
+  }
+ }
+}

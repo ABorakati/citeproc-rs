@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>block-k-nestedboth</title><id>http://example.org/block-k-nestedboth</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <citation><layout><text variable="citation-number"/></layout></citation>
+  <bibliography>
+    <layout>
+<group display="block" suffix=" "><group suffix=" "><text variable="title"/></group></group>
+    </layout>
+  </bibliography>
+</style>

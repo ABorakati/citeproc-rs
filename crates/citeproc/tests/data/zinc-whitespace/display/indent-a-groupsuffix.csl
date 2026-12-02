@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>indent-a-groupsuffix</title><id>http://example.org/indent-a-groupsuffix</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <citation><layout><text variable="citation-number"/></layout></citation>
+  <bibliography>
+    <layout>
+<text variable="author-x" display="block"/><text value="AUTHOR" display="block"/><group display="indent" suffix=" "><text variable="title"/></group>
+    </layout>
+  </bibliography>
+</style>

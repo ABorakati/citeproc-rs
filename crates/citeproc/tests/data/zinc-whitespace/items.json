@@ -1,0 +1,274 @@
+[
+ {
+  "id": "cho2018",
+  "type": "article-journal",
+  "title": "Expanding transplant outcomes research opportunities through the use of a common data model",
+  "author": [
+   {
+    "family": "Cho",
+    "given": "S"
+   },
+   {
+    "family": "Mohan",
+    "given": "S"
+   },
+   {
+    "family": "Husain",
+    "given": "S A"
+   },
+   {
+    "family": "Natarajan",
+    "given": "K"
+   }
+  ],
+  "container-title": "American Journal of Transplantation",
+  "volume": "18",
+  "issue": "6",
+  "page": "1321-1328",
+  "issued": {
+   "date-parts": [
+    [
+     2018,
+     6
+    ]
+   ]
+  },
+  "DOI": "10.1111/ajt.14690"
+ },
+ {
+  "id": "web2020",
+  "type": "webpage",
+  "title": "Transplant statistics overview",
+  "author": [
+   {
+    "family": "Rivera",
+    "given": "Maria"
+   }
+  ],
+  "container-title": "Organ Registry",
+  "URL": "https://example.org/stats/overview",
+  "issued": {
+   "date-parts": [
+    [
+     2020,
+     5,
+     4
+    ]
+   ]
+  },
+  "accessed": {
+   "date-parts": [
+    [
+     2024,
+     11,
+     2
+    ]
+   ]
+  }
+ },
+ {
+  "id": "book2019",
+  "type": "book",
+  "title": "Principles of Surgery",
+  "author": [
+   {
+    "family": "Schwartz",
+    "given": "Seymour"
+   }
+  ],
+  "publisher": "McGraw-Hill",
+  "publisher-place": "New York",
+  "edition": "11",
+  "issued": {
+   "date-parts": [
+    [
+     2019
+    ]
+   ]
+  }
+ },
+ {
+  "id": "chap2017",
+  "type": "chapter",
+  "title": "Kidney allocation",
+  "author": [
+   {
+    "family": "Lee",
+    "given": "Ann"
+   }
+  ],
+  "editor": [
+   {
+    "family": "Brown",
+    "given": "Tom"
+   }
+  ],
+  "container-title": "Handbook of Transplantation",
+  "publisher": "Springer",
+  "publisher-place": "Berlin",
+  "page": "45-60",
+  "issued": {
+   "date-parts": [
+    [
+     2017
+    ]
+   ]
+  }
+ },
+ {
+  "id": "conf2016",
+  "type": "paper-conference",
+  "title": "Deep models for graft survival",
+  "author": [
+   {
+    "family": "Nguyen",
+    "given": "Linh"
+   },
+   {
+    "family": "Okafor",
+    "given": "Chidi"
+   }
+  ],
+  "container-title": "Proceedings of the Transplant Congress",
+  "publisher": "Wiley",
+  "publisher-place": "Boston",
+  "page": "112-119",
+  "issued": {
+   "date-parts": [
+    [
+     2016,
+     9
+    ]
+   ]
+  },
+  "event-place": "Boston",
+  "DOI": "10.1000/conf.2016.1"
+ },
+ {
+  "id": "rep2015",
+  "type": "report",
+  "title": "Annual data report",
+  "author": [
+   {
+    "literal": "Organ Procurement Network"
+   }
+  ],
+  "publisher": "Health Resources Administration",
+  "publisher-place": "Rockville",
+  "number": "TR-15",
+  "issued": {
+   "date-parts": [
+    [
+     2015
+    ]
+   ]
+  },
+  "URL": "https://example.org/report"
+ },
+ {
+  "id": "thesis2014",
+  "type": "thesis",
+  "title": "Immunosuppression in renal transplant recipients",
+  "author": [
+   {
+    "family": "Adeyemi",
+    "given": "Tunde"
+   }
+  ],
+  "publisher": "University of Lagos",
+  "genre": "PhD thesis",
+  "issued": {
+   "date-parts": [
+    [
+     2014
+    ]
+   ]
+  }
+ },
+ {
+  "id": "news2021",
+  "type": "article-newspaper",
+  "title": "New trial begins",
+  "author": [
+   {
+    "family": "Quinn",
+    "given": "Pat"
+   }
+  ],
+  "container-title": "The Daily Chronicle",
+  "page": "A4",
+  "issued": {
+   "date-parts": [
+    [
+     2021,
+     3,
+     9
+    ]
+   ]
+  },
+  "URL": "https://example.com/news/trial",
+  "accessed": {
+   "date-parts": [
+    [
+     2022,
+     1,
+     5
+    ]
+   ]
+  }
+ },
+ {
+  "id": "art2022",
+  "type": "article-journal",
+  "title": "Short note on titers: a study",
+  "author": [
+   {
+    "family": "O'Neil",
+    "given": "Fiona M."
+   },
+   {
+    "family": "Chen",
+    "given": "Wei"
+   },
+   {
+    "family": "Park",
+    "given": "J-H"
+   },
+   {
+    "family": "Silva",
+    "given": "R"
+   },
+   {
+    "family": "Ito",
+    "given": "K"
+   },
+   {
+    "family": "Haas",
+    "given": "U"
+   },
+   {
+    "family": "Moore",
+    "given": "D"
+   },
+   {
+    "family": "Lund",
+    "given": "E"
+   }
+  ],
+  "container-title": "Transplantation",
+  "container-title-short": "Transplantation",
+  "volume": "106",
+  "issue": "2",
+  "page": "e55",
+  "issued": {
+   "date-parts": [
+    [
+     2022,
+     2
+    ]
+   ]
+  },
+  "DOI": "10.1097/TP.0000000000004000",
+  "PMID": "12345"
+ }
+]
