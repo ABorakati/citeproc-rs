@@ -1,0 +1,39 @@
+{
+ "citeprocJs": "1.4.61",
+ "names-suffix": {
+  "citation": "Doe, Roe, Poe,",
+  "bibliography": "<div class=\"csl-entry\">(Doe, Roe, Poe, 1965)</div>"
+ },
+ "names-prefix-and-suffix": {
+  "citation": "&#60;Doe, Roe, Poe&#62;",
+  "bibliography": "<div class=\"csl-entry\">(&#60;Doe, Roe, Poe&#62; 1965)</div>"
+ },
+ "names-no-affixes": {
+  "citation": "Doe, Roe, Poe",
+  "bibliography": "<div class=\"csl-entry\">(Doe, Roe, Poe1965)</div>"
+ },
+ "names-italic-suffix": {
+  "citation": "John Doe, Jane Roe, Edgar Poe,",
+  "bibliography": "<div class=\"csl-entry\">(<i>John Doe, Jane Roe, Edgar Poe</i>, )</div>"
+ },
+ "name-affixes": {
+  "citation": "[John Doe], [Jane Roe], [Edgar Poe]",
+  "bibliography": "<div class=\"csl-entry\">[John Doe], [Jane Roe], [Edgar Poe].</div>"
+ },
+ "group-suffix": {
+  "citation": "Doe, Roe, Poe;",
+  "bibliography": "<div class=\"csl-entry\">(Doe, Roe, Poe 1965; )</div>"
+ },
+ "group-in-group": {
+  "citation": "{Doe, Roe, Poe,",
+  "bibliography": "<div class=\"csl-entry\">{Doe, Roe, Poe, T.</div>"
+ },
+ "layout-suffix-only": {
+  "citation": "John Doe, Jane Roe, Edgar Poe",
+  "bibliography": "<div class=\"csl-entry\">John Doe, Jane Roe, Edgar Poe.</div>"
+ },
+ "names-comma-suffix-long": {
+  "citation": "John Doe, Jane Roe, Edgar Poe,",
+  "bibliography": "<div class=\"csl-entry\">John Doe, Jane Roe, Edgar Poe, T</div>"
+ }
+}

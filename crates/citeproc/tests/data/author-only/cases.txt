@@ -1,0 +1,14 @@
+# name|||layout body|||layout attributes|||author-only. The citation is an author-only cite of item.json,
+# the bibliography entry is the same style, as usual. expected.json holds the citeproc-js output of each.
+#
+# With author-only citeproc-js suppresses every element but the first names block, and keeps the
+# affixes of that names block and of the groups around it. The layout affixes go, and so does formatting.
+names-suffix|||<names variable="author" suffix=", "><name form="short"/></names><date variable="issued"><date-part name="year"/></date>|||prefix="(" suffix=")"|||author-only
+names-prefix-and-suffix|||<names variable="author" prefix="&lt;" suffix="&gt; "><name form="short"/></names><date variable="issued"><date-part name="year"/></date>|||prefix="(" suffix=")"|||author-only
+names-no-affixes|||<names variable="author"><name form="short"/></names><date variable="issued"><date-part name="year"/></date>|||prefix="(" suffix=")"|||author-only
+names-italic-suffix|||<names variable="author" font-style="italic" suffix=", "><name/></names>|||prefix="(" suffix=")"|||author-only
+name-affixes|||<names variable="author"><name prefix="[" suffix="]"/></names>|||suffix="."|||author-only
+group-suffix|||<group delimiter=" " suffix="; "><names variable="author"><name form="short"/></names><date variable="issued"><date-part name="year"/></date></group>|||prefix="(" suffix=")"|||author-only
+group-in-group|||<group prefix="{"><group suffix=", "><names variable="author"><name form="short"/></names></group><text variable="title"/></group>|||suffix="."|||author-only
+layout-suffix-only|||<names variable="author"><name/></names>|||suffix="."|||author-only
+names-comma-suffix-long|||<names variable="author" suffix=","><name/></names><text variable="title" prefix=" "/>|||delimiter="; "|||author-only
