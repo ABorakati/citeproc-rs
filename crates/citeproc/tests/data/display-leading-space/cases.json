@@ -1,0 +1,164 @@
+{
+ "citeprocJs": "1.4.61",
+ "cases": [
+  {
+   "name": "block-left-right/all",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"block\"><text variable=\"title\" prefix=\" \"/></group><group display=\"left-margin\"><text variable=\"publisher\" prefix=\" \"/></group><group display=\"right-inline\"><text variable=\"container-title\" prefix=\" \"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "all",
+    "type": "book",
+    "title": "T",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> \n\n    <div class=\"csl-block\">T</div>\n\n    <div class=\"csl-left-margin\"> P</div><div class=\"csl-right-inline\"> C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "block-left-right/no-block",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"block\"><text variable=\"title\" prefix=\" \"/></group><group display=\"left-margin\"><text variable=\"publisher\" prefix=\" \"/></group><group display=\"right-inline\"><text variable=\"container-title\" prefix=\" \"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "no-block",
+    "type": "book",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> \n    <div class=\"csl-left-margin\">P</div><div class=\"csl-right-inline\"> C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "block-left-right/only-right",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"block\"><text variable=\"title\" prefix=\" \"/></group><group display=\"left-margin\"><text variable=\"publisher\" prefix=\" \"/></group><group display=\"right-inline\"><text variable=\"container-title\" prefix=\" \"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "only-right",
+    "type": "book",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> <div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "indent-left/all",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"indent\"><text variable=\"title\" prefix=\" \"/></group><group display=\"left-margin\"><text variable=\"publisher\" prefix=\" \"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "all",
+    "type": "book",
+    "title": "T",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> <div class=\"csl-indent\">T</div>\n  \n    <div class=\"csl-left-margin\"> P.</div></div>\n"
+   ]
+  },
+  {
+   "name": "indent-left/no-block",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"indent\"><text variable=\"title\" prefix=\" \"/></group><group display=\"left-margin\"><text variable=\"publisher\" prefix=\" \"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "no-block",
+    "type": "book",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> \n    <div class=\"csl-left-margin\">P.</div></div>\n"
+   ]
+  },
+  {
+   "name": "nested/all",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"left-margin\"><group><text variable=\"publisher\" prefix=\" \"/></group></group><group display=\"right-inline\"><text variable=\"container-title\"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "all",
+    "type": "book",
+    "title": "T",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> \n    <div class=\"csl-left-margin\">P</div><div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "nested/no-block",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"left-margin\"><group><text variable=\"publisher\" prefix=\" \"/></group></group><group display=\"right-inline\"><text variable=\"container-title\"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "no-block",
+    "type": "book",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> \n    <div class=\"csl-left-margin\">P</div><div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "nested/only-right",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"left-margin\"><group><text variable=\"publisher\" prefix=\" \"/></group></group><group display=\"right-inline\"><text variable=\"container-title\"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "only-right",
+    "type": "book",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"><div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "small-caps/all",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"block\"><text variable=\"title\"/></group><group display=\"left-margin\"><text variable=\"publisher\" prefix=\" \" font-variant=\"small-caps\"/></group><group display=\"right-inline\"><text variable=\"container-title\"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "all",
+    "type": "book",
+    "title": "T",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">T</div>\n\n    <div class=\"csl-left-margin\"> <span style=\"font-variant:small-caps;\">P</span></div><div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "small-caps/no-block",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"block\"><text variable=\"title\"/></group><group display=\"left-margin\"><text variable=\"publisher\" prefix=\" \" font-variant=\"small-caps\"/></group><group display=\"right-inline\"><text variable=\"container-title\"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "no-block",
+    "type": "book",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\"> \n    <div class=\"csl-left-margin\"><span style=\"font-variant:small-caps;\">P</span></div><div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "prefixed-group/all",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"block\"><text variable=\"title\"/></group><group display=\"left-margin\" prefix=\"[\"><text variable=\"publisher\" prefix=\" \"/></group><group display=\"right-inline\"><text variable=\"container-title\"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "all",
+    "type": "book",
+    "title": "T",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\">\n\n    <div class=\"csl-block\">T</div>\n\n    <div class=\"csl-left-margin\">[ P</div><div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  },
+  {
+   "name": "prefixed-group/no-block",
+   "style": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"in-text\" version=\"1.0\" default-locale=\"en-US\">\n  <info><title>t</title><id>http://example.org/t</id><updated>2020-01-01T00:00:00+00:00</updated></info>\n  <citation><layout><text variable=\"title\"/></layout></citation>\n  <bibliography><layout suffix=\".\"><group display=\"block\"><text variable=\"title\"/></group><group display=\"left-margin\" prefix=\"[\"><text variable=\"publisher\" prefix=\" \"/></group><group display=\"right-inline\"><text variable=\"container-title\"/></group></layout></bibliography>\n</style>",
+   "item": {
+    "id": "no-block",
+    "type": "book",
+    "publisher": "P",
+    "container-title": "C"
+   },
+   "entries": [
+    "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">[ P</div><div class=\"csl-right-inline\">C.</div>\n  </div>\n"
+   ]
+  }
+ ]
+}

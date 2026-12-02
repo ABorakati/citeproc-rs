@@ -3242,3 +3242,7 @@ mod tests {
 #[cfg(test)]
 #[path = "zinc_whitespace_tests.rs"]
 mod whitespace_tests;
+
+#[cfg(test)]
+#[path = "display_leading_space_tests.rs"]
+mod display_leading_space_tests;
