@@ -141,61 +141,65 @@ fn decode_month_or_season(n: u32) -> Option<(Option<u8>, Option<u8>)> {
     }
 }
 
-/// Japanese imperial eras (`util_dateparser.js:11-16` plus Reiwa).
+/// Japanese imperial eras, as citeproc-js knows them (`epochPairs`,
+/// citeproc_commonjs.js:3132-3137). citeproc-js has no Reiwa (令和).
 const JAPANESE_ERAS: &[(&str, i32)] = &[
     ("\u{660E}\u{6CBB}", 1867), // 明治 Meiji
     ("\u{5927}\u{6B63}", 1911), // 大正 Taisho
     ("\u{662D}\u{548C}", 1925), // 昭和 Showa
     ("\u{5E73}\u{6210}", 1988), // 平成 Heisei
-    ("\u{4EE4}\u{548C}", 2018), // 令和 Reiwa
 ];
 
-/// Preprocess Japanese kanji/imperial-era dates into normalized numeric form.
+/// Normalizes a Japanese kanji / imperial-era date string the way citeproc-js's
+/// `parseDateToObject` does before it tokenizes (citeproc_commonjs.js:3443-3486).
+///
+/// Only raw date strings (`issued: {"raw": ...}` or a bare string) go through this;
+/// `date-parts` and `literal` dates never reach the parser.
 fn normalize_japanese_date(input: &str) -> String {
-    let has_kanji = input.contains('\u{5E74}') // 年
-        || input.contains('\u{6708}') // 月
-        || input.contains('\u{65E5}') // 日
-        || input.contains('\u{301C}'); // 〜
-    if !has_kanji {
+    // citeproc-js decides on `kanjiMonthDay = /(月|年)/` alone (:3163, :3443); 日 and 〜
+    // without 月 or 年 leave the string untouched.
+    if !input.contains(['\u{5E74}', '\u{6708}']) {
         return input.to_string();
     }
 
-    let mut s = input
+    // JavaScript's `\s`: Unicode White_Space without U+0085, plus U+FEFF.
+    let is_js_space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}';
+    let s: String = input
         .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>();
+        .filter(|&c| !is_js_space(c) && c != '\u{65E5}') // whitespace, 日 (:3445-3446)
+        .map(|c| match c {
+            '\u{5E74}' | '\u{6708}' => '-', // 年, 月 (:3447)
+            '\u{301C}' => '/',               // 〜 (:3448)
+            c => c,
+        })
+        .collect();
+    let s = s.replace("-/", "/"); // (:3449)
+    // Exactly one trailing `-` (:3450).
+    let s = s.strip_suffix('-').unwrap_or(&s);
 
-    // Replace imperial era + digits with Gregorian year.
-    for &(era, base_year) in JAPANESE_ERAS {
-        while let Some(pos) = s.find(era) {
-            let after_era = pos + era.len();
-            let digits_end = s[after_era..]
-                .find(|c: char| !c.is_ascii_digit())
-                .map(|rel| after_era + rel)
-                .unwrap_or(s.len());
-            if digits_end > after_era {
-                if let Ok(era_year) = s[after_era..digits_end].parse::<i32>() {
-                    let gregorian = base_year.saturating_add(era_year);
-                    let mut next = String::with_capacity(s.len());
-                    next.push_str(&s[..pos]);
-                    next.push_str(&gregorian.to_string());
-                    next.push_str(&s[digits_end..]);
-                    s = next;
-                    continue;
+    // Era name + digits becomes the Gregorian year (:3453-3478).
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    'scan: while let Some(c) = rest.chars().next() {
+        for &(era, base_year) in JAPANESE_ERAS {
+            if let Some(after) = rest.strip_prefix(era) {
+                let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+                if let Ok(era_year) = after[..digits].parse::<i32>() {
+                    out.push_str(&base_year.saturating_add(era_year).to_string());
+                    rest = &after[digits..];
+                    continue 'scan;
                 }
             }
-            break;
         }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
 
-    s = s.replace('\u{65E5}', ""); // 日
-    s = s.replace(['\u{5E74}', '\u{6708}'], "-"); // 年, 月
-    s = s.replace('\u{301C}', "/"); // 〜
-    s = s.replace("-/", "/");
-    while s.ends_with(['-', '.', '\u{3002}']) {
-        s.pop();
-    }
-    s
+    // One more trailing `-` (:3479), one trailing `.` (:3483), and the first remaining `.`
+    // (:3486, there is no space left for its `(?! )` to see).
+    let s = out.strip_suffix('-').unwrap_or(&out);
+    let s = s.strip_suffix('.').unwrap_or(s);
+    s.replacen('.', "", 1)
 }
 
 /// Strip trailing ISO 8601 time (`T12:34:56Z`) or space-separated clock time (`10:10:56`).
@@ -1230,6 +1234,94 @@ mod tests {
         );
     }
 
+    /// `normalize_japanese_date` against the string citeproc-js 1.4.63 holds after
+    /// `parseDateToObject`'s kanji block (citeproc_commonjs.js:3443-3486), produced by
+    /// running that block verbatim.
+    #[test]
+    fn test_japanese_normalization_matches_citeproc_js() {
+        for (input, expected) in [
+            ("2020年5月3日", "2020-5-3"),
+            ("2020年5月", "2020-5"),
+            ("2020年", "2020"),
+            // The gate is 月|年 only: 日 or 〜 alone leave the string untouched.
+            ("3日", "3日"),
+            ("〜", "〜"),
+            ("5月3日", "5-3"),
+            // No Reiwa in citeproc-js: its name stays text.
+            ("令和2年5月", "令和2-5"),
+            ("平成30年", "2018"),
+            ("平成30年5月3日", "2018-5-3"),
+            ("平成30", "平成30"),
+            ("平成元年", "平成元"),
+            ("明治30年5月1日", "1897-5-1"),
+            ("昭和64年1月7日", "1989-1-7"),
+            ("大正15年12月", "1926-12"),
+            ("平成30年平成2年", "2018-1990"),
+            ("2020年5月3日〜2020年6月4日", "2020-5-3/2020-6-4"),
+            ("2020年5月〜", "2020-5/"),
+            ("2020年 5月 3日", "2020-5-3"),
+            ("7月1964", "7-1964"),
+            // A `-` is stripped once right after the kanji replacement and once more after
+            // the era step, so a third one survives.
+            ("2020年-", "2020"),
+            ("2020年--", "2020-"),
+            ("2020年---", "2020--"),
+            ("2020年5月3日-", "2020-5-3"),
+            ("2020年5月3日--", "2020-5-3"),
+            ("平成30年--", "2018-"),
+            // One trailing `.`, then the first remaining `.`; `。` is never stripped.
+            ("2020年5月3日.", "2020-5-3"),
+            ("2020年5月3日..", "2020-5-3"),
+            ("2020年5月3日.5", "2020-5-35"),
+            ("2020年5月3日。", "2020-5-3。"),
+            ("2020年5月.", "2020-5-"),
+            ("2020年5月-.", "2020-5--"),
+        ] {
+            assert_eq!(normalize_japanese_date(input), expected, "input {:?}", input);
+        }
+    }
+
+    /// Results of citeproc-js 1.4.63 `CSL.DateParser.parseDateToObject` for Japanese raw dates.
+    #[test]
+    fn test_japanese_raw_dates_match_citeproc_js() {
+        // Reiwa is unknown to citeproc-js: the whole string stays a literal.
+        for raw in ["令和2年5月", "令和2年", "令和元年", "平成30", "3日", "平成元年"] {
+            assert_eq!(
+                parse_raw_date(raw),
+                ParsedDate::Literal {
+                    text: raw.to_string(),
+                    circa: false,
+                },
+                "input {:?}",
+                raw
+            );
+        }
+        assert_eq!(
+            parse_raw_date("平成30年"),
+            ParsedDate::Single(part(2018, None, None, None, false))
+        );
+        assert_eq!(
+            parse_raw_date("平成30年5月3日"),
+            ParsedDate::Single(part(2018, Some(5), Some(3), None, false))
+        );
+        assert_eq!(
+            parse_raw_date("昭和64年1月7日"),
+            ParsedDate::Single(part(1989, Some(1), Some(7), None, false))
+        );
+        assert_eq!(
+            parse_raw_date("大正15年12月"),
+            ParsedDate::Single(part(1926, Some(12), None, None, false))
+        );
+        assert_eq!(
+            parse_raw_date("2020年5月3日--"),
+            ParsedDate::Single(part(2020, Some(5), Some(3), None, false))
+        );
+        assert_eq!(
+            parse_raw_date("2020年-"),
+            ParsedDate::Single(part(2020, None, None, None, false))
+        );
+    }
+
     #[test]
     fn test_literals_and_malformed_inputs_never_panic() {
         assert_eq!(
@@ -1342,7 +1434,7 @@ mod tests {
             ParsedDate::Single(part(500, Some(5), Some(12), None, false))
         );
 
-        // Trailing `.` / `。` on Japanese dates
+        // One trailing `.` on Japanese dates (citeproc_commonjs.js:3483)
         assert_eq!(
             parse_raw_date("2020年5月1日."),
             ParsedDate::Single(part(2020, Some(5), Some(1), None, false))
@@ -1350,10 +1442,6 @@ mod tests {
         assert_eq!(
             parse_raw_date("明治30年5月1日."),
             ParsedDate::Single(part(1897, Some(5), Some(1), None, false))
-        );
-        assert_eq!(
-            parse_raw_date("2020年5月."),
-            ParsedDate::Single(part(2020, Some(5), None, None, false))
         );
     }
 }
