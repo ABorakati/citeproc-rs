@@ -244,6 +244,14 @@ impl Processor {
         self.set_formatter_with_durability(formatter, Durability::HIGH);
     }
 
+    /// `citeproc-js` `setSuppressTrailingPunctuation`: build citation clusters without the
+    /// `<citation><layout suffix>`. Recomputes every cluster only when the value changes.
+    pub fn set_suppress_trailing_punctuation(&mut self, suppress: bool) {
+        if self.suppress_trailing_punctuation() != suppress {
+            self.set_suppress_trailing_punctuation_with_durability(suppress, Durability::LOW);
+        }
+    }
+
     /// Sets the CSL style to be used. Will require nearly everything to be recomputed, so call sparingly.
     pub fn set_style_text(&mut self, style_text: &str) -> Result<(), StyleError> {
         let style = Style::parse(style_text)?;

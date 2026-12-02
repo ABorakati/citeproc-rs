@@ -621,7 +621,6 @@ pub struct Engine {
     processor: Processor,
     format: OutputFormatKind,
     format_options: FormatOptions,
-    suppress_trailing_punctuation: bool,
     /// Current document cluster sequence as `(citation_id, note_index)`.
     cluster_order: Vec<(String, u32)>,
     /// Explicit uncited item list set by [`Engine::update_uncited_items`], if any.
@@ -694,7 +693,6 @@ impl Engine {
             processor,
             format,
             format_options,
-            suppress_trailing_punctuation: false,
             cluster_order: Vec::new(),
             explicit_uncited: None,
             has_document_state: false,
@@ -726,9 +724,10 @@ impl Engine {
             .set_output_format(self.format.into(), self.format_options);
     }
 
-    /// Enables or disables stripping trailing punctuation from rendered citation clusters.
+    /// Mirrors `citeproc-js`'s `setSuppressTrailingPunctuation`: citation clusters are built
+    /// without the `<citation><layout suffix>`. Nothing is stripped from the rendered text.
     pub fn set_suppress_trailing_punctuation(&mut self, suppress: bool) {
-        self.suppress_trailing_punctuation = suppress;
+        self.processor.set_suppress_trailing_punctuation(suppress);
     }
 
     /// Replaces the engine's known references with `items`.
@@ -833,7 +832,7 @@ impl Engine {
                 }
                 updates.push((
                     *idx,
-                    self.postprocess_citation(&rendered),
+                    rendered.to_string(),
                     str_id.clone(),
                 ));
             }
@@ -843,7 +842,7 @@ impl Engine {
             if let Some(rendered) = self.processor.get_cluster(target_cid) {
                 updates.push((
                     target_idx,
-                    self.postprocess_citation(&rendered),
+                    rendered.to_string(),
                     citation_id,
                 ));
             }
@@ -915,7 +914,7 @@ impl Engine {
             )
             .map_err(|err| self.map_reordering_error(err, &id_lookup))?;
 
-        Ok(self.postprocess_citation(&rendered))
+        Ok(rendered.to_string())
     }
 
     /// Formats a standalone citation cluster from `items` without modifying the document's
@@ -1033,11 +1032,11 @@ impl Engine {
         let mut out = Vec::with_capacity(self.cluster_order.len());
         for (cid, (citation_id, note_index)) in cids.into_iter().zip(self.cluster_order.iter()) {
             let rendered = if let Some(s) = computed_map.get(&cid) {
-                self.postprocess_citation(s)
+                s.to_string()
             } else {
                 self.processor
                     .get_cluster(cid)
-                    .map(|s| self.postprocess_citation(&s))
+                    .map(|s| s.to_string())
                     .unwrap_or_default()
             };
             out.push((citation_id.clone(), *note_index, rendered));
@@ -1152,13 +1151,6 @@ impl Engine {
         }
     }
 
-    fn postprocess_citation(&self, rendered: &str) -> String {
-        if !self.suppress_trailing_punctuation {
-            return rendered.to_owned();
-        }
-        strip_trailing_punctuation(rendered, self.format)
-    }
-
     fn map_reordering_error(
         &self,
         err: ReorderingError,
@@ -1182,78 +1174,6 @@ fn make_cluster_position(cid: citeproc_db::ClusterId, note_index: u32) -> Cluste
         ClusterPosition::in_text(cid)
     } else {
         ClusterPosition::note(cid, note_index)
-    }
-}
-
-/// Strips a single trailing sentence punctuation mark (`.`, `,`, `;`, `:`) from a rendered
-/// citation, preserving any closing HTML tags (`</i>`, `</span>`, etc.) or RTF closing braces.
-fn strip_trailing_punctuation(rendered: &str, format: OutputFormatKind) -> String {
-    let trimmed = rendered.trim_end();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    match format {
-        OutputFormatKind::Html => {
-            // Peel off any trailing closing tags like `</i>`, `</span>`, `</b>`, `</sup>`.
-            let mut end = trimmed.len();
-            loop {
-                let slice = &trimmed[..end];
-                if slice.ends_with('>') {
-                    if let Some(open_lt) = slice.rfind("</") {
-                        // Only peel if this closing tag's `>` is at `end - 1`
-                        // (no intermediate `>` or `<` between `</` and `end - 1`).
-                        let tag_body = &slice[open_lt + 2..end - 1];
-                        if !tag_body.is_empty()
-                            && !tag_body.contains('>')
-                            && !tag_body.contains('<')
-                        {
-                            end = open_lt;
-                            continue;
-                        }
-                    }
-                }
-                break;
-            }
-            let prefix = &trimmed[..end];
-            let suffix = &trimmed[end..];
-            if let Some(last) = prefix.chars().next_back() {
-                if matches!(last, '.' | ',' | ';' | ':') {
-                    let cut = prefix.len() - last.len_utf8();
-                    let mut out = String::with_capacity(trimmed.len());
-                    out.push_str(&prefix[..cut]);
-                    out.push_str(suffix);
-                    return out;
-                }
-            }
-            trimmed.to_owned()
-        }
-        OutputFormatKind::Rtf => {
-            let mut end = trimmed.len();
-            while end > 0 && trimmed.as_bytes()[end - 1] == b'}' {
-                end -= 1;
-            }
-            let prefix = &trimmed[..end];
-            let suffix = &trimmed[end..];
-            if let Some(last) = prefix.chars().next_back() {
-                if matches!(last, '.' | ',' | ';' | ':') {
-                    let cut = prefix.len() - last.len_utf8();
-                    let mut out = String::with_capacity(trimmed.len());
-                    out.push_str(&prefix[..cut]);
-                    out.push_str(suffix);
-                    return out;
-                }
-            }
-            trimmed.to_owned()
-        }
-        OutputFormatKind::Plain => {
-            if let Some(last) = trimmed.chars().next_back() {
-                if matches!(last, '.' | ',' | ';' | ':') {
-                    return trimmed[..trimmed.len() - last.len_utf8()].to_owned();
-                }
-            }
-            trimmed.to_owned()
-        }
     }
 }
 
@@ -1899,25 +1819,230 @@ mod tests {
         assert_eq!(bib2.params.entry_ids, vec![vec!["r2"]]);
     }
 
+    // ----------------------------------------------------------------------------------
+    // `setSuppressTrailingPunctuation`: citeproc-js 1.4.63 (`CSL.getCitationCluster`,
+    // citeproc_commonjs.js:8045-8053 and :8238) only skips assigning the `<layout suffix>` to
+    // the last cite of the cluster. Nothing is stripped from the rendered text: the layout prefix,
+    // the delimiters, and cite-item affixes (even ones ending in `.`) are untouched, and a
+    // layout suffix that is not punctuation (e.g. `)`) is skipped too. The expected strings
+    // below come from running citeproc-js 1.4.63 on the same styles and items.
+    // ----------------------------------------------------------------------------------
+
+    fn suppress_style(key: &str) -> String {
+        const AY: &str = r#"<group delimiter=" "><names variable="author"><name form="short"/></names><date variable="issued"><date-part name="year"/></date></group>"#;
+        const AYQ: &str = r#"<group delimiter=", "><names variable="author"><name form="short"/></names><text variable="title" quotes="true"/></group>"#;
+        const AYI: &str = r#"<group delimiter=", "><names variable="author"><name form="short"/></names><text variable="title" font-style="italic"/></group>"#;
+        const AYL: &str = r#"<group delimiter=", "><names variable="author"><name form="short"/></names><date variable="issued"><date-part name="year"/></date><group delimiter=" "><label variable="locator" form="short"/><text variable="locator"/></group></group>"#;
+        let (class, layout, body) = match key {
+            "paren" => ("in-text", r#"prefix="(" suffix=")" delimiter="; ""#, AY),
+            "period" => ("in-text", r#"suffix="." delimiter="; ""#, AY),
+            "commaSp" => ("in-text", r#"suffix=", " delimiter="; ""#, AY),
+            "bracket" => ("in-text", r#"prefix="[" suffix="]" delimiter=", ""#, AY),
+            "parenPeriod" => ("in-text", r#"prefix="(" suffix=".)" delimiter="; ""#, AY),
+            "quote" => ("in-text", r#"suffix="." delimiter="; ""#, AYQ),
+            "quoteParen" => ("in-text", r#"prefix="(" suffix=")" delimiter="; ""#, AYQ),
+            "italicPeriod" => ("in-text", r#"suffix="." delimiter="; " font-style="italic""#, AYI),
+            "semi" => ("in-text", r#"suffix=";" delimiter=", ""#, AY),
+            "noAffix" => ("in-text", r#"delimiter="; ""#, AY),
+            "locParenPeriod" => ("in-text", r#"prefix="(" suffix=")." delimiter="; ""#, AYL),
+            "note" => ("note", r#"suffix="." delimiter="; ""#, AYQ),
+            "noteParen" => ("note", r#"prefix="(" suffix=")" delimiter="; ""#, AY),
+            other => panic!("unknown style {}", other),
+        };
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="{class}" version="1.0">
+  <info><title>t</title><id>http://example.com/t</id><updated>2026-01-01T00:00:00Z</updated></info>
+  <citation><layout {layout}>{body}</layout></citation>
+  <bibliography><layout><text variable="title"/></layout></bibliography>
+</style>"#
+        )
+    }
+
+    fn suppress_cites(scenario: &str) -> Vec<CiteInput> {
+        let item1 = CiteInput::new("ITEM-1");
+        let item2 = CiteInput::new("ITEM-2");
+        match scenario {
+            "one" => vec![item1],
+            "two" => vec![item1, item2],
+            "suf" => vec![CiteInput {
+                suffix: Some(" and more".into()),
+                ..item1
+            }],
+            "sufPeriod" => vec![CiteInput {
+                suffix: Some(", passim.".into()),
+                ..item1
+            }],
+            "sufQuote" => vec![CiteInput {
+                suffix: Some(" \u{201C}end.\u{201D}".into()),
+                ..item1
+            }],
+            "twoSufPunc" => vec![
+                CiteInput {
+                    suffix: Some(";".into()),
+                    ..item1
+                },
+                CiteInput {
+                    suffix: Some(",".into()),
+                    ..item2
+                },
+            ],
+            other => panic!("unknown scenario {}", other),
+        }
+    }
+
+    fn suppress_engine(style_key: &str, suppress: bool) -> Engine {
+        let mut engine = Engine::new(&suppress_style(style_key), Some("en-US"), false, None).unwrap();
+        engine.update_items(vec![
+            make_ref("ITEM-1", CslType::Book, "Doe", "Alpha", 2020),
+            make_ref("ITEM-2", CslType::ArticleJournal, "Roe", "Beta", 2019),
+        ]);
+        engine.set_suppress_trailing_punctuation(suppress);
+        engine
+    }
+
+    fn suppress_render(style_key: &str, scenario: &str, format: OutputFormatKind) -> String {
+        let mut engine = suppress_engine(style_key, true);
+        engine.set_output_format(format);
+        let note_index = if engine.xclass() == StyleClass::Note { 1 } else { 0 };
+        let cluster = ClusterInput::new("c1".to_owned(), suppress_cites(scenario), note_index);
+        let res = engine.process_citation_cluster(cluster, &[], &[]).unwrap();
+        res.updates
+            .into_iter()
+            .find(|(_, _, id)| id == "c1")
+            .map(|(_, text, _)| text)
+            .unwrap()
+    }
+
     #[test]
-    fn strip_trailing_punctuation_respects_html_tag_boundaries() {
-        assert_eq!(
-            strip_trailing_punctuation("<i>Alpha.</i>", OutputFormatKind::Html),
-            "<i>Alpha</i>"
-        );
-        assert_eq!(
-            strip_trailing_punctuation("<span><i>Alpha,</i></span>", OutputFormatKind::Html),
-            "<span><i>Alpha</i></span>"
-        );
-        // Must NOT peel across an intermediate `>`!
-        assert_eq!(
-            strip_trailing_punctuation("<i>Alpha.</i><br/>", OutputFormatKind::Html),
-            "<i>Alpha.</i><br/>"
-        );
-        assert_eq!(
-            strip_trailing_punctuation("<i>Alpha.</i> text >", OutputFormatKind::Html),
-            "<i>Alpha.</i> text >"
-        );
+    fn suppress_trailing_punctuation_skips_only_the_layout_suffix_like_citeproc_js() {
+        // (style, scenario, citeproc-js html, citeproc-js text)
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("paren", "one", r#"(Doe 2020"#, r#"(Doe 2020"#),
+            ("paren", "two", r#"(Doe 2020; Roe 2019"#, r#"(Doe 2020; Roe 2019"#),
+            ("paren", "suf", r#"(Doe 2020 and more"#, r#"(Doe 2020 and more"#),
+            ("paren", "sufPeriod", r#"(Doe 2020, passim."#, r#"(Doe 2020, passim."#),
+            ("paren", "sufQuote", r#"(Doe 2020 “end.”"#, r#"(Doe 2020 “end.”"#),
+            ("paren", "twoSufPunc", r#"(Doe 2020; Roe 2019,"#, r#"(Doe 2020; Roe 2019,"#),
+            ("period", "one", r#"Doe 2020"#, r#"Doe 2020"#),
+            ("period", "two", r#"Doe 2020; Roe 2019"#, r#"Doe 2020; Roe 2019"#),
+            ("period", "suf", r#"Doe 2020 and more"#, r#"Doe 2020 and more"#),
+            ("period", "sufPeriod", r#"Doe 2020, passim."#, r#"Doe 2020, passim."#),
+            ("period", "sufQuote", r#"Doe 2020 “end.”"#, r#"Doe 2020 “end.”"#),
+            ("period", "twoSufPunc", r#"Doe 2020; Roe 2019,"#, r#"Doe 2020; Roe 2019,"#),
+            ("commaSp", "one", r#"Doe 2020"#, r#"Doe 2020"#),
+            ("commaSp", "two", r#"Doe 2020; Roe 2019"#, r#"Doe 2020; Roe 2019"#),
+            ("commaSp", "suf", r#"Doe 2020 and more"#, r#"Doe 2020 and more"#),
+            ("commaSp", "sufPeriod", r#"Doe 2020, passim."#, r#"Doe 2020, passim."#),
+            ("commaSp", "sufQuote", r#"Doe 2020 “end.”"#, r#"Doe 2020 “end.”"#),
+            ("commaSp", "twoSufPunc", r#"Doe 2020; Roe 2019,"#, r#"Doe 2020; Roe 2019,"#),
+            ("bracket", "one", r#"[Doe 2020"#, r#"[Doe 2020"#),
+            ("bracket", "two", r#"[Doe 2020, Roe 2019"#, r#"[Doe 2020, Roe 2019"#),
+            ("bracket", "suf", r#"[Doe 2020 and more"#, r#"[Doe 2020 and more"#),
+            ("bracket", "sufPeriod", r#"[Doe 2020, passim."#, r#"[Doe 2020, passim."#),
+            ("bracket", "sufQuote", r#"[Doe 2020 “end.”"#, r#"[Doe 2020 “end.”"#),
+            ("bracket", "twoSufPunc", r#"[Doe 2020; Roe 2019,"#, r#"[Doe 2020; Roe 2019,"#),
+            ("parenPeriod", "one", r#"(Doe 2020"#, r#"(Doe 2020"#),
+            ("parenPeriod", "two", r#"(Doe 2020; Roe 2019"#, r#"(Doe 2020; Roe 2019"#),
+            ("parenPeriod", "suf", r#"(Doe 2020 and more"#, r#"(Doe 2020 and more"#),
+            ("parenPeriod", "sufPeriod", r#"(Doe 2020, passim."#, r#"(Doe 2020, passim."#),
+            ("parenPeriod", "sufQuote", r#"(Doe 2020 “end.”"#, r#"(Doe 2020 “end.”"#),
+            ("parenPeriod", "twoSufPunc", r#"(Doe 2020; Roe 2019,"#, r#"(Doe 2020; Roe 2019,"#),
+            ("quote", "one", r#"Doe, “Alpha”"#, r#"Doe, “Alpha”"#),
+            ("quote", "two", r#"Doe, “Alpha”; Roe, “Beta”"#, r#"Doe, “Alpha”; Roe, “Beta”"#),
+            ("quote", "suf", r#"Doe, “Alpha” and more"#, r#"Doe, “Alpha” and more"#),
+            ("quote", "sufPeriod", r#"Doe, “Alpha”, passim."#, r#"Doe, “Alpha”, passim."#),
+            ("quote", "sufQuote", r#"Doe, “Alpha” “end.”"#, r#"Doe, “Alpha” “end.”"#),
+            ("quote", "twoSufPunc", r#"Doe, “Alpha”; Roe, “Beta”,"#, r#"Doe, “Alpha”; Roe, “Beta”,"#),
+            ("quoteParen", "one", r#"(Doe, “Alpha”"#, r#"(Doe, “Alpha”"#),
+            ("quoteParen", "two", r#"(Doe, “Alpha”; Roe, “Beta”"#, r#"(Doe, “Alpha”; Roe, “Beta”"#),
+            ("quoteParen", "suf", r#"(Doe, “Alpha” and more"#, r#"(Doe, “Alpha” and more"#),
+            ("quoteParen", "sufPeriod", r#"(Doe, “Alpha”, passim."#, r#"(Doe, “Alpha”, passim."#),
+            ("quoteParen", "sufQuote", r#"(Doe, “Alpha” “end.”"#, r#"(Doe, “Alpha” “end.”"#),
+            ("quoteParen", "twoSufPunc", r#"(Doe, “Alpha”; Roe, “Beta”,"#, r#"(Doe, “Alpha”; Roe, “Beta”,"#),
+            ("italicPeriod", "one", r#"<i>Doe, <i>Alpha</i></i>"#, r#"Doe, Alpha"#),
+            ("italicPeriod", "two", r#"<i>Doe, <i>Alpha</i>; Roe, <i>Beta</i></i>"#, r#"Doe, Alpha; Roe, Beta"#),
+            ("italicPeriod", "suf", r#"<i>Doe, <i>Alpha</i> and more</i>"#, r#"Doe, Alpha and more"#),
+            ("italicPeriod", "sufPeriod", r#"<i>Doe, <i>Alpha</i>, passim.</i>"#, r#"Doe, Alpha, passim."#),
+            ("italicPeriod", "sufQuote", r#"<i>Doe, <i>Alpha</i> “end.”</i>"#, r#"Doe, Alpha “end.”"#),
+            ("italicPeriod", "twoSufPunc", r#"<i>Doe, <i>Alpha</i>; Roe, <i>Beta</i>,</i>"#, r#"Doe, Alpha; Roe, Beta,"#),
+            ("semi", "one", r#"Doe 2020"#, r#"Doe 2020"#),
+            ("semi", "two", r#"Doe 2020, Roe 2019"#, r#"Doe 2020, Roe 2019"#),
+            ("semi", "suf", r#"Doe 2020 and more"#, r#"Doe 2020 and more"#),
+            ("semi", "sufPeriod", r#"Doe 2020, passim."#, r#"Doe 2020, passim."#),
+            ("semi", "sufQuote", r#"Doe 2020 “end.”"#, r#"Doe 2020 “end.”"#),
+            ("semi", "twoSufPunc", r#"Doe 2020; Roe 2019,"#, r#"Doe 2020; Roe 2019,"#),
+            ("noAffix", "one", r#"Doe 2020"#, r#"Doe 2020"#),
+            ("noAffix", "two", r#"Doe 2020; Roe 2019"#, r#"Doe 2020; Roe 2019"#),
+            ("noAffix", "suf", r#"Doe 2020 and more"#, r#"Doe 2020 and more"#),
+            ("noAffix", "sufPeriod", r#"Doe 2020, passim."#, r#"Doe 2020, passim."#),
+            ("noAffix", "sufQuote", r#"Doe 2020 “end.”"#, r#"Doe 2020 “end.”"#),
+            ("noAffix", "twoSufPunc", r#"Doe 2020; Roe 2019,"#, r#"Doe 2020; Roe 2019,"#),
+            ("locParenPeriod", "one", r#"(Doe, 2020"#, r#"(Doe, 2020"#),
+            ("locParenPeriod", "two", r#"(Doe, 2020; Roe, 2019"#, r#"(Doe, 2020; Roe, 2019"#),
+            ("locParenPeriod", "suf", r#"(Doe, 2020 and more"#, r#"(Doe, 2020 and more"#),
+            ("locParenPeriod", "sufPeriod", r#"(Doe, 2020, passim."#, r#"(Doe, 2020, passim."#),
+            ("locParenPeriod", "sufQuote", r#"(Doe, 2020 “end.”"#, r#"(Doe, 2020 “end.”"#),
+            ("locParenPeriod", "twoSufPunc", r#"(Doe, 2020; Roe, 2019,"#, r#"(Doe, 2020; Roe, 2019,"#),
+            ("note", "one", r#"Doe, “Alpha”"#, r#"Doe, “Alpha”"#),
+            ("note", "two", r#"Doe, “Alpha”; Roe, “Beta”"#, r#"Doe, “Alpha”; Roe, “Beta”"#),
+            ("note", "suf", r#"Doe, “Alpha” and more"#, r#"Doe, “Alpha” and more"#),
+            ("note", "sufPeriod", r#"Doe, “Alpha”, passim."#, r#"Doe, “Alpha”, passim."#),
+            ("note", "sufQuote", r#"Doe, “Alpha” “end.”"#, r#"Doe, “Alpha” “end.”"#),
+            ("note", "twoSufPunc", r#"Doe, “Alpha”; Roe, “Beta”,"#, r#"Doe, “Alpha”; Roe, “Beta”,"#),
+            ("noteParen", "one", r#"(Doe 2020"#, r#"(Doe 2020"#),
+            ("noteParen", "two", r#"(Doe 2020; Roe 2019"#, r#"(Doe 2020; Roe 2019"#),
+            ("noteParen", "suf", r#"(Doe 2020 and more"#, r#"(Doe 2020 and more"#),
+            ("noteParen", "sufPeriod", r#"(Doe 2020, passim."#, r#"(Doe 2020, passim."#),
+            ("noteParen", "sufQuote", r#"(Doe 2020 “end.”"#, r#"(Doe 2020 “end.”"#),
+            ("noteParen", "twoSufPunc", r#"(Doe 2020; Roe 2019,"#, r#"(Doe 2020; Roe 2019,"#),
+        ];
+        let mut failures = Vec::new();
+        for (style, scenario, html, plain) in cases {
+            let got_html = suppress_render(style, scenario, OutputFormatKind::Html);
+            let got_plain = suppress_render(style, scenario, OutputFormatKind::Plain);
+            if got_html != *html || got_plain != *plain {
+                failures.push(format!(
+                    "{style}/{scenario}: html {got_html:?} (want {html:?}), plain {got_plain:?} (want {plain:?})"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn suppress_trailing_punctuation_toggles_on_and_off_for_later_clusters() {
+        // citeproc-js reads `citation.opt.suppressTrailingPunctuation` each time it builds a
+        // citation, so switching it back off restores the layout suffix.
+        let mut engine = suppress_engine("period", false);
+        let items = || vec![CiteInput::new("ITEM-1"), CiteInput::new("ITEM-2")];
+        assert_eq!(engine.make_citation_cluster(items()).unwrap(), "Doe 2020; Roe 2019.");
+        engine.set_suppress_trailing_punctuation(true);
+        assert_eq!(engine.make_citation_cluster(items()).unwrap(), "Doe 2020; Roe 2019");
+        engine.set_suppress_trailing_punctuation(false);
+        assert_eq!(engine.make_citation_cluster(items()).unwrap(), "Doe 2020; Roe 2019.");
+    }
+
+    #[test]
+    fn suppress_trailing_punctuation_applies_to_every_citation_entry_point() {
+        // `rebuild_processor_state`, `process_citation_cluster` and previews share the layout path.
+        let mut engine = suppress_engine("paren", true);
+        let rebuilt = engine
+            .rebuild_processor_state(
+                vec![ClusterInput::in_text("c1", vec![CiteInput::new("ITEM-1")])],
+                None,
+            )
+            .unwrap();
+        assert_eq!(rebuilt, vec![("c1".to_owned(), 0, "(Doe 2020".to_owned())]);
+        let preview = engine
+            .preview_citation_cluster(
+                ClusterInput::in_text("p", vec![CiteInput::new("ITEM-2")]),
+                &[("c1".into(), 0)],
+                &[],
+                Some(OutputFormatKind::Plain),
+            )
+            .unwrap();
+        assert_eq!(preview, "(Roe 2019");
     }
 
     #[test]
