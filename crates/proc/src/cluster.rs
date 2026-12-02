@@ -1932,6 +1932,102 @@ mod phase4_cluster_sort_tests {
         );
     }
 
+    /// CSL test-suite `bugreports_EnvAndUrb`. The names are only rendered under the first
+    /// `disambiguate="true"` and the title under the second. Expanding the names makes the cites
+    /// unique, so `citeproc-js` stops at the first level and never renders the title.
+    #[test]
+    fn disambiguate_true_stops_when_expanded_names_are_unique() {
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![
+            ref_item(
+                "ITEM-1",
+                vec![
+                    person("Baines", "T. S."),
+                    person("Benedettini", "O."),
+                    person("Kay", "J. M."),
+                ],
+                2000,
+                "Title One",
+            ),
+            ref_item(
+                "ITEM-2",
+                vec![
+                    person("Baines", "T. S."),
+                    person("Gump", "F."),
+                    person("Kay", "J. M."),
+                ],
+                2000,
+                "Title Two",
+            ),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0" default-locale="en-GB">
+              <citation et-al-min="7" et-al-use-first="1" disambiguate-add-names="true" disambiguate-add-givenname="true">
+                <layout suffix="." delimiter="; ">
+                  <choose>
+                    <if position="subsequent">
+                      <group delimiter=", ">
+                        <text variable="first-reference-note-number" prefix="See reference "/>
+                        <choose>
+                          <if disambiguate="true">
+                            <names variable="author">
+                              <name form="short" and="text" sort-separator=", " delimiter=", " delimiter-precedes-last="never" et-al-min="3" et-al-use-first="1" initialize-with=" "/>
+                            </names>
+                          </if>
+                        </choose>
+                        <choose>
+                          <if disambiguate="true">
+                            <text variable="title" quotes="true" text-case="title" form="short"/>
+                          </if>
+                        </choose>
+                      </group>
+                    </if>
+                    <else>
+                      <group delimiter=", ">
+                        <names variable="author">
+                          <name and="text" sort-separator=", " delimiter=", " delimiter-precedes-last="never" initialize-with=" " name-as-sort-order="first" initialize="false"/>
+                        </names>
+                        <text variable="title" quotes="true"/>
+                      </group>
+                    </else>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![Cite::basic("ITEM-1"), Cite::basic("ITEM-2")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![Cite::basic("ITEM-1")],
+            ),
+            (
+                ClusterId::new(3),
+                ClusterNumber::Note(IntraNote::Single(3)),
+                vec![Cite::basic("ITEM-2")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![
+            ClusterId::new(1),
+            ClusterId::new(2),
+            ClusterId::new(3),
+        ]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "See reference 1, Baines et al."
+        );
+        assert_eq!(
+            db.built_cluster(ClusterId::new(3)).as_str(),
+            "See reference 1, Baines et al."
+        );
+    }
+
     #[test]
     fn numeric_collapse_allows_leading_prefix_and_skips_citation_label() {
         let mut db = MockProcessor::new();
