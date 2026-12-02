@@ -1,0 +1,10 @@
+{
+ "id": "ITEM-1",
+ "type": "book",
+ "title": "T",
+ "container-title": "CT",
+ "publisher": "Pub",
+ "URL": "http://x.org/a",
+ "author": [{ "family": "Doe", "given": "John" }],
+ "issued": { "date-parts": [[1965]] }
+}

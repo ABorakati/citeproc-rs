@@ -1,0 +1,41 @@
+# name|||layout body|||layout attributes. Every case runs as a citation and as a bibliography entry of
+# item.json. expected.json holds the citeproc-js output of each (generate-expected.ts).
+#
+# Two punctuation marks merge only when they touch. Whitespace between them keeps both.
+#
+# A group delimiter ", " followed by an element whose prefix is ", " (bugreports_AccidentalAllCaps).
+comma-prefix-italic|||<group delimiter=", "><text variable="title" font-style="italic"/><date variable="issued" prefix=", "><date-part name="year"/></date></group>
+comma-prefix-plain|||<group delimiter=", "><text variable="title"/><date variable="issued" prefix=", "><date-part name="year"/></date></group>
+comma-prefix-text|||<group delimiter=", "><text variable="title"/><text value="x" prefix=", "/></group>
+comma-prefix-no-space|||<group delimiter=", "><text variable="title"/><text value="x" prefix=","/></group>
+comma-after-period|||<group delimiter=", "><text value="T."/><text value="x" prefix=", "/></group>
+period-delimiter-and-prefix|||<group delimiter=". "><text value="T."/><text value="x" prefix=". "/></group>
+comma-delimiter-after-comma|||<group delimiter=" "><text value="T,"/><text value="x" prefix=", "/></group>
+comma-suffix-then-prefix|||<text variable="title" suffix=", "/><text variable="container-title" prefix=", "/>
+period-suffix-then-prefix|||<text variable="title" suffix=". "/><text variable="container-title" prefix=". "/>
+period-space-period|||<text variable="title" suffix="."/><text variable="container-title" prefix=" ."/>
+period-then-space-period|||<text variable="title" suffix=". "/><text variable="container-title" prefix="."/>
+sentence-then-comma-prefix|||<text value="vol. 489. "/><text value="p" prefix=", "/>
+abbreviation-delimiter|||<group delimiter=", "><text value="a. "/><text value="b"/></group>
+#
+# A layout suffix after an element that ends with a space (bugreports_NoTitle).
+suffix-after-empty-sibling|||<group suffix="."><text value="(n.d.)." suffix=" "/><text variable="genre"/></group>
+suffix-after-group-text|||<group suffix="."><text value="(n.d.)." suffix=" "/></group>
+layout-suffix-period|||<text value="(n.d.)." suffix=" "/>|||suffix="."
+layout-suffix-period-trailing-space|||<text value="(n.d.). "/>|||suffix="."
+layout-suffix-comma|||<text value="x," suffix=" "/>|||suffix=","
+layout-suffix-period-after-comma|||<text value="x," suffix=" "/>|||suffix="."
+layout-suffix-period-after-title|||<text variable="title" suffix=". "/>|||suffix="."
+layout-suffix-comma-after-title|||<text variable="title" suffix=", "/>|||suffix=","
+#
+# A URL with a suffix that ends in a space, then the layout suffix (bugreports_DoubleEncodedAngleBraces).
+url-suffix-then-layout-suffix|||<text variable="URL" prefix="[En ligne]. &lt;" suffix="&gt;. "/>|||suffix="."
+url-suffix-in-group|||<group delimiter=", "><text variable="title"/><text variable="URL" prefix="[En ligne]. &lt;" suffix="&gt;. "/></group>|||suffix="."
+#
+# Controls: marks that touch, or that no space separates, still merge as before.
+touching-semicolon-prefix|||<group delimiter=", "><text variable="title"/><text value="x" prefix="; "/></group>
+no-layout-suffix|||<text value="(n.d.)."/>|||suffix="."
+url-suffix-without-layout-suffix|||<text variable="URL" prefix="[En ligne]. &lt;" suffix="&gt;. "/>
+space-before-period|||<text variable="title" suffix=" ."/>|||suffix="."
+abbreviation-comma|||<group delimiter=", "><text value="a."/><text value="b"/></group>
+period-delimiter-after-period|||<group delimiter=". "><text value="a."/><text value="b"/></group>
