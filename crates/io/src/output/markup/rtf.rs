@@ -16,18 +16,11 @@ use csl::Formatting;
 pub struct RtfWriter<'a> {
     dest: &'a mut String,
     options: FormatOptions,
-    depth: usize,
-    trim_trailing_div_space: bool,
 }
 
 impl<'a> RtfWriter<'a> {
     pub fn new(dest: &'a mut String, options: FormatOptions) -> Self {
-        RtfWriter {
-            dest,
-            options,
-            depth: 0,
-            trim_trailing_div_space: false,
-        }
+        RtfWriter { dest, options }
     }
 }
 
@@ -61,25 +54,8 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter().rev() {
-            // `upward()` moves one trailing space out of the last child of a display div; it
-            // lands after the closing control words (and their `\r\n`), as in citeproc-js.
-            let mut moved_space = false;
-            let is_display_end = matches!(
-                *cmd,
-                FormatCmd::DisplayRightInline | FormatCmd::DisplayBlock | FormatCmd::DisplayIndent
-            );
-            if is_display_end
-                && (*cmd == FormatCmd::DisplayRightInline || self.trim_trailing_div_space)
-            {
-                let tlen = self.dest.trim_end_matches(' ').len();
-                moved_space = tlen < self.dest.len();
-                self.dest.truncate(tlen);
-            }
             let (_, post) = cmd.rtf_tags();
             self.dest.push_str(post);
-            if moved_space {
-                self.dest.push(' ');
-            }
         }
     }
 
@@ -111,21 +87,6 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
                 self.write_micros(inners, trim_start);
             }
         }
-    }
-
-    fn write_inlines(&mut self, inlines: &[InlineElement], trim_start: bool) {
-        let is_top = self.depth == 0;
-        self.depth += 1;
-        let len = inlines.len();
-        for (idx, inline) in inlines.iter().enumerate() {
-            let prev_trim_end = self.trim_trailing_div_space;
-            if is_top {
-                self.trim_trailing_div_space = idx + 1 == len;
-            }
-            self.write_inline(inline, trim_start && idx == 0);
-            self.trim_trailing_div_space = prev_trim_end;
-        }
-        self.depth -= 1;
     }
 
     fn write_inline(&mut self, inline: &InlineElement, trim_start: bool) {

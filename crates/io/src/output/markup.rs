@@ -310,6 +310,7 @@ impl Markup {
     ) -> <Self as OutputFormat>::Output {
         let mut flipped = initial_state.flip_flop_inlines(&intermediate);
         move_punctuation(&mut flipped, punctuation_in_quote);
+        upward_trailing_space(&mut flipped, false);
         let mut dest = String::new();
         match *self {
             Markup::Html(options) => {
@@ -470,6 +471,70 @@ fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<Format
         _ => {}
     }
     stack
+}
+
+/// The visible part of citeproc-js's `upward()` (`CSL.Output.Queue.adjust`,
+/// citeproc_commonjs.js:6022-6076) for trailing spaces. In citeproc-js, when a node is the last
+/// child of a parent that carries no font, vertical-align or quote decoration (`blobHasDecorations`,
+/// :5882; a `@display` is no decoration), exactly one trailing space of the node's suffix moves to
+/// the parent's suffix (:6054-6064). The space of a display div's suffix is rendered inside the
+/// div, and the parent's suffix after it, so it leaves the div. It climbs one level per
+/// call, bottom first, so a space of a div inside a div leaves both. A leaf's suffix and its parent
+/// both sit at the same place in the flat output tree, so only a div's end is a visible boundary.
+fn upward_trailing_space(inlines: &mut Vec<InlineElement>, parent_decorated: bool) {
+    match inlines.last_mut() {
+        Some(Div(_, inner)) => upward_trailing_space(inner, false),
+        Some(Formatted(inner, _)) => upward_trailing_space(inner, true),
+        Some(Quoted { inlines: inner, .. }) => upward_trailing_space(inner, true),
+        _ => {}
+    }
+    if parent_decorated {
+        return;
+    }
+    if let Some(Div(_, inner)) = inlines.last_mut() {
+        if pop_trailing_space(inner) {
+            inlines.push(Text(" ".into()));
+        }
+    }
+}
+
+/// Removes one trailing space from the last element of `inlines` if it is plain text, and
+/// drops the element if that leaves it empty. Text inside a decoration is not touched.
+fn pop_trailing_space(inlines: &mut Vec<InlineElement>) -> bool {
+    let popped = match inlines.last_mut() {
+        Some(Text(text)) => pop_space(text),
+        Some(Micro(nodes)) => match nodes.last_mut() {
+            Some(MicroNode::Text(text)) => {
+                let popped = pop_space(text);
+                if popped && text.is_empty() {
+                    nodes.pop();
+                }
+                popped
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if popped {
+        let emptied = match inlines.last() {
+            Some(Text(text)) => text.is_empty(),
+            Some(Micro(nodes)) => nodes.is_empty(),
+            _ => false,
+        };
+        if emptied {
+            inlines.pop();
+        }
+    }
+    popped
+}
+
+fn pop_space(text: &mut String) -> bool {
+    if text.ends_with(' ') {
+        text.pop();
+        true
+    } else {
+        false
+    }
 }
 
 trait MaybeTrimStart {

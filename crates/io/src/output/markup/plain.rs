@@ -16,18 +16,11 @@ pub struct PlainWriter<'a> {
     dest: &'a mut String,
     #[allow(unused)]
     options: FormatOptions,
-    depth: usize,
-    trim_trailing_div_space: bool,
 }
 
 impl<'a> PlainWriter<'a> {
     pub fn new(dest: &'a mut String, options: FormatOptions) -> Self {
-        PlainWriter {
-            dest,
-            options,
-            depth: 0,
-            trim_trailing_div_space: false,
-        }
+        PlainWriter { dest, options }
     }
 }
 
@@ -64,28 +57,9 @@ impl<'a> MarkupWriter for PlainWriter<'a> {
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter().rev() {
-            match cmd {
-                // citeproc-js: `str + " "`, even when `str` already ends with a space.
-                FormatCmd::DisplayLeftMargin => {
-                    if !self.dest.is_empty() {
-                        self.dest.push(' ');
-                    }
-                }
-                FormatCmd::DisplayRightInline
-                | FormatCmd::DisplayBlock
-                | FormatCmd::DisplayIndent => {
-                    // `upward()` moves one trailing space out of the last child of a display
-                    // div; in plain text that leaves a single space where the div ends.
-                    if *cmd == FormatCmd::DisplayRightInline || self.trim_trailing_div_space {
-                        let tlen = self.dest.trim_end_matches(' ').len();
-                        let moved_space = tlen < self.dest.len();
-                        self.dest.truncate(tlen);
-                        if moved_space {
-                            self.dest.push(' ');
-                        }
-                    }
-                }
-                _ => {}
+            // citeproc-js: `str + " "`, even when `str` already ends with a space.
+            if *cmd == FormatCmd::DisplayLeftMargin && !self.dest.is_empty() {
+                self.dest.push(' ');
             }
         }
     }
@@ -116,21 +90,6 @@ impl<'a> MarkupWriter for PlainWriter<'a> {
                 self.write_micros(inners, trim_start);
             }
         }
-    }
-
-    fn write_inlines(&mut self, inlines: &[InlineElement], trim_start: bool) {
-        let is_top = self.depth == 0;
-        self.depth += 1;
-        let len = inlines.len();
-        for (idx, inline) in inlines.iter().enumerate() {
-            let prev_trim_end = self.trim_trailing_div_space;
-            if is_top {
-                self.trim_trailing_div_space = idx + 1 == len;
-            }
-            self.write_inline(inline, trim_start && idx == 0);
-            self.trim_trailing_div_space = prev_trim_end;
-        }
-        self.depth -= 1;
     }
 
     fn write_inline(&mut self, inline: &InlineElement, trim_start: bool) {

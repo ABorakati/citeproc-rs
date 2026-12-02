@@ -3246,3 +3246,7 @@ mod whitespace_tests;
 #[cfg(test)]
 #[path = "display_leading_space_tests.rs"]
 mod display_leading_space_tests;
+
+#[cfg(test)]
+#[path = "display_trailing_space_tests.rs"]
+mod display_trailing_space_tests;
