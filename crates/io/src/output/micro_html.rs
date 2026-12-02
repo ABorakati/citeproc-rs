@@ -44,6 +44,51 @@ fn is_plain_html5_text(fragment: &str) -> bool {
         && !fragment.starts_with('\u{FEFF}')
 }
 
+/// The French-orthography spacing that citeproc-js applies to every string it appends to its
+/// output queue (`CSL.Output.Queue.prototype.append`, citeproc_commonjs.js:5295):
+///
+/// ```js
+/// str = str.replace(/ ([:;?!\u00bb])/g, "\u202f$1").replace(/\u00ab /g, "\u00ab\u202f");
+/// ```
+///
+/// An ASCII space before `:`, `;`, `?`, `!` or `»`, and after `«`, becomes a narrow no-break
+/// space (U+202F). It does not depend on the locale, and affixes and delimiters never pass
+/// through it (they are not appended, they sit in the token strings).
+pub fn french_orthography(s: &str) -> std::borrow::Cow<'_, str> {
+    const NARROW_NBSP: char = '\u{202f}';
+    let mut chars = s.char_indices().peekable();
+    let mut out: Option<std::string::String> = None;
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        let replaced = match (c, next) {
+            (' ', Some(n @ (':' | ';' | '?' | '!' | '\u{bb}'))) => {
+                chars.next();
+                Some([NARROW_NBSP, n])
+            }
+            ('\u{ab}', Some(' ')) => {
+                chars.next();
+                Some(['\u{ab}', NARROW_NBSP])
+            }
+            _ => None,
+        };
+        match (replaced, out.as_mut()) {
+            (Some(pair), Some(o)) => o.extend(pair),
+            (Some(pair), None) => {
+                let mut o = std::string::String::with_capacity(s.len() + 4);
+                o.push_str(&s[..i]);
+                o.extend(pair);
+                out = Some(o);
+            }
+            (None, Some(o)) => o.push(c),
+            (None, None) => {}
+        }
+    }
+    match out {
+        Some(o) => std::borrow::Cow::Owned(o),
+        None => std::borrow::Cow::Borrowed(s),
+    }
+}
+
 /// Escape unmatched closing CSL rich-text tags (such as a stray `</i>` with no matching
 /// opening `<i>`) so `html5ever` preserves them as literal text (`&lt;/i&gt;`) instead of
 /// silently discarding them, matching `citeproc-js` (`util_flipflop.js` / `flipflop_ItalicsSimple`).
@@ -621,5 +666,42 @@ impl<'a> Tag<'a> {
     /// Ignore this tag. This means that the HTML Node will not be printed in the output. All child nodes and text content will be printed.
     pub fn ignore_self(&mut self) {
         self.ignore_self = true;
+    }
+}
+
+/// Expected values come from running the `Queue.append` replace of citeproc-js 1.4.63
+/// (citeproc_commonjs.js:5295) on each input.
+#[test]
+fn test_french_orthography_matches_citeproc_js() {
+    for (input, expected) in [
+        ("a : b", "a\u{202f}: b"),
+        ("a; b", "a; b"),
+        ("a ; b ? c ! d", "a\u{202f}; b\u{202f}? c\u{202f}! d"),
+        ("\u{ab} x \u{bb}", "\u{ab}\u{202f}x\u{202f}\u{bb}"),
+        ("\u{ab}  x  \u{bb}", "\u{ab}\u{202f} x \u{202f}\u{bb}"),
+        ("\u{ab} :", "\u{ab}\u{202f}:"),
+        ("\u{ab}  :", "\u{ab}\u{202f}\u{202f}:"),
+        ("  \u{bb}", " \u{202f}\u{bb}"),
+        ("x \u{bb}y", "x\u{202f}\u{bb}y"),
+        // Only the ASCII space is replaced.
+        ("\u{ab}\u{a0}x\u{a0}\u{bb}", "\u{ab}\u{a0}x\u{a0}\u{bb}"),
+        ("a\u{202f}: b", "a\u{202f}: b"),
+        (" :", "\u{202f}:"),
+        (": ", ": "),
+        ("\u{ab} ", "\u{ab}\u{202f}"),
+        (" \u{bb}", "\u{202f}\u{bb}"),
+        ("\u{ab} \u{bb}", "\u{ab}\u{202f}\u{bb}"),
+        ("a  ; b", "a \u{202f}; b"),
+        ("plain text", "plain text"),
+        ("a :: b", "a\u{202f}:: b"),
+        (
+            "\u{ab} \u{ab} x \u{bb} \u{bb}",
+            "\u{ab}\u{202f}\u{ab}\u{202f}x\u{202f}\u{bb}\u{202f}\u{bb}",
+        ),
+        ("\u{c9}ditions : Gallimard", "\u{c9}ditions\u{202f}: Gallimard"),
+        (" ! ", "\u{202f}! "),
+        ("a ;", "a\u{202f};"),
+    ] {
+        assert_eq!(french_orthography(input), expected, "input {:?}", input);
     }
 }

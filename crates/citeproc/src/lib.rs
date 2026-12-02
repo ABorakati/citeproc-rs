@@ -17,6 +17,9 @@ mod test;
 #[cfg(test)]
 mod punctuation_tests;
 
+#[cfg(test)]
+mod french_orthography_tests;
+
 pub use self::api::*;
 pub use self::engine::{
     BibFilterCondition, BibFilterValue, BibSectionFilter, BibliographyParams, BibliographyResult,

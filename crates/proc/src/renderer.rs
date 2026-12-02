@@ -289,6 +289,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             strip_periods: strip_periods || self.strip_periods,
             is_english,
             locale,
+            is_number: true,
             ..Default::default()
         };
         let b = fmt.ingest(&string, &options);
@@ -359,6 +360,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             strip_periods: text.strip_periods || self.strip_periods,
             is_english: self.ctx.is_english(),
             locale: self.ctx.effective_locale(),
+            is_number: matches!(var, StandardVariable::Number(_)),
             ..Default::default()
         };
         let hyper = match var {
@@ -494,52 +496,10 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         let fmt = self.fmt();
         let decoded_af = decode_affixes(text.affixes.as_ref());
         let mut affixes = decoded_af.as_deref();
-        // Match citeproc-js (`queue.js:225`) French punctuation/guillemet orthography:
-        // replace ASCII space before `:`, `;`, `?`, `!`, `»` and after `«` with narrow
-        // no-break space (U+202F), and preserve literal guillemets rather than converting
-        // them to non-French locale quotes.
-        let has_guillemet_space = string.contains("« ") || string.contains(" »");
-        let has_french_punct_space = string.contains(" :")
-            || string.contains(" ;")
-            || string.contains(" ?")
-            || string.contains(" !");
-        let (normalized_string, adjusted_options): (Cow<'_, str>, Option<IngestOptions>) =
-            if has_guillemet_space || has_french_punct_space {
-                let replaced = string
-                    .replace("« ", "«\u{202f}")
-                    .replace(" »", "\u{202f}»")
-                    .replace(" :", "\u{202f}:")
-                    .replace(" ;", "\u{202f};")
-                    .replace(" ?", "\u{202f}?")
-                    .replace(" !", "\u{202f}!");
-                let adjusted = if has_guillemet_space {
-                    let mut opts = options.clone();
-                    if !replaced.contains(['"', '\'', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}'])
-                    {
-                        opts.no_parse_quotes = true;
-                    } else if !replaced.contains(['"', '\u{201C}', '\u{201D}']) {
-                        opts.quotes.outer = ("«\u{202f}".into(), "\u{202f}»".into());
-                    }
-                    Some(opts)
-                } else {
-                    None
-                };
-                (Cow::Owned(replaced), adjusted)
-            } else {
-                (Cow::Borrowed(string), None)
-            };
-        let eff_options = adjusted_options.as_ref().unwrap_or(options);
-        let eff_formatting =
-            strip_non_romanesque_font_style(normalized_string.as_ref(), text.formatting);
+        let eff_formatting = strip_non_romanesque_font_style(string, text.formatting);
         let has_inner_decor =
             eff_formatting.map_or(false, |f| f != Formatting::default()) || text.quotes;
-        let (mut b, fixed_af) = self.try_link(
-            normalized_string.as_ref(),
-            eff_options,
-            hyper,
-            affixes,
-            has_inner_decor,
-        );
+        let (mut b, fixed_af) = self.try_link(string, options, hyper, affixes, has_inner_decor);
         affixes = fixed_af.as_ref().or(affixes);
         b = fmt.with_format(b, eff_formatting);
         b = fmt.affixed_quoted(b, affixes, self.quotes_if(text.quotes));

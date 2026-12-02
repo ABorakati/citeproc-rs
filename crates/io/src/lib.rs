@@ -35,7 +35,7 @@ pub mod unicode;
 pub mod utils;
 
 pub use csl_json::NumberLike;
-pub use output::micro_html::micro_html_to_string;
+pub use output::micro_html::{french_orthography, micro_html_to_string};
 
 #[doc(inline)]
 pub use self::cite::*;
@@ -82,6 +82,10 @@ pub struct IngestOptions {
     pub no_parse_quotes: bool,
     /// For affixes in a csl style, etc. No HTML parsing, but does parse super/subscript.
     pub is_attribute: bool,
+    /// The text is a numeric variable or a `cs:number`. citeproc-js renders those through blobs
+    /// that skip the string replace of `Queue.append`, the French-orthography spacing
+    /// ([`crate::french_orthography`]).
+    pub is_number: bool,
 }
 
 impl IngestOptions {
