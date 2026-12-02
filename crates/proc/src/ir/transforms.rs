@@ -526,6 +526,40 @@ impl<O: OutputFormat> IrTree<O> {
             None
         }
     }
+
+    /// For author-only: prune the tree down to the path from the layout to `names_node`, and
+    /// return the topmost node of that path, detached from the layout.
+    ///
+    /// citeproc-js renders the whole cite with `suppress_decorations` and every other element
+    /// suppressed (`CSL.Node.names` `element_trace`, citeproc_commonjs.js:19596-19637;
+    /// `author-only` loop, :8199), so the affixes of the `cs:names` and of every `cs:group` or
+    /// macro call around it survive (`<names suffix=", ">` gives `Yamamoto et al.,`). Only the
+    /// `cs:layout` affixes are dropped, and formatting is stripped by the caller.
+    pub(crate) fn keep_author_only_ancestors(&mut self, names_node: NodeId) -> NodeId {
+        let mut top = names_node;
+        let mut child = names_node;
+        while let Some(parent) = self.arena.get(child).and_then(|n| n.parent()) {
+            let keep = match &mut self.arena.get_mut(parent).unwrap().get_mut().0 {
+                IR::Seq(seq) if !seq.is_layout => {
+                    seq.formatting = None;
+                    true
+                }
+                IR::ConditionalDisamb(_) => true,
+                _ => false,
+            };
+            if !keep {
+                break;
+            }
+            let others: Vec<NodeId> = parent.children(&self.arena).filter(|c| *c != child).collect();
+            for other in others {
+                other.remove_subtree(&mut self.arena);
+            }
+            top = parent;
+            child = parent;
+        }
+        top.detach(&mut self.arena);
+        top
+    }
     pub fn author_only_strip_formatting(
         &mut self,
         suppress_author_orig_node: NodeId,
@@ -646,14 +680,16 @@ fn apply_author_only(
         // completely replace with the intext arena, no need to copy
         // into the old arena in gen4.
         cite.gen4 = intext;
-    } else if let Some(new_root) = cite.gen4.tree_ref().leading_names_block_or_title(false) {
+    } else if let Some(names_node) = cite.gen4.tree_ref().leading_names_block_or_title(false) {
         let gen4 = Arc::make_mut(&mut cite.gen4);
         let tree = gen4.tree_mut();
-        new_root.detach(&mut tree.arena);
-        tree.root.remove_subtree(&mut tree.arena);
+        let new_root = tree.keep_author_only_ancestors(names_node);
+        if tree.root != new_root {
+            tree.root.remove_subtree(&mut tree.arena);
+        }
         tree.root = new_root;
 
-        tree.author_only_strip_formatting(new_root, position, fmt);
+        tree.author_only_strip_formatting(names_node, position, fmt);
     } else {
         success = false;
     }

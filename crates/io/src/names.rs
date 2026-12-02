@@ -25,7 +25,7 @@ struct PersonNameInput {
 
 // kebab-case here is the same as Strum's "kebab_case",
 // but with a more accurate name
-#[derive(Default, Debug, Eq, PartialEq, Hash, Deserialize, Serialize, Clone)]
+#[derive(Default, Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "kebab-case")]
 #[serde(from = "PersonNameInput")]
 pub struct PersonName {
@@ -40,6 +40,42 @@ pub struct PersonName {
     pub comma_suffix: bool,
     #[serde(default, skip_serializing)]
     pub is_latin_cyrillic: bool,
+    /// Set for CSL-JSON `{ "literal": ... }` names, which are stored as a lone family name.
+    /// citeproc-js renders them as institutions (`CSL.NameOutput._renderInstitutionName`):
+    /// name-part affixes and `<name>` affixes do not apply, only the font keys and `text-case`.
+    #[serde(default, skip_serializing)]
+    pub is_literal: bool,
+}
+
+/// Equality and hashing ignore `is_literal`: a literal name and a lone family name with the same
+/// text are the same author for subsequent-author-substitute and disambiguation, as in
+/// citeproc-js (`sort_ChicagoYearSuffix1`).
+impl PartialEq for PersonName {
+    fn eq(&self, other: &Self) -> bool {
+        self.family == other.family
+            && self.given == other.given
+            && self.non_dropping_particle == other.non_dropping_particle
+            && self.dropping_particle == other.dropping_particle
+            && self.suffix == other.suffix
+            && self.static_particles == other.static_particles
+            && self.comma_suffix == other.comma_suffix
+            && self.is_latin_cyrillic == other.is_latin_cyrillic
+    }
+}
+
+impl Eq for PersonName {}
+
+impl std::hash::Hash for PersonName {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.family.hash(state);
+        self.given.hash(state);
+        self.non_dropping_particle.hash(state);
+        self.dropping_particle.hash(state);
+        self.suffix.hash(state);
+        self.static_particles.hash(state);
+        self.comma_suffix.hash(state);
+        self.is_latin_cyrillic.hash(state);
+    }
 }
 
 #[derive(Deserialize)]
@@ -112,6 +148,7 @@ impl From<NameInput> for Name {
             NameInput::Literal { literal } => Name::Person(PersonName {
                 is_latin_cyrillic: citeproc_unicode::has_romanesque_char(&literal),
                 family: Some(literal),
+                is_literal: true,
                 ..Default::default()
             }),
             NameInput::Person(pn) => Name::Person(pn.into()),
@@ -143,6 +180,7 @@ impl From<PersonNameInput> for PersonName {
             static_particles,
             comma_suffix,
             is_latin_cyrillic,
+            is_literal: false,
         };
 
         if pn.static_particles || parse_names == Some(false) {
