@@ -18,65 +18,56 @@ fn normalise() {
     assert_eq!(&nodes[..], &[InlineElement::Text("ab".into())][..]);
 }
 
+/// The two punctuation characters (`is_punc`) that touch at the join of `base` and `suff`, if
+/// both sides are punctuation.
+///
+/// Whitespace between them keeps them apart. citeproc-js merges punctuation only across a literal
+/// adjacency: `mergeChars()` compares `slice(-1)` of the left string with `slice(0, 1)` of the
+/// right one (`CSL.Output.Queue.adjust`, citeproc_commonjs.js:5963-6020, called from `leftward()`
+/// :6107-6111 and `downward()` :6195-6248). `upward()` moves a trailing space of the last child
+/// in front of the parent suffix (:6054-6064), so `T. ` + `.` stays `T. .` and `x, ` + `, ` stays
+/// `x, , `.
+fn adjacent_punc(base: &str, suff: &str) -> Option<(char, char)> {
+    let last = base.chars().next_back().filter(|&c| is_punc(c))?;
+    let first = suff.chars().next().filter(|&c| is_punc(c))?;
+    Some((last, first))
+}
+
+/// What `FULL_MONTY_PLAIN` says about the pair, if it merges them: the replacement string.
+fn merged_pair(last: char, first: char) -> Option<&'static str> {
+    // Two punctuation characters (all ASCII), so 2 bytes.
+    let pair = [last as u8, first as u8];
+    FULL_MONTY_PLAIN.get(&pair[..]).copied().flatten()
+}
+
 fn smash_string_push(base: &mut String, suff: &str) {
     trace!("smash_string_push {:?} <- {:?}", base, suff);
-    let btrim = base.trim_end_matches(smash_trim);
-    let b_spaces = base.len() - btrim.len();
-    let mut trimmed_len = btrim.len();
-    let strim = suff.trim_start_matches(smash_trim);
-    let b_ends_punc = btrim.chars().rev().nth(0).map_or(false, is_punc);
-    let s_starts_punc = strim.chars().nth(0).map_or(false, is_punc);
-    if !b_ends_punc || !s_starts_punc {
+    let Some((last, first)) = adjacent_punc(base, suff) else {
+        // At most whitespace is shared at the join: keep one of the spaces.
+        let btrim = base.trim_end_matches(smash_trim);
+        let b_spaces = base.len() - btrim.len();
+        let trimmed_len = btrim.len();
         let keep_space_len = base[trimmed_len..]
             .chars()
             .next()
             .map_or(0, char::len_utf8);
         base.truncate(trimmed_len + keep_space_len);
-        let suff = if b_spaces > 0 { strim } else { suff };
+        let suff = if b_spaces > 0 {
+            suff.trim_start_matches(smash_trim)
+        } else {
+            suff
+        };
         base.push_str(suff);
         return;
-    }
-
-    // Place the last char of base, and the first char of suff, into an array.
-    let mut work_area = [0u8; 8]; // Enough for two utf-8 characters
-    let mut work = &mut work_area[..];
-    let mut total = 0;
-    if let Some(base_last) = btrim.chars().rev().nth(0) {
-        let len = base_last.len_utf8();
-        base_last.encode_utf8(work);
-        trimmed_len -= len;
-        work = &mut work[len..];
-        total += len;
-    }
-    let mut suff_rest = strim;
-    if let Some(suff_first) = strim.chars().nth(0) {
-        let len = suff_first.len_utf8();
-        suff_first.encode_utf8(work);
-        // work = &mut work[len..];
-        suff_rest = &strim[len..];
-        total += len;
-    }
-    let last_and_first = &work_area[..total];
-
-    if last_and_first.len() > 0 {
-        // Smash across the boundary
-        if let Some(Some(replacement)) = FULL_MONTY_PLAIN.get(last_and_first) {
-            trace!(
-                "smash_string_push REPLACING {:?} with {:?}",
-                std::str::from_utf8(last_and_first).unwrap(),
-                *replacement
-            );
-            base.truncate(trimmed_len);
-            base.push_str(replacement);
-            base.push_str(suff_rest);
-        } else if b_spaces > 0 && matches!(last_and_first, b".," | b"!," | b"?,") {
-            // Sentence-ending punctuation followed by space (e.g. `vol. 489. `) before
-            // a comma-prefixed sibling (`, p. 143`) drops the redundant comma (`vol. 489. p. 143`)
-            // while preserving abbreviation periods with no space (`ed.` + `, ` -> `ed., `).
-            base.push_str(suff_rest.trim_start_matches(smash_trim));
-        } else {
-            base.push_str(suff);
-        }
+    };
+    // Smash across the boundary
+    if let Some(replacement) = merged_pair(last, first) {
+        trace!("smash_string_push REPLACING {:?}{:?} with {:?}", last, first, replacement);
+        base.truncate(base.len() - last.len_utf8());
+        base.push_str(replacement);
+        base.push_str(&suff[first.len_utf8()..]);
+    } else {
+        base.push_str(suff);
     }
 }
 
@@ -91,18 +82,15 @@ fn smash_just_punc(base: &mut String, suff: &mut String) {
 
 fn smash_just_punc_inner(base: &mut String, suff: &mut String, preserve_outer_space: bool) {
     trace!("smash_just_punc {:?} <- {:?}", base, suff);
-    let btrim = base.trim_end_matches(smash_trim);
-    let mut trimmed_len = btrim.len();
-    let b_spaces = base.len() - trimmed_len;
-    let mut strim_len = suff
-        .chars()
-        .take_while(|&c| smash_trim(c))
-        .map(|c| c.len_utf8())
-        .sum();
-    let strim = &suff[strim_len..];
-    let b_ends_punc = btrim.chars().rev().nth(0).map_or(false, is_punc);
-    let s_starts_punc = strim.chars().nth(0).map_or(false, is_punc);
-    if !b_ends_punc || !s_starts_punc {
+    let Some((last, first)) = adjacent_punc(base, suff) else {
+        let btrim = base.trim_end_matches(smash_trim);
+        let trimmed_len = btrim.len();
+        let b_spaces = base.len() - trimmed_len;
+        let strim_len = suff
+            .chars()
+            .take_while(|&c| smash_trim(c))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
         let keep_space_len = base[trimmed_len..]
             .chars()
             .next()
@@ -111,45 +99,16 @@ fn smash_just_punc_inner(base: &mut String, suff: &mut String, preserve_outer_sp
         // Match citeproc-js `queue.js:1167` (`!childDecorations`): do not strip a leading
         // space on a following sibling across a formatted tag boundary (e.g. `<i>..., </i> ACM`).
         if !preserve_outer_space && b_spaces > 0 && strim_len > 0 {
-            *suff = strim.into();
+            *suff = suff[strim_len..].into();
         }
         return;
-    }
-
-    // Place the last char of base, and the first char of suff, into an array.
-    let mut work_area = [0u8; 8]; // Enough for two utf-8 scalar value
-    let mut work = &mut work_area[..];
-    let mut total = 0;
-    if let Some(base_last) = btrim.chars().rev().nth(0) {
-        let len = base_last.len_utf8();
-        base_last.encode_utf8(work);
-        work = &mut work[len..];
-        trimmed_len -= len;
-        total += len;
-    }
-    if let Some(suff_first) = strim.chars().nth(0) {
-        let len = suff_first.len_utf8();
-        suff_first.encode_utf8(work);
-        // work = &mut work[len..];
-        strim_len += len;
-        total += len;
-    }
-    let last_and_first = &work_area[..total];
-
-    if last_and_first.len() > 0 {
-        // Smash across the boundary
-        if let Some(Some(replacement)) = FULL_MONTY_PLAIN.get(last_and_first) {
-            trace!(
-                "smash_just_punc REPLACING {:?} with {:?}",
-                std::str::from_utf8(last_and_first).unwrap(),
-                *replacement
-            );
-            base.truncate(trimmed_len);
-            base.push_str(replacement);
-            *suff = suff[strim_len..].into();
-        } else if b_spaces > 0 && matches!(last_and_first, b".," | b"!," | b"?,") {
-            *suff = suff[strim_len..].trim_start_matches(smash_trim).into();
-        }
+    };
+    // Smash across the boundary
+    if let Some(replacement) = merged_pair(last, first) {
+        trace!("smash_just_punc REPLACING {:?}{:?} with {:?}", last, first, replacement);
+        base.truncate(base.len() - last.len_utf8());
+        base.push_str(replacement);
+        *suff = suff[first.len_utf8()..].into();
     }
 }
 
@@ -158,30 +117,20 @@ mod smash_tests {
     use super::*;
 
     #[test]
-    fn smash_just_punc_leading_space_no_panic_or_drop() {
-        let mut base = String::from("Foo.");
-        let mut suff = String::from(" .");
-        smash_just_punc(&mut base, &mut suff);
-        assert_eq!(base, "Foo.");
-        assert_eq!(suff, "");
+    fn smash_just_punc_keeps_punctuation_apart_across_whitespace() {
+        // citeproc-js merges only literally adjacent punctuation (`mergeChars()`), so whitespace
+        // between two periods keeps both.
+        for (b, s) in [("Foo.", " ."), ("Foo.", " . bar"), ("Foo.", "\u{a0}."), ("Foo. ", ".")] {
+            let mut base = String::from(b);
+            let mut suff = String::from(s);
+            smash_just_punc(&mut base, &mut suff);
+            assert_eq!((base.as_str(), suff.as_str()), (b, s));
+        }
 
         let mut base = String::from("Foo.");
-        let mut suff = String::from(" . bar");
+        let mut suff = String::from(". bar");
         smash_just_punc(&mut base, &mut suff);
-        assert_eq!(base, "Foo.");
-        assert_eq!(suff, " bar");
-
-        let mut base = String::from("Foo.");
-        let mut suff = String::from("\u{a0}.");
-        smash_just_punc(&mut base, &mut suff);
-        assert_eq!(base, "Foo.");
-        assert_eq!(suff, "");
-
-        let mut base = String::from("Foo.");
-        let mut suff = String::from("\u{a0}. bar");
-        smash_just_punc(&mut base, &mut suff);
-        assert_eq!(base, "Foo.");
-        assert_eq!(suff, " bar");
+        assert_eq!((base.as_str(), suff.as_str()), ("Foo.", " bar"));
     }
 
     #[test]
@@ -208,25 +157,25 @@ mod smash_tests {
     }
 
     #[test]
-    fn smash_sentence_ending_punc_drops_redundant_comma() {
-        let mut base = String::from("vol. 489. ");
-        smash_string_push(&mut base, ", p. 143");
-        assert_eq!(base, "vol. 489. p. 143");
-
-        let mut base = String::from("What? ");
-        smash_string_push(&mut base, ", p. 12");
-        assert_eq!(base, "What? p. 12");
-
-        // Abbreviation period with no trailing space must preserve the comma (`ed., `)
-        let mut base = String::from("ed.");
-        smash_string_push(&mut base, ", ");
-        assert_eq!(base, "ed., ");
-
-        let mut base = String::from("vol. 489. ");
-        let mut suff = String::from(", p. 143");
-        smash_just_punc(&mut base, &mut suff);
-        assert_eq!(base, "vol. 489. ");
-        assert_eq!(suff, "p. 143");
+    fn smash_string_push_merges_only_literally_adjacent_punctuation() {
+        for (b, s, want) in [
+            // whitespace between the two marks keeps both (`<i>T</i>, , 1965`, `(n.d.). .`)
+            ("T, ", ", 1965", "T, , 1965"),
+            ("T. ", ".", "T. ."),
+            ("T. ", ". CT", "T. . CT"),
+            ("vol. 489. ", ", p. 143", "vol. 489. , p. 143"),
+            ("T,", " ,x", "T, ,x"),
+            // adjacent marks merge as in `punctuation_FullMontyPlain`
+            ("T.", ". CT", "T. CT"),
+            ("T,", ", x", "T, x"),
+            ("T:", ".", "T:"),
+            // an abbreviation period keeps the comma (`ed., `)
+            ("ed.", ", ", "ed., "),
+        ] {
+            let mut base = String::from(b);
+            smash_string_push(&mut base, s);
+            assert_eq!(base, want, "{:?} + {:?}", b, s);
+        }
     }
 
     #[test]

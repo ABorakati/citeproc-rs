@@ -1,0 +1,119 @@
+{
+ "citeprocJs": "1.4.61",
+ "comma-prefix-italic": {
+  "citation": "<i>T</i>, , 1965",
+  "bibliography": "<div class=\"csl-entry\"><i>T</i>, , 1965</div>"
+ },
+ "comma-prefix-plain": {
+  "citation": "T, , 1965",
+  "bibliography": "<div class=\"csl-entry\">T, , 1965</div>"
+ },
+ "comma-prefix-text": {
+  "citation": "T, , x",
+  "bibliography": "<div class=\"csl-entry\">T, , x</div>"
+ },
+ "comma-prefix-no-space": {
+  "citation": "T, ,x",
+  "bibliography": "<div class=\"csl-entry\">T, ,x</div>"
+ },
+ "comma-after-period": {
+  "citation": "T., , x",
+  "bibliography": "<div class=\"csl-entry\">T., , x</div>"
+ },
+ "period-delimiter-and-prefix": {
+  "citation": "T. . x",
+  "bibliography": "<div class=\"csl-entry\">T. . x</div>"
+ },
+ "comma-delimiter-after-comma": {
+  "citation": "T, , x",
+  "bibliography": "<div class=\"csl-entry\">T, , x</div>"
+ },
+ "comma-suffix-then-prefix": {
+  "citation": "T, , CT",
+  "bibliography": "<div class=\"csl-entry\">T, , CT</div>"
+ },
+ "period-suffix-then-prefix": {
+  "citation": "T. . CT",
+  "bibliography": "<div class=\"csl-entry\">T. . CT</div>"
+ },
+ "period-space-period": {
+  "citation": "T. .CT",
+  "bibliography": "<div class=\"csl-entry\">T. .CT</div>"
+ },
+ "period-then-space-period": {
+  "citation": "T. .CT",
+  "bibliography": "<div class=\"csl-entry\">T. .CT</div>"
+ },
+ "sentence-then-comma-prefix": {
+  "citation": "vol. 489. , p",
+  "bibliography": "<div class=\"csl-entry\">vol. 489. , p</div>"
+ },
+ "abbreviation-delimiter": {
+  "citation": "a. , b",
+  "bibliography": "<div class=\"csl-entry\">a. , b</div>"
+ },
+ "suffix-after-empty-sibling": {
+  "citation": "[CSL STYLE ERROR: reference with no printed form.]",
+  "bibliography": ""
+ },
+ "suffix-after-group-text": {
+  "citation": "(n.d.). .",
+  "bibliography": "<div class=\"csl-entry\">(n.d.). .</div>"
+ },
+ "layout-suffix-period": {
+  "citation": "(n.d.). .",
+  "bibliography": "<div class=\"csl-entry\">(n.d.). .</div>"
+ },
+ "layout-suffix-period-trailing-space": {
+  "citation": "(n.d.). .",
+  "bibliography": "<div class=\"csl-entry\">(n.d.). .</div>"
+ },
+ "layout-suffix-comma": {
+  "citation": "x, ,",
+  "bibliography": "<div class=\"csl-entry\">x, ,</div>"
+ },
+ "layout-suffix-period-after-comma": {
+  "citation": "x, .",
+  "bibliography": "<div class=\"csl-entry\">x, .</div>"
+ },
+ "layout-suffix-period-after-title": {
+  "citation": "T. .",
+  "bibliography": "<div class=\"csl-entry\">T. .</div>"
+ },
+ "layout-suffix-comma-after-title": {
+  "citation": "T, ,",
+  "bibliography": "<div class=\"csl-entry\">T, ,</div>"
+ },
+ "url-suffix-then-layout-suffix": {
+  "citation": "[En ligne]. &#60;http://x.org/a&#62;. .",
+  "bibliography": "<div class=\"csl-entry\">[En ligne]. &#60;http://x.org/a&#62;. .</div>"
+ },
+ "url-suffix-in-group": {
+  "citation": "T, [En ligne]. &#60;http://x.org/a&#62;. .",
+  "bibliography": "<div class=\"csl-entry\">T, [En ligne]. &#60;http://x.org/a&#62;. .</div>"
+ },
+ "touching-semicolon-prefix": {
+  "citation": "T, ; x",
+  "bibliography": "<div class=\"csl-entry\">T, ; x</div>"
+ },
+ "no-layout-suffix": {
+  "citation": "(n.d.).",
+  "bibliography": "<div class=\"csl-entry\">(n.d.).</div>"
+ },
+ "url-suffix-without-layout-suffix": {
+  "citation": "[En ligne]. &#60;http://x.org/a&#62;.",
+  "bibliography": "<div class=\"csl-entry\">[En ligne]. &#60;http://x.org/a&#62;. </div>"
+ },
+ "space-before-period": {
+  "citation": "T .",
+  "bibliography": "<div class=\"csl-entry\">T .</div>"
+ },
+ "abbreviation-comma": {
+  "citation": "a., b",
+  "bibliography": "<div class=\"csl-entry\">a., b</div>"
+ },
+ "period-delimiter-after-period": {
+  "citation": "a. b",
+  "bibliography": "<div class=\"csl-entry\">a. b</div>"
+ }
+}

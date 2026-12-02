@@ -14,6 +14,8 @@ pub mod zinc;
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod punctuation_tests;
 
 pub use self::api::*;
 pub use self::engine::{
