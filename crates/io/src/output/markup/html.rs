@@ -16,8 +16,8 @@ use url::Url;
 pub struct HtmlWriter<'a> {
     dest: &'a mut String,
     options: FormatOptions,
-    depth: usize,
-    trim_trailing_div_space: bool,
+    /// Set when a leading space was trimmed from the first text of a first-position display div.
+    trimmed_leading_space: bool,
 }
 
 impl<'a> HtmlWriter<'a> {
@@ -25,8 +25,7 @@ impl<'a> HtmlWriter<'a> {
         HtmlWriter {
             dest,
             options,
-            depth: 0,
-            trim_trailing_div_space: false,
+            trimmed_leading_space: false,
         }
     }
 }
@@ -39,6 +38,17 @@ fn display_whitespace(cmd: FormatCmd) -> (&'static str, &'static str) {
         FormatCmd::DisplayLeftMargin => ("\n    ", ""),
         FormatCmd::DisplayRightInline | FormatCmd::DisplayIndent => ("", "\n  "),
         _ => ("", ""),
+    }
+}
+
+impl<'a> HtmlWriter<'a> {
+    /// Trims leading whitespace from `text` if `trim` is set, remembering that it did.
+    fn trim_leading<'t>(&mut self, text: &'t str, trim: bool) -> &'t str {
+        let trimmed = text.trim_start_if(trim);
+        if trimmed.len() < text.len() {
+            self.trimmed_leading_space = true;
+        }
+        trimmed
     }
 }
 
@@ -62,26 +72,11 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
 
     fn stack_postorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter().rev() {
-            // citeproc-js's `upward()` (`CSL.Output.Queue.adjust`) migrates one trailing space
-            // out of the last child of a display div: it lands after the closing tag and its
-            // trailing whitespace instead of inside the div.
-            let mut moved_space = false;
-            if *cmd == FormatCmd::DisplayRightInline
-                || (self.trim_trailing_div_space
-                    && matches!(*cmd, FormatCmd::DisplayBlock | FormatCmd::DisplayIndent))
-            {
-                let tlen = self.dest.trim_end_matches(' ').len();
-                moved_space = tlen < self.dest.len();
-                self.dest.truncate(tlen)
-            }
             let tag = cmd.html_tag(&self.options);
             self.dest.push_str("</");
             self.dest.push_str(tag.0);
             self.dest.push_str(">");
             self.dest.push_str(display_whitespace(*cmd).1);
-            if moved_space {
-                self.dest.push(' ');
-            }
         }
     }
 
@@ -89,14 +84,16 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         use MicroNode::*;
         match micro {
             Text(text) => {
-                self.write_escaped(text.trim_start_if(trim_start));
+                let text = self.trim_leading(text, trim_start);
+                self.write_escaped(text);
             }
             Quoted {
                 is_inner,
                 localized,
                 children,
             } => {
-                self.write_escaped(localized.opening(*is_inner).trim_start_if(trim_start));
+                let opening = self.trim_leading(localized.opening(*is_inner), trim_start);
+                self.write_escaped(opening);
                 self.write_micros(children, false);
                 self.write_escaped(localized.closing(*is_inner));
             }
@@ -114,37 +111,24 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         }
     }
 
-    fn write_inlines(&mut self, inlines: &[InlineElement], trim_start: bool) {
-        let is_top = self.depth == 0;
-        self.depth += 1;
-        let len = inlines.len();
-        for (idx, inline) in inlines.iter().enumerate() {
-            let prev_trim_end = self.trim_trailing_div_space;
-            if is_top {
-                self.trim_trailing_div_space = idx + 1 == len;
-            }
-            self.write_inline(inline, trim_start && idx == 0);
-            self.trim_trailing_div_space = prev_trim_end;
-        }
-        self.depth -= 1;
-    }
-
     fn write_inline(&mut self, inline: &InlineElement, trim_start: bool) {
         use super::InlineElement::*;
         match inline {
             Text(text) => {
-                self.write_escaped(text.trim_start_if(trim_start));
+                let text = self.trim_leading(text, trim_start);
+                self.write_escaped(text);
             }
             Div(display, inlines) => {
-                // Match citeproc-js `upward()` (`src/queue.js:978-982`):
-                // At the very start of an entry, a leading space inside a first-position
-                // `csl-block` or `csl-indent` migrates upward out of the div.
-                let trim_div_start = *display == csl::DisplayMode::LeftMargin
-                    || (self.dest.is_empty()
-                        && matches!(
-                            *display,
-                            csl::DisplayMode::Block | csl::DisplayMode::Indent
-                        ));
+                // Match citeproc-js `upward()` (`CSL.Output.Queue.adjust`,
+                // citeproc_commonjs.js:6042-6052): a space at the start of the first-position
+                // child of a node that has no prefix and no decoration moves into that
+                // node's prefix, and so up the chain of first-position blobs. `@display` is
+                // not in `blobHasDecorations`' list, so a display div does not stop it.
+                // A div that is first in the entry therefore loses its leading space to the
+                // entry's prefix, written before the div. A div in any later position is not
+                // `blobs[0]` of its parent, so its leading space stays inside it, for
+                // `csl-left-margin` as for `csl-block` and `csl-indent`.
+                let first_position = self.dest.is_empty();
                 let cmd = match *display {
                     csl::DisplayMode::Block => FormatCmd::DisplayBlock,
                     csl::DisplayMode::Indent => FormatCmd::DisplayIndent,
@@ -152,8 +136,13 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
                     csl::DisplayMode::RightInline => FormatCmd::DisplayRightInline,
                 };
                 self.stack_preorder(&[cmd]);
-                self.write_inlines(inlines, trim_div_start);
+                let outer_trimmed = std::mem::replace(&mut self.trimmed_leading_space, false);
+                self.write_inlines(inlines, first_position);
+                let migrated = std::mem::replace(&mut self.trimmed_leading_space, outer_trimmed);
                 self.stack_postorder(&[cmd]);
+                if migrated {
+                    self.dest.insert(0, ' ');
+                }
             }
             Micro(micros) => {
                 self.write_micros(micros, trim_start);
@@ -167,7 +156,8 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
                 inlines,
             } => {
                 // TODO: move punctuation
-                self.write_escaped(localized.opening(*is_inner).trim_start_if(trim_start));
+                let opening = self.trim_leading(localized.opening(*is_inner), trim_start);
+                self.write_escaped(opening);
                 self.write_inlines(inlines, false);
                 self.write_escaped(localized.closing(*is_inner));
             }
@@ -413,11 +403,53 @@ mod tests {
             "<div class=\"csl-right-inline\">Right text.</div>\n   "
         );
 
-        // `csl-left-margin` preserves trailing space (e.g. `1. `)
+        // so does the last `csl-left-margin`: `upward()` does not look at the display mode
+        // (citeproc-js: `<div class="csl-left-margin">T</div> </div>` for a lone left-margin div)
         let left = fmt.with_display(fmt.plain("1. "), Some(DisplayMode::LeftMargin), true);
         assert_eq!(
             fmt.output(left, false),
-            "\n    <div class=\"csl-left-margin\">1. </div>"
+            "\n    <div class=\"csl-left-margin\">1.</div> "
+        );
+
+        // a left-margin div that is not the last child keeps its trailing space (`1. `)
+        let left = fmt.with_display(fmt.plain("1. "), Some(DisplayMode::LeftMargin), true);
+        let right = fmt.with_display(fmt.plain("Title."), Some(DisplayMode::RightInline), true);
+        assert_eq!(
+            fmt.output(fmt.seq([left, right]), false),
+            "\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\">Title.</div>\n  "
+        );
+    }
+
+    #[test]
+    fn test_display_div_moves_exactly_one_trailing_space() {
+        use csl::{DisplayMode, FontStyle, Formatting};
+        let fmt = Markup::test_html();
+
+        // citeproc-js moves one space per level: the others stay inside the div
+        // (`<div class="csl-block">T </div>\n </div>` for a block div ending in two spaces)
+        let two = fmt.with_display(fmt.plain("T  "), Some(DisplayMode::Block), true);
+        assert_eq!(fmt.output(two, false), "\n\n    <div class=\"csl-block\">T </div>\n ");
+
+        // a space of an inner div leaves the inner div, and then the outer one
+        let inner = fmt.with_display(fmt.plain("T "), Some(DisplayMode::Indent), true);
+        let outer = fmt.with_display(inner, Some(DisplayMode::Block), true);
+        assert_eq!(
+            fmt.output(outer, false),
+            "\n\n    <div class=\"csl-block\"><div class=\"csl-indent\">T</div>\n  </div>\n "
+        );
+
+        // a space inside a font decoration cannot leave it, so the div keeps it
+        let italic = fmt.with_format(
+            fmt.plain("T "),
+            Some(Formatting {
+                font_style: Some(FontStyle::Italic),
+                ..Default::default()
+            }),
+        );
+        let block = fmt.with_display(fmt.seq([italic, fmt.plain(".")]), Some(DisplayMode::Block), true);
+        assert_eq!(
+            fmt.output(block, false),
+            "\n\n    <div class=\"csl-block\"><i>T </i>.</div>\n"
         );
     }
 
@@ -525,13 +557,14 @@ mod tests {
             "\n\n    <div class=\"csl-block\"><span style=\"font-variant:small-caps;\">Adeyemi T.</span></div>\n2021, ..."
         );
 
-        // Adjacent display divs get citeproc-js's fixed whitespace, and left-margin still trims start
+        // Adjacent display divs get citeproc-js's fixed whitespace. A leading space in a
+        // left-margin div that is not first stays (bugreports_NoCaseEscape).
         let block2 = fmt.with_display(fmt.plain("Aalto, Alan"), Some(DisplayMode::Block), true);
         let left = fmt.with_display(fmt.plain(" N.d."), Some(DisplayMode::LeftMargin), true);
         let right = fmt.with_display(fmt.plain("Title."), Some(DisplayMode::RightInline), true);
         assert_eq!(
             fmt.output(fmt.seq([block2, left, right]), false),
-            "\n\n    <div class=\"csl-block\">Aalto, Alan</div>\n\n    <div class=\"csl-left-margin\">N.d.</div><div class=\"csl-right-inline\">Title.</div>\n  "
+            "\n\n    <div class=\"csl-block\">Aalto, Alan</div>\n\n    <div class=\"csl-left-margin\"> N.d.</div><div class=\"csl-right-inline\">Title.</div>\n  "
         );
 
         // Plain text followed by csl-block
@@ -548,16 +581,27 @@ mod tests {
 
         let fmt = Markup::test_html();
 
-        // First-position csl-block / csl-indent trims leading space (citeproc-js `upward()`)
+        // A first-position display div moves its leading space out in front of the div
+        // (citeproc-js `upward()` into the entry's prefix)
         let first_block = fmt.with_display(fmt.plain(" 2001"), Some(DisplayMode::Block), true);
         assert_eq!(
             fmt.output(fmt.seq([first_block, fmt.plain("Title.")]), false),
-            "\n\n    <div class=\"csl-block\">2001</div>\nTitle."
+            " \n\n    <div class=\"csl-block\">2001</div>\nTitle."
         );
         let first_indent = fmt.with_display(fmt.plain(" 2018(b)."), Some(DisplayMode::Indent), true);
         assert_eq!(
             fmt.output(first_indent, false),
-            "<div class=\"csl-indent\">2018(b).</div>\n  "
+            " <div class=\"csl-indent\">2018(b).</div>\n  "
+        );
+        let first_left = fmt.with_display(fmt.plain(" N.d."), Some(DisplayMode::LeftMargin), true);
+        assert_eq!(
+            fmt.output(first_left, false),
+            " \n    <div class=\"csl-left-margin\">N.d.</div>"
+        );
+        let first_right = fmt.with_display(fmt.plain(" Title."), Some(DisplayMode::RightInline), true);
+        assert_eq!(
+            fmt.output(first_right, false),
+            " <div class=\"csl-right-inline\">Title.</div>\n  "
         );
 
         // Non-first csl-indent preserves leading space (e.g. journal-of-juridical-sciences)
