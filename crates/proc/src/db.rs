@@ -1523,9 +1523,14 @@ fn disambiguate_true(
         }
         let exhausted = fresh_state.disamb_count == 1;
         let unambiguous = is_unambiguous(db, fresh_tree.tree_ref(), &ctx.reference.id, Some(ctx));
+        // Match `citeproc-js` (`CSL.Disambiguation.prototype.disExtraText`, `incrementDisambig`):
+        // each `disambiguate="true"` level is judged with the names fully expanded, but only
+        // the level itself is kept, so an expansion that is never rendered ends the search.
+        let resolved_by_expansion = !unambiguous
+            && expanded_names_probe_is_unambiguous(db, &fresh_tree, ctx);
         *tree = fresh_tree;
         *state = fresh_state;
-        if unambiguous {
+        if unambiguous || resolved_by_expansion {
             debug!("successfully disambiguated with Cond (budget={})", budget);
             break;
         }
@@ -1534,6 +1539,67 @@ fn disambiguate_true(
         }
     }
     true
+}
+
+/// Renders a copy of `tree` with every name block expanded as far as
+/// `disambiguate-add-names` / by-cite `disambiguate-add-givenname` allow, and reports whether
+/// the copy identifies the cited reference. The copy is discarded.
+fn expanded_names_probe_is_unambiguous(
+    db: &dyn IrDatabase,
+    tree: &IrTree,
+    ctx: &CiteContext<'_, Markup>,
+) -> bool {
+    let add_names = ctx.style.citation.disambiguate_add_names;
+    let add_givens = ctx.style.citation.disambiguate_add_givenname
+        && ctx.style.citation.givenname_disambiguation_rule == GNDR::ByCite;
+    if !add_names && !add_givens {
+        return false;
+    }
+    let mut probe = tree.clone();
+    let is_sort_key = ctx.sort_key.is_some();
+    let mut changed_any = false;
+    for nid in list_all_name_blocks(probe.tree_ref()) {
+        let nir = get_nir_mut(nid, &mut probe.arena);
+        let label_after_name = nir
+            .names_inheritance
+            .label
+            .as_ref()
+            .map_or(false, |x| x.after_name);
+        let built_label = nir.built_label.clone();
+        let mut rendered = None;
+        if add_givens {
+            for dnr in nir.disamb_names.iter_mut() {
+                if let DisambNameRatchet::Person(ratchet) = dnr {
+                    let mut passes = ratchet.iter;
+                    while let Some(pass) = passes.next() {
+                        ratchet.data.apply_upto_pass(pass);
+                    }
+                }
+            }
+            rendered = nir.intermediate_custom(&ctx.format, ctx.position.0, is_sort_key, None, None);
+        }
+        if add_names {
+            while let Some(built) = nir.add_name(db, ctx) {
+                rendered = Some(built);
+            }
+        }
+        if let Some(rendered) = rendered {
+            let seq = NameIR::rendered_ntbs_to_node(
+                rendered,
+                &mut probe.arena,
+                is_sort_key,
+                label_after_name,
+                built_label.as_ref(),
+            );
+            probe.replace_single_child(nid, seq);
+            changed_any = true;
+        }
+    }
+    if !changed_any {
+        return false;
+    }
+    probe.recompute_group_vars();
+    is_unambiguous(db, probe.tree_ref(), &ctx.reference.id, Some(ctx))
 }
 
 fn ir_gen0(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
