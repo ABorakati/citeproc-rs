@@ -1,0 +1,2725 @@
+{
+ "citeprocJs": "1.4.61",
+ "cases": [
+  {
+   "name": "en-US|plain|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "His « Anonymous » Life"
+  },
+  {
+   "name": "en-US|plain|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son « Anonyme » Vie"
+  },
+  {
+   "name": "en-US|plain|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son «Anonyme» Vie"
+  },
+  {
+   "name": "en-US|plain|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Titre : sous-titre ; autre ? oui ! fin"
+  },
+  {
+   "name": "en-US|plain|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "en-US|plain|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Ouvert seulement"
+  },
+  {
+   "name": "en-US|plain|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Fermé seulement »"
+  },
+  {
+   "name": "en-US|plain|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« a « b » c »"
+  },
+  {
+   "name": "en-US|plain|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Le “titre” de l’œuvre"
+  },
+  {
+   "name": "en-US|plain|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« Italique »</i> : suite"
+  },
+  {
+   "name": "en-US|quotes|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“His « Anonymous » Life”"
+  },
+  {
+   "name": "en-US|quotes|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“Son « Anonyme » Vie”"
+  },
+  {
+   "name": "en-US|quotes|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“Son «Anonyme» Vie”"
+  },
+  {
+   "name": "en-US|quotes|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“Titre : sous-titre ; autre ? oui ! fin”"
+  },
+  {
+   "name": "en-US|quotes|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“A  :  B  ;  C”"
+  },
+  {
+   "name": "en-US|quotes|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“« Ouvert seulement”"
+  },
+  {
+   "name": "en-US|quotes|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“Fermé seulement »”"
+  },
+  {
+   "name": "en-US|quotes|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“« a « b » c »”"
+  },
+  {
+   "name": "en-US|quotes|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“Le ‘titre’ de l’œuvre”"
+  },
+  {
+   "name": "en-US|quotes|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "“<i>« Italique »</i> : suite”"
+  },
+  {
+   "name": "en-US|uppercase|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "HIS « ANONYMOUS » LIFE"
+  },
+  {
+   "name": "en-US|uppercase|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON « ANONYME » VIE"
+  },
+  {
+   "name": "en-US|uppercase|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON «ANONYME» VIE"
+  },
+  {
+   "name": "en-US|uppercase|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "TITRE : SOUS-TITRE ; AUTRE ? OUI ! FIN"
+  },
+  {
+   "name": "en-US|uppercase|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "en-US|uppercase|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« OUVERT SEULEMENT"
+  },
+  {
+   "name": "en-US|uppercase|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "FERMÉ SEULEMENT »"
+  },
+  {
+   "name": "en-US|uppercase|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« A « B » C »"
+  },
+  {
+   "name": "en-US|uppercase|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "LE “TITRE” DE L’ŒUVRE"
+  },
+  {
+   "name": "en-US|uppercase|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« ITALIQUE »</i> : SUITE"
+  },
+  {
+   "name": "fr-FR|plain|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "His « Anonymous » Life"
+  },
+  {
+   "name": "fr-FR|plain|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son « Anonyme » Vie"
+  },
+  {
+   "name": "fr-FR|plain|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son «Anonyme» Vie"
+  },
+  {
+   "name": "fr-FR|plain|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Titre : sous-titre ; autre ? oui ! fin"
+  },
+  {
+   "name": "fr-FR|plain|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "fr-FR|plain|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Ouvert seulement"
+  },
+  {
+   "name": "fr-FR|plain|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Fermé seulement »"
+  },
+  {
+   "name": "fr-FR|plain|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« a « b » c »"
+  },
+  {
+   "name": "fr-FR|plain|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Le « titre » de l’œuvre"
+  },
+  {
+   "name": "fr-FR|plain|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« Italique »</i> : suite"
+  },
+  {
+   "name": "fr-FR|quotes|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« His « Anonymous » Life »"
+  },
+  {
+   "name": "fr-FR|quotes|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Son “Anonyme” Vie »"
+  },
+  {
+   "name": "fr-FR|quotes|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Son «Anonyme» Vie »"
+  },
+  {
+   "name": "fr-FR|quotes|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Titre : sous-titre ; autre ? oui ! fin »"
+  },
+  {
+   "name": "fr-FR|quotes|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« A  :  B  ;  C »"
+  },
+  {
+   "name": "fr-FR|quotes|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« « Ouvert seulement »"
+  },
+  {
+   "name": "fr-FR|quotes|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Fermé seulement » »"
+  },
+  {
+   "name": "fr-FR|quotes|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« « a « b » c » »"
+  },
+  {
+   "name": "fr-FR|quotes|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Le “titre” de l’œuvre »"
+  },
+  {
+   "name": "fr-FR|quotes|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« <i>« Italique »</i> : suite »"
+  },
+  {
+   "name": "fr-FR|uppercase|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "HIS « ANONYMOUS » LIFE"
+  },
+  {
+   "name": "fr-FR|uppercase|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON « ANONYME » VIE"
+  },
+  {
+   "name": "fr-FR|uppercase|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON «ANONYME» VIE"
+  },
+  {
+   "name": "fr-FR|uppercase|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "TITRE : SOUS-TITRE ; AUTRE ? OUI ! FIN"
+  },
+  {
+   "name": "fr-FR|uppercase|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "fr-FR|uppercase|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« OUVERT SEULEMENT"
+  },
+  {
+   "name": "fr-FR|uppercase|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "FERMÉ SEULEMENT »"
+  },
+  {
+   "name": "fr-FR|uppercase|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« A « B » C »"
+  },
+  {
+   "name": "fr-FR|uppercase|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "LE « TITRE » DE L’ŒUVRE"
+  },
+  {
+   "name": "fr-FR|uppercase|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« ITALIQUE »</i> : SUITE"
+  },
+  {
+   "name": "fr-FR-job|plain|ascii_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "His « Anonymous » Life"
+  },
+  {
+   "name": "fr-FR-job|plain|nbsp_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son « Anonyme » Vie"
+  },
+  {
+   "name": "fr-FR-job|plain|tight_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son «Anonyme» Vie"
+  },
+  {
+   "name": "fr-FR-job|plain|punctuation",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Titre : sous-titre ; autre ? oui ! fin"
+  },
+  {
+   "name": "fr-FR-job|plain|double_spaces",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "fr-FR-job|plain|hanging_open",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Ouvert seulement"
+  },
+  {
+   "name": "fr-FR-job|plain|hanging_close",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Fermé seulement »"
+  },
+  {
+   "name": "fr-FR-job|plain|nested_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« a « b » c »"
+  },
+  {
+   "name": "fr-FR-job|plain|straight_quotes",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Le « titre » de l’œuvre"
+  },
+  {
+   "name": "fr-FR-job|plain|markup",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« Italique »</i> : suite"
+  },
+  {
+   "name": "fr-FR-job|quotes|ascii_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« His « Anonymous » Life »"
+  },
+  {
+   "name": "fr-FR-job|quotes|nbsp_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Son “Anonyme” Vie »"
+  },
+  {
+   "name": "fr-FR-job|quotes|tight_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Son «Anonyme» Vie »"
+  },
+  {
+   "name": "fr-FR-job|quotes|punctuation",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Titre : sous-titre ; autre ? oui ! fin »"
+  },
+  {
+   "name": "fr-FR-job|quotes|double_spaces",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« A  :  B  ;  C »"
+  },
+  {
+   "name": "fr-FR-job|quotes|hanging_open",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« « Ouvert seulement »"
+  },
+  {
+   "name": "fr-FR-job|quotes|hanging_close",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Fermé seulement » »"
+  },
+  {
+   "name": "fr-FR-job|quotes|nested_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« « a « b » c » »"
+  },
+  {
+   "name": "fr-FR-job|quotes|straight_quotes",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Le “titre” de l’œuvre »"
+  },
+  {
+   "name": "fr-FR-job|quotes|markup",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« <i>« Italique »</i> : suite »"
+  },
+  {
+   "name": "fr-FR-job|uppercase|ascii_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "HIS « ANONYMOUS » LIFE"
+  },
+  {
+   "name": "fr-FR-job|uppercase|nbsp_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON « ANONYME » VIE"
+  },
+  {
+   "name": "fr-FR-job|uppercase|tight_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON «ANONYME» VIE"
+  },
+  {
+   "name": "fr-FR-job|uppercase|punctuation",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "TITRE : SOUS-TITRE ; AUTRE ? OUI ! FIN"
+  },
+  {
+   "name": "fr-FR-job|uppercase|double_spaces",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "fr-FR-job|uppercase|hanging_open",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« OUVERT SEULEMENT"
+  },
+  {
+   "name": "fr-FR-job|uppercase|hanging_close",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "FERMÉ SEULEMENT »"
+  },
+  {
+   "name": "fr-FR-job|uppercase|nested_guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« A « B » C »"
+  },
+  {
+   "name": "fr-FR-job|uppercase|straight_quotes",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "LE « TITRE » DE L’ŒUVRE"
+  },
+  {
+   "name": "fr-FR-job|uppercase|markup",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« ITALIQUE »</i> : SUITE"
+  },
+  {
+   "name": "de-DE|plain|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "His « Anonymous » Life"
+  },
+  {
+   "name": "de-DE|plain|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son « Anonyme » Vie"
+  },
+  {
+   "name": "de-DE|plain|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Son «Anonyme» Vie"
+  },
+  {
+   "name": "de-DE|plain|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Titre : sous-titre ; autre ? oui ! fin"
+  },
+  {
+   "name": "de-DE|plain|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "de-DE|plain|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Ouvert seulement"
+  },
+  {
+   "name": "de-DE|plain|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Fermé seulement »"
+  },
+  {
+   "name": "de-DE|plain|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« a « b » c »"
+  },
+  {
+   "name": "de-DE|plain|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Le „titre“ de l’œuvre"
+  },
+  {
+   "name": "de-DE|plain|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« Italique »</i> : suite"
+  },
+  {
+   "name": "de-DE|quotes|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„His « Anonymous » Life“"
+  },
+  {
+   "name": "de-DE|quotes|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„Son « Anonyme » Vie“"
+  },
+  {
+   "name": "de-DE|quotes|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„Son «Anonyme» Vie“"
+  },
+  {
+   "name": "de-DE|quotes|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„Titre : sous-titre ; autre ? oui ! fin“"
+  },
+  {
+   "name": "de-DE|quotes|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„A  :  B  ;  C“"
+  },
+  {
+   "name": "de-DE|quotes|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„« Ouvert seulement“"
+  },
+  {
+   "name": "de-DE|quotes|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„Fermé seulement »“"
+  },
+  {
+   "name": "de-DE|quotes|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„« a « b » c »“"
+  },
+  {
+   "name": "de-DE|quotes|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„Le ‚titre‘ de l’œuvre“"
+  },
+  {
+   "name": "de-DE|quotes|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "„<i>« Italique »</i> : suite“"
+  },
+  {
+   "name": "de-DE|uppercase|ascii_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "His « Anonymous » Life"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "HIS « ANONYMOUS » LIFE"
+  },
+  {
+   "name": "de-DE|uppercase|nbsp_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son « Anonyme » Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON « ANONYME » VIE"
+  },
+  {
+   "name": "de-DE|uppercase|tight_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Son «Anonyme» Vie"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "SON «ANONYME» VIE"
+  },
+  {
+   "name": "de-DE|uppercase|punctuation",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre ; autre ? oui ! fin"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "TITRE : SOUS-TITRE ; AUTRE ? OUI ! FIN"
+  },
+  {
+   "name": "de-DE|uppercase|double_spaces",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "A  :  B  ;  C"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "A  :  B  ;  C"
+  },
+  {
+   "name": "de-DE|uppercase|hanging_open",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« Ouvert seulement"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« OUVERT SEULEMENT"
+  },
+  {
+   "name": "de-DE|uppercase|hanging_close",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Fermé seulement »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "FERMÉ SEULEMENT »"
+  },
+  {
+   "name": "de-DE|uppercase|nested_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "« a « b » c »"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« A « B » C »"
+  },
+  {
+   "name": "de-DE|uppercase|straight_quotes",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Le \"titre\" de l'œuvre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "LE „TITRE“ DE L’ŒUVRE"
+  },
+  {
+   "name": "de-DE|uppercase|markup",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"de-DE\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" text-case=\"uppercase\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "<i>« Italique »</i> : suite"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "<i>« ITALIQUE »</i> : SUITE"
+  },
+  {
+   "name": "names|family",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><names variable=\"author\"><name/></names></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "author": [
+      {
+       "family": "Dupont : fils",
+       "given": "Jean"
+      }
+     ]
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Jean Dupont : fils"
+  },
+  {
+   "name": "names|given",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><names variable=\"author\"><name/></names></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "author": [
+      {
+       "family": "Dupont",
+       "given": "Jean ; Pierre"
+      }
+     ]
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Jean ; Pierre Dupont"
+  },
+  {
+   "name": "names|suffix",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><names variable=\"author\"><name/></names></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "author": [
+      {
+       "family": "Dupont",
+       "given": "Jean",
+       "suffix": "Jr ?"
+      }
+     ]
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Jean Dupont Jr ?"
+  },
+  {
+   "name": "names|literal",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><names variable=\"author\"><name/></names></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "author": [
+      {
+       "literal": "Éditions : Gallimard"
+      }
+     ]
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Éditions : Gallimard"
+  },
+  {
+   "name": "names|literal_guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><names variable=\"author\"><name/></names></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "author": [
+      {
+       "literal": "« Collectif »"
+      }
+     ]
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« Collectif »"
+  },
+  {
+   "name": "names|et-al",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><names variable=\"editor\"><name et-al-min=\"2\" et-al-use-first=\"1\"/></names></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "editor": [
+      {
+       "family": "X : A",
+       "given": "Y"
+      },
+      {
+       "family": "Z",
+       "given": "W"
+      }
+     ]
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Y X : A et al."
+  },
+  {
+   "name": "names|sort-separator",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><names variable=\"author\"><name name-as-sort-order=\"all\" sort-separator=\" : \"/></names></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "author": [
+      {
+       "family": "Dupont",
+       "given": "Jean"
+      }
+     ]
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "Dupont : Jean"
+  },
+  {
+   "name": "date|literal",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><date variable=\"issued\" form=\"numeric\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "issued": {
+      "literal": "été : 2020 ; suite ?"
+     }
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "été : 2020 ; suite ?"
+  },
+  {
+   "name": "date|parts-with-suffixes",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><date variable=\"issued\"><date-part name=\"day\" suffix=\" : \"/><date-part name=\"month\" suffix=\" ; \"/><date-part name=\"year\"/></date></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "issued": {
+      "date-parts": [
+       [
+        2020,
+        5,
+        3
+       ]
+      ]
+     }
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : mai ; 2020"
+  },
+  {
+   "name": "value",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text value=\"a : b ; c ? d ! « e » f\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "a : b ; c ? d ! « e » f"
+  },
+  {
+   "name": "term",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text term=\"open-quote\"/><text term=\"et-al\"/><text term=\"close-quote\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« et al. »"
+  },
+  {
+   "name": "macro",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><macro name=\"m\"><text variable=\"title\"/></macro><citation><layout><text macro=\"m\" prefix=\" : \"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": ": Titre : sous-titre"
+  },
+  {
+   "name": "cite|colon",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i",
+     "prefix": "voir : ",
+     "suffix": " ; fin ?"
+    }
+   ],
+   "expected": "voir : Titre ; fin ?"
+  },
+  {
+   "name": "cite|guillemets",
+   "locale": "en-US",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i",
+     "prefix": "« voir », ",
+     "suffix": " « fin »"
+    }
+   ],
+   "expected": "« voir », Titre « fin »"
+  },
+  {
+   "name": "cite|nbsp-guillemets",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i",
+     "suffix": " « fin »"
+    }
+   ],
+   "expected": "Titre « fin »"
+  },
+  {
+   "name": "affixes-and-delimiter",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><group delimiter=\" : \" prefix=\" ( \" suffix=\" ) \"><text variable=\"title\"/><text variable=\"container-title\" prefix=\"« \" suffix=\" » ?\"/></group></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre",
+     "container-title": "Journal ; X"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "( Titre : sous-titre : « Journal ; X » ? )"
+  },
+  {
+   "name": "quotes-and-affixes",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"title\" quotes=\"true\" prefix=\" « \" suffix=\" » \"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "Titre : sous-titre",
+     "container-title": "Journal ; X"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "« « Titre : sous-titre » »"
+  },
+  {
+   "name": "number|volume|text",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"volume\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "volume": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|volume|number",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><number variable=\"volume\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "volume": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|issue|text",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"issue\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "issue": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|issue|number",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><number variable=\"issue\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "issue": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|edition|text",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"edition\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "edition": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|edition|number",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><number variable=\"edition\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "edition": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|page|text",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"page\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "page": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|page|number",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><number variable=\"page\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "page": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|number|text",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><text variable=\"number\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "number": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  },
+  {
+   "name": "number|number|number",
+   "locale": "fr-FR",
+   "style": "<style xmlns=\"http://purl.org/net/xbiblio/csl\" class=\"note\" version=\"1.0\" default-locale=\"fr-FR\"><info><id>x</id><title>x</title><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout><number variable=\"number\"/></layout></citation></style>",
+   "items": [
+    {
+     "id": "i",
+     "type": "book",
+     "title": "T",
+     "number": "3 : 4 ? 6 ! 7"
+    }
+   ],
+   "cites": [
+    {
+     "id": "i"
+    }
+   ],
+   "expected": "3 : 4 ? 6 ! 7"
+  }
+ ]
+}

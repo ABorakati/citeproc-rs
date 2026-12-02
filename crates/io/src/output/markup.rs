@@ -132,9 +132,17 @@ impl OutputFormat for Markup {
 
     #[inline]
     fn ingest(&self, input: &str, options: &IngestOptions) -> Self::Build {
+        // citeproc-js applies the French-orthography spacing to the strings it appends
+        // (`Queue.append`). Affixes are attributes of a node, and numbers are rendered as
+        // blobs; neither goes through it.
+        let input = if options.is_attribute || options.is_number {
+            std::borrow::Cow::Borrowed(input)
+        } else {
+            super::micro_html::french_orthography(input)
+        };
         let mut nodes = match self {
-            Markup::Plain(_) => MicroNode::parse_plain(input, options),
-            _ => MicroNode::parse(input, options),
+            Markup::Plain(_) => MicroNode::parse_plain(&input, options),
+            _ => MicroNode::parse(&input, options),
         };
         options.apply_text_case_micro(&mut nodes);
         if nodes.is_empty() {

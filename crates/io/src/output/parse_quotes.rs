@@ -157,9 +157,9 @@ impl QuotedStack {
             dest.push(MicroNode::Text(txt))
         }
     }
-    fn collapse_hanging(mut self) -> Vec<MicroNode> {
+    fn collapse_hanging(mut self, quotes: &LocalizedQuotes) -> Vec<MicroNode> {
         while let Some((kind, shape, quoted)) = self.stack.pop() {
-            self.push_str(kind.unmatched_str(shape));
+            self.push_str(kind.unmatched_str(shape, quotes));
             for node in quoted {
                 match node {
                     MicroNode::Text(txt) => self.push_string(txt),
@@ -226,7 +226,9 @@ fn stamp<'a>(
                                 children,
                             });
                         } else {
-                            stack.push_str(SFQuoteKind::SingleClose.unmatched_str(shape));
+                            stack.push_str(
+                                SFQuoteKind::SingleClose.unmatched_str(shape, &options.quotes),
+                            );
                         }
                     }
                     EventOwned::SmartQuoteDoubleClose(shape) => {
@@ -242,7 +244,9 @@ fn stamp<'a>(
                                 children,
                             });
                         } else {
-                            stack.push_str(SFQuoteKind::DoubleClose.unmatched_str(shape));
+                            stack.push_str(
+                                SFQuoteKind::DoubleClose.unmatched_str(shape, &options.quotes),
+                            );
                         }
                     }
                     EventOwned::SmartQuoteFrenchOpen => {
@@ -265,7 +269,10 @@ fn stamp<'a>(
                                 children,
                             });
                         } else {
-                            stack.push_str(SFQuoteKind::FrenchClose.unmatched_str(Shape::Curly));
+                            stack.push_str(
+                                SFQuoteKind::FrenchClose
+                                    .unmatched_str(Shape::Curly, &options.quotes),
+                            );
                         }
                     }
                 }
@@ -300,7 +307,7 @@ fn stamp<'a>(
     if let Some(ref mut range) = range_wip {
         drain(range.0, range.1, &mut drained, orig, &mut stack);
     }
-    stack.collapse_hanging()
+    stack.collapse_hanging(&options.quotes)
 }
 
 #[test]
@@ -426,7 +433,9 @@ impl<'a> QuoteMatcher<'a> {
                         .original
                         .get(ix + 1)
                         .and_then(|n| leaning_text(n, false));
-                    let splitter = new_quote_splitter(&string, prev, next).events();
+                    let splitter =
+                        new_quote_splitter(&string, prev, next, french_terms(self.options))
+                            .events();
                     EachSplitter::Splitter {
                         index: ix,
                         splitter,
@@ -494,8 +503,6 @@ fn quote_event<'a>(ch: (SmartQuoteKind, char)) -> Option<Event<'a>> {
         (SmartQuoteKind::Close, '"') => Event::SmartQuoteDoubleClose(Shape::Straight),
         (SmartQuoteKind::Midword, '\'') => Event::SmartMidwordInvertedComma(Shape::Straight),
         (SmartQuoteKind::Midword, '\u{2019}') => Event::SmartMidwordInvertedComma(Shape::Curly),
-        (SmartQuoteKind::OpenFrench, _) => Event::SmartQuoteFrenchOpen,
-        (SmartQuoteKind::CloseFrench, _) => Event::SmartQuoteFrenchClose,
         // Don't parse this as a quote at all
         _ => {
             debug!("quote_event doesn't want a quote: {:?}", ch);
@@ -542,19 +549,18 @@ impl<'a, I: Iterator<Item = SplitPoint>> Iterator for QuoteSplitter<'a, I> {
                 }
             }
             let mut upto = &self.string[self.text_start..ix];
-            let quote_event = quote_kind(quote_char, prefix, suffix)
-                .and_then(|kind| quote_event((kind, quote_char)));
-            if quote_event.is_some() {
+            let quote_event = if matches!(quote_char, FRENCH_OPEN | FRENCH_CLOSE) {
+                // citeproc-js (`CSL.Util.FlipFlopper`, citeproc_commonjs.js:21287-21304)
+                // only knows the guillemets as quote tags when they are the locale's own
+                // open-quote / close-quote terms, and it matches the whole term, spaces
+                // included. Anywhere else they are plain text.
+                self.french_term_event(quote_char, ix, &mut upto)
+            } else {
+                quote_kind(quote_char, prefix, suffix)
+                    .and_then(|kind| quote_event((kind, quote_char)))
+            };
+            if quote_event.is_some() && !matches!(quote_char, FRENCH_OPEN | FRENCH_CLOSE) {
                 self.text_start = ix + quote_char.len_utf8();
-                // Strip leading spaces after opening guillemets
-                if quote_char == FRENCH_OPEN {
-                    let slice = &self.string[self.text_start..];
-                    self.text_start += slice.len() - slice.trim_start().len();
-                }
-                // Strip trailing spaces before closing guillemets
-                if quote_char == FRENCH_CLOSE {
-                    upto = upto.trim_end();
-                }
             }
             Some(Thingo {
                 quote_event,
@@ -583,6 +589,12 @@ fn quote_is_possible(ch: char) -> bool {
     }
 }
 
+/// The locale's outer quote terms when they are guillemets (e.g. fr-FR: `«` NBSP, NBSP `»`).
+fn french_terms(options: &IngestOptions) -> Option<(&str, &str)> {
+    let (open, close) = (options.quotes.outer.0.as_ref(), options.quotes.outer.1.as_ref());
+    (open.starts_with(FRENCH_OPEN) && close.ends_with(FRENCH_CLOSE)).then_some((open, close))
+}
+
 type SplitPoint = (usize, char);
 
 #[derive(Debug)]
@@ -593,12 +605,45 @@ struct QuoteSplitter<'a, I: Iterator<Item = SplitPoint> + 'a> {
     text_start: usize,
     possibles: I,
     emitted_last: bool,
+    /// The locale's outer `(open-quote, close-quote)` terms, when they are guillemets.
+    french_terms: Option<(&'a str, &'a str)>,
 }
+
+impl<'a, I: Iterator<Item = SplitPoint>> QuoteSplitter<'a, I> {
+    /// Matches the locale's guillemet term around `ix`, moving `text_start` past it and
+    /// ending `upto` where the term begins.
+    fn french_term_event(
+        &mut self,
+        quote_char: char,
+        ix: usize,
+        upto: &mut &'a str,
+    ) -> Option<Event<'a>> {
+        let (open, close) = self.french_terms?;
+        let after = ix + quote_char.len_utf8();
+        if quote_char == FRENCH_OPEN {
+            if !self.string[ix..].starts_with(open) {
+                return None;
+            }
+            self.text_start = ix + open.len();
+            Some(Event::SmartQuoteFrenchOpen)
+        } else {
+            let term_start = after.checked_sub(close.len())?;
+            if term_start < self.text_start || !self.string[..after].ends_with(close) {
+                return None;
+            }
+            *upto = &self.string[self.text_start..term_start];
+            self.text_start = after;
+            Some(Event::SmartQuoteFrenchClose)
+        }
+    }
+}
+
 
 fn new_quote_splitter<'a>(
     string: &'a str,
     prev: Option<&'a str>,
     next: Option<&'a str>,
+    french_terms: Option<(&'a str, &'a str)>,
 ) -> QuoteSplitter<'a, impl Iterator<Item = SplitPoint> + 'a> {
     QuoteSplitter {
         string,
@@ -609,6 +654,7 @@ fn new_quote_splitter<'a>(
             .char_indices()
             .filter(|&(_, ch)| quote_is_possible(ch)),
         emitted_last: false,
+        french_terms,
     }
 }
 
@@ -624,7 +670,7 @@ impl<'a, I: Iterator<Item = SplitPoint>> QuoteSplitter<'a, I> {
 #[test]
 fn test_quote_splitter_simple() {
     let string = "hello, I'm a man with a plan, \"Canal Panama\".";
-    let splitter = new_quote_splitter(string, None, None);
+    let splitter = new_quote_splitter(string, None, None, None);
     let mut events = Vec::new();
     for event in splitter.events() {
         events.push(event);
@@ -642,7 +688,7 @@ fn test_quote_splitter_simple() {
         ]
     );
     let string = "hello, I'm a man with a plan, \u{201c}Canal Panama\u{201d}.";
-    let splitter = new_quote_splitter(string, None, None);
+    let splitter = new_quote_splitter(string, None, None, None);
     let mut events = Vec::new();
     for event in splitter.events() {
         events.push(event);
@@ -664,7 +710,7 @@ fn test_quote_splitter_simple() {
 #[test]
 fn test_quote_splitter_french() {
     let string = "hello, I'm a man with a plan, \u{ab}Canal Panama\u{bb}.";
-    let splitter = new_quote_splitter(string, None, None);
+    let splitter = new_quote_splitter(string, None, None, Some(("\u{ab}", "\u{bb}")));
     let mut events = Vec::new();
     for event in splitter.events() {
         events.push(event);
@@ -684,25 +730,41 @@ fn test_quote_splitter_french() {
 }
 
 #[test]
-fn test_quote_splitter_french_with_spaces() {
-    let string = "hello, I'm a man with a plan, \u{ab} Canal Panama \u{bb}.";
-    let splitter = new_quote_splitter(string, None, None);
-    let mut events = Vec::new();
-    for event in splitter.events() {
-        events.push(event);
-    }
+fn test_quote_splitter_french_matches_the_whole_locale_term() {
+    // fr-FR: open-quote is `«` + NBSP and close-quote is NBSP + `»`.
+    let terms = Some(("\u{ab}\u{a0}", "\u{a0}\u{bb}"));
+    let events = |string| {
+        new_quote_splitter(string, None, None, terms)
+            .events()
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        events,
+        events("a \u{ab}\u{a0}Canal Panama\u{a0}\u{bb}."),
         vec![
-            Event::Text("hello, I"),
-            Event::SmartMidwordInvertedComma(Shape::Straight),
-            Event::Text("m a man with a plan, "),
+            Event::Text("a "),
             Event::SmartQuoteFrenchOpen,
             Event::Text("Canal Panama"),
             Event::SmartQuoteFrenchClose,
             Event::Text("."),
         ]
     );
+    // Guillemets with any other spacing are not the locale's terms: plain text, so no event.
+    for plain in [
+        "a \u{ab}Canal Panama\u{bb}.",
+        "a \u{ab} Canal Panama \u{bb}.",
+        "a \u{ab}\u{202f}Canal Panama\u{202f}\u{bb}.",
+    ] {
+        assert_eq!(events(plain), Vec::<Event>::new());
+    }
+}
+
+#[test]
+fn test_quote_splitter_french_needs_guillemet_locale() {
+    let string = "a \u{ab}\u{a0}Canal Panama\u{a0}\u{bb}.";
+    let events: Vec<_> = new_quote_splitter(string, None, None, None)
+        .events()
+        .collect();
+    assert_eq!(events, Vec::<Event>::new());
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -714,8 +776,6 @@ enum SmartQuoteKind {
     OpenDoubleCurly,
     CloseSingleCurly,
     CloseDoubleCurly,
-    OpenFrench,
-    CloseFrench,
 }
 
 impl SmartQuoteKind {
@@ -728,10 +788,6 @@ impl SmartQuoteKind {
             Some(SmartQuoteKind::OpenDoubleCurly)
         } else if ch == DOUBLE_CLOSE {
             Some(SmartQuoteKind::CloseDoubleCurly)
-        } else if ch == FRENCH_OPEN {
-            Some(SmartQuoteKind::OpenFrench)
-        } else if ch == FRENCH_CLOSE {
-            Some(SmartQuoteKind::CloseFrench)
         } else {
             None
         }
@@ -805,7 +861,7 @@ enum SFQuoteKind {
 }
 
 impl SFQuoteKind {
-    fn unmatched_str(&self, shape: Shape) -> &'static str {
+    fn unmatched_str<'q>(&self, shape: Shape, quotes: &'q LocalizedQuotes) -> &'q str {
         match (self, shape) {
             (SFQuoteKind::SingleOpen, Shape::Straight) => "'",
             (SFQuoteKind::SingleOpen, Shape::Curly) => "\u{2018}",
@@ -815,8 +871,10 @@ impl SFQuoteKind {
             (SFQuoteKind::DoubleOpen, Shape::Curly) => "\u{201c}",
             (SFQuoteKind::DoubleClose, Shape::Straight) => "\"",
             (SFQuoteKind::DoubleClose, Shape::Curly) => "\u{201d}",
-            (SFQuoteKind::FrenchOpen, _) => "\u{ab}",
-            (SFQuoteKind::FrenchClose, _) => "\u{bb}",
+            // citeproc-js neutralizes a stray tag back into its own text: the whole
+            // locale term (citeproc_commonjs.js:21695-21705).
+            (SFQuoteKind::FrenchOpen, _) => quotes.outer.0.as_ref(),
+            (SFQuoteKind::FrenchClose, _) => quotes.outer.1.as_ref(),
         }
     }
 }

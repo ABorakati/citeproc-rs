@@ -1350,7 +1350,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                             string.push_str(" ");
                         }
                         string.push_str(suffix);
-                        parts.push(fmt.text_node(string, None));
+                        parts.push(fmt.text_node(appended(string), None));
                     }
                     let b = fmt.group(parts, "", None);
                     build.push(
@@ -1376,7 +1376,9 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     ));
                 }
                 NamePartToken::Suffix => {
-                    build.push(fmt.plain(pn.suffix.as_ref().unwrap()));
+                    build.push(fmt.plain(&citeproc_io::french_orthography(
+                        pn.suffix.as_ref().unwrap(),
+                    )));
                 }
                 NamePartToken::Space => {
                     build.push(fmt.plain(" "));
@@ -1492,7 +1494,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     let romanesque = starts_with_romanesque(&text);
                     let eff_fmt =
                         crate::renderer::strip_non_romanesque_font_style(&text, formatting);
-                    NameTokenBuilt::Built(fmt.text_node(text, eff_fmt), romanesque)
+                    NameTokenBuilt::Built(fmt.text_node(appended(text), eff_fmt), romanesque)
                 }
                 NameToken::Ellipsis => NameTokenBuilt::Built(fmt.plain("…"), true),
                 NameToken::Space => NameTokenBuilt::Space,
@@ -1512,7 +1514,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     if romanesque {
                         string.push(' ');
                     }
-                    NameTokenBuilt::Built(fmt.text_node(string, None), romanesque)
+                    NameTokenBuilt::Built(fmt.text_node(appended(string), None), romanesque)
                 }
             })
         });
@@ -1521,6 +1523,16 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
 }
 
 use citeproc_unicode::starts_with_romanesque;
+
+/// citeproc-js appends name suffixes, `et-al` and `and` terms through `Queue.append`, which
+/// applies the French-orthography spacing (citeproc_commonjs.js:5295).
+fn appended(s: SmartString) -> SmartString {
+    let replaced = match citeproc_io::french_orthography(&s) {
+        std::borrow::Cow::Owned(o) => Some(o),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    replaced.map_or(s, |o| SmartString::from(o))
+}
 
 #[derive(Debug)]
 pub enum NameTokenBuilt<B> {
