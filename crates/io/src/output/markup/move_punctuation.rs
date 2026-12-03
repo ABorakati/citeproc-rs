@@ -43,7 +43,15 @@ fn merged_pair(last: char, first: char) -> Option<&'static str> {
 fn smash_string_push(base: &mut String, suff: &str) {
     trace!("smash_string_push {:?} <- {:?}", base, suff);
     let Some((last, first)) = adjacent_punc(base, suff) else {
-        // At most whitespace is shared at the join: keep one of the spaces.
+        // Whitespace on both sides of the join: keep one of the spaces. citeproc-js only drops
+        // a space where a space meets a space (`upward`, `downward`, citeproc_commonjs.js:6044,
+        // 6059, 6067, 6206, 6228, 6239). A run of spaces inside one affix or delimiter
+        // (`delimiter=",  "`) stays whole, and its HTML `text_escape` (:22170) prints it as
+        // U+00A0 and a space.
+        if !suff.starts_with(smash_trim) {
+            base.push_str(suff);
+            return;
+        }
         let btrim = base.trim_end_matches(smash_trim);
         let b_spaces = base.len() - btrim.len();
         let trimmed_len = btrim.len();
@@ -83,14 +91,19 @@ fn smash_just_punc(base: &mut String, suff: &mut String) {
 fn smash_just_punc_inner(base: &mut String, suff: &mut String, preserve_outer_space: bool) {
     trace!("smash_just_punc {:?} <- {:?}", base, suff);
     let Some((last, first)) = adjacent_punc(base, suff) else {
-        let btrim = base.trim_end_matches(smash_trim);
-        let trimmed_len = btrim.len();
-        let b_spaces = base.len() - trimmed_len;
         let strim_len = suff
             .chars()
             .take_while(|&c| smash_trim(c))
             .map(|c| c.len_utf8())
             .sum::<usize>();
+        // As in `smash_string_push`: a run of spaces in `base` only shrinks where `suff` also
+        // starts with a space.
+        if strim_len == 0 {
+            return;
+        }
+        let btrim = base.trim_end_matches(smash_trim);
+        let trimmed_len = btrim.len();
+        let b_spaces = base.len() - trimmed_len;
         let keep_space_len = base[trimmed_len..]
             .chars()
             .next()
@@ -176,6 +189,35 @@ mod smash_tests {
             smash_string_push(&mut base, s);
             assert_eq!(base, want, "{:?} + {:?}", b, s);
         }
+    }
+
+    /// citeproc-js escapes each affix and delimiter on its own, so a run of spaces inside one of
+    /// them is never merged away: style acta-adriatica (`<group delimiter=",  ">`) prints
+    /// "preprint,\u{a0} Cold Spring Harbor Laboratory" in HTML.
+    #[test]
+    fn smash_keeps_a_run_of_spaces_from_one_delimiter() {
+        use crate::output::markup::Markup;
+        use crate::output::OutputFormat;
+
+        let mut base = String::from("preprint,  ");
+        smash_string_push(&mut base, "Cold");
+        assert_eq!(base, "preprint,  Cold");
+
+        let mut base = String::from("preprint,  ");
+        let mut suff = String::from("Cold");
+        smash_just_punc(&mut base, &mut suff);
+        assert_eq!((base.as_str(), suff.as_str()), ("preprint,  ", "Cold"));
+
+        let fmt = Markup::test_html();
+        let rendered = fmt.output(
+            fmt.seq([
+                fmt.plain("preprint"),
+                fmt.plain(",  "),
+                fmt.plain("Cold Spring Harbor Laboratory"),
+            ]),
+            false,
+        );
+        assert_eq!(rendered, "preprint,\u{a0} Cold Spring Harbor Laboratory");
     }
 
     #[test]

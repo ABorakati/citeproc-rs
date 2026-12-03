@@ -227,7 +227,22 @@ pub fn initialize<'n>(
             process_token(token)
         }
 
-        Cow::Owned(build.trim().into())
+        // citeproc-js ends `CSL.Util.Names.doInitialize` and `doNormalize` by turning each run
+        // of ASCII whitespace into one space (citeproc_commonjs.js:19194, 19252), so
+        // `initialize-with=".  "` gives `J. P.`, while U+00A0 is left alone.
+        let trimmed = build.trim();
+        let mut out = String::with_capacity(trimmed.len());
+        let mut prev_ascii_space = false;
+        for c in trimmed.chars() {
+            let ascii_space = matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ');
+            if !ascii_space {
+                out.push(c);
+            } else if !prev_ascii_space {
+                out.push(' ');
+            }
+            prev_ascii_space = ascii_space;
+        }
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(given_name)
     }
@@ -628,6 +643,17 @@ fn test_unicode_whitespace_splitting() {
         initialize("<b>John</b>\tQuiggly", true, Some(". "), true),
         "<b>J.</b> Q."
     );
+}
+
+/// citeproc-js collapses ASCII whitespace runs in initialized given names
+/// (`CSL.Util.Names.doInitialize`, citeproc_commonjs.js:19252): the style
+/// trends-in-glycoscience-and-glycotechnology has `initialize-with=".  "`, and citeproc-js prints
+/// "Santos, J. P." for given "João Pedro". U+00A0 from `initialize-with=".&#160;"` stays
+/// (style bibliotheque-d-archeologie-mediterraneenne-et-africaine-biama: "W.\u{a0}L.\u{a0}Tan").
+#[test]
+fn test_initialize_collapses_ascii_space_runs() {
+    assert_eq!(initialize("João Pedro", true, Some(".  "), true), "J. P.");
+    assert_eq!(initialize("Wei Ling", true, Some(".\u{a0}"), true), "W.\u{a0}L.");
 }
 
 #[test]
