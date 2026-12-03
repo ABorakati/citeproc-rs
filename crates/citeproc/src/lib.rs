@@ -23,6 +23,9 @@ mod french_orthography_tests;
 #[cfg(test)]
 mod max_offset_tests;
 
+#[cfg(test)]
+mod et_al_wrap_tests;
+
 pub use self::api::*;
 pub use self::engine::{
     BibFilterCondition, BibFilterValue, BibSectionFilter, BibliographyParams, BibliographyResult,

@@ -97,6 +97,14 @@ impl Disambiguation<Markup> for Names {
                 // `runner.name_el.formatting` and `runner.name_el.affixes` are already applied
                 // per-person inside `single_name_edge` / `render_person_name_inner`, and
                 // `NameIR::rendered_ntbs_to_node` wraps children in a plain `IrSeq::default()`.
+                // A list that et-al cuts short gets them once more around the names and the
+                // et-al term, as in `NameIR::intermediate_custom` (citeproc-js `_joinEtAl`).
+                let et_al_wrap = runner.et_al_wraps_list(ctx.position, nir.disamb_names.len());
+                let wrap_formatting = names_inheritance.name.formatting.filter(|_| et_al_wrap);
+                let wrap_affixes = names_inheritance.name.affixes.as_ref().filter(|_| et_al_wrap);
+                let wrap_tags = wrap_formatting.map(|mine| without_orphan_normals(mine, child_stack));
+                let name_stack =
+                    wrap_formatting.map_or(child_stack, |mine| child_stack.override_with(mine));
                 let one_run = graph_with_stack(
                     fmt,
                     &mut nfa,
@@ -119,57 +127,69 @@ impl Disambiguation<Markup> for Names {
                         if !label_after_name {
                             mk_label(nfa, &mut spot);
                         }
-                        while let Some(ntb) = iter.next() {
-                            match ntb {
-                                NameTokenBuilt::Built(b, _lat_cy) => {
-                                    if !fmt.is_empty(&b) {
-                                        let out =
-                                            fmt.output_in_context(b.to_vec(), child_stack, None);
-                                        let e = EdgeData::Output(out);
-                                        let ir = RefIR::Edge(Some(e));
-                                        spot = add_to_graph(fmt, nfa, &ir, spot, None);
-                                    }
-                                }
-                                NameTokenBuilt::Space => {
-                                    let next_is_latin = iter
-                                        .peek()
-                                        .map_or(None, |x| x.is_latin(&nir.disamb_names))
-                                        .unwrap_or(false);
-                                    if next_is_latin {
-                                        let e = EdgeData::Output(" ".into());
-                                        let ir = RefIR::Edge(Some(e));
-                                        spot = add_to_graph(fmt, nfa, &ir, spot, None);
-                                    }
-                                }
-                                NameTokenBuilt::Ratchet(index) => match &nir.disamb_names[index] {
-                                    DisambNameRatchet::Literal {
-                                        literal,
-                                        is_latin_cyrillic: _,
-                                    } => {
-                                        if !fmt.is_empty(literal) {
-                                            let out = fmt.output_in_context(
-                                                literal.clone(),
-                                                child_stack,
-                                                None,
-                                            );
-                                            let e = EdgeData::Output(out);
-                                            let ir = RefIR::Edge(Some(e));
-                                            spot = add_to_graph(fmt, nfa, &ir, spot, None);
+                        spot = graph_with_stack(
+                            fmt,
+                            nfa,
+                            wrap_tags,
+                            wrap_affixes,
+                            spot,
+                            |nfa, mut spot| {
+                                while let Some(ntb) = iter.next() {
+                                    match ntb {
+                                        NameTokenBuilt::Built(b, _lat_cy) => {
+                                            if !fmt.is_empty(&b) {
+                                                let out = fmt.output_in_context(
+                                                    b.to_vec(),
+                                                    name_stack,
+                                                    None,
+                                                );
+                                                let e = EdgeData::Output(out);
+                                                let ir = RefIR::Edge(Some(e));
+                                                spot = add_to_graph(fmt, nfa, &ir, spot, None);
+                                            }
+                                        }
+                                        NameTokenBuilt::Space => {
+                                            let next_is_latin = iter
+                                                .peek()
+                                                .map_or(None, |x| x.is_latin(&nir.disamb_names))
+                                                .unwrap_or(false);
+                                            if next_is_latin {
+                                                let e = EdgeData::Output(" ".into());
+                                                let ir = RefIR::Edge(Some(e));
+                                                spot = add_to_graph(fmt, nfa, &ir, spot, None);
+                                            }
+                                        }
+                                        NameTokenBuilt::Ratchet(index) => {
+                                            match &nir.disamb_names[index] {
+                                                DisambNameRatchet::Literal {
+                                                    literal,
+                                                    is_latin_cyrillic: _,
+                                                } => {
+                                                    if !fmt.is_empty(literal) {
+                                                        let out = fmt.output_in_context(
+                                                            literal.clone(),
+                                                            name_stack,
+                                                            None,
+                                                        );
+                                                        let e = EdgeData::Output(out);
+                                                        let ir = RefIR::Edge(Some(e));
+                                                        spot =
+                                                            add_to_graph(fmt, nfa, &ir, spot, None);
+                                                    }
+                                                }
+                                                DisambNameRatchet::Person(ratchet) => {
+                                                    let dn = ratchet.data.clone();
+                                                    spot = add_expanded_name_to_graph(
+                                                        db, nfa, dn, spot, name_stack,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
-                                    DisambNameRatchet::Person(ratchet) => {
-                                        let dn = ratchet.data.clone();
-                                        spot = add_expanded_name_to_graph(
-                                            db,
-                                            nfa,
-                                            dn,
-                                            spot,
-                                            child_stack,
-                                        );
-                                    }
-                                },
-                            }
-                        }
+                                }
+                                spot
+                            },
+                        );
                         if label_after_name {
                             mk_label(nfa, &mut spot);
                         }
@@ -213,6 +233,30 @@ impl Disambiguation<Markup> for Names {
 
         (RefIR::Seq(seq), GroupVars::Important)
     }
+}
+
+/// The part of a wrapper's `formatting` whose tags the HTML writer opens inside `context`. Like
+/// citeproc-js's `normalDecorIsOrphan` (citeproc_commonjs.js:4769-4796), the writer's flip-flop
+/// pass (`flip_flop.rs`) drops a `normal` font style, variant or weight that no enclosing
+/// decoration turns on, so the reference graph must not expect those tags either.
+fn without_orphan_normals(mut formatting: Formatting, context: Formatting) -> Formatting {
+    use csl::{FontStyle, FontVariant, FontWeight};
+    if formatting.font_style == Some(FontStyle::Normal)
+        && context.font_style.unwrap_or_default() == FontStyle::Normal
+    {
+        formatting.font_style = None;
+    }
+    if formatting.font_variant == Some(FontVariant::Normal)
+        && context.font_variant.unwrap_or_default() == FontVariant::Normal
+    {
+        formatting.font_variant = None;
+    }
+    if formatting.font_weight == Some(FontWeight::Normal)
+        && context.font_weight.unwrap_or_default() == FontWeight::Normal
+    {
+        formatting.font_weight = None;
+    }
+    formatting
 }
 
 citeproc_db::intern_key!(pub DisambName);
