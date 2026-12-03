@@ -342,7 +342,7 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
         }
     }
 
-    fn find_first_year(&self) -> Option<NodeId> {
+    pub fn find_first_year(&self) -> Option<NodeId> {
         match &self.get_node()?.get().0 {
             IR::Rendered(Some(CiteEdgeData::Year(_b))) => Some(self.node),
             IR::Seq(_) | IR::ConditionalDisamb(_) | IR::Substitute => {
@@ -515,6 +515,14 @@ impl<O: OutputFormat> IrTree<O> {
         self.mutable().suppress_first_year(has_explicit);
     }
 
+    /// Suppress the first year of a cite that has no year-suffix. citeproc-js suppresses a year
+    /// equal to the previous cite's year under `collapse="year-suffix[-ranged]"` with
+    /// `disambiguate-add-year-suffix` whether or not a suffix follows (`node_datepart.js`,
+    /// citeproc_commonjs.js:10129-10139).
+    pub fn suppress_year_without_suffix(&mut self) {
+        self.mutable().suppress_first_year(false);
+    }
+
     /// Suppress any outer `<label variable="locator"/>` (`CiteEdgeData::LocatorLabel`)
     /// nodes in the IR tree when the locator value itself carries a leading explicit
     /// embedded label (e.g. `"vol. 1, fol. 186"`, `"art. 105-110"`).
@@ -606,6 +614,15 @@ impl<O: OutputFormat> IrTree<O> {
         } else {
             None
         }
+    }
+
+    /// Like [`Self::suppress_author`], and says whether the removed author stood in front of the
+    /// first rendered term. citeproc-js counts the suppressed names as `term_predecessor`, so such
+    /// a term is not capitalized (citeproc_commonjs.js:12131-12133, 15530), while a term that
+    /// comes first stays capitalized.
+    pub fn suppress_author_before_term(&mut self) -> bool {
+        let term_first = self.tree_ref().find_term_rendered_first().is_some();
+        self.suppress_author().is_some() && !term_first
     }
 
     /// For author-only: keep the first `<names>` block and every `<label>`, and drop the rest of
@@ -895,7 +912,7 @@ pub(crate) fn apply_cite_modes(
             }
             Some(CiteMode::SuppressAuthor) => {
                 let gen4 = Arc::make_mut(&mut cite.gen4);
-                cite.author_suppressed = gen4.tree_mut().suppress_author().is_some();
+                cite.author_suppressed = gen4.tree_mut().suppress_author_before_term();
             }
             None => {}
         }
@@ -936,7 +953,7 @@ pub(crate) fn apply_cluster_mode(
             }
             let suppress_it = |cite: &mut CiteInCluster<Markup>| {
                 let gen4 = Arc::make_mut(&mut cite.gen4);
-                cite.author_suppressed = gen4.tree_mut().suppress_author().is_some();
+                cite.author_suppressed = gen4.tree_mut().suppress_author_before_term();
                 cite.destination = WhichStream::MainToCitation;
             };
 

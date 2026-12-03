@@ -571,6 +571,21 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
                     builder.push_either(arena, either);
                 }
             }
+            if sorting {
+                // citeproc-js writes month and day of a sort key whether or not the `<date>` has a
+                // part for them, as zeros (`CSL.dateAsSortKey`, citeproc_commonjs.js:18948-18973).
+                let has_month = parts
+                    .iter()
+                    .any(|p| matches!(p.form, DatePartForm::Month(..)));
+                let has_day = parts.iter().any(|p| matches!(p.form, DatePartForm::Day(_)));
+                let zero = || Either::Build(Some(fmt.text_node("00".into(), None)));
+                if !has_month && !has_day {
+                    builder.push_either(arena, zero());
+                }
+                if !has_day {
+                    builder.push_either(arena, zero());
+                }
+            }
         };
     match &val {
         DateOrRange::Single(single) => {
@@ -1413,8 +1428,11 @@ fn dp_render_sort_string(
             citeproc_unicode::encode_sort_year(date.year)
         )),
         DatePartForm::Month(..) => {
+            // citeproc-js `CSL.dateAsSortKey` (citeproc_commonjs.js:18955-18973): a date part that is
+            // not in the `<date>`'s date-parts is still emitted as the zero value, so
+            // `date-parts="year"` keys have the same width as full-date keys.
             if is_filtered {
-                return None;
+                return Some("00".into());
             }
             // Sort strings do not compare seasons
             if date.month > 0 && date.month <= 12 {
@@ -1425,7 +1443,7 @@ fn dp_render_sort_string(
         }
         DatePartForm::Day(_) => {
             if is_filtered {
-                return None;
+                return Some("00".into());
             }
             if date.day > 0 {
                 Some(smart_format!("{:02}", date.day))

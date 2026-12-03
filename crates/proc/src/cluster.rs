@@ -163,7 +163,13 @@ pub fn built_cluster_before_output(
         None
     };
     if let Some(Some(collapse)) = style.citation.group_collapsing() {
-        collapse_cites(&fmt, collapse, has_explicit_after_collapse, &mut irs);
+        collapse_cites(
+            &fmt,
+            collapse,
+            has_explicit_after_collapse,
+            style.citation.disambiguate_add_year_suffix,
+            &mut irs,
+        );
     } else if has_explicit_after_collapse {
         // Per citeproc-js (`api_cite.js:1024-1030`): explicit `after-collapse-delimiter`
         // applies between cites even when `collapse` is unset (`have_collapsed == false` and
@@ -189,6 +195,10 @@ pub fn built_cluster_before_output(
     // We capitalize all cites whose prefixes end with full stops.
     if style.class != csl::StyleClass::InText {
         for (ix, cite) in irs.iter_mut().enumerate() {
+            // citeproc-js capitalizes the first term of a cite unless something rendered before
+            // it (`state.tmp.term_predecessor`, citeproc_commonjs.js:15530), and a suppressed
+            // author counts as such (:12131-12133), so `author_suppressed` is only set when the
+            // author stood in front of the first term (`suppress_author_before_term`).
             if !cite.author_suppressed
                 && cite
                     .prefix_parsed
@@ -383,6 +393,7 @@ pub(crate) struct CiteInCluster<O: OutputFormat = Markup> {
     pub number_has_text_after: bool,
     pub is_authorless_group: bool,
     pub clears_have_collapsed: bool,
+    /// The cite's author was suppressed and stood in front of the first rendered term.
     pub author_suppressed: bool,
     pub own_delimiter: Option<DelimKind>,
 }
@@ -1276,6 +1287,7 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
     fmt: &Markup,
     collapse: Collapse,
     has_explicit_after_collapse: bool,
+    add_year_suffix: bool,
     cites: &mut Vec<CiteInCluster<O>>,
 ) {
     log::debug!("collapse = {:?}", collapse);
@@ -1294,6 +1306,18 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                 if let Some((y, suf)) = year_and_suf {
                     cite.year = Partial::Filled(y);
                     cite.year_suffix = Partial::Filled(suf);
+                } else if add_year_suffix {
+                    // citeproc-js compares the years of collapsed cites whenever
+                    // `disambiguate-add-year-suffix` is set, with or without a suffix
+                    // (citeproc_commonjs.js:10129-10139).
+                    let tree = cite.gen4.tree_ref();
+                    let year = tree.find_first_year().and_then(|y_node| {
+                        let flat = tree.with_node(y_node).flatten(fmt, None)?;
+                        Some(fmt.output(flat, false))
+                    });
+                    if let Some(y) = year {
+                        cite.year = Partial::Filled(y);
+                    }
                 }
             }
         }
@@ -1500,7 +1524,14 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                     // any subsequent cite with the same year suppresses the year (even after a
                     // locator, affix, or non-monotonic year-suffix).
                     for cite in &mut year_run[1..] {
-                        suppress_year(cite);
+                        if let Partial::Filled(_) = cite.year_suffix {
+                            suppress_year(cite);
+                        } else if add_year_suffix {
+                            let gen4 = Arc::make_mut(&mut cite.gen4);
+                            gen4.tree_mut().suppress_year_without_suffix();
+                        } else {
+                            suppress_year(cite);
+                        }
                     }
                     // Per citeproc-js (`queue.js:457-458,565-596,653-672`):
                     // `year-suffix-delimiter` (`successor_prefix`) is emitted between adjacent
@@ -3491,6 +3522,131 @@ mod phase4_cluster_sort_tests {
             db5.built_cluster(ClusterId::new(1)).as_str(),
             "Brandt, Ruiz 2018a; 2018b."
         );
+    }
+
+    /// citeproc-js drops the year of a collapsed cite whose year equals the previous cite's under
+    /// `collapse="year-suffix-ranged"` + `disambiguate-add-year-suffix`, even with no suffix to
+    /// show (citeproc_commonjs.js:10129-10139). Pinned to the `informal-logic` citation job:
+    /// citeproc-js renders `(Ahmed 2016)` for the same item cited twice.
+    #[test]
+    fn year_suffix_collapse_drops_repeated_year_without_a_suffix() {
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![ref_item(
+            "a1",
+            vec![person("Ahmed", "Sara")],
+            2016,
+            "Sleep",
+        )]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <macro name="author-short">
+                <names variable="author"><name form="short" and="symbol"/></names>
+              </macro>
+              <macro name="year-date">
+                <date variable="issued"><date-part name="year"/></date>
+              </macro>
+              <citation collapse="year-suffix-ranged" disambiguate-add-year-suffix="true">
+                <layout prefix="(" suffix=")" delimiter=", ">
+                  <group delimiter=" ">
+                    <text macro="author-short"/>
+                    <text macro="year-date"/>
+                  </group>
+                </layout>
+              </citation>
+              <bibliography><layout><text variable="title"/></layout></bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1"), Cite::basic("a1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "(Ahmed 2016)");
+    }
+
+    /// citeproc-js capitalizes the first term of a note cluster whether or not the cite's author
+    /// is suppressed (`state.tmp.term_predecessor`, citeproc_commonjs.js:8153, 15530). Pinned to
+    /// the `cambridge-quarterly-of-healthcare-ethics` citation job (`see Note, ...`).
+    #[test]
+    fn first_term_is_capitalized_when_the_author_is_suppressed() {
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![ref_item(
+            "b1",
+            vec![person("Doe", "J")],
+            2016,
+            "T",
+        )]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="note">
+              <citation>
+                <layout suffix=".">
+                  <group delimiter=", ">
+                    <text term="note" prefix="see "/>
+                    <names variable="author"><name/></names>
+                    <text variable="title"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut suppressed = Cite::basic("b1");
+        suppressed.mode = Some(citeproc_io::CiteMode::SuppressAuthor);
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![suppressed],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![Cite::basic("b1")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "see Note, T.");
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "see Note, J Doe, T."
+        );
+    }
+
+    /// A macro call that renders nothing and tries no variable makes citeproc-js forget the
+    /// variables its enclosing group tried before it (citeproc_commonjs.js:10753-10755), so the
+    /// group still renders its term. Pinned to citeproc-js output on the `clay-minerals` style's
+    /// `<group><label variable="page"/><text variable="page"/><text term="in"/>...
+    /// <text macro="container-contributors"/></group>` shape: `(in)`.
+    #[test]
+    fn group_forgets_missing_variable_before_an_empty_macro_call() {
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![ref_item("d1", vec![person("Doe", "J")], 2016, "T")]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <macro name="empty">
+                <choose><if type="chapter"><text value="x"/></if></choose>
+              </macro>
+              <citation>
+                <layout prefix="(" suffix=")">
+                  <group delimiter=" ">
+                    <text variable="container-title"/>
+                    <text term="in"/>
+                    <text macro="empty"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("d1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "(in)");
     }
 
     /// citeproc-js sets `have_collapsed` for every cite of a style with a non-empty `collapse`

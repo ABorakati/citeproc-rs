@@ -8,6 +8,26 @@ use crate::prelude::*;
 
 use citeproc_io::output::markup::Markup;
 
+/// When a group or a macro call inside a group renders nothing and has not touched a variable
+/// (`Plain`), citeproc-js forgets the variables the enclosing group tried before it: the closing
+/// inner group copies its own `variable_attempt` (false) over its parent's
+/// (citeproc_commonjs.js:10753-10755; every `cs:text macro` is wrapped in a group, :15343-15356).
+/// `<group><text variable="page"/><text term="in"/><text macro="empty"/></group>` therefore
+/// renders its term although `page` is missing.
+fn resets_variable_attempt(
+    el: &Element,
+    overall: GroupVars,
+    child: GroupVars,
+    rendered: bool,
+) -> bool {
+    let is_group_or_macro = match el {
+        Element::Group(_) => true,
+        Element::Text(t) => matches!(t.source, csl::TextSource::Macro(_)),
+        _ => false,
+    };
+    is_group_or_macro && !rendered && overall == GroupVars::Missing && child == GroupVars::Plain
+}
+
 pub fn sequence<'c, O, I>(
     db: &dyn IrDatabase,
     state: &mut IrState,
@@ -57,7 +77,12 @@ where
                 true
             }
         };
-        overall_gv = overall_gv.neighbour(ch_gv);
+        overall_gv = if implicit_conditional && resets_variable_attempt(el, overall_gv, ch_gv, rendered)
+        {
+            GroupVars::Plain
+        } else {
+            overall_gv.neighbour(ch_gv)
+        };
         // Match citeproc-js (`CSL.Util.substituteStart`, citeproc_commonjs.js:19675-19710): the
         // elements of a `<choose>` branch inside `<substitute>` are guarded one by one, so
         // once one renders the rest are skipped.
@@ -131,7 +156,12 @@ pub fn ref_sequence<'c>(
                 true
             }
         };
-        overall_gv = overall_gv.neighbour(ch_gv);
+        overall_gv = if implicit_conditional && resets_variable_attempt(el, overall_gv, ch_gv, rendered)
+        {
+            GroupVars::Plain
+        } else {
+            overall_gv.neighbour(ch_gv)
+        };
         if rendered && stop_after_first {
             break;
         }
