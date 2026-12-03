@@ -259,7 +259,13 @@ where
                             if let Some(i) = ctx.year_suffix {
                                 return arena.new_node(hook.render(ctx, i));
                             }
-                            return arena.new_node(IR::year_suffix(hook));
+                            // Match citeproc-js (citeproc_commonjs.js:16098-16104):
+                            // `year-suffix` "always signals that it produces output, even when
+                            // it doesn't", so a group around it (e.g. the "in press" term with
+                            // `<text variable="year-suffix" prefix="-"/>`) is never suppressed
+                            // on its account.
+                            let (ys, _) = IR::year_suffix(hook);
+                            return arena.new_node((ys, GroupVars::Important));
                         }
                         if var == StandardVariable::Ordinary(Variable::CitationLabel) {
                             let hook = IR::year_suffix(YearSuffixHook::Plain);
@@ -663,5 +669,94 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
         let content = renderer.text_value(text, value).map(CiteEdgeData::Output);
         self.arena
             .new_node((IR::Rendered(content), GroupVars::Plain))
+    }
+}
+
+#[cfg(test)]
+mod year_suffix_group_tests {
+    use crate::test::MockProcessor;
+    use citeproc_db::{ClusterId, ClusterNumber};
+    use citeproc_io::{Cite, Name, PersonName, Reference};
+    use csl::{CslType, NameVariable};
+    use std::sync::Arc;
+
+    #[test]
+    fn empty_year_suffix_keeps_its_group() {
+        // Reproduces styles-repo `journal-of-management`: citeproc-js renders the "in press"
+        // group of an undated item although its `<text variable="year-suffix"/>` is empty.
+        let mut db = MockProcessor::new();
+        let undated = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(csl::Variable::Title, title.into());
+            r.name.insert(
+                NameVariable::Author,
+                vec![Name::Person(PersonName {
+                    family: Some("Mirza".into()),
+                    given: Some("Tariq".into()),
+                    is_latin_cyrillic: true,
+                    ..Default::default()
+                })],
+            );
+            r
+        };
+        let mut other = undated("other", "Other notes");
+        other.name.insert(
+            NameVariable::Author,
+            vec![Name::Person(PersonName {
+                family: Some("Grant".into()),
+                given: Some("Olivia".into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        db.insert_references(vec![
+            undated("notes", "Unpublished notes"),
+            undated("drafts", "Unpublished drafts"),
+            other,
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="issued-year">
+                <group>
+                  <text term="in press" form="long"/>
+                  <text variable="year-suffix" prefix="-"/>
+                </group>
+              </macro>
+              <citation disambiguate-add-year-suffix="true">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=", ">
+                    <names variable="author"><name form="short"/></names>
+                    <text macro="issued-year"/>
+                  </group>
+                </layout>
+              </citation>
+              <bibliography>
+                <layout>
+                  <names variable="author"><name form="short"/></names>
+                  <text macro="issued-year" prefix=" " suffix="."/>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("notes"),
+                Cite::basic("drafts"),
+                Cite::basic("other"),
+            ],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Mirza, in press-a; Mirza, in press-b; Grant, in press)"
+        );
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&csl::Atom::from("other")).unwrap().as_str(),
+            "Grant in press."
+        );
     }
 }
