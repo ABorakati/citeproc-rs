@@ -688,13 +688,24 @@ fn compare_opt_demoting(
     }
 }
 
+/// citeproc-js `CSL.dateAsSortKey` (citeproc_commonjs.js:18948-18973) builds the key from
+/// year/month/day only; a season is not a month, so a date with a season sorts as year-only.
+fn compare_sort_date(a: &citeproc_io::Date, b: &citeproc_io::Date) -> Ordering {
+    let key = |d: &citeproc_io::Date| (d.year, if d.month <= 12 { d.month } else { 0 }, d.day);
+    key(a).cmp(&key(b))
+}
+
 fn compare_date_or_range(a: &DateOrRange, b: &DateOrRange, collator: &LocaleCollator) -> Ordering {
     match (a, b) {
-        (DateOrRange::Single(a), DateOrRange::Single(b)) => a.cmp(b),
-        (DateOrRange::Single(a), DateOrRange::Range(b1, _b2)) => a.cmp(b1).then(Ordering::Less),
-        (DateOrRange::Range(a1, _a2), DateOrRange::Single(b)) => a1.cmp(b).then(Ordering::Greater),
+        (DateOrRange::Single(a), DateOrRange::Single(b)) => compare_sort_date(a, b),
+        (DateOrRange::Single(a), DateOrRange::Range(b1, _b2)) => {
+            compare_sort_date(a, b1).then(Ordering::Less)
+        }
+        (DateOrRange::Range(a1, _a2), DateOrRange::Single(b)) => {
+            compare_sort_date(a1, b).then(Ordering::Greater)
+        }
         (DateOrRange::Range(a1, a2), DateOrRange::Range(b1, b2)) => {
-            a1.cmp(b1).then_with(|| a2.cmp(b2))
+            compare_sort_date(a1, b1).then_with(|| compare_sort_date(a2, b2))
         }
         (DateOrRange::Literal { literal: a, .. }, DateOrRange::Literal { literal: b, .. }) => {
             let ea = encode_sort_spaces(a.as_str().into());
@@ -1604,7 +1615,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("indep")
         ),
         Some(Arc::new(
-            "\u{e000}P0000002000_01/P0000000000_00\u{e001}".into()
+            "\u{e000}P0000002000_0100/P0000000000_0000\u{e001}".into()
         ))
     );
 
@@ -1616,7 +1627,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("local")
         ),
         Some(Arc::new(
-            "\u{e000}P0000002000_/P0000000000_\u{e001}".into()
+            "\u{e000}P0000002000_0000/P0000000000_0000\u{e001}".into()
         ))
     );
 
@@ -1628,7 +1639,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("year-date")
         ),
         Some(Arc::new(
-            "\u{e000}P0000002000_/P0000000000_\u{e001}".into()
+            "\u{e000}P0000002000_0000/P0000000000_0000\u{e001}".into()
         ))
     );
 
@@ -1640,7 +1651,7 @@ fn test_date_as_macro_strip_delims() {
             SortKey::macro_named("year-date-choose")
         ),
         Some(Arc::new(
-            "\u{e000}P0000002000_/P0000000000_\u{e001}".into()
+            "\u{e000}P0000002000_0000/P0000000000_0000\u{e001}".into()
         ))
     );
 
@@ -2487,6 +2498,98 @@ mod phase3_sort_tests {
             render("ascending"),
             "(World Health Organization 2020; National Cancer Institute n.d.)"
         );
+    }
+
+    /// citeproc-js writes a date part that is not in the `<date>`'s date-parts as zeros
+    /// (`CSL.dateAsSortKey`, citeproc_commonjs.js:18955-18973), so a `date-parts="year"` key ties
+    /// with the year-only date of an item that sorts by the full-date macro. Pinned to the
+    /// `apa-cv` bibliography job: citeproc-js lists the 2018 legislation before the 2018 patent.
+    #[test]
+    fn date_parts_year_sort_key_ties_with_a_full_date_key_of_a_year_only_date() {
+        let mut db = MockProcessor::new();
+        let mut patent = Reference::empty("pat".into(), CslType::Book);
+        patent.ordinary.insert(Variable::Title, "Method".into());
+        patent.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Single(citeproc_io::Date::new(2018, 11, 13)),
+        );
+        let mut statute = Reference::empty("stat".into(), CslType::Legislation);
+        statute.ordinary.insert(Variable::Title, "Data".into());
+        statute.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Single(citeproc_io::Date::new(2018, 0, 0)),
+        );
+        db.insert_references(vec![patent, statute]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="date-sort">
+                <choose>
+                  <if type="book">
+                    <date date-parts="year" form="numeric" variable="issued"/>
+                  </if>
+                  <else>
+                    <date variable="issued">
+                      <date-part name="year"/>
+                      <date-part name="month" form="numeric-leading-zeros"/>
+                      <date-part name="day" form="numeric-leading-zeros"/>
+                    </date>
+                  </else>
+                </choose>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="date-sort"/>
+                  <key variable="title"/>
+                </sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["pat", "stat"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["stat", "pat"]);
+    }
+
+    /// citeproc-js builds a date sort key from year, month and day only, so a date with a season
+    /// sorts as its bare year (`CSL.dateAsSortKey`, citeproc_commonjs.js:18948-18973). Pinned to
+    /// the `service-medical-de-l-assurance-maladie` bibliography job: with
+    /// `<key variable="issued" sort="descending"/>` the "Summer 2021" article comes after the
+    /// dated 2021 items.
+    #[test]
+    fn date_with_a_season_sorts_as_year_only() {
+        let mut db = MockProcessor::new();
+        let dated = |id: &str, title: &str, month: u32, day: u32| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.date.insert(
+                DateVariable::Issued,
+                DateOrRange::Single(citeproc_io::Date::new(2021, month, day)),
+            );
+            r
+        };
+        // Season 2 is stored as month 14.
+        db.insert_references(vec![
+            dated("season", "Hughes", 14, 0),
+            dated("conf", "Lee", 9, 0),
+            dated("es", "Gomez", 4, 12),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort><key variable="issued" sort="descending"/></sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["season", "conf", "es"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["conf", "es", "season"]);
     }
 }
 
