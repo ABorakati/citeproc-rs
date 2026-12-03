@@ -320,7 +320,16 @@ impl<'a, O: OutputFormat> PartBuilder<'a, O> {
                     fmt.apply_text_case(&mut inner, &options);
                 }
                 let decoded_af = crate::renderer::decode_affixes(bits.overall_affixes.as_ref());
-                let built = fmt.affixed(inner, decoded_af.as_deref());
+                // As for a group (`IrSeq::flatten_seq`): `upward()` moves one trailing space of the
+                // last part's suffix up to the date's suffix (citeproc_commonjs.js:6054-6064).
+                let decorated = bits
+                    .overall_formatting
+                    .map_or(false, |f| f != csl::Formatting::default());
+                let suffix_first = decoded_af
+                    .as_deref()
+                    .and_then(|a| a.suffix.chars().next());
+                fmt.upward_last_space(&mut inner, decorated, suffix_first);
+                let built = fmt.affixed_group(inner, decoded_af.as_deref(), None, decorated);
                 let built = fmt.with_display(built, bits.display, true);
                 Either::Build(Some(built))
             }

@@ -154,7 +154,15 @@ impl OutputFormat for Markup {
         if nodes.is_empty() {
             return Vec::new();
         }
-        vec![InlineElement::Micro(nodes)]
+        // citeproc-js never trims the spaces a field or a literal starts or ends with: only
+        // affixes and delimiters take part in its space merging (`CSL.Output.Queue.adjust`,
+        // citeproc_commonjs.js:6022-6250), and each string is escaped on its own
+        // (`CSL.Output.Queue.string`, :5457). Content's edge spaces are pinned.
+        if options.is_attribute || options.is_number {
+            vec![InlineElement::Micro(nodes)]
+        } else {
+            move_punctuation::pin_content_edges(nodes)
+        }
     }
 
     #[inline]
@@ -237,6 +245,22 @@ impl OutputFormat for Markup {
     #[inline]
     fn numeric_group_slot(&self, b: &mut Self::Build) {
         move_punctuation::numeric_group_slot(b);
+    }
+
+    #[inline]
+    fn append_group_suffix(&self, pre_and_content: &mut Self::Build, suffix: &str, decorated: bool) {
+        let suffix = MicroNode::parse(suffix, &IngestOptions::for_affixes());
+        move_punctuation::append_suffix_for(pre_and_content, suffix, Some(decorated));
+    }
+
+    #[inline]
+    fn upward_last_space(
+        &self,
+        b: &mut Self::Build,
+        parent_decorated: bool,
+        parent_suffix_first: Option<char>,
+    ) {
+        move_punctuation::upward_last_space(b, parent_decorated, parent_suffix_first);
     }
 
     #[inline]
@@ -752,12 +776,16 @@ fn pop_trailing_space(inlines: &mut Vec<InlineElement>) -> bool {
             }
             _ => false,
         },
+        // A node without formatting, as the space pins and moved spaces are
+        // (`move_punctuation::pinned_space`): it is a plain suffix in citeproc-js.
+        Some(Formatted(inner, f)) if *f == Formatting::default() => pop_trailing_space(inner),
         _ => false,
     };
     if popped {
         let emptied = match inlines.last() {
             Some(Text(text)) => text.is_empty(),
             Some(Micro(nodes)) => nodes.is_empty(),
+            Some(Formatted(inner, _)) => inner.is_empty(),
             _ => false,
         };
         if emptied {

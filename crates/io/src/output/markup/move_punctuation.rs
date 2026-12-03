@@ -48,7 +48,9 @@ fn smash_string_push(base: &mut String, suff: &str) {
         // 6059, 6067, 6206, 6228, 6239). A run of spaces inside one affix or delimiter
         // (`delimiter=",  "`) stays whole, and its HTML `text_escape` (:22170) prints it as
         // U+00A0 and a space.
-        if !suff.starts_with(smash_trim) {
+        // `downward()` and `upward()` compare the same character: a space meets a space, a
+        // no-break space meets a no-break space (`PUNCT_OR_SPACE` holds both, :5853-5854).
+        if !same_space_joint(base, suff) {
             base.push_str(suff);
             return;
         }
@@ -91,11 +93,14 @@ fn smash_just_punc(base: &mut String, suff: &mut String) {
 fn smash_just_punc_inner(base: &mut String, suff: &mut String, preserve_outer_space: bool) {
     trace!("smash_just_punc {:?} <- {:?}", base, suff);
     let Some((last, first)) = adjacent_punc(base, suff) else {
-        let strim_len = suff
-            .chars()
-            .take_while(|&c| smash_trim(c))
-            .map(|c| c.len_utf8())
-            .sum::<usize>();
+        let strim_len = if same_space_joint(base, suff) {
+            suff.chars()
+                .take_while(|&c| smash_trim(c))
+                .map(|c| c.len_utf8())
+                .sum::<usize>()
+        } else {
+            0
+        };
         // As in `smash_string_push`: a run of spaces in `base` only shrinks where `suff` also
         // starts with a space.
         if strim_len == 0 {
@@ -426,6 +431,8 @@ impl InlineElement {
 
 pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
     splice_numeric_chains(slice);
+    absorb_pinned_suffix_spaces(slice);
+    split_delimiter_spaces(slice);
     let mut ix = 0;
     for inl in slice.iter_mut() {
         match inl {
@@ -450,12 +457,15 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
         if let Some((head, tail)) = (&mut slice[ix..]).split_first_mut() {
             if let Some(head_2) = tail.first_mut() {
                 match (head, head_2) {
-                    (InlineElement::Text(ref mut s), InlineElement::Text(s2)) => {
-                        smash_string_push(s, &s2);
-                        pop_tail = true;
+                    (InlineElement::Text(s), InlineElement::Text(s2)) => {
+                        if !escaped_apart(s, s2) {
+                            smash_string_push(s, &s2);
+                            pop_tail = true;
+                        }
                     }
                     (InlineElement::Formatted(children, f), InlineElement::Text(s2)) => {
-                        let has_tags = *f != csl::Formatting::default();
+                        let has_tags = *f != csl::Formatting::default()
+                            || pin_of_parts(children, f).is_some();
                         match children.last_mut().and_then(find_string_right_f) {
                             Some(s1) => smash_just_punc_inner(s1, s2, has_tags),
                             None => {}
@@ -466,7 +476,8 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
                     }
                     (InlineElement::Formatted(children, f), InlineElement::Micro(ms2)) => {
                         trace!("formatted, micro");
-                        let has_tags = *f != csl::Formatting::default();
+                        let has_tags = *f != csl::Formatting::default()
+                            || pin_of_parts(children, f).is_some();
                         match children.last_mut().and_then(find_string_right_f) {
                             Some(s1) => match ms2.first_mut().and_then(find_string_left_micro) {
                                 Some(s2) => smash_just_punc_inner(s1, s2, has_tags),
@@ -509,12 +520,20 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
                             pop_tail = true;
                         }
                     }
-                    (InlineElement::Micro(ref mut ms), InlineElement::Micro(ref mut ms2)) => {
+                    (InlineElement::Micro(ms), InlineElement::Micro(ms2)) => {
                         // Only join if it doesn't end with a quoted
-                        if ms.last().map_or(false, |x| match x {
-                            MicroNode::Text(_) => true,
+                        let apart = match (ms.last(), ms2.first()) {
+                            (Some(MicroNode::Text(a)), Some(MicroNode::Text(b))) => {
+                                escaped_apart(a, b)
+                            }
                             _ => false,
-                        }) {
+                        };
+                        if !apart
+                            && ms.last().map_or(false, |x| match x {
+                                MicroNode::Text(_) => true,
+                                _ => false,
+                            })
+                        {
                             ms.extend(ms2.drain(..));
                             pop_tail = true;
                         }
@@ -537,6 +556,24 @@ pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
             InlineElement::Micro(micros) => normalise_text_elements_micro(micros),
             _ => {}
         }
+    }
+}
+
+/// Two strings that citeproc-js escapes on its own (`text_escape` runs per string,
+/// citeproc_commonjs.js:5457, :5565) and whose joint is no space it removes: a whitespace
+/// character ends the first and a no-break space (or another whitespace that is no `" "`)
+/// starts the second. Merged, the `\s\s` of `text_escape` would pair them.
+fn escaped_apart(a: &str, b: &str) -> bool {
+    a.chars().next_back().map_or(false, char::is_whitespace)
+        && b.chars().next().map_or(false, char::is_whitespace)
+        && !same_space_joint(a, b)
+}
+
+/// Whether `a` ends and `b` starts with the same space character (`" "` or U+00A0).
+fn same_space_joint(a: &str, b: &str) -> bool {
+    match (a.chars().next_back(), b.chars().next()) {
+        (Some(x), Some(y)) => x == y && smash_trim(x),
+        _ => false,
     }
 }
 
@@ -568,6 +605,102 @@ pub fn normalise_text_elements_micro(slice: &mut Vec<MicroNode>) {
             | MicroNode::NoCase(children)
             | MicroNode::Formatted(children, _) => normalise_text_elements_micro(children),
             _ => {}
+        }
+    }
+}
+
+/// A delimiter that starts with the character a decorated node's suffix ends with absorbs it
+/// (`downward()`, citeproc_commonjs.js:6225-6232: the child's suffix loses its last character).
+/// Called before the nodes merge, while delimiters are still the only plain [`InlineElement::Text`]
+/// that follow such a suffix.
+///
+/// The same rule runs on a space that [`upward_last_space`] moved up exactly one level: its
+/// carrier's last child is the node whose suffix still ends with a space, so the moved space is
+/// dropped (:6206). A space that climbed further has no such child under it and stays.
+fn absorb_pinned_suffix_spaces(slice: &mut Vec<InlineElement>) {
+    let mut ix = 0;
+    while ix < slice.len() {
+        let absorbed = if moved_depth(&slice[ix]) == Some(2) {
+            ix > 0
+                && last_text(&slice[ix - 1])
+                    .and_then(|s| s.chars().next_back())
+                    .map_or(false, |c| c == ' ')
+        } else {
+            match (pin_of(&slice[ix]), slice.get(ix + 1)) {
+                (Some((Pin::DecoratedSuffix, spaces)), Some(InlineElement::Text(next))) => spaces
+                    .chars()
+                    .next_back()
+                    .map_or(false, |c| next.starts_with(c)),
+                _ => false,
+            }
+        };
+        if absorbed {
+            slice.remove(ix);
+        } else {
+            ix += 1;
+        }
+    }
+}
+
+/// A delimiter that starts with a space, after a suffix that ends with one: citeproc-js drops
+/// the last character of the child's suffix and keeps the whole delimiter (`downward()`,
+/// citeproc_commonjs.js:6225-6232), and the two are escaped on their own (:5457, :5513), so
+/// `thesis,  ` + ` ` prints as two plain spaces. The delimiter's spaces become a node the later
+/// merges leave alone. Only a [`InlineElement::Micro`] before it is an affix: content edges are
+/// pinned ([`pin_content_edges`]).
+fn split_delimiter_spaces(slice: &mut Vec<InlineElement>) {
+    let mut ix = 1;
+    while ix < slice.len() {
+        let lead = match &slice[ix] {
+            InlineElement::Text(d) if d.starts_with(' ') => {
+                d.len() - d.trim_start_matches(smash_trim).len()
+            }
+            _ => 0,
+        };
+        let ends_in_space = lead > 0
+            && matches!(
+                &slice[ix - 1],
+                InlineElement::Micro(nodes)
+                    if matches!(nodes.last(), Some(MicroNode::Text(s)) if s.ends_with(' '))
+            );
+        if !ends_in_space {
+            ix += 1;
+            continue;
+        }
+        if let InlineElement::Micro(nodes) = &mut slice[ix - 1] {
+            if let Some(MicroNode::Text(s)) = nodes.last_mut() {
+                s.truncate(s.len() - 1);
+                if s.is_empty() {
+                    nodes.pop();
+                }
+            }
+        }
+        let (spaces, rest) = match &slice[ix] {
+            InlineElement::Text(d) => (String::from(&d[..lead]), String::from(&d[lead..])),
+            _ => unreachable!(),
+        };
+        let rest_is_empty = rest.is_empty();
+        let mut repl = vec![pinned_space(Pin::Content, &spaces)];
+        if !rest.is_empty() {
+            repl.push(InlineElement::Text(rest));
+        }
+        let n = repl.len();
+        let last_space = spaces.chars().next_back();
+        drop(slice.splice(ix..=ix, repl));
+        ix += n;
+        // The delimiter now ends with a space: the next child's prefix loses a leading one
+        // (`downward()`, :6218-6224).
+        if rest_is_empty {
+            if let Some(InlineElement::Micro(nodes)) = slice.get_mut(ix) {
+                if let Some(MicroNode::Text(s)) = nodes.first_mut() {
+                    if s.chars().next() == last_space {
+                        s.remove(0);
+                        if s.is_empty() {
+                            nodes.remove(0);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1657,6 +1790,16 @@ fn first_plain_text(el: &mut InlineElement) -> Option<&mut String> {
 /// Other punctuation moves happen later; nothing is merged here while the inlines could still
 /// be turned into disamb tokens.
 pub fn append_suffix(pre_and_content: &mut Vec<InlineElement>, suffix: Vec<MicroNode>) {
+    append_suffix_for(pre_and_content, suffix, None);
+}
+
+/// [`append_suffix`] for a node whose own decorations are known (`owner_decorated`), or, when
+/// they are not, taken from the node's last element.
+pub fn append_suffix_for(
+    pre_and_content: &mut Vec<InlineElement>,
+    suffix: Vec<MicroNode>,
+    owner_decorated: Option<bool>,
+) {
     if ends_in_numeric(pre_and_content) {
         if let Some(last) = pre_and_content.pop() {
             let chain = match last {
@@ -1672,7 +1815,223 @@ pub fn append_suffix(pre_and_content: &mut Vec<InlineElement>, suffix: Vec<Micro
             return;
         }
     }
-    pre_and_content.push(InlineElement::Micro(suffix));
+    push_suffix(pre_and_content, suffix, owner_decorated);
+}
+
+/// A space run that citeproc-js keeps out of its space merging.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pin {
+    /// The edge of a field or literal: no rule touches it (`downward()` only compares affixes
+    /// and delimiters, citeproc_commonjs.js:6206-6243).
+    Content,
+    /// The end of the suffix of a node with a font, vertical-align or quote decoration. A
+    /// following sibling's prefix keeps its space (`!childDecorations`, :6236-6238), but a
+    /// delimiter that starts with the same character still absorbs it (:6225-6232).
+    DecoratedSuffix,
+}
+
+/// Wraps `spaces` in a node that has no formatting and that the later steps do not merge with
+/// the text around it, so that it is escaped on its own, as citeproc-js escapes each string.
+fn pinned_space(pin: Pin, spaces: &str) -> InlineElement {
+    let inner = match pin {
+        Pin::Content => InlineElement::Text(spaces.into()),
+        Pin::DecoratedSuffix => InlineElement::Micro(vec![MicroNode::Text(spaces.into())]),
+    };
+    InlineElement::Formatted(vec![inner], csl::Formatting::default())
+}
+
+/// The pin `el` is, if it is [`pinned_space`] output.
+fn pin_of(el: &InlineElement) -> Option<(Pin, &str)> {
+    match el {
+        InlineElement::Formatted(children, f) => pin_of_parts(children, f),
+        _ => None,
+    }
+}
+
+fn pin_of_parts<'a>(
+    children: &'a [InlineElement],
+    f: &csl::Formatting,
+) -> Option<(Pin, &'a str)> {
+    if *f != csl::Formatting::default() {
+        return None;
+    }
+    match children {
+        [InlineElement::Text(s)] if !s.is_empty() && s.chars().all(smash_trim) => {
+            Some((Pin::Content, s.as_str()))
+        }
+        [InlineElement::Micro(m)] => match m.as_slice() {
+            [MicroNode::Text(s)] if !s.is_empty() && s.chars().all(smash_trim) => {
+                Some((Pin::DecoratedSuffix, s.as_str()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// citeproc-js's `upward()` for the last child of a group (`CSL.Output.Queue.adjust`,
+/// citeproc_commonjs.js:6054-6064): when the group carries no font, vertical-align or quote
+/// decoration, one trailing space of the last child's suffix moves to the start of the group's
+/// suffix, or is dropped if that suffix already starts with a space. The pieces are escaped
+/// separately (:5457, :5565), so a run of spaces is no longer one `\s\s` pair, and a space that
+/// ended the suffix of a decorated child ([`Pin::DecoratedSuffix`]) is now the suffix of an
+/// undecorated node, which merges with the next sibling's prefix again.
+pub fn upward_last_space(
+    els: &mut Vec<InlineElement>,
+    parent_decorated: bool,
+    parent_suffix_first: Option<char>,
+) {
+    if parent_decorated {
+        return;
+    }
+    let moves = parent_suffix_first != Some(' ');
+    // A space that has moved up before is the suffix of the node it sits in, which is the last
+    // child here: it climbs one more level.
+    if let Some(depth) = els.last().and_then(moved_depth) {
+        els.pop();
+        if moves {
+            els.push(moved_space(depth + 1));
+        }
+        return;
+    }
+    if let Some((Pin::DecoratedSuffix, spaces)) = els.last().and_then(pin_of) {
+        let spaces: String = spaces.into();
+        let Some(keep) = spaces.strip_suffix(' ') else {
+            return;
+        };
+        els.pop();
+        if !keep.is_empty() {
+            els.push(pinned_space(Pin::DecoratedSuffix, keep));
+        }
+        if moves {
+            els.push(moved_space(2));
+        }
+        return;
+    }
+    let tail = match els.last_mut() {
+        // Only an affix moves: `Text` is a delimiter or a substituted string, whose spaces
+        // citeproc-js never moves, and content spaces are pinned already.
+        Some(InlineElement::Micro(nodes)) => match nodes.last_mut() {
+            Some(MicroNode::Text(s)) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(s) = tail else {
+        return;
+    };
+    // A single trailing space stays where it is unless the parent's suffix starts with a space:
+    // that space is the same one, and the child loses its own (:6054-6060).
+    if !s.ends_with(' ') {
+        return;
+    }
+    let paired = s[..s.len() - 1].ends_with(smash_trim);
+    if !(paired || parent_suffix_first == Some(' ')) {
+        return;
+    }
+    s.truncate(s.len() - 1);
+    if moves {
+        els.push(moved_space(2));
+    }
+}
+
+/// A space that [`upward_last_space`] moved up. It is `depth - 1` levels above the suffix it came
+/// from, and wrapped in `depth` unformatted nodes, which the later steps do not merge with the
+/// text before it, so that it is escaped on its own. Next to a following prefix it merges like
+/// any suffix space.
+fn moved_space(depth: usize) -> InlineElement {
+    let mut el = InlineElement::Text(" ".into());
+    for _ in 0..depth {
+        el = InlineElement::Formatted(vec![el], csl::Formatting::default());
+    }
+    el
+}
+
+fn moved_depth(el: &InlineElement) -> Option<usize> {
+    let mut depth = 0;
+    let mut cur = el;
+    loop {
+        match cur {
+            InlineElement::Formatted(children, f)
+                if *f == csl::Formatting::default() && children.len() == 1 =>
+            {
+                depth += 1;
+                cur = &children[0];
+            }
+            InlineElement::Text(s) if s.as_str() == " " && depth >= 2 => return Some(depth),
+            _ => return None,
+        }
+    }
+}
+
+/// Splits the spaces off the ends of a field's or literal's text (see [`Pin::Content`]).
+pub fn pin_content_edges(mut nodes: Vec<MicroNode>) -> Vec<InlineElement> {
+    let mut lead = None;
+    let mut trail = None;
+    if let Some(MicroNode::Text(s)) = nodes.first_mut() {
+        let n = s.len() - s.trim_start_matches(smash_trim).len();
+        if n > 0 {
+            lead = Some(String::from(&s[..n]));
+            *s = s[n..].into();
+        }
+    }
+    if let Some(MicroNode::Text(s)) = nodes.last_mut() {
+        let keep = s.trim_end_matches(smash_trim).len();
+        if keep < s.len() {
+            trail = Some(String::from(&s[keep..]));
+            s.truncate(keep);
+        }
+    }
+    nodes.retain(|n| !matches!(n, MicroNode::Text(s) if s.is_empty()));
+    let mut out = Vec::with_capacity(3);
+    if let Some(lead) = lead {
+        out.push(pinned_space(Pin::Content, &lead));
+    }
+    if !nodes.is_empty() {
+        out.push(InlineElement::Micro(nodes));
+    }
+    if let Some(trail) = trail {
+        out.push(pinned_space(Pin::Content, &trail));
+    }
+    out
+}
+
+/// Whether `el` is a node with a font, vertical-align or quote decoration of its own
+/// (`blobHasDecorations(child, true)`, citeproc_commonjs.js:5882).
+fn is_decorated(el: &InlineElement) -> bool {
+    match el {
+        InlineElement::Formatted(_, f) => *f != csl::Formatting::default(),
+        InlineElement::Quoted { .. } => true,
+        _ => false,
+    }
+}
+
+/// Pushes the suffix of a node. A space run that ends the suffix of a decorated node is pinned
+/// ([`Pin::DecoratedSuffix`]).
+fn push_suffix(
+    pre_and_content: &mut Vec<InlineElement>,
+    mut suffix: Vec<MicroNode>,
+    owner_decorated: Option<bool>,
+) {
+    let decorated =
+        owner_decorated.unwrap_or_else(|| pre_and_content.last().map_or(false, is_decorated));
+    let mut pinned = None;
+    if decorated {
+        if let Some(MicroNode::Text(s)) = suffix.last_mut() {
+            let keep = s.trim_end_matches(smash_trim).len();
+            if keep < s.len() {
+                pinned = Some(String::from(&s[keep..]));
+                s.truncate(keep);
+            }
+        }
+        suffix.retain(|n| !matches!(n, MicroNode::Text(s) if s.is_empty()));
+    }
+    if !suffix.is_empty() {
+        pre_and_content.push(InlineElement::Micro(suffix));
+    }
+    if let Some(spaces) = pinned {
+        pre_and_content.push(pinned_space(Pin::DecoratedSuffix, &spaces));
+    }
 }
 
 /// Whether `els` ends in a number chain, through formatting: citeproc-js's `blobEndsInNumber`
@@ -2046,5 +2405,82 @@ mod numeric_tests {
         nodes.push(text(" "));
         nodes.push(text("Smith v Jones"));
         assert_eq!(plain(nodes).as_str(), "47. Smith v Jones");
+    }
+}
+
+/// Spaces that citeproc-js escapes per string (`text_escape`, citeproc_commonjs.js:22170 runs on
+/// each affix, delimiter and field on its own) must not be merged into one `\s\s` pair.
+#[cfg(test)]
+mod per_string_escape_tests {
+    use crate::output::markup::Markup;
+    use crate::output::OutputFormat;
+    use crate::IngestOptions;
+    use csl::Affixes;
+
+    fn affixes(prefix: &str, suffix: &str) -> Affixes {
+        Affixes {
+            prefix: prefix.into(),
+            suffix: suffix.into(),
+        }
+    }
+
+    /// styles european-journal-of-international-law, german-yearbook-of-international-law:
+    /// `<group delimiter=" "><text variable="genre" suffix=" thesis,  "/>...` prints
+    /// "(PhD thesis thesis,  available at ...)" with two plain spaces: the child's suffix loses
+    /// its last space to the delimiter (`downward()`, :6225-6232).
+    #[test]
+    fn delimiter_keeps_its_space_next_to_a_suffix_space() {
+        let fmt = Markup::test_html();
+        let genre = fmt.affixed(
+            fmt.ingest("PhD", &IngestOptions::default()),
+            Some(&affixes("", " thesis,  ")),
+        );
+        let rest = fmt.ingest("available", &IngestOptions::default());
+        let built = fmt.group(vec![genre, rest], " ", None);
+        assert_eq!(fmt.output(built, false), "PhD thesis,  available");
+    }
+
+    /// A field's leading space is content: `txt_esc(prefix) + txt_esc(blobs)` (:5457) escapes the
+    /// two apart, so a prefix " " and a field " 1" print as two plain spaces.
+    #[test]
+    fn content_space_is_not_merged_with_a_prefix_space() {
+        let fmt = Markup::test_html();
+        let built = fmt.affixed(
+            fmt.ingest(" 1", &IngestOptions::default()),
+            Some(&affixes(" ", "")),
+        );
+        assert_eq!(fmt.output(built, false), "  1");
+    }
+
+    /// style cahiers-d-ethnomusicologie: a suffix ". " and a prefix "\u{a0}:\u{a0}" print as
+    /// ". \u{a0}:\u{a0}A4": a no-break space is no space for `downward()`, and the two strings
+    /// are escaped apart.
+    #[test]
+    fn suffix_space_and_nbsp_prefix_stay_apart() {
+        let fmt = Markup::test_html();
+        let first = fmt.affixed(
+            fmt.ingest("x", &IngestOptions::default()),
+            Some(&affixes("", ". ")),
+        );
+        let second = fmt.affixed(
+            fmt.ingest("A4", &IngestOptions::default()),
+            Some(&affixes("\u{a0}:\u{a0}", "")),
+        );
+        let built = fmt.seq([first, second]);
+        assert_eq!(fmt.output(built, false), "x. \u{a0}:\u{a0}A4");
+    }
+
+    /// style health-physics: `<group delimiter=" "><text term="in" suffix=": "/>...` prints
+    /// "In: Rossi": the suffix loses its space to the delimiter, which keeps its own.
+    #[test]
+    fn delimiter_and_one_suffix_space_print_one_space() {
+        let fmt = Markup::test_html();
+        let term = fmt.affixed(
+            fmt.ingest("In", &IngestOptions::default()),
+            Some(&affixes("", ": ")),
+        );
+        let rest = fmt.ingest("Rossi", &IngestOptions::default());
+        let built = fmt.group(vec![term, rest], " ", None);
+        assert_eq!(fmt.output(built, false), "In: Rossi");
     }
 }

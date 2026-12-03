@@ -604,11 +604,30 @@ impl IrSeq {
         // (`blobIsNumber`, citeproc_commonjs.js:5866-5868), and its suffix, empty or not, sits
         // between the number's suffixes and its parents' (`downward()`, :6206-6224). A macro adds
         // the macro group under the `cs:text` wrapper that carries the affixes (:2928-2961).
+        let decoded_af = crate::renderer::decode_affixes(affixes.as_ref());
+        // citeproc-js `upward()` (citeproc_commonjs.js:6054-6064): one trailing space of the last
+        // child's suffix moves up to the group, which a font, vertical-align or quote
+        // decoration on the group prevents. A macro is two blobs: the macro group, which
+        // carries nothing, under the `cs:text` wrapper with the affixes and decorations
+        // (:2928-2961). A moved space climbs both.
+        let group_decorated = formatting.map_or(false, |f| f != Formatting::default())
+            || quotes.is_some();
+        let suffix_first = decoded_af
+            .as_deref()
+            .and_then(|a| a.suffix.chars().next());
+        if is_macro {
+            fmt.upward_last_space(&mut grp, false, None);
+        }
+        fmt.upward_last_space(&mut grp, group_decorated, suffix_first);
         if is_macro && !should_inherit_delim {
             fmt.numeric_group_slot(&mut grp);
         }
-        let decoded_af = crate::renderer::decode_affixes(affixes.as_ref());
-        let mut grp = fmt.affixed_quoted(grp, decoded_af.as_deref(), quotes.clone());
+        let mut grp = fmt.affixed_group(
+            grp,
+            decoded_af.as_deref(),
+            quotes.clone(),
+            group_decorated,
+        );
         let has_suffix = decoded_af.as_deref().map_or(false, |a| !a.suffix.is_empty());
         if !is_macro
             && !should_inherit_delim

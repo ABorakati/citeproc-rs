@@ -191,6 +191,18 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
     /// does nothing.
     fn numeric_group_slot(&self, _b: &mut Self::Build) {}
 
+    /// Called on a group's output, before the group's own affixes are added: citeproc-js's
+    /// `upward()` moves one trailing space of the last child's suffix to the group's suffix
+    /// unless the group is decorated (citeproc_commonjs.js:6054-6064). `parent_suffix_first` is
+    /// the first character of the group's suffix. The default does nothing.
+    fn upward_last_space(
+        &self,
+        _b: &mut Self::Build,
+        _parent_decorated: bool,
+        _parent_suffix_first: Option<char>,
+    ) {
+    }
+
     #[inline]
     fn affixed(&self, b: Self::Build, affixes: Option<&Affixes>) -> Self::Build {
         self.affixed_quoted(b, affixes, None)
@@ -201,6 +213,29 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
         b: Self::Build,
         affixes: Option<&Affixes>,
         quotes: Option<LocalizedQuotes>,
+    ) -> Self::Build {
+        self.affixed_owner(b, affixes, quotes, None)
+    }
+
+    /// Like [`affixed_quoted`](Self::affixed_quoted) for a group, whose own decorations are
+    /// known (`decorated`: it has a font, vertical-align or quote decoration), unlike those of
+    /// its last child, which are all `affixed_quoted` can see.
+    fn affixed_group(
+        &self,
+        b: Self::Build,
+        affixes: Option<&Affixes>,
+        quotes: Option<LocalizedQuotes>,
+        decorated: bool,
+    ) -> Self::Build {
+        self.affixed_owner(b, affixes, quotes, Some(decorated))
+    }
+
+    fn affixed_owner(
+        &self,
+        b: Self::Build,
+        affixes: Option<&Affixes>,
+        quotes: Option<LocalizedQuotes>,
+        group_decorated: Option<bool>,
     ) -> Self::Build {
         let b = if let Some(lq) = quotes {
             self.quoted(b, lq)
@@ -218,13 +253,28 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
         };
         if let Some(suffix) = affixes.as_ref().map(|a| &a.suffix) {
             if !suffix.is_empty() {
-                self.append_suffix(&mut pre_and_content, suffix);
+                match group_decorated {
+                    Some(decorated) => {
+                        self.append_group_suffix(&mut pre_and_content, suffix, decorated)
+                    }
+                    None => self.append_suffix(&mut pre_and_content, suffix),
+                }
             }
         }
         pre_and_content
     }
 
     fn append_suffix(&self, pre_and_content: &mut Self::Build, suffix: &str);
+
+    /// [`append_suffix`](Self::append_suffix) for a group whose own decorations are known.
+    fn append_group_suffix(
+        &self,
+        pre_and_content: &mut Self::Build,
+        suffix: &str,
+        _decorated: bool,
+    ) {
+        self.append_suffix(pre_and_content, suffix)
+    }
 
     /// Puts an ingested prefix before `b`. The default concatenates them.
     #[inline]
