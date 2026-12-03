@@ -424,6 +424,41 @@ impl InlineElement {
     }
 }
 
+/// Keeps a group delimiter that ends in punctuation apart from punctuation that starts the next
+/// child (its prefix, or its own text). citeproc-js never merges the two: `downward()` copies the
+/// delimiter's first character onto the *previous* sibling's suffix without merging it
+/// (citeproc_commonjs.js:6149-6158) and only drops a character that repeats exactly
+/// (`upward()`, :6065-6072); `leftward()` skips siblings under a delimiter (:6097). A group
+/// `delimiter=";"` over `<text variable="page" prefix=":"/>` therefore gives `;:A4`.
+///
+/// The next child's leading text is moved into the delimiter text, so that no later step sees
+/// the boundary (as in [`prepend_prefix`]). A repeated character is left to the usual merge.
+pub fn keep_delimiter_apart(delim: &mut Vec<InlineElement>, next: &mut Vec<InlineElement>) {
+    let Some(InlineElement::Text(dtext)) = delim.last_mut() else {
+        return;
+    };
+    let Some(last) = dtext.chars().next_back().filter(|&c| is_punc(c)) else {
+        return;
+    };
+    let Some(InlineElement::Micro(micros)) = next.first_mut() else {
+        return;
+    };
+    let Some(MicroNode::Text(lead)) = micros.first_mut() else {
+        return;
+    };
+    match lead.chars().next() {
+        Some(first) if is_punc(first) && first != last => {
+            dtext.push_str(lead.as_str());
+            lead.clear();
+        }
+        _ => return,
+    }
+    micros.remove(0);
+    if micros.is_empty() {
+        next.remove(0);
+    }
+}
+
 pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
     splice_numeric_chains(slice);
     let mut ix = 0;
@@ -2046,5 +2081,38 @@ mod numeric_tests {
         nodes.push(text(" "));
         nodes.push(text("Smith v Jones"));
         assert_eq!(plain(nodes).as_str(), "47. Smith v Jones");
+    }
+}
+
+#[cfg(test)]
+mod delimiter_prefix_tests {
+    use super::*;
+    use crate::output::markup::Markup;
+    use crate::output::OutputFormat;
+    use csl::Affixes;
+
+    fn group_with_prefixed_second(delimiter: &str, prefix: &str) -> String {
+        let fmt = Markup::plain();
+        let second = fmt.affixed_text(
+            "A4".into(),
+            None,
+            Some(&Affixes {
+                prefix: prefix.into(),
+                suffix: "".into(),
+            }),
+        );
+        let built = fmt.group(vec![fmt.plain("2023"), second], delimiter, None);
+        fmt.output(built, false)
+    }
+
+    /// biomed-central: `<group delimiter=";">` over `<text variable="page" prefix=":"/>`.
+    /// citeproc-js 1.4.63: `The Daily Example. 2023;:A4.`
+    #[test]
+    fn delimiter_does_not_merge_with_next_prefix() {
+        assert_eq!(group_with_prefixed_second(";", ":").as_str(), "2023;:A4");
+        // A repeated character is still dropped (`upward()`, citeproc_commonjs.js:6065-6072).
+        assert_eq!(group_with_prefixed_second(",", ",").as_str(), "2023,A4");
+        // Spaces between them keep the usual behaviour.
+        assert_eq!(group_with_prefixed_second("; ", ":").as_str(), "2023; :A4");
     }
 }
