@@ -123,6 +123,12 @@ fn smash_just_punc_inner(base: &mut String, suff: &mut String, preserve_outer_sp
     };
     // Smash across the boundary
     if let Some(replacement) = merged_pair(last, first) {
+        // A suffix migrates into a decorated child only when the pair merges into ONE character
+        // (`allowMigration`, `blobHasDescendantMergingPunctuation`, citeproc_commonjs.js:5917-5933,
+        // 6184-6204). `<b>,</b>` followed by `.` stays apart: `,.` is two characters.
+        if preserve_outer_space && replacement.chars().count() > 1 {
+            return;
+        }
         trace!("smash_just_punc REPLACING {:?}{:?} with {:?}", last, first, replacement);
         base.truncate(base.len() - last.len_utf8());
         base.push_str(replacement);
@@ -223,6 +229,28 @@ mod smash_tests {
             false,
         );
         assert_eq!(rendered, "preprint,\u{a0} Cold Spring Harbor Laboratory");
+    }
+
+    /// citeproc-js 1.4.63 (style british-journal-of-haematology): a bold `,` followed by the
+    /// layout suffix `.` prints `<b>,</b>.`. A suffix only migrates into a decorated child when
+    /// the two marks merge into one character (`allowMigration`, citeproc_commonjs.js:5917-5933,
+    /// 6184-6204), and `,.` has two.
+    #[test]
+    fn two_character_punctuation_stays_outside_a_decorated_node() {
+        use crate::output::markup::Markup;
+        use crate::output::OutputFormat;
+        use csl::{FontWeight, Formatting};
+
+        let fmt = Markup::test_html();
+        let bold = Formatting {
+            font_weight: Some(FontWeight::Bold),
+            ..Default::default()
+        };
+        let rendered = fmt.output(
+            fmt.seq([fmt.with_format(fmt.plain(","), Some(bold)), fmt.plain(".")]),
+            false,
+        );
+        assert_eq!(rendered, "<b>,</b>.");
     }
 
     #[test]
