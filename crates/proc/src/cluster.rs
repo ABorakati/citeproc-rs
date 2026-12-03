@@ -455,6 +455,9 @@ fn strip_author_only_decorations(inlines: MarkupBuild) -> MarkupBuild {
                     strip_author_only_decorations(inner),
                 ));
             }
+            InlineElement::Numeric(inner) => {
+                out.push(InlineElement::Numeric(strip_author_only_decorations(inner)));
+            }
             other => out.push(other),
         }
     }
@@ -1046,7 +1049,9 @@ fn trailing_formatted_flattens_blob(
             !is_single_blob_text(inner_str.trim())
         }
         InlineElement::Quoted { .. } => true,
-        InlineElement::Formatted(inner, _) | InlineElement::Div(_, inner) => {
+        InlineElement::Formatted(inner, _)
+        | InlineElement::Div(_, inner)
+        | InlineElement::Numeric(inner) => {
             trailing_formatted_flattens_blob(inner, is_single_blob_text)
         }
         _ => false,

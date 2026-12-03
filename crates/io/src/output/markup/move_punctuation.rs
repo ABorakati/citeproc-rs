@@ -383,6 +383,7 @@ impl InlineElement {
 }
 
 pub fn normalise_text_elements(slice: &mut Vec<InlineElement>) {
+    splice_numeric_chains(slice);
     let mut ix = 0;
     for inl in slice.iter_mut() {
         match inl {
@@ -526,6 +527,255 @@ pub fn normalise_text_elements_micro(slice: &mut Vec<MicroNode>) {
             | MicroNode::Formatted(children, _) => normalise_text_elements_micro(children),
             _ => {}
         }
+    }
+}
+
+/// Replaces each [`InlineElement::Numeric`] in `slice` by its joined chain
+/// ([`join_numeric_chain`]), so that the rest of the punctuation pass sees plain nodes.
+fn splice_numeric_chains(slice: &mut Vec<InlineElement>) {
+    let mut ix = 0;
+    while ix < slice.len() {
+        if !matches!(slice[ix], InlineElement::Numeric(_)) {
+            ix += 1;
+            continue;
+        }
+        if let InlineElement::Numeric(chain) = slice.remove(ix) {
+            // The number and its own suffix only: the next node is the number's own sibling.
+            let is_blob = chain_is_blob(&chain);
+            let joined = join_numeric_chain(chain);
+            let n = joined.len();
+            drop(slice.splice(ix..ix, joined));
+            ix += n;
+            if is_blob && n > 0 {
+                keep_space_after_number(slice, ix);
+            }
+        }
+    }
+}
+
+/// citeproc-js drops a space that starts a sibling's prefix and repeats the space that ends the
+/// suffix before it, but not after a number (`downward()`, `!blobIsNumber(child)`,
+/// citeproc_commonjs.js:6236), so `<text variable="issue" suffix=", "/>` and
+/// `<text variable="page" prefix=" s. "/>` give `2,  s. 56`. A group delimiter is another rule
+/// (:6225-6232, without that check), so only a prefix (a [`InlineElement::Micro`]; delimiters are
+/// [`InlineElement::Text`]) is kept. The kept space goes into a node without formatting at
+/// `ix`, which the later steps do not merge with the space before it.
+fn keep_space_after_number(slice: &mut Vec<InlineElement>, ix: usize) {
+    let space = slice[..ix]
+        .last()
+        .and_then(last_text)
+        .and_then(|s| s.chars().next_back())
+        .filter(|&c| smash_trim(c));
+    let Some(space) = space else {
+        return;
+    };
+    let Some(InlineElement::Micro(next)) = slice.get_mut(ix) else {
+        return;
+    };
+    let Some(s) = next.first_mut().and_then(find_string_left_micro) else {
+        return;
+    };
+    if !s.starts_with(space) {
+        return;
+    }
+    *s = s[space.len_utf8()..].into();
+    remove_empty_left(slice, ix);
+    let mut buf = [0u8; 4];
+    slice.insert(
+        ix,
+        InlineElement::Formatted(
+            vec![InlineElement::Text(space.encode_utf8(&mut buf).into())],
+            csl::Formatting::default(),
+        ),
+    );
+}
+
+/// `chain` holds a number and, after it, the suffixes of the nodes that end in it, innermost
+/// first ([`append_suffix`]). citeproc-js keeps the number as a `CSL.NumericBlob` while it moves
+/// punctuation, and never merges a parent's suffix into a child that ends in a number
+/// (`downward()`, `if (!blobEndsInNumber(child))`, citeproc_commonjs.js:6193), so `8` + `:` + `.`
+/// stays `8:.`. Only its duplicate controls run on each suffix, outermost first because
+/// `downward()` works top-first (:6206-6224):
+/// 1. a space that ends the child's suffix and starts the parent's is kept once (:6206, and
+///    `upward()` :6054-6064);
+/// 2. when the child's suffix starts with punctuation or a space and ends with the character the
+///    parent's suffix starts with, the parent's suffix loses its last character (:6209-6219);
+/// 3. a punctuation mark that starts the parent's suffix and repeats the last character of the
+///    nearest non-empty suffix below it, or of the text below it, is dropped (`matchLastChar`,
+///    :5935-5961, :6221-6224).
+///
+/// Before them runs `upward()` (:6054-6064), bottom first: a space that ends a suffix moves to
+/// the start of the parent's suffix, once (`8–93` + `.` + `. ` gives `8–93.` + `.` + ` `, and the
+/// rules then leave `8–93. `). The last suffix's parent lies outside the chain, so an empty slot
+/// stands for it.
+///
+/// Rules 1 and 2 read the child's own suffix, so they do not run against the number itself.
+/// `chain[1]` is the number's own suffix, empty when it has none (`own_suffix_slot` in the
+/// renderer); a group or macro around it adds its own, empty or not (`numeric_group_slot`).
+/// The suffixes are then appended as they are, and the result replaces the `Numeric` in its
+/// parent.
+fn join_numeric_chain(mut chain: Vec<InlineElement>) -> Vec<InlineElement> {
+    chain.push(InlineElement::Micro(Vec::new()));
+    for k in 1..chain.len() - 1 {
+        let (left, right) = chain.split_at_mut(k + 1);
+        if let (InlineElement::Micro(child), InlineElement::Micro(parent)) =
+            (&mut left[k], &mut right[0])
+        {
+            upward_space(child, parent);
+        }
+    }
+    for k in (1..chain.len()).rev() {
+        let (left, right) = chain.split_at_mut(k);
+        let (child_first, child_last) = if k > 1 {
+            let child = &left[k - 1];
+            (
+                first_text(child).and_then(|s| s.chars().next()),
+                last_text(child).and_then(|s| s.chars().next_back()),
+            )
+        } else {
+            (None, None)
+        };
+        let below_last = left
+            .iter()
+            .rev()
+            .filter_map(last_text)
+            .find_map(|s| s.chars().next_back());
+        if let InlineElement::Micro(parent) = &mut right[0] {
+            numeric_suffix_dupes(child_first, child_last, below_last, parent);
+        }
+    }
+    let mut out: Vec<InlineElement> = Vec::with_capacity(chain.len());
+    for el in chain {
+        match el {
+            InlineElement::Micro(suffix) if !out.is_empty() => {
+                if !suffix.is_empty() {
+                    append_numeric_suffix(&mut out, suffix);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The duplicate controls of [`join_numeric_chain`] for one parent suffix: `child_first` and
+/// `child_last` are the ends of the child's suffix (`None` for the number itself), `below_last`
+/// is the last character below the parent's suffix.
+fn numeric_suffix_dupes(
+    child_first: Option<char>,
+    child_last: Option<char>,
+    below_last: Option<char>,
+    parent: &mut Vec<MicroNode>,
+) {
+    if child_last == Some(' ') {
+        if let Some(MicroNode::Text(p)) = parent.first_mut() {
+            if p.starts_with(' ') {
+                p.remove(0);
+            }
+        }
+    }
+    let child_starts_punc_or_space =
+        child_first.map_or(false, |c| is_punc(c) || c == ' ' || c == '\u{a0}');
+    if child_starts_punc_or_space {
+        if let (Some(c), [MicroNode::Text(p)]) = (child_last, parent.as_mut_slice()) {
+            if p.starts_with(c) {
+                p.pop();
+            }
+        }
+    }
+    if let (Some(c), Some(MicroNode::Text(p))) = (below_last, parent.first_mut()) {
+        if is_punc(c) && p.starts_with(c) {
+            p.remove(0);
+        }
+    }
+    parent.retain(|m| !matches!(m, MicroNode::Text(t) if t.is_empty()));
+}
+
+/// Appends one suffix of a number chain to `out` without merging its punctuation. Leading plain
+/// text joins the text before it, so no later step sees a boundary there. When the text before
+/// sits inside formatting and both sides are punctuation, the suffix goes into a node without
+/// formatting, which the later steps do not merge into what precedes it.
+fn append_numeric_suffix(out: &mut Vec<InlineElement>, mut suffix: Vec<MicroNode>) {
+    if let Some(MicroNode::Text(_)) = suffix.first() {
+        let prev = match out.last_mut() {
+            Some(InlineElement::Text(prev)) => Some(prev),
+            Some(InlineElement::Micro(prev_nodes)) => match prev_nodes.last_mut() {
+                Some(MicroNode::Text(prev)) => Some(prev),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(prev) = prev {
+            if let MicroNode::Text(first) = suffix.remove(0) {
+                prev.push_str(&first);
+            }
+            if !suffix.is_empty() {
+                out.push(InlineElement::Micro(suffix));
+            }
+            return;
+        }
+    }
+    let left_punc = out
+        .last()
+        .and_then(last_text)
+        .and_then(|s| s.chars().next_back())
+        .map_or(false, is_punc);
+    let right_punc = suffix
+        .first()
+        .and_then(first_text_micro)
+        .and_then(|s| s.chars().next())
+        .map_or(false, is_punc);
+    if left_punc && right_punc {
+        out.push(InlineElement::Formatted(
+            vec![InlineElement::Micro(suffix)],
+            csl::Formatting::default(),
+        ));
+    } else {
+        out.push(InlineElement::Micro(suffix));
+    }
+}
+
+/// The text `el` ends with, through formatting and numbers. A quote or a link ends in no text.
+fn last_text(el: &InlineElement) -> Option<&str> {
+    match el {
+        InlineElement::Text(s) => Some(s.as_str()),
+        InlineElement::Micro(nodes) => nodes.last().and_then(last_text_micro),
+        InlineElement::Formatted(inner, _)
+        | InlineElement::Div(_, inner)
+        | InlineElement::Numeric(inner) => inner.last().and_then(last_text),
+        InlineElement::Quoted { .. } | InlineElement::Linked(_) => None,
+    }
+}
+
+fn last_text_micro(m: &MicroNode) -> Option<&str> {
+    match m {
+        MicroNode::Text(s) => Some(s.as_str()),
+        MicroNode::Formatted(children, _)
+        | MicroNode::NoCase(children)
+        | MicroNode::NoDecor(children) => children.last().and_then(last_text_micro),
+        MicroNode::Quoted { .. } => None,
+    }
+}
+
+/// The text `el` starts with, through formatting and numbers.
+fn first_text(el: &InlineElement) -> Option<&str> {
+    match el {
+        InlineElement::Text(s) => Some(s.as_str()),
+        InlineElement::Micro(nodes) => nodes.first().and_then(first_text_micro),
+        InlineElement::Formatted(inner, _)
+        | InlineElement::Div(_, inner)
+        | InlineElement::Numeric(inner) => inner.first().and_then(first_text),
+        InlineElement::Quoted { .. } | InlineElement::Linked(_) => None,
+    }
+}
+
+fn first_text_micro(m: &MicroNode) -> Option<&str> {
+    match m {
+        MicroNode::Text(s) => Some(s.as_str()),
+        MicroNode::Formatted(children, _)
+        | MicroNode::NoCase(children)
+        | MicroNode::NoDecor(children) => children.first().and_then(first_text_micro),
+        MicroNode::Quoted { .. } => None,
     }
 }
 
@@ -797,6 +1047,7 @@ fn find_string_left(next: &mut InlineElement) -> Option<&mut String> {
         InlineElement::Text(ref mut string) => Some(string),
         InlineElement::Micro(ref mut micros) => micros.first_mut().and_then(find_string_left_micro),
         InlineElement::Quoted { .. } => None,
+        InlineElement::Numeric(children) => children.first_mut().and_then(find_string_left),
         _ => None,
     }
 }
@@ -810,6 +1061,7 @@ fn find_string_right_f(next: &mut InlineElement) -> Option<&mut String> {
         }
         InlineElement::Formatted(children, _) => children.last_mut().and_then(find_string_right_f),
         InlineElement::Quoted { .. } => None,
+        InlineElement::Numeric(children) => children.last_mut().and_then(find_string_right_f),
         _ => None,
     }
 }
@@ -845,16 +1097,28 @@ fn find_string_right_unformatted(el: &mut InlineElement) -> Option<&mut String> 
 /// 2. When a display div ends with a space (`' '` or `'\u{a0}'`) and the immediately following
 ///    display div starts with the exact same space (e.g. `din-1505-2-alphanumeric`:
 ///    `[Data18] ` + ` Data Protection...`), strip the duplicate leading space from the right div.
+///    `downward()` drops it only when the left node is no number (`!blobIsNumber(child)`,
+///    citeproc_commonjs.js:6236): a left margin that holds just a `citation-number` keeps both
+///    spaces (`american-journal-of-plant-sciences`: `32 ` + ` (2018) Data Protection...`).
 fn migrate_leftward_across_div_pair(
     left: &mut Vec<InlineElement>,
     right: &mut Vec<InlineElement>,
 ) {
     // Strip duplicate leading space on right div if left div ends with the same space.
-    let left_trailing_space = left
-        .last_mut()
-        .and_then(find_string_right_unformatted)
-        .and_then(|s| s.chars().rev().next())
-        .filter(|&c| smash_trim(c));
+    let left_trailing_space = (if is_numeric_blob(left) {
+        None
+    } else {
+        match left.last_mut() {
+            Some(InlineElement::Numeric(chain)) => chain
+                .iter()
+                .rev()
+                .filter_map(last_text)
+                .find_map(|s| s.chars().next_back()),
+            Some(el) => find_string_right_unformatted(el).and_then(|s| s.chars().next_back()),
+            None => None,
+        }
+    })
+    .filter(|&c| smash_trim(c));
     if let Some(l_space) = left_trailing_space {
         if let Some(s2) = right.first_mut().and_then(find_string_left) {
             if s2.starts_with(l_space) {
@@ -870,11 +1134,60 @@ fn migrate_leftward_across_div_pair(
     remove_empty_left(right, 0);
 }
 
+/// citeproc-js's `blobIsNumber` (citeproc_commonjs.js:5866-5868) for the contents of a display
+/// node: one number chain that no group or macro wraps ([`chain_is_blob`]), maybe after its own
+/// prefix (which citeproc-js keeps on the `CSL.NumericBlob`).
+fn is_numeric_blob(els: &[InlineElement]) -> bool {
+    match els {
+        [InlineElement::Numeric(chain)] | [InlineElement::Micro(_), InlineElement::Numeric(chain)] => {
+            chain_is_blob(chain)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the node that ends in this number chain is the number itself (`blobIsNumber`,
+/// citeproc_commonjs.js:5866-5868): the chain holds the number and at most its own suffix. A
+/// group or macro that wraps it adds a suffix entry ([`numeric_group_slot`]), and a decorated
+/// group around it starts the chain with that group.
+fn chain_is_blob(chain: &[InlineElement]) -> bool {
+    chain.len() <= 2
+        && !matches!(chain.first(), Some(InlineElement::Formatted(inner, _)) if ends_in_numeric(inner))
+}
+
+/// `upward()` for one suffix of a number chain (citeproc_commonjs.js:6054-6064): a space that
+/// ends `child` moves to the start of `parent`, unless `parent` already starts with one.
+fn upward_space(child: &mut Vec<MicroNode>, parent: &mut Vec<MicroNode>) {
+    let Some(MicroNode::Text(c)) = child.last_mut() else {
+        return;
+    };
+    if !c.ends_with(' ') {
+        return;
+    }
+    c.pop();
+    if c.is_empty() {
+        child.pop();
+    }
+    match parent.first_mut() {
+        Some(MicroNode::Text(p)) if p.starts_with(' ') => {}
+        Some(MicroNode::Text(p)) => p.insert(0, ' '),
+        _ => parent.insert(0, MicroNode::Text(" ".into())),
+    }
+}
+
 fn migrate_leftward_punc_into_div_str(left: &mut Vec<InlineElement>, s2: &mut String) {
     let p = match s2.chars().next() {
         Some(ch) if is_punc(ch) => ch,
         _ => return,
     };
+    if ends_in_numeric(left) {
+        // `leftward()` moves the mark into the display node's suffix (citeproc_commonjs.js:6107-6111),
+        // and `downward()` then leaves it unmerged after the number the node ends in (:6193).
+        let mut buf = [0u8; 4];
+        append_suffix(left, vec![MicroNode::Text(p.encode_utf8(&mut buf).into())]);
+        s2.remove(0);
+        return;
+    }
     if let Some(s1) = left.last_mut().and_then(find_string_right_unformatted) {
         if s1.is_empty() {
             return;
@@ -1231,7 +1544,8 @@ fn last_string(is: &mut [InlineElement]) -> Option<&mut String> {
         InlineElement::Micro(micros) => last_string_micro(micros),
         InlineElement::Quoted { inlines, .. }
         | InlineElement::Div(_, inlines)
-        | InlineElement::Formatted(inlines, _) => last_string(inlines),
+        | InlineElement::Formatted(inlines, _)
+        | InlineElement::Numeric(inlines) => last_string(inlines),
         InlineElement::Text(string) => Some(string),
         _ => None,
     })
@@ -1247,16 +1561,95 @@ fn last_string_micro(ms: &mut [MicroNode]) -> Option<&mut String> {
     })
 }
 
+/// Puts a node's prefix before its content. citeproc-js never merges a prefix with the first
+/// child under it: `upward()` moves the first character of a first child's prefix up only into an
+/// empty prefix (citeproc_commonjs.js:6047-6052), and `leftward()` and `downward()` merge a
+/// suffix with what follows it, never a prefix (:6097-6116, :6233-6243). So a group
+/// `prefix=";"` over `<text variable="page" prefix=":"/>` gives `;:A4`. Only a space that ends
+/// the prefix and starts the child's prefix is kept once (:6043-6046).
+///
+/// When the two sides would otherwise merge (two punctuation marks, or two spaces), the
+/// prefix's text takes the content's leading text, so that no later step sees the boundary.
+pub fn prepend_prefix(
+    mut prefix: Vec<InlineElement>,
+    mut content: Vec<InlineElement>,
+) -> Vec<InlineElement> {
+    if let (Some(InlineElement::Micro(pnodes)), Some(first)) =
+        (prefix.last_mut(), content.first_mut())
+    {
+        if let (Some(MicroNode::Text(ptext)), Some(ctext)) =
+            (pnodes.last_mut(), first_plain_text(first))
+        {
+            match (ptext.chars().next_back(), ctext.chars().next()) {
+                (Some(' '), Some(' ')) => {
+                    ctext.remove(0);
+                }
+                (Some(a), Some(b)) if is_punc(a) && is_punc(b) => {
+                    ptext.push_str(ctext.as_str());
+                    ctext.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+    remove_empty_left(&mut content, 0);
+    prefix.extend(content);
+    prefix
+}
+
+/// The text `el` starts with, outside any formatting.
+fn first_plain_text(el: &mut InlineElement) -> Option<&mut String> {
+    match el {
+        InlineElement::Text(s) => Some(s),
+        InlineElement::Micro(nodes) => match nodes.first_mut() {
+            Some(MicroNode::Text(s)) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Adds the suffix of a node to its content. A suffix of content that ends in a number
+/// ([`ends_in_numeric`]) joins the number's [`InlineElement::Numeric`] chain, so that it does
+/// not merge its punctuation into the number's suffixes (see [`join_numeric_chain`]).
+/// Other punctuation moves happen later; nothing is merged here while the inlines could still
+/// be turned into disamb tokens.
 pub fn append_suffix(pre_and_content: &mut Vec<InlineElement>, suffix: Vec<MicroNode>) {
-    // if let Some(last) = pre_and_content.last_mut() {
-    //     // Must be followed by some text
-    //     if let Some(string) = suffix.first_mut().and_then(find_string_left_micro) {
-    //         move_around_quote(last, string);
-    //     }
-    // }
-    // Do punctuation moves later; simply avoid doing anything while the inlines could still be
-    // turned into disamb tokens
+    if ends_in_numeric(pre_and_content) {
+        if let Some(last) = pre_and_content.pop() {
+            let chain = match last {
+                InlineElement::Numeric(mut chain) => {
+                    chain.push(InlineElement::Micro(suffix));
+                    chain
+                }
+                // A formatted node that ends in a number: its formatting stays on it, and the
+                // suffix follows it inside a new chain.
+                last => vec![last, InlineElement::Micro(suffix)],
+            };
+            pre_and_content.push(InlineElement::Numeric(chain));
+            return;
+        }
+    }
     pre_and_content.push(InlineElement::Micro(suffix));
+}
+
+/// Whether `els` ends in a number chain, through formatting: citeproc-js's `blobEndsInNumber`
+/// (citeproc_commonjs.js:5870-5880) follows the last child whatever its decorations. Quotes and
+/// display divs are not followed: their own punctuation steps need the suffix next to them.
+fn ends_in_numeric(els: &[InlineElement]) -> bool {
+    match els.last() {
+        Some(InlineElement::Numeric(_)) => true,
+        Some(InlineElement::Formatted(inner, _)) => ends_in_numeric(inner),
+        _ => false,
+    }
+}
+
+/// Records a group's empty suffix in the number chain its output ends in (see
+/// [`join_numeric_chain`] and [`chain_is_blob`]). Output that ends in no number is left as it is.
+pub fn numeric_group_slot(els: &mut Vec<InlineElement>) {
+    if ends_in_numeric(els) {
+        append_suffix(els, Vec::new());
+    }
 }
 
 /// From `punctuation_FullMontyQuotesIn.txt`
@@ -1427,6 +1820,8 @@ pub fn ends_with_full_stop(els: &[InlineElement], top: bool) -> bool {
         InlineElement::Formatted(inlines, _) | InlineElement::Quoted { inlines, .. } => {
             ends_with_full_stop(inlines, false)
         }
+        // A number chain stands in for the nodes it holds, which used to sit at this level.
+        InlineElement::Numeric(inlines) => ends_with_full_stop(inlines, top),
         InlineElement::Div(..) | InlineElement::Linked(_) => true,
 
         InlineElement::Micro(micros) => {
@@ -1508,5 +1903,106 @@ mod non_ascii_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    use super::*;
+    use csl::DisplayMode;
+
+    fn text(s: &str) -> InlineElement {
+        InlineElement::Micro(vec![MicroNode::Text(s.into())])
+    }
+
+    fn margins(left: Vec<InlineElement>) -> Option<String> {
+        let mut nodes = vec![
+            InlineElement::Div(DisplayMode::LeftMargin, left),
+            InlineElement::Div(DisplayMode::RightInline, vec![text(" (2018) Data")]),
+        ];
+        normalise_text_elements(&mut nodes);
+        first_text(&nodes[1]).map(String::from)
+    }
+
+    /// `downward()` drops the space of a right-inline that repeats the left margin's, but not
+    /// after a number (`!blobIsNumber(child)`, citeproc_commonjs.js:6236). citeproc-js 1.4.63:
+    /// american-journal-of-plant-sciences `32 </div><div class="csl-right-inline"> (2018) Data`,
+    /// din-1505-2-alphanumeric `[Data18] </div><div class="csl-right-inline">Data`.
+    #[test]
+    fn number_left_margin_keeps_the_right_inline_space() {
+        let number = InlineElement::Numeric(vec![InlineElement::Text("32".into()), text(" ")]);
+        assert_eq!(margins(vec![number]).as_deref(), Some(" (2018) Data"));
+        assert_eq!(margins(vec![text("[Data18] ")]).as_deref(), Some("(2018) Data"));
+    }
+
+    /// `<text variable="issue" suffix=", "/>` then `<text variable="page" prefix=" s. "/>`:
+    /// citeproc-js 1.4.63 renders alkoholizmus-a-drogove-zavislosti as `2,  s. 56–64`.
+    #[test]
+    fn space_after_number_suffix_is_kept() {
+        use crate::output::OutputFormat;
+        let nodes = vec![
+            InlineElement::Numeric(vec![InlineElement::Text("2".into()), text(", ")]),
+            text(" s. 56"),
+        ];
+        let out = super::super::Markup::plain().output(nodes, false);
+        assert_eq!(out.as_str(), "2,  s. 56");
+    }
+
+    fn plain(nodes: Vec<InlineElement>) -> String {
+        use crate::output::OutputFormat;
+        super::super::Markup::plain().output(nodes, false)
+    }
+
+    fn number(n: &str) -> Vec<InlineElement> {
+        vec![InlineElement::Numeric(vec![InlineElement::Text(n.into())])]
+    }
+
+    fn suffix(s: &str) -> Vec<MicroNode> {
+        vec![MicroNode::Text(s.into())]
+    }
+
+    /// bulletin-of-marine-science: `<group suffix=". ">` over `<text variable="page"
+    /// suffix="."/>`. `upward()` moves the group's space up first (citeproc_commonjs.js:6054-6064),
+    /// then `downward()` empties the group's `.` (:6215-6218). citeproc-js 1.4.63:
+    /// `Adolescent Health 3: 86–93. </div>`.
+    #[test]
+    fn trailing_space_of_a_group_after_a_number_is_kept() {
+        let mut b = number("86–93");
+        append_suffix(&mut b, suffix("."));
+        append_suffix(&mut b, suffix(". "));
+        let mut nodes = vec![text("Adolescent Health 3: ")];
+        nodes.extend(b);
+        assert_eq!(plain(nodes).as_str(), "Adolescent Health 3: 86–93. ");
+    }
+
+    /// archaeonautica: the macro `page-bib` (`<group delimiter="&#160;" suffix=".">` over the
+    /// page) inside `<group suffix=".&#9;">`. The macro group's empty suffix sits between the two
+    /// (citeproc_commonjs.js:2928-2961), so `matchLastChar` (:5935-5961) drops the `.` of `.\t`.
+    /// citeproc-js 1.4.63: `Il Mulino, p.\u{a0}73–96.\t</div>`.
+    #[test]
+    fn macro_between_number_and_group_suffix() {
+        let mut b = number("73–96");
+        append_suffix(&mut b, Vec::new());
+        append_suffix(&mut b, suffix("."));
+        numeric_group_slot(&mut b);
+        append_suffix(&mut b, suffix(".\t"));
+        let mut nodes = vec![text("Il Mulino, p.\u{a0}")];
+        nodes.extend(b);
+        assert_eq!(plain(nodes).as_str(), "Il Mulino, p.\u{a0}73–96.\t");
+    }
+
+    /// gost-r-7-0-5-2008-numeric-alphabetical: `<text macro="citation-number"/>` (the macro
+    /// holds `<text variable="citation-number" suffix=". "/>`), then `<text macro="title"
+    /// prefix=" "/>`. The macro's two groups make the left sibling no lone number
+    /// (`blobIsNumber`, citeproc_commonjs.js:5866-5868), so `downward()` drops the repeated
+    /// space (:6236-6242). citeproc-js 1.4.63: `47. Smith v Jones`.
+    #[test]
+    fn space_after_a_number_in_a_macro_is_dropped() {
+        let mut nodes = number("47");
+        append_suffix(&mut nodes, suffix(". "));
+        numeric_group_slot(&mut nodes);
+        nodes.push(text(" "));
+        nodes.push(text("Smith v Jones"));
+        assert_eq!(plain(nodes).as_str(), "47. Smith v Jones");
     }
 }

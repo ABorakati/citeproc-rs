@@ -79,6 +79,12 @@ pub enum InlineElement {
     Text(String),
     Linked(Link),
     Div(DisplayMode, Vec<InlineElement>),
+    /// A number that citeproc-js keeps as a `CSL.NumericBlob` while it moves punctuation, followed
+    /// by the suffixes of the nodes that end in it (the number's own first). It renders no markup.
+    /// `move_punctuation::append_suffix` adds the suffixes, and the punctuation pass joins them
+    /// without merging and splices the result into its parent
+    /// (`move_punctuation::join_numeric_chain`).
+    Numeric(Vec<InlineElement>),
 }
 
 impl InlineElement {}
@@ -221,6 +227,19 @@ impl OutputFormat for Markup {
     }
 
     #[inline]
+    fn numeric_blob(&self, b: Self::Build) -> Self::Build {
+        if b.is_empty() {
+            return b;
+        }
+        vec![InlineElement::Numeric(b)]
+    }
+
+    #[inline]
+    fn numeric_group_slot(&self, b: &mut Self::Build) {
+        move_punctuation::numeric_group_slot(b);
+    }
+
+    #[inline]
     fn link(&self, link: Link) -> Self::Build {
         vec![InlineElement::Linked(link)]
     }
@@ -280,6 +299,11 @@ impl OutputFormat for Markup {
         let suffix = MicroNode::parse(suffix, &IngestOptions::for_affixes());
         use self::move_punctuation::append_suffix;
         append_suffix(pre_and_content, suffix);
+    }
+
+    #[inline]
+    fn prefixed(&self, prefix: Self::Build, b: Self::Build) -> Self::Build {
+        move_punctuation::prepend_prefix(prefix, b)
     }
 
     #[inline]
@@ -507,9 +531,10 @@ pub trait MarkupWriter {
             len += match inline {
                 Text(text) => self.escaped_len(text),
                 Micro(micros) => self.micros_text_len(micros),
-                Formatted(inner, _) | Div(_, inner) | Quoted { inlines: inner, .. } => {
-                    self.escaped_text_len(inner)
-                }
+                Formatted(inner, _)
+                | Div(_, inner)
+                | Quoted { inlines: inner, .. }
+                | Numeric(inner) => self.escaped_text_len(inner),
                 Linked(link) => {
                     self.buf().clear();
                     self.write_link("", link, "", "", FormatOptions { link_anchors: false });
@@ -570,7 +595,7 @@ fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<Format
 fn find_left_margin(inlines: &[InlineElement]) -> Option<&[InlineElement]> {
     inlines.iter().find_map(|inline| match inline {
         Div(DisplayMode::LeftMargin, inner) => Some(inner.as_slice()),
-        Div(_, inner) | Formatted(inner, _) | Quoted { inlines: inner, .. } => {
+        Div(_, inner) | Formatted(inner, _) | Quoted { inlines: inner, .. } | Numeric(inner) => {
             find_left_margin(inner)
         }
         Micro(_) | Text(_) | Linked(_) => None,

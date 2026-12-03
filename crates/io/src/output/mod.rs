@@ -176,6 +176,21 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
 
     fn quoted(&self, b: Self::Build, quotes: LocalizedQuotes) -> Self::Build;
 
+    /// Marks `b` as a number that citeproc-js renders as a `CSL.NumericBlob` with a numeric
+    /// `num` (`CSL.Util.outputNumericField`, citeproc_commonjs.js:20921-20926). Its punctuation
+    /// pass never merges an ancestor's suffix into a node that ends in such a number
+    /// (`downward()`, `blobEndsInNumber`, :6193). Call it on the formatted content, before the
+    /// affixes are added. The default leaves `b` as it is.
+    fn numeric_blob(&self, b: Self::Build) -> Self::Build {
+        b
+    }
+
+    /// Called on a group's output: when it ends in a number marked by
+    /// [`numeric_blob`](Self::numeric_blob), records the group's own empty suffix there, so that
+    /// the number's suffixes and its ancestors' stay apart in citeproc-js's order. The default
+    /// does nothing.
+    fn numeric_group_slot(&self, _b: &mut Self::Build) {}
+
     #[inline]
     fn affixed(&self, b: Self::Build, affixes: Option<&Affixes>) -> Self::Build {
         self.affixed_quoted(b, affixes, None)
@@ -187,7 +202,6 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
         affixes: Option<&Affixes>,
         quotes: Option<LocalizedQuotes>,
     ) -> Self::Build {
-        use std::iter::once;
         let b = if let Some(lq) = quotes {
             self.quoted(b, lq)
         } else {
@@ -195,7 +209,7 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
         };
         let mut pre_and_content = if let Some(prefix) = affixes.as_ref().map(|a| &a.prefix) {
             if !prefix.is_empty() {
-                self.seq(once(self.ingest(prefix, &IngestOptions::for_affixes())).chain(once(b)))
+                self.prefixed(self.ingest(prefix, &IngestOptions::for_affixes()), b)
             } else {
                 b
             }
@@ -211,6 +225,12 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
     }
 
     fn append_suffix(&self, pre_and_content: &mut Self::Build, suffix: &str);
+
+    /// Puts an ingested prefix before `b`. The default concatenates them.
+    #[inline]
+    fn prefixed(&self, prefix: Self::Build, b: Self::Build) -> Self::Build {
+        self.seq(std::iter::once(prefix).chain(std::iter::once(b)))
+    }
     fn ends_with_full_stop(&self, build: &Self::Build) -> bool;
 
     fn apply_text_case(&self, mutable: &mut Self::Build, options: &IngestOptions);

@@ -102,6 +102,9 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
             Micro(micros) => {
                 self.write_micros(micros, trim_start);
             }
+            Numeric(inlines) => {
+                self.write_inlines(inlines, trim_start);
+            }
             Formatted(inlines, formatting) => {
                 self.stack_formats(inlines, *formatting, None);
             }

@@ -138,6 +138,11 @@ fn flip_flop(
             Ok(InlineElement::Div(dm, nodes))
         }
 
+        InlineElement::Numeric(ref inlines) => {
+            let nodes = state.flip_flop_inlines(inlines);
+            Ok(InlineElement::Numeric(nodes))
+        }
+
         InlineElement::Text(ref string) if string.is_empty() => Err(vec![]),
 
         _ => Ok(inline.clone()),
@@ -385,7 +390,8 @@ fn flip_flop_parens_inlines_with_state(
             | InlineElement::Quoted {
                 inlines: children, ..
             }
-            | InlineElement::Div(_, children) => {
+            | InlineElement::Div(_, children)
+            | InlineElement::Numeric(children) => {
                 flip_flop_parens_inlines_with_state(children, state)
             }
             InlineElement::Linked(_) => {}

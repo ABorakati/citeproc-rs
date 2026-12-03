@@ -133,7 +133,7 @@ fn collect_inline_chunks<'a>(
             InlineElement::Micro(micros) => {
                 collect_micro_chunks(micros, protected, quote_depth, chunks, writable);
             }
-            InlineElement::Div(_, content) => {
+            InlineElement::Div(_, content) | InlineElement::Numeric(content) => {
                 collect_inline_chunks(content, protected, quote_depth, chunks, writable);
             }
             InlineElement::Formatted(content, formatting) => {
@@ -184,7 +184,9 @@ fn write_back_inline_chunks(
             InlineElement::Micro(micros) => {
                 seen_word = write_back_micro_chunks(micros, protected, iter) || seen_word;
             }
-            InlineElement::Div(_, content) | InlineElement::Quoted { inlines: content, .. } => {
+            InlineElement::Div(_, content)
+            | InlineElement::Quoted { inlines: content, .. }
+            | InlineElement::Numeric(content) => {
                 seen_word = write_back_inline_chunks(content, protected, iter) || seen_word;
             }
             InlineElement::Formatted(content, formatting) => {
@@ -360,7 +362,8 @@ fn any_inlines<F: Fn(&str) -> bool + Copy>(f: F, invert: bool, inlines: &[Inline
         InlineElement::Micro(micros) => any_micros(f, invert, micros.as_ref()),
         InlineElement::Quoted { inlines, .. }
         | InlineElement::Div(_, inlines)
-        | InlineElement::Formatted(inlines, _) => any_inlines(f, invert, inlines.as_ref()) ^ invert,
+        | InlineElement::Formatted(inlines, _)
+        | InlineElement::Numeric(inlines) => any_inlines(f, invert, inlines.as_ref()) ^ invert,
         InlineElement::Linked(_) => false,
     }) ^ invert
 }

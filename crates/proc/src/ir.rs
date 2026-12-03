@@ -120,6 +120,10 @@ pub struct IrSeq {
     /// top-level `<layout>` element rendered empty so `split_first_field` still wraps the
     /// remaining elements in `csl-right-inline`.
     pub first_field_empty: bool,
+    /// The seq of a `<text macro="..."/>`. citeproc-js wraps a macro in two groups (the
+    /// `cs:text` wrapper and the macro group, `CSL.expandMacro`, citeproc_commonjs.js:2928-2961
+    /// and :2988-3004), so its punctuation pass never sees the macro's content as a lone child.
+    pub is_macro: bool,
 }
 
 impl fmt::Debug for IrSeq {
@@ -128,7 +132,7 @@ impl fmt::Debug for IrSeq {
         let Self {
             formatting, affixes, delimiter, display, quotes,
             text_case, is_english, locale, strip_periods,
-            dropped_gv, should_inherit_delim, is_layout, first_field_empty,
+            dropped_gv, should_inherit_delim, is_layout, first_field_empty, is_macro,
         } = self;
         let mut f = f.debug_struct("IrSeq");
         if formatting.is_some() { f.field("formatting", &formatting); }
@@ -144,6 +148,7 @@ impl fmt::Debug for IrSeq {
         if *should_inherit_delim { f.field("should_inherit_delim", &should_inherit_delim); }
         if *is_layout { f.field("is_layout", &is_layout); }
         if *first_field_empty { f.field("first_field_empty", &first_field_empty); }
+        if *is_macro { f.field("is_macro", &is_macro); }
         f.finish()
     }
 }
@@ -540,6 +545,7 @@ impl IrSeq {
             should_inherit_delim,
             is_layout: _,
             first_field_empty: _,
+            is_macro,
         } = *self;
         let delim_opt = override_delim
             .filter(|_| should_inherit_delim)
@@ -551,6 +557,7 @@ impl IrSeq {
         if xs.is_empty() {
             return None;
         }
+        let child_count = xs.len();
         let delim_raw = delim_opt.unwrap_or("");
         let delim = crate::renderer::decode_xml_numeric_entities(delim_raw);
         let mut grp = fmt.group(xs, delim.as_ref(), formatting);
@@ -565,8 +572,25 @@ impl IrSeq {
                 },
             );
         }
+        // citeproc-js keeps a group as its own blob (a choose branch makes none). Unless it holds
+        // just one child, a number it ends in is no longer a lone number for its siblings
+        // (`blobIsNumber`, citeproc_commonjs.js:5866-5868), and its suffix, empty or not, sits
+        // between the number's suffixes and its parents' (`downward()`, :6206-6224). A macro adds
+        // the macro group under the `cs:text` wrapper that carries the affixes (:2928-2961).
+        if is_macro && !should_inherit_delim {
+            fmt.numeric_group_slot(&mut grp);
+        }
         let decoded_af = crate::renderer::decode_affixes(affixes.as_ref());
-        let grp = fmt.affixed_quoted(grp, decoded_af.as_deref(), quotes.clone());
+        let mut grp = fmt.affixed_quoted(grp, decoded_af.as_deref(), quotes.clone());
+        let has_suffix = decoded_af.as_deref().map_or(false, |a| !a.suffix.is_empty());
+        if !is_macro
+            && !should_inherit_delim
+            && quotes.is_none()
+            && !has_suffix
+            && child_count > 1
+        {
+            fmt.numeric_group_slot(&mut grp);
+        }
         // TODO: pass in_bibliography from ctx
         let grp = fmt.with_display(grp, display, true);
         Some(grp)
@@ -602,6 +626,7 @@ impl IrSeq {
             should_inherit_delim,
             is_layout: _,
             first_field_empty: _,
+            is_macro: _,
         } = *self;
         let delimiter = override_delim
             .filter(|_| should_inherit_delim)
