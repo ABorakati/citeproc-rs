@@ -7,7 +7,6 @@
 //! div, not inside it. Zotero's Word output, built from that string, ends with the same space.
 
 use super::*;
-use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -53,23 +52,6 @@ fn engine_bibliography(style_xml: &str, format: &str) -> Bib {
     }
 }
 
-/// citeproc-js ends RTF control words with `{}` (`{\i{}x`, `\u8211{}1`), citeproc-rs with a space
-/// (`{\i x`, `\u8211 1`), and citeproc-rs also wraps `vertical-align: baseline` in a `{\nosupersub }`
-/// group that citeproc-js leaves out. Neither difference is whitespace in the document, so
-/// the comparison removes it and still checks every other byte, including each `\r\n` and space.
-fn normalize_rtf(rtf: &str) -> String {
-    let baseline = Regex::new(r"\{\\nosupersub ([^{}]*)\}").unwrap();
-    baseline.replace_all(&rtf.replace("{}", " "), "$1").into_owned()
-}
-
-fn same_format(format: &str, s: &str) -> String {
-    if format == "rtf" {
-        normalize_rtf(s)
-    } else {
-        s.to_owned()
-    }
-}
-
 fn style_files(group: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = std::fs::read_dir(format!("{DIR}/{group}"))
         .unwrap()
@@ -104,11 +86,7 @@ fn bibliography_entries_match_citeproc_js_in_html_text_and_rtf() {
                 assert_eq!(rs.bibend, js_end, "{group}/{style} {format}: bibend");
                 assert_eq!(rs.entries.len(), js_entries.len(), "{group}/{style} {format}: entry count");
                 for (i, (rs_entry, js_entry)) in rs.entries.iter().zip(&js_entries).enumerate() {
-                    assert_eq!(
-                        same_format(format, rs_entry),
-                        same_format(format, js_entry),
-                        "{group}/{style} {format}: entry {i}"
-                    );
+                    assert_eq!(rs_entry, js_entry, "{group}/{style} {format}: entry {i}");
                     checked += 1;
                 }
             }

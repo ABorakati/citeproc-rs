@@ -5,7 +5,8 @@ format: rtf
 # a unicode-capable word processor as they all should be by now
 # {} afterwards is not technically necessary, but helps in case
 # you have decimal digits right afterward in the input
-result: 'Hello \uc0\u10084 ; Hello \uc0\u55357 \uc0\u56489 ; tab \tab  after'
+# (citeproc-js `text_escape`, citeproc_commonjs.js:22383-22396)
+result: 'Hello \uc0\u10084{}; Hello \uc0\u55357{}\uc0\u56489{}; tab \tab{} after'
 
 input:
   - id: ITEM-1

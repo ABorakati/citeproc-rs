@@ -8,17 +8,9 @@
 //! the div's own suffix, and lands after the closing tag. Only one space leaves; the others stay.
 
 use super::*;
-use regex::Regex;
 use serde_json::Value;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/display-trailing-space");
-
-/// citeproc-js ends RTF control words with `{}`, citeproc-rs with a space, and citeproc-rs wraps
-/// `vertical-align: baseline` in a `{\nosupersub }` group. Neither is whitespace in the document.
-fn normalize_rtf(rtf: &str) -> String {
-    let baseline = Regex::new(r"\{\\nosupersub ([^{}]*)\}").unwrap();
-    baseline.replace_all(&rtf.replace("{}", " "), "$1").into_owned()
-}
 
 fn engine_entries(style_xml: &str, item: &Value, format: &str) -> Vec<String> {
     let cache = ZincCiteCache::new();
@@ -53,12 +45,7 @@ fn mismatches(gap: bool) -> (usize, Vec<String>) {
                 .map(|e| e.as_str().unwrap().to_owned())
                 .collect();
             let rs = engine_entries(case["style"].as_str().unwrap(), &file["item"], format);
-            let norm = |v: &[String]| -> Vec<String> {
-                v.iter()
-                    .map(|s| if format == "rtf" { normalize_rtf(s) } else { s.clone() })
-                    .collect()
-            };
-            if norm(&js) != norm(&rs) {
+            if js != rs {
                 bad.push(format!("{name} [{format}]\n    js {js:?}\n    rs {rs:?}"));
             }
         }

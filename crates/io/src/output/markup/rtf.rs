@@ -59,93 +59,114 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
     }
 }
 
+/// The decorations of `CSL.Output.Formats.prototype.rtf` (citeproc_commonjs.js:22376-22443), each as
+/// the text before and after `%%STRING%%`. A `false` entry of citeproc-js (`@font-weight/light`,
+/// `@text-decoration/none`, `@vertical-align/baseline`) is an empty pair: no decoration at all.
 impl FormatCmd {
     fn rtf_tags(self) -> (&'static str, &'static str) {
         use super::FormatCmd::*;
         match self {
-            DisplayBlock => ("\\line ", "\\line\r\n"),
+            // JS:22428 `@display/block`
+            DisplayBlock => ("\\line{}", "\\line\r\n"),
+            // JS:22443-22445 `@display/indent`
             DisplayIndent => ("\n\\tab ", "\\line\r\n"),
+            // JS:22437-22439 `@display/left-margin`
             DisplayLeftMargin => ("", "\\tab "),
+            // JS:22440-22442 `@display/right-inline`
             DisplayRightInline => ("", "\r\n"),
 
-            FontStyleItalic => ("{\\i ", "}"),
-            FontStyleOblique => ("{\\i ", "}"),
-            FontStyleNormal => ("{\\i0 ", "}"),
+            // JS:22398, :22400 `@font-style/italic`, `@font-style/oblique`
+            FontStyleItalic => ("{\\i{}", "}"),
+            FontStyleOblique => ("{\\i{}", "}"),
+            // JS:22399
+            FontStyleNormal => ("{\\i0{}", "}"),
 
-            FontWeightBold => ("{\\b ", "}"),
-            FontWeightNormal => ("{\\b0 ", "}"),
-
-            // Not supported in RTF (citeproc-js: `"@font-weight/light": false`)
+            // JS:22403-22404
+            FontWeightBold => ("{\\b{}", "}"),
+            FontWeightNormal => ("{\\b0{}", "}"),
+            // JS:22405 `"@font-weight/light": false`
             FontWeightLight => ("", ""),
 
+            // JS:22401-22402: small-caps has a space where the other control words have `{}`
             FontVariantSmallCaps => ("{\\scaps ", "}"),
-            FontVariantNormal => ("{\\scaps0 ", "}"),
+            FontVariantNormal => ("{\\scaps0{}", "}"),
 
-            TextDecorationUnderline => ("{\\ul ", "}"),
-            TextDecorationNone => ("{\\ul0 ", "}"),
+            // JS:22406-22407 `"@text-decoration/none": false`
+            TextDecorationUnderline => ("{\\ul{}", "}"),
+            TextDecorationNone => ("", ""),
 
-            VerticalAlignmentSuperscript => ("{\\super ", "}"),
-            VerticalAlignmentSubscript => ("{\\sub ", "}"),
-            VerticalAlignmentBaseline => ("{\\nosupersub ", "}"),
+            // JS:22409-22410: a control word and `\nosupersub{}`, no group
+            VerticalAlignmentSuperscript => ("\\super ", "\\nosupersub{}"),
+            VerticalAlignmentSubscript => ("\\sub ", "\\nosupersub{}"),
+            // JS:22408 `"@vertical-align/baseline": false`
+            VerticalAlignmentBaseline => ("", ""),
         }
     }
 }
 
-use nom::{bytes::complete as nbc, character::complete::anychar, IResult, Parser};
-
-enum Encodable<'a> {
-    Chunk(&'a str),
-    Esc(&'static str),
-    Unicode(char),
-}
-
-/// Try to gobble up as many non-escaping characters as possible.
-fn scan_encodable<'a>(remain: &'a str) -> IResult<&'a str, Encodable<'a>> {
-    nbc::take_till1(|x| match x {
-        '\\' | '{' | '}' | '\n' | '\t' => true,
-        '\x20'..='\x7e' => false,
-        _ => true,
-    })
-    .map(Encodable::Chunk)
-    .or(nbc::tag("\\").map(|_| Encodable::Esc("\\\\")))
-    .or(nbc::tag("{").map(|_| Encodable::Esc("\\{")))
-    .or(nbc::tag("}").map(|_| Encodable::Esc("\\}")))
-    .or(nbc::tag("\t").map(|_| Encodable::Esc("\\tab ")))
-    .or(nbc::tag("\n").map(|_| Encodable::Esc("\\line ")))
-    .or(anychar.map(Encodable::Unicode))
-    .parse(remain)
+/// `\uc0\uN{}` for each UTF-16 code unit of `c` (JS:22393-22394, a regexp over code units).
+fn write_unicode_escape(f: &mut fmt::Formatter, c: char) -> fmt::Result {
+    let mut utf16_buffer = [0; 2];
+    // The spec says 'most control words' accept signed 16-bit, but Word and TextEdit both produce
+    // unsigned 16-bit, and even convert signed to unsigned when saving. citeproc-js does this too
+    // (`charCodeAt`).
+    for &unit in c.encode_utf16(&mut utf16_buffer).iter() {
+        write!(f, "\\uc0\\u{}{{}}", unit)?;
+    }
+    Ok(())
 }
 
 struct RtfEscaper<'a>(&'a str);
 
+/// `CSL.Output.Formats.rtf.text_escape` (JS:22383-22396), one character at a time. The four
+/// replacements of citeproc-js touch disjoint characters, so their order does not matter:
+///
+/// 1. `\`, `{` and `}` get a backslash;
+/// 2. a character of `CSL.SUPERSCRIPTS_REGEXP` becomes `\super X\nosupersub{}`, X being escaped by
+///    step 3 like any other text;
+/// 3. `[\u007F-\uFFFF]` becomes `\uc0\uN{}` per UTF-16 code unit;
+/// 4. a tab becomes `\tab{}`.
+///
+/// Newlines and the other ASCII control characters are left alone.
 impl fmt::Display for RtfEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut utf16_buffer = [0; 2];
-        let mut remain = self.0;
-        while let Ok((rest, chunk)) = scan_encodable(remain) {
-            remain = rest;
-            match chunk {
-                Encodable::Chunk(s) => f.write_str(s)?,
-                Encodable::Esc(s) => f.write_str(s)?,
-                // Unicode superscripts (citeproc-js's table) are written as a superscript group.
-                Encodable::Unicode(c) if citeproc_js_superscript(c).is_some() => {
-                    let sup = citeproc_js_superscript(c).unwrap_or_default();
-                    write!(f, "{{\\super {}}}", rtf_escape(sup))?;
+        let mut plain_from = 0;
+        for (i, c) in self.0.char_indices() {
+            // `0x7f` is the first code point of `[\u007F-\uFFFF]`.
+            if !matches!(c, '\\' | '{' | '}' | '\t') && (c as u32) < 0x7f {
+                continue;
+            }
+            f.write_str(&self.0[plain_from..i])?;
+            plain_from = i + c.len_utf8();
+            match c {
+                '\\' | '{' | '}' => {
+                    f.write_char('\\')?;
+                    f.write_char(c)?;
                 }
-                Encodable::Unicode(c) => {
-                    let slice = c.encode_utf16(&mut utf16_buffer);
-                    for &u16c in slice.iter() {
-                        // The spec says 'most control words' accept signed 16-bit, but Word and
-                        // TextEdit both produce unsigned 16-bit, and even convert signed to unsigned
-                        // when saving. So we'll do that here. (citeproc-js does this too.)
-                        //
-                        // Terminates the \uN keyword with a space, where citeproc-js uses \uN{}
-                        write!(f, "\\uc0\\u{} ", u16c)?;
+                '\t' => f.write_str("\\tab{}")?,
+                _ => match citeproc_js_superscript(c) {
+                    Some(sup) => {
+                        f.write_str("\\super ")?;
+                        for s in sup.chars() {
+                            write_char_escaped(f, s)?;
+                        }
+                        f.write_str("\\nosupersub{}")?;
                     }
-                }
+                    None => write_unicode_escape(f, c)?,
+                },
             }
         }
-        Ok(())
+        f.write_str(&self.0[plain_from..])
+    }
+}
+
+/// Step 3 of `text_escape` for a character that is not backslash, brace or tab (the text inside a
+/// superscript).
+fn write_char_escaped(f: &mut fmt::Formatter, c: char) -> fmt::Result {
+    if (c as u32) >= 0x7f {
+        write_unicode_escape(f, c)
+    } else {
+        f.write_char(c)
     }
 }
 
@@ -205,14 +226,23 @@ mod test {
 
     #[test]
     fn test_rtf_escape_unicode() {
+        // Pinned to `CSL.Output.Formats.rtf.text_escape` of citeproc-js 1.4.63.
         let tab = "Hello \t";
-        assert_eq!(&rtf_escape(tab), r"Hello \tab ");
+        assert_eq!(&rtf_escape(tab), r"Hello \tab{}");
 
         let heart = "Hello \u{2764}";
-        assert_eq!(&rtf_escape(heart), r"Hello \uc0\u10084 ");
+        assert_eq!(&rtf_escape(heart), r"Hello \uc0\u10084{}");
 
         let poop = "Hello 💩";
-        assert_eq!(&rtf_escape(poop), r"Hello \uc0\u55357 \uc0\u56489 ");
+        assert_eq!(&rtf_escape(poop), r"Hello \uc0\u55357{}\uc0\u56489{}");
+
+        // Superscript characters (the text inside is escaped like any other), DEL, and the control
+        // characters citeproc-js leaves alone.
+        assert_eq!(
+            &rtf_escape("x\u{aa}y\u{2122}z\u{2e0}"),
+            r"x\super a\nosupersub{}y\super TM\nosupersub{}z\super \uc0\u611{}\nosupersub{}"
+        );
+        assert_eq!(&rtf_escape("e\u{1}f\ng\u{7f}h"), "e\u{1}f\ng\\uc0\\u127{}h");
     }
 
     #[test]
@@ -220,7 +250,7 @@ mod test {
         let crunchy_url_text = r"https://google.com/?”×{}\{\hello}";
         assert_eq!(
             &rtf_escape(crunchy_url_text),
-            r"https://google.com/?\uc0\u8221 \uc0\u215 \{\}\\\{\\hello\}"
+            r"https://google.com/?\uc0\u8221{}\uc0\u215{}\{\}\\\{\\hello\}"
         );
 
         let fmt_url = |url_str: &str, in_attr: bool| {
@@ -254,7 +284,7 @@ mod test {
         fmt.stack_preorder(&mut out, &stack);
         out.push_str("Hello");
         fmt.stack_postorder(&mut out, &stack);
-        assert_eq!(&out, "{\\b {\\i Hello}}");
+        assert_eq!(&out, "{\\b{}{\\i{}Hello}}");
     }
 
     #[test]
