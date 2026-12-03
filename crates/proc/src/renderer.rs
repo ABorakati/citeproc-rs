@@ -1221,6 +1221,50 @@ mod phase4_renderer_tests {
     }
 
     #[test]
+    fn locator_condition_is_false_without_a_locator_like_citeproc_js() {
+        // journal-of-emerging-investigators/citation: a cite without a locator takes the `else`
+        // branch of `<if locator="page line" match="any">` (`(citation1)`), a cite with a page
+        // locator takes the `if` branch (`(2 p. 45)`).
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![
+            Reference::empty("r1".into(), CslType::Book),
+            Reference::empty("r2".into(), CslType::Book),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter="; ">
+                  <choose>
+                    <if locator="page line" match="any">
+                      <text value="WITH-LOCATOR"/>
+                    </if>
+                    <else>
+                      <text value="NO-LOCATOR"/>
+                    </else>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut c_page = Cite::basic("r2");
+        c_page.locators = Some(citeproc_io::Locators::Single(citeproc_io::Locator {
+            locator: NumberLike::Str("45".into()),
+            loc_type: csl::LocatorType::Page,
+        }));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), c_page],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "NO-LOCATOR; WITH-LOCATOR"
+        );
+    }
+
+    #[test]
     fn non_romanesque_cjk_leaf_italic_suppression() {
         let mut db = MockProcessor::new();
         let mut ja = Reference::empty("ja1".into(), CslType::ArticleJournal);

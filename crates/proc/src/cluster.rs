@@ -86,6 +86,7 @@ pub fn built_cluster_before_output(
     let should_reorder = !use_grouped_sort && style.citation.sort.is_some();
     if let Some(maybe_collapse) = style.citation.group_collapsing() {
         if maybe_collapse.is_some() {
+            let is_citation_number_collapse = maybe_collapse == Some(Collapse::CitationNumber);
             for cite in &mut irs {
                 let tree = cite.gen4.tree_ref();
                 let has_rendered_name = tree
@@ -93,7 +94,9 @@ pub fn built_cluster_before_output(
                     .and_then(|node| tree.with_node(node).flatten(fmt, None))
                     .map(|flat| fmt.output(flat, false))
                     .map_or(false, |s| !s.is_empty());
-                if !has_rendered_name {
+                // Cites that may have their names cut under `collapse="citation-number"` need it too.
+                if !has_rendered_name || (is_citation_number_collapse && !cite.renders_citation_number)
+                {
                     cite.clears_have_collapsed = cite_clears_have_collapsed(db, cite);
                 }
             }
@@ -338,6 +341,10 @@ pub(crate) struct CiteInCluster<O: OutputFormat = Markup> {
     pub has_input_locator: bool,
     pub has_locator_or_affixes: bool,
     pub renders_citation_number: bool,
+    /// Text is rendered before the first `citation-number` of this cite (a `<label>`, a term, ...).
+    pub number_has_text_before: bool,
+    /// Text is rendered after the first `citation-number` of this cite.
+    pub number_has_text_after: bool,
     pub is_authorless_group: bool,
     pub clears_have_collapsed: bool,
     pub author_suppressed: bool,
@@ -406,12 +413,15 @@ impl CiteInCluster<Markup> {
         let has_input_locator = cite.locators.is_some();
         let has_locator = has_input_locator && gen4.tree_ref().find_locator().is_some();
         let renders_citation_number = has_rendered_citation_number(gen4.tree_ref());
+        let number_neighbours = citation_number_neighbours(gen4.tree_ref());
         CiteInCluster {
             cite_id,
             has_locator,
             has_input_locator,
             has_locator_or_affixes: has_locator || cite.has_affix(),
             renders_citation_number,
+            number_has_text_before: number_neighbours.0,
+            number_has_text_after: number_neighbours.1,
             is_authorless_group: false,
             clears_have_collapsed: false,
             author_suppressed: false,
@@ -1028,6 +1038,46 @@ fn has_rendered_citation_number<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool
     }
 }
 
+/// Reports `(text before, text after)` around the first rendered `citation-number` of a cite, in
+/// output order. citeproc-js hands a numeric blob up to the cluster together with any strings that
+/// sit next to it (`CSL.Output.Queue.prototype.string`, citeproc_commonjs.js:5426-5428,
+/// 5473-5488). `CSL.NumericBlob.prototype.checkNext` (:18724-18756) only links blobs that are
+/// neighbours in that list, so a `<label>` or term in front of the number of one cite, or any text
+/// after the number of the cite before it, keeps the two numbers apart: they never collapse.
+fn citation_number_neighbours<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> (bool, bool) {
+    fn walk<O: OutputFormat>(
+        tree: IrTreeRef<'_, O>,
+        seen: &mut bool,
+        before: &mut bool,
+        after: &mut bool,
+    ) {
+        let Some(node) = tree.get_node() else {
+            return;
+        };
+        match &node.get().0 {
+            IR::Rendered(Some(CiteEdgeData::CitationNumber(_))) if !*seen => *seen = true,
+            IR::NameCounter(_) => {}
+            IR::Seq(_) | IR::ConditionalDisamb(_) | IR::Substitute => {
+                for child in tree.children() {
+                    walk(child, seen, before, after);
+                }
+            }
+            _ => {
+                if !tree.is_empty() {
+                    if *seen {
+                        *after = true;
+                    } else {
+                        *before = true;
+                    }
+                }
+            }
+        }
+    }
+    let (mut seen, mut before, mut after) = (false, false, false);
+    walk(tree, &mut seen, &mut before, &mut after);
+    (before, after)
+}
+
 /// Returns true if the trailing element of a formatted `MarkupBuild` is a multi-element
 /// decorated wrapper (`Formatted` with non-default formatting, or `Quoted`), which in
 /// citeproc-js (`queue.js:565`) flattens any trailing `NumericBlob` into a plain string.
@@ -1181,9 +1231,11 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                     && a.cnum.map(|x| x + 1) == b.cnum
                     && !a.has_locator
                     && !a.cite.has_suffix()
+                    && !a.number_has_text_after
                     && !b.has_locator
                     && !b.cite.has_prefix()
                     && !b.cite.has_suffix()
+                    && !b.number_has_text_before
             });
             for run in monotonic_runs {
                 match run {
@@ -1208,22 +1260,47 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
             // (including `collapse="citation-number"` on styles that render `<names>` rather than
             // `citation-number`) suppresses repeated primary names on consecutive cites.
             let mut prev_name: Option<SmartString> = None;
-            for cite in cites.iter_mut() {
-                if cite.destination == WhichStream::Nowhere || cite.renders_citation_number {
+            let mut prev_ix: Option<usize> = None;
+            for ix in 0..cites.len() {
+                if cites[ix].destination == WhichStream::Nowhere || cites[ix].renders_citation_number
+                {
                     prev_name = None;
+                    prev_ix = None;
                     continue;
                 }
-                let tree = cite.gen4.tree_ref();
-                let rendered = tree
-                    .first_names_block()
-                    .and_then(|node| tree.with_node(node).flatten(fmt, None))
-                    .map(|flat| fmt.output(flat, false))
-                    .filter(|s| !s.is_empty());
-                if rendered.is_some() && rendered == prev_name {
-                    suppress_names(cite, fmt);
+                let rendered = {
+                    let tree = cites[ix].gen4.tree_ref();
+                    tree.first_names_block()
+                        .and_then(|node| tree.with_node(node).flatten(fmt, None))
+                        .map(|flat| fmt.output(flat, false))
+                        .filter(|s| !s.is_empty())
+                };
+                let has_names = rendered.is_some();
+                let names_cut = has_names && rendered == prev_name;
+                if names_cut {
+                    suppress_names(&mut cites[ix], fmt);
                 } else {
                     prev_name = rendered;
                 }
+                // Per citeproc-js (`CSL.getSpliceDelimiter`, citeproc_commonjs.js:7960-7962,
+                // and `NameOutput.outputNames`, :12318-12338): `have_collapsed` is set for every
+                // cite of a style with `collapse` and only cleared by a names block that is not
+                // cut, or by a `<text variable>`. A cite that stays `have_collapsed` joins the
+                // cite before it with the cite-group delimiter (the cut names) or the default
+                // in-text `", "` (no names), instead of the layout delimiter.
+                if (names_cut || !has_names)
+                    && !cites[ix].clears_have_collapsed
+                    && !has_explicit_after_collapse
+                {
+                    if let Some(prev) = prev_ix {
+                        cites[prev].own_delimiter = Some(if names_cut {
+                            DelimKind::CiteGroup
+                        } else {
+                            DelimKind::DefaultCiteGroup
+                        });
+                    }
+                }
+                prev_ix = Some(ix);
             }
             // Per citeproc-js (`api_cite.js:1024-1033`, `queue.js:573-672`):
             // Under `collapse="citation-number"` with an explicit `after-collapse-delimiter`:
@@ -2119,6 +2196,54 @@ mod phase4_cluster_sort_tests {
         assert_eq!(
             db_lbl.built_cluster(ClusterId::new(1)).as_str(),
             "[Lee21, Adey21, Gall23]"
+        );
+    }
+
+    #[test]
+    fn numeric_collapse_skips_cites_with_a_citation_number_label() {
+        // `journal-of-emerging-investigators` (citeproc-js 1.4.63): `<label variable="citation-number"/>`
+        // renders the term, and its string between the numbers keeps them from collapsing:
+        // `(citation1)` and `(citation23; citation24; citation25)`.
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![
+            ref_item("i1", vec![person("Lee", "J.")], 2021, "One"),
+            ref_item("i2", vec![person("Adeyemi", "T.")], 2021, "Two"),
+            ref_item("i3", vec![person("Gallagher", "P.")], 2023, "Three"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation collapse="citation-number">
+                <sort><key variable="citation-number"/></sort>
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group>
+                    <label variable="citation-number"/>
+                    <text variable="citation-number"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("i1")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::InText(2),
+                vec![Cite::basic("i1"), Cite::basic("i2"), Cite::basic("i3")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(citation1)"
+        );
+        assert_eq!(
+            db.built_cluster(ClusterId::new(2)).as_str(),
+            "(citation1; citation2; citation3)"
         );
     }
 
@@ -3183,6 +3308,44 @@ mod phase4_cluster_sort_tests {
         assert_eq!(
             db5.built_cluster(ClusterId::new(1)).as_str(),
             "Brandt, Ruiz 2018a; 2018b."
+        );
+    }
+
+    /// citeproc-js sets `have_collapsed` for every cite of a style with a non-empty `collapse`
+    /// and only a names block that is not cut clears it, so a cite whose repeated names were cut
+    /// is joined with `", "` (`CSL.getSpliceDelimiter`, citeproc_commonjs.js:7960-7962), not the
+    /// layout delimiter. Pinned to the `alkoholizmus-a-drogove-zavislosti` citation job:
+    /// citeproc-js renders `(Brandt & Ruiz, 2018, , 2018)` for two Brandt and Ruiz cites.
+    #[test]
+    fn citation_number_collapse_cut_names_join_with_default_cite_group_delimiter() {
+        let brandt_ruiz = || vec![person("Brandt", "Lars"), person("Ruiz", "Marisol")];
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![
+            ref_item("b1", brandt_ruiz(), 2018, "Renal"),
+            ref_item("b2", brandt_ruiz(), 2019, "Cardiac"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation collapse="citation-number">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <names variable="author">
+                    <name form="short"/>
+                  </names>
+                  <date variable="issued" form="numeric" date-parts="year" prefix=", "/>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("b1"), Cite::basic("b2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Brandt, Ruiz, 2018, , 2019)"
         );
     }
 

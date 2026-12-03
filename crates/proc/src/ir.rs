@@ -172,9 +172,13 @@ impl<O: OutputFormat> IR<O> {
                 hook,
                 suffix_num: None,
             }),
-            // A year suffix is initially missing.
-            // It may later gain a value (UnresolvedImportant)
-            GroupVars::UnresolvedMissing,
+            // Match citeproc-js (citeproc_commonjs.js:16098-16104, in the `variable` check of
+            // `CSL.Node.text`): "year-suffix always signals that it produces output, even when it
+            // doesn't", so it always sets `variable_success` on its group. It is never a
+            // `variable_attempt` without success. A group holding `<text term="no date"/>` and an
+            // unassigned year-suffix therefore renders (`date_YearSuffixImplicitWithNoDateOneOnly`,
+            // `group_ComplexNesting`) without special-casing the term.
+            GroupVars::Important,
         )
     }
 }
@@ -204,6 +208,13 @@ pub enum CiteEdgeData<O: OutputFormat = Markup> {
     Accessed(O::Build),
     Year(O::Build),
     Term(O::Build),
+    /// The output of an ordinary `<label>` element (a `<label variable="locator"/>`,
+    /// `<label variable="first-reference-note-number"/>` and `<label variable="citation-number"/>`
+    /// have their own variants above). It exists so that author-only can keep labels while it
+    /// drops everything else, like citeproc-js: `CSL.Node.label` (citeproc_commonjs.js:11303)
+    /// never reaches the `element_trace` check that `CSL.Util.substituteStart` (:19597) adds to
+    /// `text`, `number`, `date` and `names` nodes.
+    Label(O::Build),
 }
 
 impl<O: OutputFormat> CiteEdgeData<O> {
@@ -215,6 +226,7 @@ impl<O: OutputFormat> CiteEdgeData<O> {
             (NumberVariable::FirstReferenceNoteNumber, true) => CiteEdgeData::FrnnLabel,
             (NumberVariable::CitationNumber, false) => CiteEdgeData::CitationNumber,
             (NumberVariable::CitationNumber, true) => CiteEdgeData::CitationNumberLabel,
+            (_, true) => CiteEdgeData::Label,
             _ => CiteEdgeData::Output,
         }
     }
@@ -237,6 +249,19 @@ impl<O: OutputFormat> CiteEdgeData<O> {
             DateVariable::Accessed => CiteEdgeData::Accessed,
             _ => CiteEdgeData::Output,
         }
+    }
+}
+
+impl<O: OutputFormat> CiteEdgeData<O> {
+    /// True for the output of a `<label>` element.
+    pub(crate) fn is_label(&self) -> bool {
+        matches!(
+            self,
+            CiteEdgeData::Label(_)
+                | CiteEdgeData::LocatorLabel(_)
+                | CiteEdgeData::FrnnLabel(_)
+                | CiteEdgeData::CitationNumberLabel(_)
+        )
     }
 }
 
@@ -327,7 +352,8 @@ impl<O: OutputFormat<Output = SmartString>> CiteEdgeData<O> {
             CiteEdgeData::Output(x)
             | CiteEdgeData::Title(x)
             | CiteEdgeData::Year(x)
-            | CiteEdgeData::Term(x) => {
+            | CiteEdgeData::Term(x)
+            | CiteEdgeData::Label(x) => {
                 EdgeData::Output(fmt.output_in_context(x.clone(), formatting, None))
             }
             CiteEdgeData::YearSuffix(_) => EdgeData::YearSuffix,
@@ -358,7 +384,8 @@ impl<O: OutputFormat> CiteEdgeData<O> {
             | Self::FrnnLabel(b)
             | Self::Accessed(b)
             | Self::Year(b)
-            | Self::Term(b) => b,
+            | Self::Term(b)
+            | Self::Label(b) => b,
         }
     }
 }

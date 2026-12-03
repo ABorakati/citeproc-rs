@@ -610,7 +610,7 @@ pub(crate) fn grouped_sort_cluster(
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(ka), Some(kb)) => Demoting::cmp_item(ka, kb, &key_collator),
+            (Some(ka), Some(kb)) => Demoting::cmp_key0(ka, kb, &key_collator),
         };
         key0_ord
             .then_with(|| {
@@ -717,6 +717,42 @@ fn compare_name_lists(a: &[SmartString], b: &[SmartString], collator: &LocaleCol
     a.len().cmp(&b.len())
 }
 
+impl SortItem {
+    /// `citeproc-js` stores a key whose string is empty as `undefined`
+    /// (`citeproc_commonjs.js:11253-11255`).
+    fn is_undefined(&self) -> bool {
+        match &self.value {
+            SortValue::Macro(cnum, text) => cnum.is_none() && text.is_none(),
+            SortValue::Cnum(n) => n.is_none(),
+            SortValue::OrdinaryVariable(v) => v.is_none(),
+            SortValue::Number(v) => v.is_none(),
+            SortValue::Names(v) => v.is_none(),
+            SortValue::Date(v) => v.is_none(),
+        }
+    }
+
+    /// How the text `"undefined"` orders against the string of this defined key.
+    fn undefined_text_cmp(&self, collator: &LocaleCollator) -> Ordering {
+        const UNDEFINED: &str = "undefined";
+        match &self.value {
+            // Keys made of digits (dates, numbers, citation numbers) order before letters.
+            SortValue::Cnum(_)
+            | SortValue::Number(_)
+            | SortValue::Date(_)
+            | SortValue::Macro(Some(_), _) => Ordering::Greater,
+            SortValue::Macro(None, Some(text)) => NaturalCmp::new(UNDEFINED.into())
+                .map_or(Ordering::Greater, |undefined| undefined.cmp_with(text, collator)),
+            SortValue::Macro(None, None) => Ordering::Equal,
+            SortValue::OrdinaryVariable(Some(text)) => collator.compare(UNDEFINED, text),
+            SortValue::OrdinaryVariable(None) => Ordering::Equal,
+            SortValue::Names(Some(names)) => {
+                compare_name_lists(&[SmartString::from(UNDEFINED)], names, collator)
+            }
+            SortValue::Names(None) => Ordering::Equal,
+        }
+    }
+}
+
 impl Demoting {
     fn cmp_item(aa: &SortItem, bb: &SortItem, collator: &LocaleCollator) -> Ordering {
         let dir = aa.direction;
@@ -754,6 +790,30 @@ impl Demoting {
             (_, Some(Demoted::Left)) => Ordering::Greater,
             (_, Some(Demoted::Right)) => Ordering::Less,
             (Some(SortDirection::Descending), _) => ordering.reverse(),
+            _ => ordering,
+        }
+    }
+
+    /// Compares key 0 of two cites in the second pass of citeproc-js grouped sorting.
+    ///
+    /// citeproc-js (`citeproc_commonjs.js:7254-7264`) replaces key 0 by the string
+    /// `"" + thiskey + i`, `thiskey` being the first sort key of the first cite of the author
+    /// group. A key that rendered empty is `undefined` (`11253-11255`), so key 0 is the text
+    /// `"undefined" + i`. `Comparifier.compareKeys` (`23478-23492`) only demotes an `undefined`
+    /// key when the key itself is `undefined`, which key 0 never is: the text sorts like any
+    /// other string (`getSortCompare`, `2754-2760`), after digit keys such as dates, and its
+    /// direction (copied from the first key) applies. For `<key macro="issued"
+    /// sort="descending"/>` an undated cite therefore comes first.
+    fn cmp_key0(aa: &SortItem, bb: &SortItem, collator: &LocaleCollator) -> Ordering {
+        let ordering = match (aa.is_undefined(), bb.is_undefined()) {
+            (false, false) => return Self::cmp_item(aa, bb, collator),
+            // `"undefined" + i` against `"undefined" + j`: the cites' positions decide.
+            (true, true) => Ordering::Equal,
+            (true, false) => bb.undefined_text_cmp(collator),
+            (false, true) => aa.undefined_text_cmp(collator).reverse(),
+        };
+        match aa.direction {
+            Some(SortDirection::Descending) => ordering.reverse(),
             _ => ordering,
         }
     }
@@ -834,6 +894,20 @@ fn ctx_sort_items(
         }
         items.push(item);
     };
+    // citeproc-js sorts on `registry.registry[Item.id].seq` for every registered item, cited or
+    // not (`CSL.Node.key` citation-number branch, citeproc_commonjs.js:11155-11174, and the
+    // `citation-number` text branch for sort areas, :15407-15421). Uncited items are numbered
+    // after the cited ones in registration order (`CSL.Registry.prototype.init`, :22966-22976,
+    // `rebuildlist`, :23244-23253), so an ascending `citation-number` key tie-breaks them by
+    // that order instead of leaving them equal. Descending keys keep the demoting behaviour
+    // documented on `BibNumber`.
+    let key_cnum = |key: &SortKey| -> Option<u32> {
+        if matches!(key.direction, Some(SortDirection::Descending)) {
+            a_cnum.cited_only()
+        } else {
+            Some(a_cnum.get())
+        }
+    };
     for key in sort.keys.iter() {
         let value = match key.sort_source {
             SortSource::Macro(ref macro_name) => {
@@ -841,7 +915,7 @@ fn ctx_sort_items(
                     &mut sort_ctx,
                     macro_name.clone(),
                     key.clone(),
-                    a_cnum.cited_only(),
+                    key_cnum(key),
                 );
                 let cnum = natural_sort::extract_citation_number(&a_string);
                 let a_nat = NaturalCmp::new(encode_sort_spaces(a_string));
@@ -862,7 +936,7 @@ fn ctx_sort_items(
                     SortValue::OrdinaryVariable(got)
                 }
                 AnyVariable::Number(NumberVariable::CitationNumber) => {
-                    SortValue::Cnum(fake_cnum.get().or(a_cnum.cited_only()))
+                    SortValue::Cnum(fake_cnum.get().or(key_cnum(key)))
                 }
                 AnyVariable::Number(v) => SortValue::Number(sort_ctx.get_number(v).map(Into::into)),
                 AnyVariable::Name(v) => {
@@ -1036,7 +1110,10 @@ impl<'a, I: OutputFormat> SortingWalker<'a, I> {
     /// `can_substitute`, which only a non-empty name variable clears (`reinit`, :11886-11893;
     /// `substituteStart`, :19693-19702), not by the appended count. Each empty `<names>`
     /// therefore adds another `"0"` until one with names adds its count: an item with only
-    /// two editors keys as `"02"`, an item with no names at all as `"00"`.
+    /// two editors keys as `"02"`, an item with no names at all as `"00"`. `CSL.getSortCompare`
+    /// compares keys with `numeric: true` (:2727-2739), so `"02"` collates as 2 and `"00"` as 0:
+    /// the leading zeros merge into the count that follows them (an editors-only item sorts after
+    /// a one-author item). A substitute that renders text keeps the zero in front (`"0Title"`).
     fn names_count(&mut self, names: &Names) -> (SmartString, GroupVars) {
         let mut without_sub = names.clone();
         without_sub.substitute = None;
@@ -1083,13 +1160,17 @@ impl<'a, I: OutputFormat> SortingWalker<'a, I> {
                 };
                 let (sub_out, _sub_gv) = self.element(el);
                 if names_without_values {
-                    // Its count of 0 is appended and `can_substitute` stays set.
+                    // Its count of 0 is appended and `can_substitute` stays set. Another leading
+                    // `"0"` does not change the numeric key, so `acc` keeps one zero.
                     self.state = saved_state;
-                    acc.push_str(&sub_out);
                     continue;
                 }
                 if !sub_out.is_empty() {
                     self.state.name_override.restore_name_overrides(old);
+                    if sub_out.starts_with(natural_sort::NUM_START) {
+                        // `"0" + "2"` is the number 2 under numeric collation.
+                        return (sub_out, GroupVars::Important);
+                    }
                     acc.push_str(&sub_out);
                     return (acc, GroupVars::Important);
                 }
@@ -1116,17 +1197,24 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
         let mut output: Option<SmartString> = None;
         // Avoid allocating one new string
         let mut gv_acc = GroupVars::new();
+        // Same substitute guard as `helpers::sequence`.
+        let (saved_guard, stop_after_first) = self.state.name_override.enter_sequence(matches!(
+            fold_type,
+            WalkerFoldType::Group(_) | WalkerFoldType::Macro(_)
+        ));
         for el in iter {
             let (child, gv) = self.element(el);
             gv_acc = gv_acc.neighbour(gv);
-            output = match output {
-                Some(ref mut s) => {
-                    s.push_str(&child);
-                    continue;
-                }
-                None => Some(child),
+            let rendered = !child.is_empty();
+            match output.as_mut() {
+                Some(s) => s.push_str(&child),
+                None => output = Some(child),
+            }
+            if rendered && stop_after_first {
+                break;
             }
         }
+        self.state.name_override.leave_sequence(saved_guard);
         let out = output.unwrap_or_default();
         let is_empty = out.is_empty();
         match fold_type {
@@ -1200,7 +1288,13 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
                 .get_ordinary(var, form)
                 .map(|val| renderer.text_variable(text, svar, &val)),
         };
-        let gv = GroupVars::rendered_if(res.is_some());
+        // Match citeproc-js (citeproc_commonjs.js:16098-16104): `year-suffix` always signals a
+        // successful variable, even when it produces no output (see `IR::year_suffix`).
+        let gv = if matches!(svar, StandardVariable::Ordinary(Variable::YearSuffix)) {
+            GroupVars::Important
+        } else {
+            GroupVars::rendered_if(res.is_some())
+        };
         (res.unwrap_or_default(), gv)
     }
 
@@ -1820,6 +1914,98 @@ mod phase3_sort_tests {
     }
 
     #[test]
+    fn ascending_citation_number_key_orders_uncited_items_by_registration() {
+        // citeproc-js sorts on `registry.seq` for every registered item, so when two uncited
+        // items tie on the earlier keys, `citation-number` (registration order) decides before
+        // `title` does. Matches the citeproc-js 1.4.63 bibliography of
+        // `harvard-coventry-university` etc.: "Renal ..." (registered first) is 2018a and
+        // "Cardiac ..." (registered later) is 2018b, although "Cardiac" < "Renal" by title.
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.name
+                .insert(NameVariable::Author, vec![person_with_ndp("Brandt", "Lars", None)]);
+            r.ordinary.insert(Variable::Title, title.into());
+            r
+        };
+        db.insert_references(vec![
+            mk("renal", "Renal outcomes"),
+            mk("cardiac", "Cardiac outcomes"),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key variable="author"/>
+                  <key variable="citation-number"/>
+                  <key variable="title"/>
+                </sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.set_all_uncited(Arc::new(citeproc_db::Uncited::All));
+        cite_all(&mut db, &[]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["renal", "cardiac"]);
+    }
+
+    #[test]
+    fn name_count_sort_key_is_zero_for_items_without_names() {
+        // citeproc-js appends the count in sort mode even when it is 0
+        // (`state.tmp.extension || names_count != 0`, citeproc_commonjs.js:11998), so authorless
+        // and editorless items sort first (`0`) instead of last (missing key). Matches the
+        // citeproc-js 1.4.63 bibliography of `journal-of-financial-and-quantitative-analysis`,
+        // where the book with two editors sorts after the name-less items.
+        let mut db = MockProcessor::new();
+        let mut plain = Reference::empty("plain".into(), CslType::LegalCase);
+        plain.ordinary.insert(Variable::Title, "Smith v Jones".into());
+        let mut edited = Reference::empty("edited".into(), CslType::Book);
+        edited.name.insert(
+            NameVariable::Editor,
+            vec![
+                person_with_ndp("Feldman", "Ruth", None),
+                person_with_ndp("Osei", "Daniel", None),
+            ],
+        );
+        edited.ordinary.insert(Variable::Title, "Principles".into());
+        let mut authored = Reference::empty("authored".into(), CslType::Book);
+        authored
+            .name
+            .insert(NameVariable::Author, vec![person_with_ndp("Doe", "Jane", None)]);
+        authored.ordinary.insert(Variable::Title, "Zebra".into());
+        db.insert_references(vec![edited, authored, plain]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="author-count">
+                <names variable="author">
+                  <name form="count"/>
+                  <substitute>
+                    <names variable="editor"/>
+                  </substitute>
+                </names>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="author-count"/>
+                  <key variable="title"/>
+                </sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["edited", "authored", "plain"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["plain", "authored", "edited"]);
+    }
+
+    #[test]
     fn compare_opt_demoting_places_none_after_some() {
         let collator = make_collator("en-US");
         let some = Demoting {
@@ -2225,6 +2411,82 @@ mod phase3_sort_tests {
         let sorted = db.sorted_refs();
         let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids, vec!["case", "film", "stat", "book"]);
+    }
+
+    #[test]
+    fn grouped_sort_orders_undated_cite_as_text_undefined_against_date_keys() {
+        // `aerosol-science-and-technology`, `animal`, `dosis-farmaseuttinen-aikakauskirja`,
+        // `antiquites-africaines`, ...: with `collapse` citeproc-js sorts by authorstring and then
+        // by the string `"" + thiskey + i` (citeproc_commonjs.js:7254-7264). The undated cite has
+        // no key (`undefined`), so its key 0 is the text "undefined1", which sorts after the
+        // digits of a date: first under `sort="descending"`, last under ascending.
+        let render = |direction: &str| {
+            let mut db = MockProcessor::new();
+            let institution = |id: &str, name: &str, year: Option<i32>| {
+                let mut r = Reference::empty(id.into(), CslType::Book);
+                r.name.insert(
+                    NameVariable::Author,
+                    vec![Name::Person(PersonName {
+                        family: Some(name.into()),
+                        is_latin_cyrillic: true,
+                        is_literal: true,
+                        ..Default::default()
+                    })],
+                );
+                if let Some(year) = year {
+                    r.date.insert(
+                        DateVariable::Issued,
+                        DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)),
+                    );
+                }
+                r
+            };
+            db.insert_references(vec![
+                institution("who", "World Health Organization", Some(2020)),
+                institution("nci", "National Cancer Institute", None),
+            ]);
+            db.set_style_text(
+                &r#"<?xml version="1.0" encoding="utf-8"?>
+                <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+                  <macro name="author">
+                    <names variable="author"><name/></names>
+                  </macro>
+                  <macro name="issued">
+                    <choose>
+                      <if variable="issued">
+                        <date variable="issued"><date-part name="year"/></date>
+                      </if>
+                      <else>
+                        <text term="no date" form="short"/>
+                      </else>
+                    </choose>
+                  </macro>
+                  <citation collapse="year">
+                    <sort>
+                      <key macro="issued" sort="DIRECTION"/>
+                      <key macro="author"/>
+                    </sort>
+                    <layout prefix="(" suffix=")" delimiter="; ">
+                      <group delimiter=" ">
+                        <text macro="author"/>
+                        <text macro="issued"/>
+                      </group>
+                    </layout>
+                  </citation>
+                </style>"#
+                    .replace("DIRECTION", direction),
+            );
+            cite_all(&mut db, &["who", "nci"]);
+            db.built_cluster(ClusterId::new(1)).to_string()
+        };
+        assert_eq!(
+            render("descending"),
+            "(National Cancer Institute n.d.; World Health Organization 2020)"
+        );
+        assert_eq!(
+            render("ascending"),
+            "(World Health Organization 2020; National Cancer Institute n.d.)"
+        );
     }
 }
 

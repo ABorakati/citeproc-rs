@@ -495,4 +495,181 @@ mod wave2b_tests {
             .as_str()
             .starts_with("2022-4-7890 | "));
     }
+
+    fn no_date_group_vars_refs(db: &mut MockProcessor) {
+        let mk = |id: &str, issued: Option<i32>| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.name
+                .insert(NameVariable::Author, vec![make_person("Doe", "John")]);
+            if let Some(year) = issued {
+                r.date.insert(
+                    DateVariable::Issued,
+                    DateOrRange::Single(Date::new(year, 0, 0)),
+                );
+            }
+            r
+        };
+        db.insert_references(vec![mk("undated-1", None), mk("undated-2", None)]);
+    }
+
+    #[test]
+    fn no_date_term_is_dropped_with_a_macro_that_attempted_another_date() {
+        // `american-journal-of-sociology`, `l-homme`, `wiener-digitale-revue`, ...: in
+        // citeproc-js `<text term="no date"/>` only sets `term_intended` (node_text.js, term
+        // branch), while the empty `original-date` sets `variable_attempt`. The macro is a real
+        // group, so it is suppressed as a whole and nothing follows the author.
+        let mut db = MockProcessor::new();
+        let mut mirza = Reference::empty("mirza".into(), CslType::Book);
+        mirza
+            .name
+            .insert(NameVariable::Author, vec![make_person("Mirza", "Tariq")]);
+        let mut stone = Reference::empty("stone".into(), CslType::Book);
+        stone
+            .name
+            .insert(NameVariable::Author, vec![make_person("Stone", "Ellis")]);
+        stone.date.insert(
+            DateVariable::Issued,
+            DateOrRange::Single(Date::new(2012, 0, 0)),
+        );
+        db.insert_references(vec![mirza, stone]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <macro name="issued-year">
+                <date date-parts="year" form="text" variable="original-date" prefix="(" suffix=") "/>
+                <choose>
+                  <if variable="issued">
+                    <date variable="issued"><date-part name="year"/></date>
+                  </if>
+                  <else>
+                    <text term="no date" form="short"/>
+                  </else>
+                </choose>
+              </macro>
+              <citation>
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=" ">
+                    <names variable="author"><name form="short"/></names>
+                    <text macro="issued-year"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("mirza")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::InText(2),
+                vec![Cite::basic("stone")],
+            ),
+        ]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "(Mirza)");
+        // The dated cite is unaffected: `issued` renders, the term stays in the unused branch.
+        assert_eq!(db.built_cluster(ClusterId::new(2)).as_str(), "(Stone 2012)");
+    }
+
+    #[test]
+    fn no_date_term_alone_renders_in_a_macro_and_with_an_unassigned_year_suffix() {
+        // `date_YearSuffixImplicitWithNoDateOneOnly`, `group_ComplexNesting`: a group holding
+        // `no date` and an unassigned `year-suffix` renders `n.d.`, because citeproc-js counts
+        // `year-suffix` as a successful variable (citeproc_commonjs.js:16098-16104). A macro that
+        // holds only the `no date` term (`term_intended`, no `variable_attempt`) renders it too.
+        let mut db = MockProcessor::new();
+        let mut doe = Reference::empty("doe".into(), CslType::Book);
+        doe.name
+            .insert(NameVariable::Author, vec![make_person("Doe", "John")]);
+        db.insert_references(vec![doe]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <macro name="year-date">
+                <choose>
+                  <if variable="issued">
+                    <date variable="issued"><date-part name="year"/></date>
+                  </if>
+                  <else>
+                    <text term="no date" form="short"/>
+                  </else>
+                </choose>
+              </macro>
+              <citation disambiguate-add-year-suffix="true">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=" ">
+                    <names variable="author"><name form="short"/></names>
+                    <group>
+                      <choose>
+                        <if variable="issued">
+                          <date variable="issued" form="text" date-parts="year"/>
+                          <text variable="year-suffix"/>
+                        </if>
+                        <else>
+                          <text term="no date" form="short"/>
+                          <text variable="year-suffix" prefix="-"/>
+                        </else>
+                      </choose>
+                    </group>
+                    <text macro="year-date"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("doe")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Doe n.d. n.d.)"
+        );
+    }
+
+    #[test]
+    fn no_date_year_suffix_is_added_after_the_term_when_cites_are_ambiguous() {
+        // `date_YearSuffixImplicitWithNoDate`: "(John Doe n.d.-a ...; John Doe n.d.-b ...)".
+        let mut db = MockProcessor::new();
+        no_date_group_vars_refs(&mut db);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation disambiguate-add-year-suffix="true">
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=" ">
+                    <names variable="author"><name form="short"/></names>
+                    <group>
+                      <choose>
+                        <if variable="issued">
+                          <date variable="issued" form="text" date-parts="year"/>
+                          <text variable="year-suffix"/>
+                        </if>
+                        <else>
+                          <text term="no date" form="short"/>
+                          <text variable="year-suffix" prefix="-"/>
+                        </else>
+                      </choose>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("undated-1"), Cite::basic("undated-2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Doe n.d.-a; Doe n.d.-b)"
+        );
+    }
 }

@@ -402,11 +402,13 @@ where
                 Cond::Disambiguate(d) => *d == checker.is_disambiguate(current_count),
                 // None in a bibliography
                 Cond::Position(pos) => checker.position().map_or(false, |p| p.matches(*pos)),
-                // Match citeproc-js (`attributes.js:106-113`): when a cite/bibliography
-                // item has no explicit locator label, `@locator` defaults to `"page"`.
-                Cond::Locator(typ) => {
-                    checker.locator_type().unwrap_or(LocatorType::Page) == *typ
-                }
+                // Match citeproc-js `CSL.Attributes["@locator"]` (citeproc_commonjs.js:15901-15921):
+                // the test reads `state.tmp.shadow_numbers.locator.label`, which only exists when
+                // the cite carries a locator (`CSL.Engine.prototype.processNumber`, :20106, returns
+                // before setting a label when `item.locator` is absent, and a label-less locator
+                // gets the embedded `p.` label in `normalizeFieldValue`, :20162). So with no
+                // locator (e.g. in a bibliography) no `locator="..."` test matches, `page` included.
+                Cond::Locator(typ) => checker.locator_type() == Some(*typ),
                 Cond::IsUncertainDate(dvar) => checker.is_uncertain_date(*dvar),
 
                 Cond::HasYearOnly(_) | Cond::HasMonthOrSeason(_) | Cond::HasDay(_)
@@ -1051,10 +1053,14 @@ mod phase3_choose_and_locale_tests {
     }
 
     #[test]
-    fn locator_condition_defaults_to_page_when_absent_matching_citeproc_js() {
-        // Reproduces `new-harts-rules-author-date` bibliography on legislation/legal_case:
-        // `<else-if locator="column page" match="any"/>` skips `label-volume` (`vol. 2`)
-        // and `<else-if is-numeric="volume" locator="page">` emits bare `2`.
+    fn locator_condition_is_false_without_a_locator_matching_citeproc_js() {
+        // Reproduces the `new-harts-rules-*`, `oxford-journals-scimed-*` and
+        // `the-journal-of-ecclesiastical-history` bibliographies. citeproc-js 1.4.63 output:
+        //   legislation: `Data Protection Act 2018, <i>UK Public General Acts</i>, vol. 2.`
+        //   legal_case:  `Smith v Jones, <i>Law Reports</i>, 1.45.`
+        // `locator="column page"` / `locator="page"` never match when there is no locator
+        // (`CSL.Attributes["@locator"]`, citeproc_commonjs.js:15901), so `label-volume` renders
+        // for the statute and the volume and page of the case join through `variable="page"`.
         let mut db = MockProcessor::new();
         let mut stat = Reference::empty("stat1".into(), CslType::Legislation);
         stat.ordinary
@@ -1065,7 +1071,19 @@ mod phase3_choose_and_locale_tests {
             csl::NumberVariable::Volume,
             citeproc_io::NumberLike::Str("2".into()),
         );
-        db.insert_references(vec![stat]);
+        let mut case = Reference::empty("case1".into(), CslType::LegalCase);
+        case.ordinary.insert(Variable::Title, "Smith v Jones".into());
+        case.ordinary
+            .insert(Variable::ContainerTitle, "Law Reports".into());
+        case.number.insert(
+            csl::NumberVariable::Volume,
+            citeproc_io::NumberLike::Str("1".into()),
+        );
+        case.number.insert(
+            csl::NumberVariable::Page,
+            citeproc_io::NumberLike::Str("45".into()),
+        );
+        db.insert_references(vec![stat, case]);
         db.set_style_text(
             r#"<?xml version="1.0" encoding="utf-8"?>
             <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
@@ -1080,6 +1098,7 @@ mod phase3_choose_and_locale_tests {
                       <text variable="container-title" font-style="italic"/>
                       <choose>
                         <if locator="column page" match="any"/>
+                        <else-if variable="page"/>
                         <else>
                           <group delimiter=" ">
                             <label variable="volume" form="short"/>
@@ -1088,11 +1107,18 @@ mod phase3_choose_and_locale_tests {
                         </else>
                       </choose>
                     </group>
-                    <choose>
-                      <if is-numeric="volume" locator="page">
-                        <text variable="volume"/>
-                      </if>
-                    </choose>
+                    <group delimiter=".">
+                      <choose>
+                        <if is-numeric="volume" locator="page">
+                          <text variable="volume"/>
+                          <text variable="locator"/>
+                        </if>
+                        <else-if is-numeric="volume" variable="page">
+                          <text variable="volume"/>
+                          <text variable="page"/>
+                        </else-if>
+                      </choose>
+                    </group>
                   </group>
                 </layout>
               </bibliography>
@@ -1101,13 +1127,17 @@ mod phase3_choose_and_locale_tests {
         db.init_clusters(vec![(
             ClusterId::new(1),
             ClusterNumber::InText(1),
-            vec![Cite::basic("stat1")],
+            vec![Cite::basic("stat1"), Cite::basic("case1")],
         )]);
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         let bib = db.get_bibliography_map();
         assert_eq!(
             bib.get(&Atom::from("stat1")).unwrap().as_str(),
-            "Data Protection Act 2018, <i>UK Public General Acts</i>, 2."
+            "Data Protection Act 2018, <i>UK Public General Acts</i>, vol. 2."
+        );
+        assert_eq!(
+            bib.get(&Atom::from("case1")).unwrap().as_str(),
+            "Smith v Jones, <i>Law Reports</i>, 1.45."
         );
     }
 
