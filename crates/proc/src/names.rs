@@ -711,6 +711,20 @@ impl<'c, O: OutputFormat> NameIR<O> {
                 rendered.push(r);
             }
         }
+        // Match citeproc-js `_joinEtAl` (citeproc_commonjs.js:12772-12789): a list cut short by
+        // et-al is wrapped once more in the `cs:name` formatting and affixes. See
+        // `OneNameVar::et_al_wraps_list`.
+        if !is_sort_key
+            && !rendered.is_empty()
+            && (name_formatting.is_some() || name_affixes.is_some())
+            && runner.et_al_wraps_list(position, self.disamb_names.len())
+        {
+            let joined = fmt.seq(rendered);
+            return Some(vec![fmt.affixed(
+                fmt.with_format(joined, name_formatting),
+                name_affixes,
+            )]);
+        }
         Some(rendered)
     }
 
@@ -910,6 +924,21 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                 .or(self.name_el.et_al_use_first);
             min.is_some() && use_first.is_some()
         }
+    }
+
+    /// Whether citeproc-js joins this list with `_joinEtAl` (citeproc_commonjs.js:12772-12789).
+    ///
+    /// `_setEtAlParameter` (:13298-13328) marks a list that et-al cuts short (and that
+    /// `et-al-use-last` does not turn into an ellipsis) with `etal_spec = 1`, and `joinPersons`
+    /// (:12678-12706) joins such a list with `_joinEtAl`. That opens one more output level with the
+    /// `cs:name` token (`this._getToken("name")`, :12777; `CSL.Blob` copies its decorations and
+    /// affixes, :18608-18643), so the `cs:name` formatting and affixes wrap the joined names and
+    /// the et-al term a second time, on top of the copy each name gets in `_renderNames`
+    /// (:13665-13666). A list that is not cut short is joined by `_joinAnd`, without the wrapper.
+    pub(crate) fn et_al_wraps_list(&self, position: Position, name_count: usize) -> bool {
+        self.et_al_enabled(position)
+            && name_count >= self.ea_min(position)
+            && self.name_el.et_al_use_last != Some(true)
     }
 
     #[inline]
