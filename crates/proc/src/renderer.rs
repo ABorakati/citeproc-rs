@@ -543,7 +543,11 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         has_inner_decor: bool,
     ) -> (O::Build, Option<Affixes>) {
         let fmt = self.fmt();
-        if let Some(var) = hyper {
+        // citeproc-js applies `text-case` to a URL or DOI like any other string
+        // (`CSL.Output.Queue.prototype.append`, citeproc_commonjs.js:5349-5358), so
+        // `<text variable="URL" text-case="capitalize-first"/>` gives "Https://…". A link
+        // carries no text case, so such a variable is rendered as text.
+        if let Some(var) = hyper.filter(|_| options.text_case == TextCase::None) {
             if let Some((link, fixed_af)) =
                 citeproc_io::output::links::try_link_affixed_opt(var, string, affixes)
             {
@@ -1254,6 +1258,43 @@ mod phase4_renderer_tests {
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
             "日本公衆衛生雑誌 | <i>COVID-19 日本語研究</i> | <i>日本公衆衛生雑誌</i> | §"
+        );
+    }
+
+    #[test]
+    fn text_case_applies_to_url() {
+        // Reproduces styles-repo `biological-reviews` and `oryx`:
+        // `<text variable="URL" text-case="capitalize-first"/>` renders "Https://…" in
+        // citeproc-js; without a text case the URL stays a link.
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Report);
+        r1.ordinary.insert(
+            Variable::URL,
+            "https://example.org/guidance/data-sharing".into(),
+        );
+        db.insert_references(vec![r1]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <group delimiter=" | ">
+                    <text variable="URL" text-case="capitalize-first"/>
+                    <text variable="URL"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "Https://example.org/guidance/data-sharing | <a href=\"https://example.org/guidance/data-sharing\">https://example.org/guidance/data-sharing</a>"
         );
     }
 

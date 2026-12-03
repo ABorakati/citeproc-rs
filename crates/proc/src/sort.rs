@@ -1028,6 +1028,76 @@ impl<'a, I: OutputFormat> SortingWalker<'a, I> {
     fn renderer(&'a self) -> Renderer<'a, SortStringFormat, I> {
         Renderer::gen(GenericContext::Cit(&self.ctx.0))
     }
+
+    /// Match citeproc-js for a `<names>` element whose `<name form="count"/>` renders in a
+    /// sort key. `CSL.NameOutput.prototype.outputNames` (citeproc_commonjs.js:11997-12003)
+    /// appends `names_count` whenever `state.tmp.extension` is set (sort keys, :23577), so an
+    /// empty name list adds `"0"`. Whether `<substitute>` runs is decided by
+    /// `can_substitute`, which only a non-empty name variable clears (`reinit`, :11886-11893;
+    /// `substituteStart`, :19693-19702), not by the appended count. Each empty `<names>`
+    /// therefore adds another `"0"` until one with names adds its count: an item with only
+    /// two editors keys as `"02"`, an item with no names at all as `"00"`.
+    fn names_count(&mut self, names: &Names) -> (SmartString, GroupVars) {
+        let mut without_sub = names.clone();
+        without_sub.substitute = None;
+        let node = crate::names::intermediate(
+            &without_sub,
+            self.db,
+            &mut self.state,
+            &self.ctx.0,
+            &mut self.arena,
+        );
+        let tree = IrTreeRef::new(node, &self.arena);
+        let out = tree.flatten(&self.ctx.0.format, None).unwrap_or_default();
+        if !out.is_empty() {
+            return (out, GroupVars::Important);
+        }
+        // The same token `IrNameCounter::render_cite` (ir.rs) builds for a count in a sort key.
+        let mut acc = self.ctx.0.format.affixed_text(
+            smart_format!("{:08}", 0u32),
+            None,
+            Some(&natural_sort::num_affixes()),
+        );
+        if let Some(subst) = names.substitute.as_ref() {
+            let names_inheritance = self.state.name_override.inherited_names_options(
+                &self.ctx.0.name_citation,
+                &self.ctx.0.names_delimiter,
+                names,
+            );
+            for el in subst.0.iter() {
+                let saved_state = self.state.clone();
+                let old = self
+                    .state
+                    .name_override
+                    .replace_name_overrides_for_substitute(names_inheritance.clone());
+                let names_without_values = match el {
+                    Element::Names(sub) => !sub.variables.iter().any(|var| {
+                        self.ctx
+                            .0
+                            .reference
+                            .name
+                            .get(var)
+                            .map_or(false, |list| !list.is_empty())
+                    }),
+                    _ => false,
+                };
+                let (sub_out, _sub_gv) = self.element(el);
+                if names_without_values {
+                    // Its count of 0 is appended and `can_substitute` stays set.
+                    self.state = saved_state;
+                    acc.push_str(&sub_out);
+                    continue;
+                }
+                if !sub_out.is_empty() {
+                    self.state.name_override.restore_name_overrides(old);
+                    acc.push_str(&sub_out);
+                    return (acc, GroupVars::Important);
+                }
+                self.state = saved_state;
+            }
+        }
+        (acc, GroupVars::Important)
+    }
 }
 
 impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
@@ -1216,6 +1286,14 @@ impl<'a, O: OutputFormat> StyleWalker for SortingWalker<'a, O> {
     fn names(&mut self, names: &Names) -> Self::Output {
         if self.doing_macro_with_date {
             return self.default();
+        }
+        let names_inheritance = self.state.name_override.inherited_names_options(
+            &self.ctx.0.name_citation,
+            &self.ctx.0.names_delimiter,
+            names,
+        );
+        if names_inheritance.name.form == Some(NameForm::Count) {
+            return self.names_count(names);
         }
         if let Some(subst) = names.substitute.as_ref() {
             let mut without_sub = names.clone();
@@ -2081,6 +2159,72 @@ mod phase3_sort_tests {
         let sorted = db.sorted_refs();
         let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids, vec!["case", "stat"]);
+    }
+
+    #[test]
+    fn count_sort_key_appends_zero_for_each_empty_names_element() {
+        // Reproduces styles-repo `lethaia` (and the other palaeontology styles sharing its
+        // `<key macro="author-count"/>`). citeproc-js keys the editors-only book as "0"+"2"
+        // and the items without names as "0"+"0", so the book sorts after them although its
+        // year is earlier: "2001 / 2009 / 2018 / 2015".
+        let mut db = MockProcessor::new();
+        let dated = |id: &str, ty: CslType, title: &str, year: i32| {
+            let mut r = Reference::empty(id.into(), ty);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.date.insert(
+                DateVariable::Issued,
+                DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)),
+            );
+            r
+        };
+        let mut book = dated("book", CslType::Book, "Principles", 2015);
+        book.name.insert(
+            NameVariable::Editor,
+            vec![
+                person_with_ndp("Feldman", "Ruth", None),
+                person_with_ndp("Osei", "Daniel", None),
+            ],
+        );
+        db.insert_references(vec![
+            book,
+            dated("stat", CslType::Legislation, "Data Protection Act 2018", 2018),
+            dated("case", CslType::LegalCase, "Smith v Jones", 2001),
+            dated("film", CslType::MotionPicture, "The Long Night", 2009),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="author">
+                <names variable="author">
+                  <name name-as-sort-order="all"/>
+                </names>
+              </macro>
+              <macro name="author-count">
+                <names variable="author">
+                  <name form="count"/>
+                  <substitute>
+                    <names variable="editor"/>
+                  </substitute>
+                </names>
+              </macro>
+              <macro name="year-date">
+                <date variable="issued"><date-part name="year"/></date>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort>
+                  <key macro="author" names-min="1" names-use-first="1"/>
+                  <key macro="author-count"/>
+                  <key macro="year-date"/>
+                </sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["book", "stat", "case", "film"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["case", "film", "stat", "book"]);
     }
 }
 

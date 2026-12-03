@@ -1579,7 +1579,10 @@ impl FromNode for Name {
             et_al_subsequent_min: attribute_option_int(node, "et-al-subsequent-min")?,
             et_al_subsequent_use_first: attribute_option_int(node, "et-al-subsequent-use-first")?,
             form: attribute_option_forgiving(node, form_attr, info),
-            initialize: bool::attribute_option(node, "initialize", info)?,
+            // Match citeproc-js `CSL.Attributes["@initialize"]` (citeproc_commonjs.js:17192-17196):
+            // only `initialize="false"` is stored, so `initialize="true"` cannot override a
+            // `false` inherited from `cs:style`, `cs:citation` or `cs:bibliography`.
+            initialize: bool::attribute_option(node, "initialize", info)?.filter(|on| !*on),
             initialize_with: attribute_option(node, "initialize-with", info)?,
             name_as_sort_order: attribute_option_forgiving(node, "name-as-sort-order", info),
             sort_separator: attribute_option(node, "sort-separator", info)?,
@@ -2091,6 +2094,16 @@ impl Style {
                 strip_nested_display(el, false);
             }
         }
+        // citeproc-js builds the citation layout, then the bibliography, then the in-text
+        // layout (citeproc_commonjs.js:3901-3911), each macro only the first time it is called.
+        let mut build = NamePartBuild::default();
+        assign_build_name_parts(&mut citation.layout.elements, &mut macros, &mut build);
+        if let Some(bib) = &mut bibliography {
+            assign_build_name_parts(&mut bib.layout.elements, &mut macros, &mut build);
+        }
+        if let Some(it) = &mut intext {
+            assign_build_name_parts(&mut it.layout.elements, &mut macros, &mut build);
+        }
 
         Ok(Style {
             macros,
@@ -2180,5 +2193,88 @@ fn strip_nested_display(el: &mut Element, allow_top_level: bool) {
             }
         }
         Element::Label(_) => {}
+    }
+}
+
+/// The build state citeproc-js keeps for `<name-part>` while it turns the style into tokens.
+#[derive(Default)]
+struct NamePartBuild {
+    names_level: u32,
+    family: Option<NamePart>,
+    given: Option<NamePart>,
+    built_macros: std::collections::HashSet<SmartString>,
+}
+
+/// Mirror citeproc-js's build of `<names>` name-parts. `CSL.Node["name-part"]` stores the part
+/// in `state.build.family`/`given` (citeproc_commonjs.js:14896-14899). A non-singleton
+/// `<names>` takes whatever is stored there when its end tag is built, and only the outermost
+/// `<names>` clears it (:14952-14958). So a `<names>` inside `<substitute>` whose `<name>` has
+/// no name-part gets the enclosing one, and an enclosing `<names>` without its own gets the
+/// last one its substitute set. A macro is built only the first time it is called
+/// (`CSL.getMacroTarget`, :3009-3018), and every later call runs those tokens, so the
+/// context of that first call decides for all of them. Sort keys build their macros apart
+/// (:3011-3012) and are not part of this.
+fn assign_build_name_parts(
+    elements: &mut [Element],
+    macros: &mut FnvHashMap<SmartString, Vec<Element>>,
+    build: &mut NamePartBuild,
+) {
+    for el in elements.iter_mut() {
+        match el {
+            Element::Text(t) => {
+                if let TextSource::Macro(name) = &t.source {
+                    if build.built_macros.insert(name.clone()) {
+                        if let Some(mut body) = macros.remove(name) {
+                            assign_build_name_parts(&mut body, macros, build);
+                            macros.insert(name.clone(), body);
+                        }
+                    }
+                }
+            }
+            Element::Group(g) => assign_build_name_parts(&mut g.elements, macros, build),
+            Element::Choose(c) => {
+                let choose = Arc::make_mut(c);
+                assign_build_name_parts(&mut choose.0 .1, macros, build);
+                for branch in &mut choose.1 {
+                    assign_build_name_parts(&mut branch.1, macros, build);
+                }
+                assign_build_name_parts(&mut choose.2 .0, macros, build);
+            }
+            Element::Names(n) => {
+                let names = Arc::make_mut(n);
+                // `<names variable="..."/>` is a singleton token: no start or end tag.
+                let singleton = names.name.is_none()
+                    && names.label.is_none()
+                    && names.et_al.is_none()
+                    && names.substitute.is_none()
+                    && names.with.is_none()
+                    && names.institution.is_none();
+                if singleton {
+                    continue;
+                }
+                build.names_level += 1;
+                if let Some(name) = &names.name {
+                    if name.name_part_family.is_some() {
+                        build.family = name.name_part_family.clone();
+                    }
+                    if name.name_part_given.is_some() {
+                        build.given = name.name_part_given.clone();
+                    }
+                }
+                if let Some(subst) = &mut names.substitute {
+                    assign_build_name_parts(&mut subst.0, macros, build);
+                }
+                if let Some(name) = &mut names.name {
+                    name.name_part_family = build.family.clone();
+                    name.name_part_given = build.given.clone();
+                }
+                if build.names_level == 1 {
+                    build.family = None;
+                    build.given = None;
+                }
+                build.names_level -= 1;
+            }
+            Element::Number(_) | Element::Date(_) | Element::Label(_) => {}
+        }
     }
 }

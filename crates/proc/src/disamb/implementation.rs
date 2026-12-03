@@ -193,7 +193,10 @@ impl Disambiguation<Markup> for Element {
                                 let gv = GroupVars::rendered_if(edge.is_some());
                                 return (RefIR::Edge(edge), gv);
                             } else {
-                                return (RefIR::Edge(None), GroupVars::Missing);
+                                // Match citeproc-js (citeproc_commonjs.js:16098-16104) and the
+                                // cite side (`element.rs`): an empty `year-suffix` still counts
+                                // as a rendered variable for its group.
+                                return (RefIR::Edge(None), GroupVars::Important);
                             }
                         }
                         StandardVariable::Ordinary(v @ Variable::CitationLabel) => {

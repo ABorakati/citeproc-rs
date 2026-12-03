@@ -3148,6 +3148,126 @@ mod phase3_names_tests {
             "محمد الحسن, فاطمة المنصور, أبو بكر الرازي | דוד כהן, שרה לוי, ויקטור וייס | สมชาย สุขสม | शर्माअमित, वर्माप्रिया | 山田太郎, 김철수, 张伟"
         );
     }
+
+    #[test]
+    fn names_built_inside_substitute_keep_the_enclosing_name_part() {
+        // Reproduces styles-repo `biblio-3w` (editors substituted through a macro render
+        // "FELDMAN, Ruth y OSEI, Daniel") and `university-of-aberdeen-school-of-education-harvard`
+        // (the translator in a macro first built inside the author's substitute stays upper
+        // case wherever the macro is called: "(trans. by) ELLEN HALE").
+        let mut db = MockProcessor::new();
+        let mut edited = Reference::empty("edited".into(), CslType::Book);
+        edited
+            .ordinary
+            .insert(csl::Variable::Title, "Principles".into());
+        edited.name.insert(
+            NameVariable::Editor,
+            vec![person("Feldman", "Ruth"), person("Osei", "Daniel")],
+        );
+        let mut translated = Reference::empty("translated".into(), CslType::Book);
+        translated
+            .ordinary
+            .insert(csl::Variable::Title, "The method".into());
+        translated
+            .name
+            .insert(NameVariable::Author, vec![person("Roussel", "Claire")]);
+        translated
+            .name
+            .insert(NameVariable::Translator, vec![person("Hale", "Ellen")]);
+        db.insert_references(vec![edited, translated]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="author">
+                <names variable="author">
+                  <name name-as-sort-order="all">
+                    <name-part name="family" text-case="uppercase"/>
+                  </name>
+                  <substitute>
+                    <text macro="editor"/>
+                    <text macro="title"/>
+                  </substitute>
+                </names>
+              </macro>
+              <macro name="editor">
+                <names variable="editor">
+                  <name and="text" name-as-sort-order="all" delimiter-precedes-last="never"/>
+                  <label form="short" prefix=" (" suffix=")"/>
+                </names>
+              </macro>
+              <macro name="title">
+                <group delimiter=". ">
+                  <text variable="title"/>
+                  <names variable="translator">
+                    <name/>
+                  </names>
+                </group>
+              </macro>
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <layout>
+                  <group delimiter=". ">
+                    <text macro="author"/>
+                    <text macro="title"/>
+                  </group>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("edited"), Cite::basic("translated")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&csl::Atom::from("edited")).unwrap().as_str(),
+            "FELDMAN, Ruth and OSEI, Daniel (eds.). Principles"
+        );
+        assert_eq!(
+            bib.get(&csl::Atom::from("translated")).unwrap().as_str(),
+            "ROUSSEL, Claire. The method. Ellen HALE"
+        );
+    }
+
+    #[test]
+    fn initialize_true_does_not_override_inherited_false() {
+        // Reproduces styles-repo `effective-altruism-wiki`: `<bibliography initialize="false">`
+        // wins over `<name initialize="true" initialize-with=". ">`, because citeproc-js only
+        // stores `initialize="false"`. The citation, without the inherited "false", initializes.
+        let mut db = MockProcessor::new();
+        let mut r = Reference::empty("abbott".into(), CslType::Book);
+        r.name
+            .insert(NameVariable::Author, vec![person("Abbott", "Amara")]);
+        db.insert_references(vec![r]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <macro name="author">
+                <names variable="author">
+                  <name initialize="true" initialize-with=". " name-as-sort-order="first"/>
+                </names>
+              </macro>
+              <citation><layout><text macro="author"/></layout></citation>
+              <bibliography initialize="false">
+                <layout><text macro="author"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("abbott")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "Abbott, A.");
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&csl::Atom::from("abbott")).unwrap().as_str(),
+            "Abbott, Amara"
+        );
+    }
 }
 
 
