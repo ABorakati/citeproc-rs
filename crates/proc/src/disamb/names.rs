@@ -44,6 +44,7 @@ impl Disambiguation<Markup> for Names {
             fmt,
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            name_part_space: crate::names::name_part_space(&db.default_lang()),
         };
 
         let mut seq = RefIrSeq {
@@ -361,6 +362,7 @@ impl DisambNameData {
             bump_name_count: 0,
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            name_part_space: crate::names::name_part_space(&db.default_lang()),
         };
         let built = builder.render_person_name(&self.value, !self.primary);
         let o = fmt.output_in_context(built, stack, None);
@@ -822,6 +824,8 @@ pub struct NameIR<O: OutputFormat> {
     // or make name tokens.
     pub demote_non_dropping_particle: DemoteNonDroppingParticle,
     pub initialize_with_hyphen: bool,
+    /// The space between name particles and the family name (`crate::names::name_part_space`).
+    pub name_part_space: &'static str,
     pub etal_term: Option<(SmartString, Option<Formatting>)>,
     pub and_term: Option<SmartString>,
 }
@@ -839,6 +843,7 @@ where
         style: &Style,
         etal_term: Option<(SmartString, Option<Formatting>)>,
         and_term: Option<SmartString>,
+        name_part_space: &'static str,
     ) -> Self {
         let built_label = names_inheritance.label.as_ref().and_then(|label| {
             let renderer = Renderer::gen(gen_ctx.clone());
@@ -853,6 +858,7 @@ where
             achieved_at: (u16::MAX, NameCounter::default()),
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            name_part_space,
             etal_term,
             and_term,
             built_label,

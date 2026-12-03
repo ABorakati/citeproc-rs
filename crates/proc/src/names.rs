@@ -67,6 +67,7 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
     let style = ctx.style();
     let locale = ctx.locale();
     let refr = ctx.reference();
+    let name_part_space = name_part_space(&db.default_lang());
     let get_name_ir = move |(var, label_var, value): (NameVariable, NameVariable, Vec<Name>)| {
         // fullstyles_APA.txt
         let all_same_family_name = disamb::all_same_family_name(&value);
@@ -134,6 +135,7 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
             style,
             etal_term,
             locale.and_term(None).map(|x| x.into()),
+            name_part_space,
         )
     };
 
@@ -228,6 +230,7 @@ pub(crate) fn sort_strings_for_names(
         bump_name_count: 0,
         demote_non_dropping_particle: style.demote_non_dropping_particle,
         initialize_with_hyphen: style.initialize_with_hyphen,
+        name_part_space: name_part_space(&db.default_lang()),
         fmt: &fmt,
     };
     let mut out = Vec::new();
@@ -601,6 +604,7 @@ impl<'c, O: OutputFormat> NameIR<O> {
             bump_name_count: self.name_counter.bump,
             demote_non_dropping_particle: self.demote_non_dropping_particle,
             initialize_with_hyphen: self.initialize_with_hyphen,
+            name_part_space: self.name_part_space,
         }
     }
 
@@ -879,6 +883,8 @@ pub struct OneNameVar<'a, O: OutputFormat> {
     // From Style
     pub demote_non_dropping_particle: DemoteNonDroppingParticle,
     pub initialize_with_hyphen: bool,
+    /// The space between name particles and the family name: see [`name_part_space`].
+    pub name_part_space: &'static str,
     pub fmt: &'a O,
 }
 
@@ -1281,8 +1287,29 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
             is_sort_key,
         );
 
+        // citeproc-js joins the given name to the family name with the name-part space only when
+        // `initialize-with` holds U+00A0 or U+FEFF and the given name renders initialized
+        // (`initializationLevel === 1`); its sort-key branch never uses this space
+        // (`_renderOnePersonalName`, citeproc_commonjs.js:13918-13927, 13819).
+        // Level 1 is `form="long"` with `initialize-with`; disambiguation that expands the
+        // given name in full (level 2) sets `initialize="false"` on the effective `NameEl`.
+        let given_family_space = if !is_sort_key
+            && self.name_el.form != Some(NameForm::Short)
+            && self.name_el.initialize != Some(false)
+            && self
+                .name_el
+                .initialize_with
+                .as_deref()
+                .map_or(false, |w| w.chars().any(|c| c == '\u{a0}' || c == '\u{feff}'))
+        {
+            self.name_part_space
+        } else {
+            " "
+        };
+
         let filtered_tokens = pn_filtered_parts(pn, order);
         let mut build = Vec::with_capacity(2 * filtered_tokens.len());
+        let mut prev_token: Option<NamePartToken> = None;
         for token in filtered_tokens {
             // We already tested is_some() for all these Some::unwrap() calls
             match token {
@@ -1365,7 +1392,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                         let string = dp.clone();
                         parts.push(self.format_with_part(given_part, string, is_english, locale));
                         if dp_should_append_space(dp) {
-                            parts.push(fmt.plain(" "));
+                            parts.push(fmt.plain(self.name_part_space));
                         }
                     }
                     // Match citeproc-js (`util_names_render.js:661-706`): apply `family`
@@ -1380,7 +1407,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                             locale,
                         ));
                         if dp_should_append_space(ndp) {
-                            parts.push(fmt.plain(" "));
+                            parts.push(fmt.plain(self.name_part_space));
                         }
                     }
                     parts.push(self.format_with_part(
@@ -1428,16 +1455,33 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     )));
                 }
                 NamePartToken::Space => {
-                    build.push(fmt.plain(" "));
+                    build.push(fmt.plain(given_family_space));
                 }
                 NamePartToken::SortSeparator => {
-                    build.push(if let Some(sep) = &self.name_el.sort_separator {
-                        fmt.plain(&sep)
+                    let sep = self.name_el.sort_separator.as_deref().unwrap_or(", ");
+                    let sep = if is_sort_key {
+                        sep
                     } else {
-                        fmt.plain(", ")
-                    });
+                        // citeproc-js appends the separator to the suffix of the family blob,
+                        // which already holds the `family` name-part suffix (citeproc_commonjs.js
+                        // :13852-13858, 13873-13885).
+                        let prev_suffix = match prev_token {
+                            Some(NamePartToken::Family)
+                            | Some(NamePartToken::FamilyDropped)
+                            | Some(NamePartToken::FamilyFull) => self
+                                .name_el
+                                .name_part_family
+                                .as_ref()
+                                .and_then(|p| p.affixes.as_ref())
+                                .map_or("", |a| a.suffix.as_str()),
+                            _ => "",
+                        };
+                        js_joined_suffix(prev_suffix, sep)
+                    };
+                    build.push(fmt.plain(sep));
                 }
             }
+            prev_token = Some(token);
         }
 
         fmt.affixed(
@@ -1765,6 +1809,47 @@ fn dp_should_append_space(s: &str) -> bool {
     })
 }
 
+/// The space citeproc-js puts between a dropping particle, a non-dropping particle and the
+/// family name (and, see `render_person_name_with_locale`, between initials and the family
+/// name): U+00A0 when the engine's default locale is French, Russian or Czech, else U+0020
+/// (`CSL.NameOutput.prototype._renderOnePersonalName`, citeproc_commonjs.js:13802-13807).
+/// citeproc-js reads `state.opt["default-locale"][0].slice(0, 2)`: the forced locale, else the
+/// style's `default-locale`, else the requested locale (`CSL.Engine`, :3844-3869), which is
+/// `LocaleDatabase::default_lang`. The item's `language` does not count.
+pub(crate) fn name_part_space(default_lang: &csl::Lang) -> &'static str {
+    let tag = default_lang.to_string();
+    if matches!(tag.get(..2), Some("fr") | Some("ru") | Some("cs")) {
+        "\u{a0}"
+    } else {
+        " "
+    }
+}
+
+/// The part of a name `sort-separator` that citeproc-js prints, given the suffix it is appended
+/// to (`prev_suffix`).
+///
+/// `NameOutput._join` appends the separator to the suffix of the family blob
+/// (citeproc_commonjs.js:12826, 12839), and `Queue.append` wraps that blob in a new, undecorated
+/// blob (:5314). `upward` then moves the last U+0020 of the suffix onto the wrapper (:6054-6063),
+/// and `downward` drops the wrapper's leading U+0020 again because the family suffix still ends
+/// in U+0020 (:6206-6208). So a suffix ending in two spaces loses one: `sort-separator="  "`
+/// prints `Abbott A`, `",  "` prints `Abbott, A.`. A single trailing space stays.
+fn js_joined_suffix<'s>(prev_suffix: &str, sep: &'s str) -> &'s str {
+    let Some(rest) = sep.strip_suffix(' ') else {
+        return sep;
+    };
+    let space_before = if rest.is_empty() {
+        prev_suffix.ends_with(' ')
+    } else {
+        rest.ends_with(' ')
+    };
+    if space_before {
+        rest
+    } else {
+        sep
+    }
+}
+
 #[cfg(test)]
 mod phase3_names_tests {
     use crate::prelude::*;
@@ -2071,6 +2156,150 @@ mod phase3_names_tests {
         assert_eq!(
             db3.built_cluster(ClusterId::new(1)).as_str(),
             "van der Berg; d’Alembert"
+        );
+    }
+
+    /// citeproc-js joins particles and the family name with U+00A0 when the default locale is
+    /// French, Russian or Czech, and joins initials to the family name with it when
+    /// `initialize-with` holds U+00A0 (`_renderOnePersonalName`, citeproc_commonjs.js:13802-13927).
+    /// Expected strings are citeproc-js 1.4.63 output for these items in fr-FR styles:
+    /// bibliotheque-d-archeologie-mediterraneenne-et-africaine-biama (`initialize-with=".&#160;"`:
+    /// "J.\u{a0}van der\u{a0}Berg", "H.\u{a0}de la\u{a0}Rochefoucauld", "W.\u{a0}L.\u{a0}Tan",
+    /// "J.\u{a0}d’Alembert"), archeosciences (`name-as-sort-order="all"`:
+    /// "van der\u{a0}Berg, J."), iso690-author-date-fr (`form="short"`: "van der\u{a0}Berg").
+    #[test]
+    fn french_default_locale_joins_name_parts_with_nbsp() {
+        let ndp_person = |family: &str, given: &str, ndp: &str| {
+            Name::Person(PersonName {
+                family: Some(family.into()),
+                given: Some(given.into()),
+                non_dropping_particle: Some(ndp.into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })
+        };
+        let make_refs = || {
+            let mut r1 = Reference::empty("r1".into(), CslType::ArticleJournal);
+            r1.name.insert(
+                NameVariable::Author,
+                vec![ndp_person("Berg", "Jan", "van der")],
+            );
+            let mut r2 = Reference::empty("r2".into(), CslType::ArticleJournal);
+            r2.name.insert(
+                NameVariable::Author,
+                vec![Name::Person(PersonName {
+                    family: Some("Rochefoucauld".into()),
+                    given: Some("Henri".into()),
+                    dropping_particle: Some("de la".into()),
+                    is_latin_cyrillic: true,
+                    ..Default::default()
+                })],
+            );
+            let mut r3 = Reference::empty("r3".into(), CslType::ArticleJournal);
+            r3.name
+                .insert(NameVariable::Author, vec![person("Tan", "Wei Ling")]);
+            let mut r4 = Reference::empty("r4".into(), CslType::Book);
+            r4.name.insert(
+                NameVariable::Author,
+                vec![ndp_person("Alembert", "Jean", "d’")],
+            );
+            vec![r1, r2, r3, r4]
+        };
+        let render = |default_locale: &str, name_el: &str| {
+            let mut db = MockProcessor::new();
+            db.insert_references(make_refs());
+            db.set_style_text(&format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+                <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"{}>
+                  <citation>
+                    <layout delimiter="; ">
+                      <names variable="author">{}</names>
+                    </layout>
+                  </citation>
+                </style>"#,
+                default_locale, name_el
+            ));
+            db.init_clusters(vec![(
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![
+                    Cite::basic("r1"),
+                    Cite::basic("r2"),
+                    Cite::basic("r3"),
+                    Cite::basic("r4"),
+                ],
+            )]);
+            db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+            db.built_cluster(ClusterId::new(1)).as_str().to_owned()
+        };
+        let fr = r#" default-locale="fr-FR""#;
+        assert_eq!(
+            render(fr, r#"<name initialize-with=".&#160;"/>"#),
+            "J.\u{a0}van der\u{a0}Berg; H.\u{a0}de la\u{a0}Rochefoucauld; W.\u{a0}L.\u{a0}Tan; J.\u{a0}d’Alembert"
+        );
+        // archeosciences sets `demote-non-dropping-particle="never"`.
+        assert_eq!(
+            render(
+                r#" default-locale="fr-FR" demote-non-dropping-particle="never""#,
+                r#"<name initialize-with=". " name-as-sort-order="all"/>"#
+            ),
+            "van der\u{a0}Berg, J.; Rochefoucauld, H. de la; Tan, W. L.; d’Alembert, J."
+        );
+        assert_eq!(
+            render(fr, r#"<name form="short"/>"#),
+            "van der\u{a0}Berg; Rochefoucauld; Tan; d’Alembert"
+        );
+        // Any other default locale keeps U+0020 in both places.
+        assert_eq!(
+            render("", r#"<name initialize-with=".&#160;"/>"#),
+            "J. van der Berg; H. de la Rochefoucauld; W.\u{a0}L. Tan; J. d’Alembert"
+        );
+    }
+
+    /// A `sort-separator` ending in two spaces prints with one (`js_joined_suffix`). Expected
+    /// strings are citeproc-js 1.4.63 output: acta-orthopaedica-belgica (`initialize-with=""
+    /// sort-separator="  "`): "Abbott A, Bello T"; alkoholizmus-a-drogove-zavislosti
+    /// (`delimiter=" &#8211; " initialize-with=". " sort-separator=",  "`): "Abbott, A. – Bello, T.".
+    #[test]
+    fn sort_separator_ending_in_two_spaces_prints_one() {
+        let render = |name_el: &str| {
+            let mut db = MockProcessor::new();
+            let mut r1 = Reference::empty("r1".into(), CslType::ArticleJournal);
+            r1.name.insert(
+                NameVariable::Author,
+                vec![person("Abbott", "Amara"), person("Bello", "Tunde")],
+            );
+            db.insert_references(vec![r1]);
+            db.set_style_text(&format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+                <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+                  <citation>
+                    <layout>
+                      <names variable="author">{}</names>
+                    </layout>
+                  </citation>
+                </style>"#,
+                name_el
+            ));
+            db.init_clusters(vec![(
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("r1")],
+            )]);
+            db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+            db.built_cluster(ClusterId::new(1)).as_str().to_owned()
+        };
+        assert_eq!(
+            render(
+                r#"<name delimiter-precedes-last="always" initialize-with="" name-as-sort-order="all" sort-separator="  "/>"#
+            ),
+            "Abbott A, Bello T"
+        );
+        assert_eq!(
+            render(
+                r#"<name delimiter=" &#8211; " initialize-with=". " name-as-sort-order="all" sort-separator=",  "/>"#
+            ),
+            "Abbott, A. – Bello, T."
         );
     }
 
