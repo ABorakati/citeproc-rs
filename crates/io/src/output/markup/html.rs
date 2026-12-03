@@ -195,7 +195,7 @@ fn escape_html(text: &str) -> HtmlEscaper<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::output::links::{is_safe_url_scheme, try_link_affixed_opt};
+    use crate::output::links::{is_safe_url_scheme, try_link_affixed_opt, try_link_doi_wrapped};
     use crate::output::markup::Markup;
     use crate::output::OutputFormat;
     use csl::{Affixes, Variable};
@@ -255,8 +255,13 @@ mod tests {
         assert!(!is_safe_url_scheme("gopher"));
         assert!(!is_safe_url_scheme("tel"));
 
-        // Malicious DOI with javascript: scheme must be rejected
-        assert!(try_link_affixed_opt(Variable::DOI, "javascript:alert(1)", None).is_none());
+        // A DOI with a javascript: scheme is only ever the tail of an https://doi.org/ URL
+        match try_link_doi_wrapped("javascript:alert(1)", None).unwrap().0 {
+            crate::output::links::Link::Doi { url, .. } => {
+                assert_eq!(url.as_str(), "https://doi.org/javascript:alert(1)")
+            }
+            _ => unreachable!(),
+        }
 
         // Safe URL gets wrapped in <a>, unsafe scheme renders as plain text
         let fmt = Markup::html();
@@ -290,12 +295,11 @@ mod tests {
             r#"<a href="https://example.com/?a=1&amp;b=2">https://example.com/?a=1&#38;b=2</a>"#
         );
 
-        // DOI Link::Id with `&` must escape `&` in both href and visible link text (in_attr: false)
-        let (doi_link, _) =
-            try_link_affixed_opt(Variable::DOI, "10.1000/a&b", None).unwrap();
+        // DOI with `&` must escape `&` in both href and visible link text (in_attr: false)
+        let (doi_link, _) = try_link_doi_wrapped("10.1000/a&b", None).unwrap();
         assert_eq!(
             fmt.output(fmt.link(doi_link), false),
-            r#"<a href="https://doi.org/10.1000/a&amp;b">https://doi.org/10.1000/a&#38;b</a>"#
+            r#"<a href="https://doi.org/10.1000/a&amp;b">10.1000/a&#38;b</a>"#
         );
 
         // FontWeight::Light emits valid CSS `font-weight:lighter;`

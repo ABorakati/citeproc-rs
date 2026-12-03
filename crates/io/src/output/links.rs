@@ -6,6 +6,9 @@ use url::Url;
 pub enum Link {
     /// handles a full valid url only
     Url { url: Url, trailing_slash: bool },
+    /// A DOI as citeproc-js wraps it when `wrap_url_and_doi` is on: `url` is the `href` of the
+    /// `@DOI` decoration and `text` the text inside the anchor (`try_link_doi_wrapped`).
+    Doi { url: Url, text: String },
     /// e.g. a DOI that only puts the full url in a link.
     /// The url is an optional addition, if we are rendering anchors.
     Id { url: Url, id: String },
@@ -46,7 +49,6 @@ pub fn try_link_affixed(
     affixes: Option<&Affixes>,
 ) -> Result<Option<(Link, Option<Affixes>)>, url::ParseError> {
     match var {
-        Variable::DOI => Doi::parse(value, affixes).map(Some),
         Variable::PMID => Pmid::parse(value, affixes).map(Some),
         Variable::PMCID => Pmcid::parse(value, affixes).map(Some),
         Variable::URL => Url::parse(value).map(|url| Some((Link::url(url, value), None))),
@@ -67,6 +69,126 @@ pub fn try_link_affixed_opt(
             None
         }
     }
+}
+
+/// `CSL.Util.encodeDoiForUrl` (citeproc_commonjs.js:17806-17810): percent-encode controls, space
+/// and the characters `" # % < > ? [ \ ] ^ ` { | }` with `encodeURIComponent`.
+pub fn encode_doi_for_url(doi: &str) -> std::string::String {
+    let mut out = std::string::String::with_capacity(doi.len());
+    for c in doi.chars() {
+        let n = c as u32;
+        if n <= 0x20
+            || matches!(c, '"' | '#' | '%' | '<' | '>' | '?' | '[' | '\\' | ']' | '^' | '`' | '{' | '|' | '}')
+            || (0x7f..=0x9f).contains(&n)
+        {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+const DOI_ORG: &str = "https://doi.org/";
+
+/// The text of a `cs:text variable="DOI"` has a `https://doi.org/` prefix: the test of
+/// `/^.*https:\/\/doi\.org\/$/` on `this.strings.prefix` (citeproc_commonjs.js:15710, :15727).
+fn has_doi_org_prefix(affixes: Option<&Affixes>) -> bool {
+    affixes.map_or(false, |a| a.prefix.ends_with(DOI_ORG) && !a.prefix.contains('\n'))
+}
+
+/// The value of a DOI when citeproc-js does not wrap it (`wrap_url_and_doi` off, the default and
+/// what Zotero uses): the value as given, except that a bare DOI under a `https://doi.org/`
+/// prefix is percent-encoded (citeproc_commonjs.js:15709-15713, :15776).
+pub fn doi_plain_value<'a>(value: &'a str, affixes: Option<&Affixes>) -> std::borrow::Cow<'a, str> {
+    if !is_http_url(value) && has_doi_org_prefix(affixes) {
+        std::borrow::Cow::Owned(encode_doi_for_url(value))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+/// `decodeURIComponent`; `None` on a malformed sequence (JS throws a URIError there).
+fn decode_uri_component(s: &str) -> Option<std::string::String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    std::string::String::from_utf8(out).ok()
+}
+
+/// A DOI as citeproc-js wraps it with `wrap_url_and_doi` on (citeproc_commonjs.js:15715-15755,
+/// with the `@DOI/true` formatters, e.g. :22357-22363): returns the link and the affixes with
+/// a `https://doi.org/` prefix removed (it moves into the anchor text).
+pub fn try_link_doi_wrapped(
+    value: &str,
+    affixes: Option<&Affixes>,
+) -> Option<(Link, Option<Affixes>)> {
+    // citeproc-js percent-encodes the value at :15711 and again at :15743, and the `@DOI/true`
+    // formatter encodes the anchor text a third time for the `href` (:22360), so a `%` it wrote
+    // itself becomes `%25`. Here the value is encoded once (`encoded` tracks that).
+    let prefix_matches = has_doi_org_prefix(affixes);
+    let mut v = value.to_string();
+    let mut encoded = false;
+    // :15709-15713
+    if !is_http_url(&v) && prefix_matches {
+        v = encode_doi_for_url(&v);
+        encoded = true;
+    }
+    let mut lead = "";
+    let mut new_affixes = None;
+    if prefix_matches {
+        // :15727-15741
+        if let Some(rest) = v
+            .strip_prefix("https://doi.org/")
+            .or_else(|| v.strip_prefix("http://doi.org/"))
+        {
+            // a malformed escape is a URIError in citeproc-js; keep the value
+            v = decode_uri_component(rest).unwrap_or_else(|| rest.to_string());
+            encoded = false;
+        }
+        lead = if is_http_url(&v) { "" } else { DOI_ORG };
+        let a = affixes?;
+        new_affixes = Some(Affixes {
+            prefix: a.prefix[..a.prefix.len() - DOI_ORG.len()].into(),
+            suffix: a.suffix.clone(),
+        });
+    }
+    // :15742-15744
+    if !is_http_url(&v) && !encoded {
+        v = encode_doi_for_url(&v);
+    }
+    if v.is_empty() {
+        return None;
+    }
+    let text = format!("{}{}", lead, v);
+    // `@DOI/true`: the text is the `href` when it is a URL, else `https://doi.org/` + the DOI
+    let href = if is_http_url(&text) {
+        text.clone()
+    } else {
+        format!("{}{}", DOI_ORG, text)
+    };
+    let url = Url::parse(&href).ok()?;
+    if !is_safe_url_scheme(url.scheme()) {
+        return None;
+    }
+    Some((Link::Doi { url, text: text.into() }, new_affixes))
 }
 
 /// Returns `true` only for safe linkable URL schemes (`http`, `https`, `ftp`, `mailto`).
@@ -150,16 +272,6 @@ macro_rules! linkid {
 }
 
 linkid!(
-    pub Doi,
-    LOWER = "doi:",
-    UPPER =  "DOI:",
-    CANONICAL_HTTPS = "https://doi.org/",
-    OTHER_HTTP = [
-        "http://doi.org/",
-    ]
-);
-
-linkid!(
     pub Pmid,
     LOWER = "pmid:",
     UPPER = "PMID:",
@@ -189,41 +301,45 @@ linkid!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::markup::Markup;
-    use crate::output::OutputFormat;
+
+    fn doi_prefix() -> Affixes {
+        Affixes {
+            prefix: "DOI: https://doi.org/".into(),
+            suffix: "".into(),
+        }
+    }
+
+    // pinned to Zotero's citeproc.js (d569d42f): `wrap_url_and_doi` off keeps the value as given
+    #[test]
+    fn plain_doi_is_kept_as_given() {
+        let aff = doi_prefix();
+        assert_eq!(
+            doi_plain_value("https://doi.org/10.1007/x", Some(&aff)),
+            "https://doi.org/10.1007/x"
+        );
+        assert_eq!(doi_plain_value("doi:10.1/x", Some(&aff)), "doi:10.1/x");
+        assert_eq!(doi_plain_value("10.1/a b<c>", Some(&aff)), "10.1/a%20b%3Cc%3E");
+        // no doi.org prefix: no encoding
+        assert_eq!(doi_plain_value("10.1/a b", None), "10.1/a b");
+    }
 
     #[test]
-    fn http_doi_prefix_preserved_when_link_anchors_false() {
-        let aff = Affixes {
-            prefix: "DOI: http://doi.org/".into(),
-            suffix: "".into(),
-        };
-        let (link, overridden) =
-            try_link_affixed_opt(Variable::DOI, "10.1000/zinc.0002", Some(&aff)).unwrap();
-        assert_eq!(
-            overridden,
-            Some(Affixes {
-                prefix: "DOI: ".into(),
-                suffix: "".into(),
-            })
-        );
-        // link_anchors = false preserves http://doi.org/
-        let fmt_no_anchors = Markup::test_html();
-        assert_eq!(
-            fmt_no_anchors.output(
-                fmt_no_anchors.affixed(fmt_no_anchors.link(link.clone()), overridden.as_ref()),
-                false
-            ),
-            "DOI: http://doi.org/10.1000/zinc.0002"
-        );
-        // link_anchors = true still uses canonical https://doi.org/
-        let fmt_anchors = Markup::html();
-        assert_eq!(
-            fmt_anchors.output(
-                fmt_anchors.affixed(fmt_anchors.link(link), overridden.as_ref()),
-                false
-            ),
-            r#"DOI: <a href="https://doi.org/10.1000/zinc.0002">https://doi.org/10.1000/zinc.0002</a>"#
-        );
+    fn wrapped_doi_moves_prefix_into_the_link() {
+        let aff = doi_prefix();
+        let (link, af) = try_link_doi_wrapped("https://doi.org/10.1/a%3Cb", Some(&aff)).unwrap();
+        assert_eq!(af.unwrap().prefix, "DOI: ");
+        match link {
+            Link::Doi { url, text } => {
+                assert_eq!(url.as_str(), "https://doi.org/10.1/a%3Cb");
+                assert_eq!(text, "https://doi.org/10.1/a%3Cb");
+            }
+            _ => unreachable!(),
+        }
+        // another protocol and domain in the value stays as it is
+        let (link, _) = try_link_doi_wrapped("https://example.org/x", Some(&aff)).unwrap();
+        match link {
+            Link::Doi { text, .. } => assert_eq!(text, "https://example.org/x"),
+            _ => unreachable!(),
+        }
     }
 }

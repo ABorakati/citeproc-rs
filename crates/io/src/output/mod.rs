@@ -246,6 +246,13 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
 
     fn link(&self, link: Link) -> Self::Build;
 
+    /// Whether URLs and DOIs are wrapped in links: citeproc-js `wrap_url_and_doi`
+    /// (citeproc_commonjs.js:6543, off by default). When it is off a URL or DOI is an ordinary
+    /// string (:15767-15777).
+    fn wraps_links(&self) -> bool {
+        true
+    }
+
     fn stack_preorder(&self, s: &mut String, stack: &[FormatCmd]);
     fn stack_postorder(&self, s: &mut String, stack: &[FormatCmd]);
     fn tag_stack(&self, formatting: Formatting, display: Option<DisplayMode>) -> Vec<FormatCmd>;

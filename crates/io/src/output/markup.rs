@@ -420,6 +420,11 @@ impl OutputFormat for Markup {
     }
 
     #[inline]
+    fn wraps_links(&self) -> bool {
+        self.options().link_anchors
+    }
+
+    #[inline]
     fn link(&self, link: Link) -> Self::Build {
         let text = self.link_text(&link);
         if text.is_empty() {
@@ -429,7 +434,7 @@ impl OutputFormat for Markup {
         // citeproc-js builds no link at all unless it wraps URLs in anchors (`@URL`/`@DOI`
         // decorations, citeproc_commonjs.js:15660-15700): the text is an ordinary leaf.
         let url = match &link {
-            Link::Url { url, .. } | Link::Id { url, .. } => url,
+            Link::Url { url, .. } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
         };
         if !matches!(self, Markup::Plain(_))
             && self.options().link_anchors
@@ -605,6 +610,7 @@ impl Markup {
                 url,
                 trailing_slash,
             } => PlainWriter::new(&mut dest, self.options()).write_url(url, *trailing_slash, false),
+            Link::Doi { text, .. } => dest.push_str(text),
             Link::Id { id, url } => {
                 if !matches!(self, Markup::Plain(_))
                     && self.options().link_anchors
@@ -634,7 +640,7 @@ impl Markup {
             return s;
         }
         let url = match link {
-            Link::Url { url, .. } | Link::Id { url, .. } => url,
+            Link::Url { url, .. } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
         };
         if !allow_url_scheme(url.scheme()) {
             warn!(
