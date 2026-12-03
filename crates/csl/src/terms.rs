@@ -196,12 +196,23 @@ impl OrdinalTerm {
 }
 
 impl OrdinalTermSelector {
+    /// Gender fallbacks in citeproc-js order. `terms[name]` without a plain form is filled from
+    /// the feminine form, else the masculine one (JS:9591-9616, locale loading), so a plain
+    /// lookup of `ordinal` or `long-ordinal-NN` finds a gendered-only term. The `ordinal-NN`
+    /// (`Mod100`) terms are matched through `ordinals101` for the requested gender and
+    /// `neuter` only (JS:20013-20025), so they get no such fallback.
     pub fn fallback(self) -> impl Iterator<Item = OrdinalTermSelector> {
-        use std::iter::once;
         let OrdinalTermSelector(term, gender) = self;
         term.fallback().flat_map(move |term| {
-            once(OrdinalTermSelector(term, gender))
-                .chain(once(OrdinalTermSelector(term, Gender::Neuter)))
+            let plain_filled = !matches!(term, OrdinalTerm::Mod100(..));
+            let mut genders = vec![gender, Gender::Neuter];
+            if plain_filled {
+                genders.push(Gender::Feminine);
+                genders.push(Gender::Masculine);
+            }
+            genders
+                .into_iter()
+                .map(move |g| OrdinalTermSelector(term, g))
         })
     }
 }

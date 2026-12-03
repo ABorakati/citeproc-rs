@@ -4,15 +4,14 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-use self::InlineElement::*;
 use super::links::Link;
 use super::micro_html::MicroNode;
+use super::queue::{purge_empty_blobs, snapshot_numeric, Adjust, BlobRenderer, Queue};
 use super::{FormatCmd, LocalizedQuotes, OutputFormat};
-use crate::utils::JoinMany;
 use crate::IngestOptions;
 use csl::{
-    DisplayMode, FontStyle, FontVariant, FontWeight, Formatting, TextCase, TextDecoration,
-    VerticalAlignment,
+    Affixes, DisplayMode, FontStyle, FontVariant, FontWeight, Formatting, TextCase,
+    TextDecoration, VerticalAlignment,
 };
 use url::Url;
 
@@ -26,11 +25,17 @@ mod plain;
 use self::plain::PlainWriter;
 
 mod flip_flop;
-pub use self::flip_flop::{flip_flop_parens_inlines, FlipFlopState, ParenFlipFlopper};
-mod move_punctuation;
-use self::move_punctuation::move_punctuation;
+pub use self::flip_flop::ParenFlipFlopper;
 
-pub use self::move_punctuation::is_punc;
+pub use super::queue::{Blob, Content, DecorScope, Decor, NumericInfo, Status};
+
+/// One cite of a cluster: its queue root and the splice delimiter that joins it to the cite
+/// before it (see [`Markup::output_cites`]).
+#[derive(Debug, Clone)]
+pub struct CiteRoot {
+    pub root: Blob,
+    pub splice: crate::SmartString,
+}
 
 use crate::String;
 
@@ -62,33 +67,6 @@ impl FormatOptions {
     }
 }
 
-/// TODO: serialize and deserialize using an HTML parser?
-#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
-pub enum InlineElement {
-    /// This is how we can flip-flop only user-supplied styling.
-    /// Inside this is parsed micro html
-    Micro(Vec<MicroNode>),
-
-    Formatted(Vec<InlineElement>, Formatting),
-    /// Bool is "is_inner"
-    Quoted {
-        is_inner: bool,
-        localized: LocalizedQuotes,
-        inlines: Vec<InlineElement>,
-    },
-    Text(String),
-    Linked(Link),
-    Div(DisplayMode, Vec<InlineElement>),
-    /// A number that citeproc-js keeps as a `CSL.NumericBlob` while it moves punctuation, followed
-    /// by the suffixes of the nodes that end in it (the number's own first). It renders no markup.
-    /// `move_punctuation::append_suffix` adds the suffixes, and the punctuation pass joins them
-    /// without merging and splices the result into its parent
-    /// (`move_punctuation::join_numeric_chain`).
-    Numeric(Vec<InlineElement>),
-}
-
-impl InlineElement {}
-
 impl Markup {
     pub fn html() -> Self {
         Markup::Html(FormatOptions::default())
@@ -101,6 +79,11 @@ impl Markup {
     }
     pub fn plain() -> Self {
         Markup::Plain(FormatOptions::default())
+    }
+    fn options(&self) -> FormatOptions {
+        match self {
+            Markup::Html(o) | Markup::Rtf(o) | Markup::Plain(o) => *o,
+        }
     }
 }
 
@@ -118,9 +101,123 @@ pub struct MarkupBibMeta {
     markup_post: String,
 }
 
+
+/// The decorations of a CSL `Formatting`, in the order of a citeproc-js token
+/// (`CSL.FORMAT_KEY_SEQUENCE`, citeproc_commonjs.js:1078-1086): font-style first.
+fn decorations_from_formatting(f: Formatting) -> Vec<Decor> {
+    let mut stack = tag_stack(f, None);
+    stack.reverse();
+    stack.into_iter().map(Decor::Format).collect()
+}
+
+fn add_decors(blob: &mut Blob, decs: Vec<Decor>) {
+    blob.decorations.extend(decs);
+    blob.decorations.sort_by_key(Decor::sequence);
+}
+
+/// Puts `decs` on the blob when `build` is a single blob that does not carry a decoration of the
+/// same name yet (one citeproc-js token carries them all), and on a new level otherwise.
+fn decorate_build(build: Vec<Blob>, decs: Vec<Decor>, first_blob: bool) -> Vec<Blob> {
+    if build.is_empty() || (decs.is_empty() && !first_blob) {
+        return build;
+    }
+    let mut build = build;
+    // A link blob is the inner `groupblob` of citeproc-js (citeproc_commonjs.js:15669-15700): the
+    // other decorations are on the level around it, not on it.
+    let mergeable = build.len() == 1
+        && !build[0].decorations.iter().any(|d| matches!(d, Decor::Link(_)))
+        && !decs.iter().any(|d| {
+            let name = d.name_value().0;
+            build[0].decorations.iter().any(|o| o.name_value().0 == name)
+        })
+        && !(first_blob && build[0].first_blob);
+    if !mergeable {
+        build = vec![Blob::level(build)];
+    }
+    add_decors(&mut build[0], decs);
+    if first_blob {
+        build[0].first_blob = true;
+    }
+    build
+}
+
+/// Sets the affixes on the blob when `build` is a single blob without them, and on a new level
+/// otherwise.
+fn set_affixes(build: Vec<Blob>, prefix: &str, suffix: &str) -> Vec<Blob> {
+    if build.is_empty() || (prefix.is_empty() && suffix.is_empty()) {
+        return build;
+    }
+    let mut build = build;
+    let mergeable = build.len() == 1
+        && (prefix.is_empty() || build[0].prefix.is_empty())
+        && (suffix.is_empty() || build[0].suffix.is_empty());
+    if !mergeable {
+        build = vec![Blob::level(build)];
+    }
+    if !prefix.is_empty() {
+        build[0].prefix = prefix.into();
+    }
+    if !suffix.is_empty() {
+        build[0].suffix = suffix.into();
+    }
+    build
+}
+
+/// The blobs a `MicroNode` list becomes: the child blobs `FlipFlopper.processTags` builds
+/// (`_undoppelToQueue`, citeproc_commonjs.js:21528-21625). A run of text is one blob, a tag or a
+/// quote pair is a blob of its own (still unresolved, see `flip_flop`), and `nocase` spans are
+/// levels that disappear in the flip-flop pass.
+fn micro_blobs(nodes: Vec<MicroNode>, out: &mut Vec<Blob>) {
+    fn flush(text: &mut String, out: &mut Vec<Blob>) {
+        if !text.is_empty() {
+            out.push(Blob::text(std::mem::take(text)));
+        }
+    }
+    fn tagged(decor: Decor, children: Vec<MicroNode>) -> Blob {
+        let mut kids = Vec::new();
+        micro_blobs(children, &mut kids);
+        let mut blob = Blob::level(kids);
+        blob.decorations.push(decor);
+        blob
+    }
+    let mut text = String::new();
+    for node in nodes {
+        match node {
+            MicroNode::Text(t) => text.push_str(&t),
+            MicroNode::Formatted(children, cmd) => {
+                flush(&mut text, out);
+                out.push(tagged(Decor::Tag(cmd), children));
+            }
+            MicroNode::Quoted {
+                is_inner,
+                localized,
+                children,
+            } => {
+                flush(&mut text, out);
+                out.push(tagged(
+                    Decor::TextQuote {
+                        inner: is_inner,
+                        localized,
+                    },
+                    children,
+                ));
+            }
+            MicroNode::NoCase(children) => {
+                flush(&mut text, out);
+                out.push(tagged(Decor::NoCase, children));
+            }
+            MicroNode::NoDecor(children) => {
+                flush(&mut text, out);
+                out.push(tagged(Decor::NoDecor, children));
+            }
+        }
+    }
+    flush(&mut text, out);
+}
+
 impl OutputFormat for Markup {
     type Input = String;
-    type Build = Vec<InlineElement>;
+    type Build = Vec<Blob>;
     type Output = String;
     type BibMeta = MarkupBibMeta;
 
@@ -136,33 +233,59 @@ impl OutputFormat for Markup {
         }
     }
 
+    /// The part of `CSL.Output.Queue.append` that touches blob data (citeproc_commonjs.js:
+    /// 5242-5386): French spacing, the space before apostrophes, the move of leading punctuation
+    /// to the prefix, text-case, and `FlipFlopper.processTags` for the tags and quotes of the
+    /// string.
     #[inline]
     fn ingest(&self, input: &str, options: &IngestOptions) -> Self::Build {
         // citeproc-js applies the French-orthography spacing to the strings it appends
         // (`Queue.append`). Affixes are attributes of a node, and numbers are rendered as
         // blobs; neither goes through it.
-        let input = if options.is_attribute || options.is_number {
+        if options.is_attribute {
+            let nodes = MicroNode::parse(input, options);
+            let mut kids = Vec::new();
+            micro_blobs(nodes, &mut kids);
+            return match kids.len() {
+                0 => Vec::new(),
+                _ if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() => kids,
+                _ => {
+                    let mut level = Blob::level(kids);
+                    level.rich_leaf = true;
+                    vec![level]
+                }
+            };
+        }
+        let input = if options.is_number {
             std::borrow::Cow::Borrowed(input)
         } else {
             super::micro_html::french_orthography(input)
         };
-        let mut nodes = match self {
-            Markup::Plain(_) => MicroNode::parse_plain(&input, options),
-            _ => MicroNode::parse(&input, options),
-        };
+        let spaced = super::flip_flopper::space_before_apostrophes(&input, options.not_serious);
+        let (lead, rest) = super::flip_flopper::split_leading_punctuation(&spaced);
+        let (mut nodes, tagged) = MicroNode::tagged(rest, options);
         options.apply_text_case_micro(&mut nodes);
         if nodes.is_empty() {
             return Vec::new();
         }
-        // citeproc-js never trims the spaces a field or a literal starts or ends with: only
-        // affixes and delimiters take part in its space merging (`CSL.Output.Queue.adjust`,
-        // citeproc_commonjs.js:6022-6250), and each string is escaped on its own
-        // (`CSL.Output.Queue.string`, :5457). Content's edge spaces are pinned.
-        if options.is_attribute || options.is_number {
-            vec![InlineElement::Micro(nodes)]
+        let lead = String::from(lead);
+        let mut kids = Vec::new();
+        micro_blobs(nodes, &mut kids);
+        // `processTags` turns the leaf into a list of children whenever the string holds a tag
+        // or a quote mark, even if every one of them is neutralized and a single text child is
+        // left (`d’`): JS:21635-21640, `doppel.tags.length === 0` is the only way out.
+        let mut blob = if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() && !tagged
+        {
+            kids.pop().unwrap()
+        } else if kids.is_empty() {
+            return Vec::new();
         } else {
-            move_punctuation::pin_content_edges(nodes)
-        }
+            let mut level = Blob::level(kids);
+            level.rich_leaf = true;
+            level
+        };
+        blob.lead = lead;
+        vec![blob]
     }
 
     #[inline]
@@ -171,12 +294,15 @@ impl OutputFormat for Markup {
     }
 
     #[inline]
-    fn text_node(&self, text: String, f: Option<Formatting>) -> Vec<InlineElement> {
+    fn text_node(&self, text: String, f: Option<Formatting>) -> Self::Build {
         if text.is_empty() {
             return vec![];
         }
-        let v = vec![Text(text)];
-        self.fmt_vec(v, f)
+        let mut blob = Blob::text(text);
+        if let Some(f) = f {
+            add_decors(&mut blob, decorations_from_formatting(f));
+        }
+        vec![blob]
     }
 
     #[inline]
@@ -185,10 +311,13 @@ impl OutputFormat for Markup {
     }
 
     #[inline]
-    fn join_delim(&self, a: Self::Build, delim: &str, b: Self::Build) -> Self::Build {
-        [a, b].join_many(&self.plain(delim))
+    fn join_delim(&self, mut a: Self::Build, delim: &str, b: Self::Build) -> Self::Build {
+        a.extend(self.plain(delim));
+        a.extend(b);
+        a
     }
 
+    /// One level: `startTag` / `endTag` around the children (citeproc_commonjs.js:5195-5215).
     #[inline]
     fn group(
         &self,
@@ -196,26 +325,24 @@ impl OutputFormat for Markup {
         delimiter: &str,
         formatting: Option<Formatting>,
     ) -> Self::Build {
-        if nodes.len() == 1 {
-            self.fmt_vec(nodes.into_iter().nth(0).unwrap(), formatting)
-        } else {
-            let delim = self.plain(delimiter);
-            let mut joined = Vec::new();
-            for (ix, mut node) in nodes.into_iter().enumerate() {
-                if ix > 0 {
-                    let mut sep = delim.clone();
-                    move_punctuation::keep_delimiter_apart(&mut sep, &mut node);
-                    joined.extend(sep);
-                }
-                joined.extend(node);
-            }
-            self.fmt_vec(joined, formatting)
+        let children: Vec<Blob> = nodes.into_iter().flatten().collect();
+        if children.is_empty() {
+            return children;
         }
+        let mut blob = Blob::level(children);
+        blob.delimiter = delimiter.into();
+        if let Some(f) = formatting {
+            add_decors(&mut blob, decorations_from_formatting(f));
+        }
+        vec![blob]
     }
 
     #[inline]
     fn with_format(&self, a: Self::Build, f: Option<Formatting>) -> Self::Build {
-        self.fmt_vec(a, f)
+        match f {
+            Some(f) => decorate_build(a, decorations_from_formatting(f), false),
+            None => a,
+        }
     }
 
     #[inline]
@@ -227,7 +354,16 @@ impl OutputFormat for Markup {
     ) -> Self::Build {
         if in_bib {
             if let Some(d) = display {
-                return vec![InlineElement::Div(d, a)];
+                // `@display` sits on a level of its own: citeproc-js opens `bib_first` /
+                // `bib_other` levels around the fields (citeproc_commonjs.js:19651-19665,
+                // 19815), so the affixes of a field inside stay inside the div.
+                if a.is_empty() {
+                    return a;
+                }
+                let mut level = Blob::level(a);
+                level.decorations.push(Decor::Display(d));
+                level.first_blob = d == DisplayMode::LeftMargin;
+                return vec![level];
             }
         }
         a
@@ -235,46 +371,73 @@ impl OutputFormat for Markup {
 
     #[inline]
     fn quoted(&self, b: Self::Build, quotes: LocalizedQuotes) -> Self::Build {
-        // Default not is_inner; figure out which ones are inner/outer when doing flip-flop later.
-        vec![InlineElement::Quoted {
-            is_inner: false,
-            localized: quotes,
-            inlines: b,
-        }]
+        decorate_build(
+            b,
+            vec![Decor::Quotes {
+                inner: false,
+                localized: quotes,
+            }],
+            false,
+        )
+    }
+
+    /// Marks the last blob of `b` as a `CSL.NumericBlob` (citeproc_commonjs.js:18669-18711).
+    #[inline]
+    fn numeric_blob_info(&self, mut b: Self::Build, info: NumericInfo) -> Self::Build {
+        if let Some(last) = b.last_mut() {
+            last.num = Some(info);
+        }
+        b
     }
 
     #[inline]
-    fn numeric_blob(&self, b: Self::Build) -> Self::Build {
+    fn decor_scope(&self, mut b: Self::Build, scope: DecorScope) -> Self::Build {
+        for blob in b.iter_mut() {
+            blob.scope = scope;
+        }
+        b
+    }
+
+    #[inline]
+    fn affixed_quoted(
+        &self,
+        b: Self::Build,
+        affixes: Option<&Affixes>,
+        quotes: Option<LocalizedQuotes>,
+    ) -> Self::Build {
         if b.is_empty() {
             return b;
         }
-        vec![InlineElement::Numeric(b)]
-    }
-
-    #[inline]
-    fn numeric_group_slot(&self, b: &mut Self::Build) {
-        move_punctuation::numeric_group_slot(b);
-    }
-
-    #[inline]
-    fn append_group_suffix(&self, pre_and_content: &mut Self::Build, suffix: &str, decorated: bool) {
-        let suffix = MicroNode::parse(suffix, &IngestOptions::for_affixes());
-        move_punctuation::append_suffix_for(pre_and_content, suffix, Some(decorated));
-    }
-
-    #[inline]
-    fn upward_last_space(
-        &self,
-        b: &mut Self::Build,
-        parent_decorated: bool,
-        parent_suffix_first: Option<char>,
-    ) {
-        move_punctuation::upward_last_space(b, parent_decorated, parent_suffix_first);
+        let b = if let Some(lq) = quotes {
+            self.quoted(b, lq)
+        } else {
+            b
+        };
+        match affixes {
+            Some(a) => set_affixes(b, &a.prefix, &a.suffix),
+            None => b,
+        }
     }
 
     #[inline]
     fn link(&self, link: Link) -> Self::Build {
-        vec![InlineElement::Linked(link)]
+        let text = self.link_text(&link);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut blob = Blob::text(text);
+        // citeproc-js builds no link at all unless it wraps URLs in anchors (`@URL`/`@DOI`
+        // decorations, citeproc_commonjs.js:15660-15700): the text is an ordinary leaf.
+        let url = match &link {
+            Link::Url { url, .. } | Link::Id { url, .. } => url,
+        };
+        if !matches!(self, Markup::Plain(_))
+            && self.options().link_anchors
+            && allow_url_scheme(url.scheme())
+        {
+            blob.decorations.push(Decor::Link(link));
+        }
+        vec![blob]
     }
 
     #[inline]
@@ -284,8 +447,13 @@ impl OutputFormat for Markup {
 
     #[inline]
     fn output(&self, intermediate: Self::Build, punctuation_in_quote: bool) -> Self::Output {
-        let null = FlipFlopState::default();
-        self.output_with_state(intermediate, null, Some(punctuation_in_quote))
+        self.render_build(
+            intermediate,
+            Formatting::default(),
+            Some(punctuation_in_quote),
+            true,
+        )
+        .0
     }
 
     #[inline]
@@ -295,8 +463,8 @@ impl OutputFormat for Markup {
         format_stacked: Formatting,
         punctuation_in_quote: Option<bool>,
     ) -> Self::Output {
-        let state = FlipFlopState::from_formatting(format_stacked);
-        self.output_with_state(intermediate, state, punctuation_in_quote)
+        self.render_build(intermediate, format_stacked, punctuation_in_quote, true)
+            .0
     }
 
     #[inline]
@@ -324,24 +492,18 @@ impl OutputFormat for Markup {
 
     #[inline]
     fn flip_flop_parens(&self, build: &mut Self::Build) {
-        flip_flop_parens_inlines(build);
+        flip_flop::flip_flop_parens_blobs(build);
     }
 
     #[inline]
     fn append_suffix(&self, pre_and_content: &mut Self::Build, suffix: &str) {
-        let suffix = MicroNode::parse(suffix, &IngestOptions::for_affixes());
-        use self::move_punctuation::append_suffix;
-        append_suffix(pre_and_content, suffix);
-    }
-
-    #[inline]
-    fn prefixed(&self, prefix: Self::Build, b: Self::Build) -> Self::Build {
-        move_punctuation::prepend_prefix(prefix, b)
+        let taken = std::mem::take(pre_and_content);
+        *pre_and_content = set_affixes(taken, "", suffix);
     }
 
     #[inline]
     fn ends_with_full_stop(&self, build: &Self::Build) -> bool {
-        move_punctuation::ends_with_full_stop(build, true)
+        blobs_end_with_full_stop(build, true)
     }
 
     #[inline]
@@ -354,194 +516,296 @@ impl OutputFormat for Markup {
     }
 }
 
-impl Markup {
-    fn fmt_vec(
-        &self,
-        inlines: Vec<InlineElement>,
-        formatting: Option<Formatting>,
-    ) -> Vec<InlineElement> {
-        if let Some(f) = formatting {
-            vec![Formatted(inlines, f)]
-        } else {
-            inlines
+/// Whether the text a `Build` ends with ends in a full stop, looking through levels.
+fn blobs_end_with_full_stop(blobs: &[Blob], top: bool) -> bool {
+    use unic_segment::Words;
+    let blank = |b: &Blob| match &b.content {
+        Content::Text(t) => t.trim().is_empty() && b.suffix.trim().is_empty(),
+        Content::Blobs(_) => false,
+    };
+    let Some(last) = blobs.iter().rev().find(|b| !blank(b)) else {
+        return false;
+    };
+    let is_only = top && blobs.len() == 1;
+    if last
+        .decorations
+        .iter()
+        .any(|d| matches!(d, Decor::Link(_) | Decor::Display(_)))
+    {
+        return true;
+    }
+    if !last.suffix.trim().is_empty() {
+        return last.suffix.trim_end().ends_with('.');
+    }
+    match &last.content {
+        Content::Text(txt) if is_only => {
+            // bugreports_CapsAfterOneWordPrefix
+            let mut words = Words::new(txt, |s| s.chars().any(|c| c.is_alphanumeric()));
+            words.next();
+            let is_single_word = words.next().is_none();
+            (txt.is_empty() || txt.trim_end().ends_with('.')) && !is_single_word
         }
+        Content::Text(txt) => txt.trim_end().ends_with('.'),
+        Content::Blobs(kids) => blobs_end_with_full_stop(kids, is_only && false),
     }
+}
 
-    fn flip_flopped(
-        &self,
-        intermediate: &<Self as OutputFormat>::Build,
-        initial_state: FlipFlopState,
-        punctuation_in_quote: Option<bool>,
-    ) -> Vec<InlineElement> {
-        let mut flipped = initial_state.flip_flop_inlines(intermediate);
-        move_punctuation(&mut flipped, punctuation_in_quote);
-        upward_trailing_space(&mut flipped, false);
-        flipped
-    }
-
-    fn write_flipped(&self, flipped: &[InlineElement]) -> <Self as OutputFormat>::Output {
+impl BlobRenderer for Markup {
+    fn escape(&self, s: &str) -> std::string::String {
+        if s.is_empty() {
+            return std::string::String::new();
+        }
         let mut dest = String::new();
         match *self {
-            Markup::Html(options) => {
-                HtmlWriter::new(&mut dest, options).write_inlines(flipped, false)
-            }
-            Markup::Rtf(options) => RtfWriter::new(&mut dest, options).write_inlines(flipped, false),
-            Markup::Plain(options) => {
-                PlainWriter::new(&mut dest, options).write_inlines(flipped, false)
-            }
+            Markup::Html(options) => HtmlWriter::new(&mut dest, options).write_escaped(s),
+            Markup::Rtf(options) => RtfWriter::new(&mut dest, options).write_escaped(s),
+            Markup::Plain(_) => return s.to_string(),
         }
-        dest
+        dest.to_string()
     }
 
-    fn output_with_state(
+    fn decorate(&self, d: &Decor, s: std::string::String) -> std::string::String {
+        match d {
+            Decor::Format(cmd) | Decor::Tag(cmd) => self.wrap_cmd(*cmd, &s),
+            Decor::Display(mode) => {
+                let cmd = match mode {
+                    DisplayMode::Block => FormatCmd::DisplayBlock,
+                    DisplayMode::Indent => FormatCmd::DisplayIndent,
+                    DisplayMode::LeftMargin => FormatCmd::DisplayLeftMargin,
+                    DisplayMode::RightInline => FormatCmd::DisplayRightInline,
+                };
+                self.wrap_cmd(cmd, &s)
+            }
+            Decor::Quotes { inner, localized } => {
+                // `LocalizedQuotes::opening(true)` is the outer pair (citeproc-js `@quotes/true`).
+                let (open, close) = (localized.opening(!*inner), localized.closing(!*inner));
+                format!("{}{}{}", self.escape(open), s, self.escape(close))
+            }
+            Decor::Link(link) => self.link_wrap(link, s),
+            Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase => s,
+        }
+    }
+}
+
+impl Markup {
+    fn wrap_cmd(&self, cmd: FormatCmd, s: &str) -> std::string::String {
+        let mut dest = String::new();
+        let stack = [cmd];
+        self.stack_preorder(&mut dest, &stack);
+        dest.push_str(s);
+        self.stack_postorder(&mut dest, &stack);
+        dest.to_string()
+    }
+
+    /// The text of a link: its URL, or the id of a link that is not rendered as an anchor.
+    fn link_text(&self, link: &Link) -> std::string::String {
+        let mut dest = String::new();
+        match link {
+            Link::Url {
+                url,
+                trailing_slash,
+            } => PlainWriter::new(&mut dest, self.options()).write_url(url, *trailing_slash, false),
+            Link::Id { id, url } => {
+                if !matches!(self, Markup::Plain(_))
+                    && self.options().link_anchors
+                    && allow_url_scheme(url.scheme())
+                {
+                    PlainWriter::new(&mut dest, self.options()).write_url(url, false, false);
+                } else {
+                    dest.push_str(id);
+                }
+            }
+        }
+        dest.to_string()
+    }
+
+    /// The anchor around a link's text, where the format has one and the scheme is safe.
+    fn link_wrap(&self, link: &Link, s: std::string::String) -> std::string::String {
+        let (a_href, href_close, a_close) = match self {
+            Markup::Html(_) => (r#"<a href=""#, r#"">"#, "</a>"),
+            Markup::Rtf(_) => (
+                r#"{\field{\*\fldinst{HYPERLINK ""#,
+                r#""}}{\fldrslt "#,
+                "}}",
+            ),
+            Markup::Plain(_) => return s,
+        };
+        if !self.options().link_anchors {
+            return s;
+        }
+        let url = match link {
+            Link::Url { url, .. } | Link::Id { url, .. } => url,
+        };
+        if !allow_url_scheme(url.scheme()) {
+            warn!(
+                "refusing to render url anchor for scheme {} on url {}",
+                url.scheme(),
+                url
+            );
+            return s;
+        }
+        let mut dest = String::new();
+        dest.push_str(a_href);
+        match self {
+            Markup::Html(options) => HtmlWriter::new(&mut dest, *options).write_url(url, false, true),
+            Markup::Rtf(options) => RtfWriter::new(&mut dest, *options).write_url(url, false, true),
+            Markup::Plain(_) => {}
+        }
+        dest.push_str(href_close);
+        dest.push_str(&s);
+        dest.push_str(a_close);
+        dest.to_string()
+    }
+
+    /// Writes one JSON line when `CITEPROC_BLOB_DUMP` names a file (see `queue.rs`).
+    fn dump(pre: &[Blob], post: &[Blob], out: &str) {
+        use std::io::Write;
+        let Some(path) = std::env::var_os("CITEPROC_BLOB_DUMP") else {
+            return;
+        };
+        fn tree(roots: &[Blob], s: &mut std::string::String) {
+            if roots.len() == 1 {
+                roots[0].write_json(s);
+            } else {
+                Blob::level(roots.to_vec()).write_json(s);
+            }
+        }
+        let mut line = std::string::String::from("{\"pre\":");
+        tree(pre, &mut line);
+        line.push_str(",\"post\":");
+        tree(post, &mut line);
+        line.push_str(",\"out\":");
+        super::queue::json_str(&mut line, out);
+        line.push_str("}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// The pipeline of a render: finish the tree, the flip-flop pass, `purgeEmptyBlobs`
+    /// (citeproc_commonjs.js:7913-7914, 8244, 8957-8962), `upward`, `leftward`, `downward`, `fix`
+    /// for each root (:7915-7922, 8245-8256, 8963-8966), then `Queue.string`.
+    ///
+    /// Returns the output, the `offset` of the first-field blob, and the number of spaces the
+    /// plain-text rendering of the tree ends with.
+    fn render_tree(
         &self,
-        intermediate: <Self as OutputFormat>::Build,
-        initial_state: FlipFlopState,
+        mut roots: Vec<Blob>,
+        context: Formatting,
         punctuation_in_quote: Option<bool>,
-    ) -> <Self as OutputFormat>::Output {
-        let flipped = self.flip_flopped(&intermediate, initial_state, punctuation_in_quote);
-        self.write_flipped(&flipped)
+        in_citation: bool,
+        want_tail: bool,
+    ) -> (String, usize, usize) {
+        for root in roots.iter_mut() {
+            root.settle_lead();
+        }
+        flip_flop::resolve(&mut roots, &decorations_from_formatting(context));
+        for root in roots.iter_mut() {
+            purge_empty_blobs(root);
+        }
+        for root in roots.iter_mut() {
+            snapshot_numeric(root);
+        }
+        let dumping = std::env::var_os("CITEPROC_BLOB_DUMP").is_some();
+        let pre = if dumping { roots.clone() } else { Vec::new() };
+        let adjust = Adjust::new(punctuation_in_quote.unwrap_or(false));
+        for root in roots.iter_mut() {
+            adjust.run(root);
+        }
+        let base = decorations_from_formatting(context);
+        let mut queue = Queue::new(self, base.clone(), in_citation);
+        let out = queue.render(&roots);
+        if dumping {
+            Self::dump(&pre, &roots, &out);
+        }
+        let spaces = if want_tail {
+            let plain = Markup::Plain(self.options());
+            let mut q = Queue::new(&plain, base, in_citation);
+            let text = q.render(&roots);
+            text.len() - text.trim_end_matches(' ').len()
+        } else {
+            0
+        };
+        (out.into(), queue.offset.unwrap_or(0), spaces)
+    }
+
+    fn render_build(
+        &self,
+        intermediate: Vec<Blob>,
+        context: Formatting,
+        punctuation_in_quote: Option<bool>,
+        in_citation: bool,
+    ) -> (String, usize, usize) {
+        self.render_tree(intermediate, context, punctuation_in_quote, in_citation, false)
+    }
+
+    /// Renders the cites of a citation cluster as `getCitationCluster` does
+    /// (citeproc_commonjs.js:8258-8366): each cite root goes through the usual pipeline and
+    /// `Queue.string` on its own, and the pieces are joined with the splice delimiters, which
+    /// reach numeric blobs as `splice_prefix` (see `Queue::render_cites`).
+    pub fn output_cites(
+        &self,
+        cites: Vec<CiteRoot>,
+        context: Formatting,
+        punctuation_in_quote: bool,
+    ) -> String {
+        let layout = decorations_from_formatting(context);
+        let adjust = Adjust::new(punctuation_in_quote);
+        let dumping = std::env::var_os("CITEPROC_BLOB_DUMP").is_some();
+        let mut prepared: Vec<(Vec<Blob>, std::string::String)> = Vec::with_capacity(cites.len());
+        let mut dumps = Vec::new();
+        for cite in cites {
+            let mut roots = vec![cite.root];
+            for root in roots.iter_mut() {
+                root.settle_lead();
+            }
+            flip_flop::resolve(&mut roots, &layout);
+            for root in roots.iter_mut() {
+                purge_empty_blobs(root);
+                snapshot_numeric(root);
+            }
+            let pre = if dumping { roots.clone() } else { Vec::new() };
+            for root in roots.iter_mut() {
+                adjust.run(root);
+            }
+            if dumping {
+                dumps.push((pre, roots.clone()));
+            }
+            prepared.push((roots, cite.splice.to_string()));
+        }
+        let mut queue = Queue::new(self, layout, true);
+        let out = queue.render_cites(&prepared);
+        for (pre, post) in dumps {
+            Self::dump(&pre, &post, &out);
+        }
+        out.into()
     }
 
     /// Renders a bibliography entry like [`OutputFormat::output`] and also returns its offset
     /// and its trailing spaces.
     ///
     /// The offset is the number of characters in its left margin (the `csl-left-margin`
-    /// display), which citeproc-js reports as `maxoffset` once maximised over the entries. It is
-    /// counted after punctuation has moved, as citeproc-js does, and is 0 for an entry without a
-    /// left margin.
+    /// display), which citeproc-js reports as `maxoffset` once maximised over the entries
+    /// (`Queue.string` counts it while rendering the `first_blob`), and is 0 for an entry
+    /// without a left margin.
     ///
-    /// The trailing spaces are the spaces that end the plain-text rendering of the entry (see
-    /// [`TrailingSpaces`]). `upward_trailing_space` has already moved a style's final space out of
-    /// the last display div, so this is the space citeproc-js's text output ends the entry with.
+    /// The trailing spaces are the spaces that end the plain-text rendering of the entry.
     pub fn output_bib_entry(
         &self,
         intermediate: <Self as OutputFormat>::Build,
         punctuation_in_quote: bool,
     ) -> (<Self as OutputFormat>::Output, usize, usize) {
-        let flipped = self.flip_flopped(
-            &intermediate,
-            FlipFlopState::default(),
+        self.render_tree(
+            intermediate,
+            Formatting::default(),
             Some(punctuation_in_quote),
-        );
-        let offset = find_left_margin(&flipped).map_or(0, |left| {
-            let mut scratch = String::new();
-            match *self {
-                Markup::Html(options) => {
-                    HtmlWriter::new(&mut scratch, options).escaped_text_len(left)
-                }
-                Markup::Rtf(options) => {
-                    RtfWriter::new(&mut scratch, options).escaped_text_len(left)
-                }
-                Markup::Plain(options) => {
-                    PlainWriter::new(&mut scratch, options).escaped_text_len(left)
-                }
-            }
-        });
-        let mut tail = TrailingSpaces::default();
-        tail.inlines(&flipped, false);
-        (self.write_flipped(&flipped), offset, tail.spaces)
-    }
-}
-
-/// Follows what `PlainWriter` writes, without writing it, and keeps only how many spaces the
-/// text ends with. Every method mirrors the `PlainWriter` method of the same name, so the
-/// count is what the plain-text output ends with, read from the render tree.
-#[derive(Default)]
-struct TrailingSpaces {
-    /// Spaces after the last character that is not a space.
-    spaces: usize,
-    /// Whether anything has been written yet (`PlainWriter`'s `dest` is not empty).
-    written: bool,
-}
-
-impl TrailingSpaces {
-    fn text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.written = true;
-        let stripped = text.trim_end_matches(' ');
-        if stripped.is_empty() {
-            self.spaces += text.len();
-        } else {
-            self.spaces = text.len() - stripped.len();
-        }
-    }
-
-    fn micros(&mut self, micros: &[MicroNode], trim_start: bool) {
-        let mut seen = false;
-        for micro in micros {
-            self.micro(micro, trim_start && !seen);
-            seen = true;
-        }
-    }
-
-    fn micro(&mut self, micro: &MicroNode, trim_start: bool) {
-        match micro {
-            MicroNode::Text(text) => self.text(text.trim_start_if(trim_start)),
-            MicroNode::Quoted {
-                is_inner,
-                localized,
-                children,
-            } => {
-                self.text(localized.opening(*is_inner).trim_start_if(trim_start));
-                self.micros(children, false);
-                self.text(localized.closing(*is_inner));
-            }
-            MicroNode::Formatted(nodes, _)
-            | MicroNode::NoCase(nodes)
-            | MicroNode::NoDecor(nodes) => self.micros(nodes, trim_start),
-        }
-    }
-
-    fn inlines(&mut self, inlines: &[InlineElement], trim_start: bool) {
-        let mut seen = false;
-        for inline in inlines {
-            self.inline(inline, trim_start && !seen);
-            seen = true;
-        }
-    }
-
-    fn inline(&mut self, inline: &InlineElement, trim_start: bool) {
-        match inline {
-            Text(text) => self.text(text.trim_start_if(trim_start)),
-            Micro(micros) => self.micros(micros, trim_start),
-            // Renders its children with no markup (see the writers).
-            Numeric(inner) => self.inlines(inner, trim_start),
-            Formatted(inner, _) => self.inlines(inner, false),
-            Div(display, inner) => {
-                let stack = tag_stack(Formatting::default(), Some(*display));
-                for cmd in &stack {
-                    match cmd {
-                        FormatCmd::DisplayBlock => self.text("\n"),
-                        FormatCmd::DisplayIndent => self.text("\n    "),
-                        _ => {}
-                    }
-                }
-                self.inlines(inner, *display == DisplayMode::LeftMargin);
-                for cmd in stack.iter().rev() {
-                    // citeproc-js: `str + " "`, even when `str` already ends with a space.
-                    if *cmd == FormatCmd::DisplayLeftMargin && self.written {
-                        self.text(" ");
-                    }
-                }
-            }
-            Quoted {
-                is_inner,
-                localized,
-                inlines,
-            } => {
-                self.text(localized.opening(*is_inner).trim_start_if(trim_start));
-                self.inlines(inlines, false);
-                self.text(localized.closing(*is_inner));
-            }
-            // A link writes its URL or id, which does not end with a space.
-            Linked(_) => {
-                self.written = true;
-                self.spaces = 0;
-            }
-        }
+            false,
+            true,
+        )
     }
 }
 
@@ -554,139 +818,8 @@ pub trait MarkupWriter {
     fn write_raw(&mut self, s: &str) {
         self.buf().push_str(s)
     }
-    fn write_link(
-        &mut self,
-        a_href: &str,
-        link: &Link,
-        href_close: &str,
-        a_close: &str,
-        options: FormatOptions,
-    ) {
-        match link {
-            Link::Url {
-                url,
-                trailing_slash,
-            } if allow_url_scheme(url.scheme()) => {
-                if options.link_anchors {
-                    self.write_raw(a_href);
-                    self.write_url(url, *trailing_slash, true);
-                    self.write_raw(href_close);
-                    self.write_url(url, *trailing_slash, false);
-                    self.write_raw(a_close);
-                } else {
-                    self.write_url(url, *trailing_slash, false);
-                }
-            }
-            Link::Url {
-                url,
-                trailing_slash,
-            } => {
-                // This catches, e.g. `javascript:alert("hello")`
-                warn!(
-                    "refusing to render url anchor for scheme {} on url {}",
-                    url.scheme(),
-                    url
-                );
-                self.write_url(&url, *trailing_slash, false);
-            }
-            Link::Id { id, url } if allow_url_scheme(url.scheme()) => {
-                if options.link_anchors {
-                    self.write_raw(a_href);
-                    self.write_url(url, false, true);
-                    self.write_raw(href_close);
-                    self.write_url(url, false, false);
-                    self.write_raw(a_close);
-                } else {
-                    self.write_escaped(id);
-                }
-            }
-            Link::Id { id, url } => {
-                warn!(
-                    "refusing to render id anchor for scheme {} on url {}",
-                    url.scheme(),
-                    url
-                );
-                self.write_escaped(id);
-            }
-        }
-    }
     fn stack_preorder(&mut self, stack: &[FormatCmd]);
     fn stack_postorder(&mut self, stack: &[FormatCmd]);
-
-    /// Use this to write an InlineElement::Formatted
-    fn stack_formats(
-        &mut self,
-        inlines: &[InlineElement],
-        formatting: Formatting,
-        display: Option<DisplayMode>,
-    ) {
-        let stack = tag_stack(formatting, display);
-        self.stack_preorder(&stack);
-        self.write_inlines(inlines, display == Some(DisplayMode::LeftMargin));
-        self.stack_postorder(&stack);
-    }
-
-    fn write_micro(&mut self, micro: &MicroNode, trim_start: bool);
-    /// Returned boolean = true if it used the peeked element to move some punctuation inside, and
-    /// hence should skip it.
-    fn write_micros(&mut self, micros: &[MicroNode], trim_start: bool) {
-        let mut seen = false;
-        for micro in micros {
-            self.write_micro(micro, trim_start && !seen);
-            seen = true;
-        }
-    }
-    fn write_inline(&mut self, inline: &InlineElement, trim_start: bool);
-    fn write_inlines(&mut self, inlines: &[InlineElement], trim_start: bool) {
-        let mut seen = false;
-        for inline in inlines {
-            self.write_inline(inline, trim_start && !seen);
-            seen = true;
-        }
-    }
-
-    /// The length of `text` once escaped for this format, in UTF-16 code units (JavaScript's
-    /// `String.length`).
-    fn escaped_len(&mut self, text: &str) -> usize {
-        self.buf().clear();
-        self.write_escaped(text);
-        self.buf().encode_utf16().count()
-    }
-    fn micros_text_len(&mut self, micros: &[MicroNode]) -> usize {
-        micros
-            .iter()
-            .map(|micro| match micro {
-                MicroNode::Text(text) => self.escaped_len(text),
-                MicroNode::Quoted { children, .. } => self.micros_text_len(children),
-                MicroNode::Formatted(nodes, _)
-                | MicroNode::NoCase(nodes)
-                | MicroNode::NoDecor(nodes) => self.micros_text_len(nodes),
-            })
-            .sum()
-    }
-    /// Counts the characters of text under `inlines` the way citeproc-js's
-    /// `CSL.Output.Queue.string` counts `offset_characters` for the first field of a
-    /// `second-field-align` entry: only the escaped text of each node, so no tags, no
-    /// decorations and no quotation marks.
-    fn escaped_text_len(&mut self, inlines: &[InlineElement]) -> usize {
-        let mut len = 0;
-        for inline in inlines {
-            len += match inline {
-                Text(text) => self.escaped_len(text),
-                Micro(micros) => self.micros_text_len(micros),
-                Formatted(inner, _)
-                | Div(_, inner)
-                | Quoted { inlines: inner, .. }
-                | Numeric(inner) => self.escaped_text_len(inner),
-                Linked(link) => {
-                    self.buf().clear();
-                    self.write_link("", link, "", "", FormatOptions { link_anchors: false });
-                    self.buf().encode_utf16().count()
-                }
-            };
-        }
-        len
-    }
 }
 
 fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<FormatCmd> {
@@ -732,98 +865,6 @@ fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<Format
         _ => {}
     }
     stack
-}
-
-/// The contents of the first `csl-left-margin` display in `inlines`.
-fn find_left_margin(inlines: &[InlineElement]) -> Option<&[InlineElement]> {
-    inlines.iter().find_map(|inline| match inline {
-        Div(DisplayMode::LeftMargin, inner) => Some(inner.as_slice()),
-        Div(_, inner) | Formatted(inner, _) | Quoted { inlines: inner, .. } | Numeric(inner) => {
-            find_left_margin(inner)
-        }
-        Micro(_) | Text(_) | Linked(_) => None,
-    })
-}
-
-/// The visible part of citeproc-js's `upward()` (`CSL.Output.Queue.adjust`,
-/// citeproc_commonjs.js:6022-6076) for trailing spaces. In citeproc-js, when a node is the last
-/// child of a parent that carries no font, vertical-align or quote decoration (`blobHasDecorations`,
-/// :5882; a `@display` is no decoration), exactly one trailing space of the node's suffix moves to
-/// the parent's suffix (:6054-6064). The space of a display div's suffix is rendered inside the
-/// div, and the parent's suffix after it, so it leaves the div. It climbs one level per
-/// call, bottom first, so a space of a div inside a div leaves both. A leaf's suffix and its parent
-/// both sit at the same place in the flat output tree, so only a div's end is a visible boundary.
-fn upward_trailing_space(inlines: &mut Vec<InlineElement>, parent_decorated: bool) {
-    match inlines.last_mut() {
-        Some(Div(_, inner)) => upward_trailing_space(inner, false),
-        Some(Formatted(inner, _)) => upward_trailing_space(inner, true),
-        Some(Quoted { inlines: inner, .. }) => upward_trailing_space(inner, true),
-        _ => {}
-    }
-    if parent_decorated {
-        return;
-    }
-    if let Some(Div(_, inner)) = inlines.last_mut() {
-        if pop_trailing_space(inner) {
-            inlines.push(Text(" ".into()));
-        }
-    }
-}
-
-/// Removes one trailing space from the last element of `inlines` if it is plain text, and
-/// drops the element if that leaves it empty. Text inside a decoration is not touched.
-fn pop_trailing_space(inlines: &mut Vec<InlineElement>) -> bool {
-    let popped = match inlines.last_mut() {
-        Some(Text(text)) => pop_space(text),
-        Some(Micro(nodes)) => match nodes.last_mut() {
-            Some(MicroNode::Text(text)) => {
-                let popped = pop_space(text);
-                if popped && text.is_empty() {
-                    nodes.pop();
-                }
-                popped
-            }
-            _ => false,
-        },
-        // A node without formatting, as the space pins and moved spaces are
-        // (`move_punctuation::pinned_space`): it is a plain suffix in citeproc-js.
-        Some(Formatted(inner, f)) if *f == Formatting::default() => pop_trailing_space(inner),
-        _ => false,
-    };
-    if popped {
-        let emptied = match inlines.last() {
-            Some(Text(text)) => text.is_empty(),
-            Some(Micro(nodes)) => nodes.is_empty(),
-            Some(Formatted(inner, _)) => inner.is_empty(),
-            _ => false,
-        };
-        if emptied {
-            inlines.pop();
-        }
-    }
-    popped
-}
-
-fn pop_space(text: &mut String) -> bool {
-    if text.ends_with(' ') {
-        text.pop();
-        true
-    } else {
-        false
-    }
-}
-
-trait MaybeTrimStart {
-    fn trim_start_if<'a>(&'a self, trim_if: bool) -> &'a Self;
-}
-impl MaybeTrimStart for str {
-    fn trim_start_if<'a>(&'a self, trim_if: bool) -> &'a Self {
-        if trim_if {
-            self.trim_start()
-        } else {
-            self
-        }
-    }
 }
 
 use core::fmt::{self, Write};

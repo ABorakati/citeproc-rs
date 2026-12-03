@@ -811,6 +811,11 @@ pub struct Name {
     pub affixes: Option<Affixes>,
     pub name_part_given: Option<NamePart>,
     pub name_part_family: Option<NamePart>,
+    /// The `<name-part name="family">` the cs:name was written with. The family `name_part_family`
+    /// of a `<names>` can be replaced by the one of a `<names>` in its `<substitute>`
+    /// (`assign_build_name_parts`), but the `institution-part` that citeproc-js adds for each
+    /// cs:name takes its decorations from this one (`addInstitutionNodes`, JS:1967-2023).
+    pub institution_family: Option<NamePart>,
 }
 
 impl Default for Name {
@@ -841,6 +846,7 @@ impl Name {
             affixes: Default::default(),
             name_part_given: None,
             name_part_family: None,
+            institution_family: None,
         }
     }
 
@@ -875,6 +881,7 @@ impl Name {
             affixes: Default::default(),
             name_part_given: None,
             name_part_family: None,
+            institution_family: None,
         }
     }
 
@@ -922,6 +929,7 @@ impl Name {
             affixes: overrider.affixes.clone(),
             name_part_given: overrider.name_part_given.clone(),
             name_part_family: overrider.name_part_family.clone(),
+            institution_family: overrider.institution_family.clone(),
         }
     }
 
@@ -1307,6 +1315,9 @@ pub struct Style {
     pub page_range_format: Option<PageRangeFormat>,
     pub demote_non_dropping_particle: DemoteNonDroppingParticle,
     pub initialize_with_hyphen: bool, // default is true
+    /// citeproc-js only assigns `item.position` to cites when the style is built in
+    /// `CSL.POSITION` update mode; see `Style::update_mode_is_position`.
+    pub tracks_position: bool,
 }
 
 impl Default for Style {
@@ -1327,6 +1338,7 @@ impl Default for Style {
             page_range_format: None,
             demote_non_dropping_particle: Default::default(),
             initialize_with_hyphen: true,
+            tracks_position: false,
         }
     }
 }

@@ -1,5 +1,6 @@
 use crate::helpers::plain_text_element;
 use crate::prelude::*;
+use citeproc_io::output::queue::NumericInfo;
 use csl::{style::*, variables::*};
 
 /// Match citeproc-js (`node_text.js:299-302`, `node_number.js:110-114`):
@@ -93,14 +94,17 @@ where
                 self_node.append(first, arena);
             }
             overall_gv = overall_gv.neighbour(first_gv);
+            let mut last_dropped = first_empty;
             for el in &layout.elements[1..] {
                 let child = el.intermediate(db, state, ctx, arena);
                 let (ref ch_ir, ch_gv) = *arena.get(child).unwrap().get();
-                if !matches!(ch_ir, IR::Rendered(None) if !ch_gv.is_unresolved()) {
+                last_dropped = matches!(ch_ir, IR::Rendered(None) if !ch_gv.is_unresolved());
+                if !last_dropped {
                     self_node.append(child, arena);
                 }
                 overall_gv = overall_gv.neighbour(ch_gv);
             }
+            let last_el = layout.elements.last().unwrap();
             let ir = if self_node.children(arena).next().is_none() {
                 IR::Rendered(None)
             } else {
@@ -109,6 +113,9 @@ where
                     affixes: layout.affixes.clone(),
                     is_layout: true,
                     first_field_empty: first_empty,
+                    layout_head_blob: first_empty
+                        && crate::helpers::leaves_empty_blob(&layout.elements[0], true),
+                    layout_tail_blob: last_dropped && crate::helpers::leaves_empty_blob(last_el, true),
                     ..Default::default()
                 })
             };
@@ -268,7 +275,7 @@ where
                             return arena.new_node(IR::year_suffix(hook));
                         }
                         if var == StandardVariable::Ordinary(Variable::CitationLabel) {
-                            let hook = IR::year_suffix(YearSuffixHook::Plain);
+                            let hook = IR::year_suffix(YearSuffixHook::Plain(None));
                             let v = Variable::CitationLabel;
                             let vario = state.maybe_suppress(v, |_| {
                                 ctx.get_ordinary(v, form).map(|val| {
@@ -337,7 +344,11 @@ where
                                 // `term_intended`, so `no date` is a plain term like any other.
                                 let gv = GroupVars::Plain;
                                 let leaf = arena.new_node((
-                                    IR::Rendered(Some(CiteEdgeData::Term(inner))),
+                                    IR::Rendered(Some(if state.names_seen {
+                                        CiteEdgeData::Output(inner)
+                                    } else {
+                                        CiteEdgeData::Term(inner)
+                                    })),
                                     gv,
                                 ));
                                 let seq = IrSeq {
@@ -349,6 +360,7 @@ where
                                     } else {
                                         None
                                     },
+                                    is_wrapper: true,
                                     ..Default::default()
                                 };
                                 let seq_node = arena.new_node((IR::Seq(seq), gv));
@@ -357,7 +369,7 @@ where
                             }
                             return arena.new_node((IR::Rendered(None), GroupVars::Plain));
                         }
-                        let edge = if text.text_case != TextCase::None {
+                        let edge = if text.text_case != TextCase::None || state.names_seen {
                             CiteEdgeData::Output
                         } else {
                             CiteEdgeData::Term
@@ -385,7 +397,11 @@ where
                                 renderer.text_custom_term_bare(text, name, form, plural)
                             {
                                 let leaf = arena.new_node((
-                                    IR::Rendered(Some(CiteEdgeData::Term(inner))),
+                                    IR::Rendered(Some(if state.names_seen {
+                                        CiteEdgeData::Output(inner)
+                                    } else {
+                                        CiteEdgeData::Term(inner)
+                                    })),
                                     GroupVars::Plain,
                                 ));
                                 let seq = IrSeq {
@@ -397,6 +413,7 @@ where
                                     } else {
                                         None
                                     },
+                                    is_wrapper: true,
                                     ..Default::default()
                                 };
                                 let seq_node = arena.new_node((IR::Seq(seq), GroupVars::Plain));
@@ -405,7 +422,7 @@ where
                             }
                             return arena.new_node((IR::Rendered(None), GroupVars::Plain));
                         }
-                        let edge = if text.text_case != TextCase::None {
+                        let edge = if text.text_case != TextCase::None || state.names_seen {
                             CiteEdgeData::Output
                         } else {
                             CiteEdgeData::Term
@@ -465,7 +482,11 @@ where
                 arena.new_node((IR::Rendered(content), gv))
             }
 
-            Element::Names(ref ns) => ns.intermediate(db, state, ctx, arena),
+            Element::Names(ref ns) => {
+                let node = ns.intermediate(db, state, ctx, arena);
+                state.names_seen = true;
+                node
+            }
 
             Element::Group(ref g) => sequence(
                 db,
@@ -500,14 +521,24 @@ impl YearSuffixHook {
         suffix_num: u32,
     ) -> IrSum<O> {
         let implicit = plain_text_element(Variable::YearSuffix);
-        let text = match self {
-            YearSuffixHook::Explicit(text) => text,
-            _ => &implicit,
+        let (text, ugly) = match self {
+            YearSuffixHook::Explicit(text) => (text, false),
+            YearSuffixHook::Plain(Some(text)) => (text, true),
+            YearSuffixHook::Plain(None) => (&implicit, false),
         };
         let renderer = Renderer::cite(ctx);
         let base26 = citeproc_io::utils::to_bijective_base_26(suffix_num);
+        // `CSL.NumericBlob` of the year-suffix (citeproc_commonjs.js:15444-15490, :10335-10358):
+        // `num` is the 0-based index `Suffixator.format` takes, `type` is `format(1)`, and the
+        // blob of a date-part suppresses the delimiter before it (`UGLY_DELIMITER_SUPPRESS_HACK`).
+        let info = NumericInfo {
+            num: u64::from(suffix_num.saturating_sub(1)),
+            kind: "b".into(),
+            ugly_delimiter_suppress: ugly,
+            ..Default::default()
+        };
         let output = renderer
-            .text_value(text, &base26)
+            .text_value_numeric(text, &base26, Some(info))
             .expect("base26 is not empty");
         (
             IR::Rendered(Some(CiteEdgeData::YearSuffix(output))),
@@ -564,6 +595,7 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
                         is_english: renderer.is_english(),
                         locale: renderer.effective_locale(),
                         strip_periods: text.strip_periods,
+                        is_macro: true,
                         ..Default::default()
                     }),
                 );
@@ -639,7 +671,9 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
     }
 
     fn names(&mut self, names: &Names) -> Self::Output {
-        names.intermediate(self.db, &mut self.state, self.ctx, self.arena)
+        let node = names.intermediate(self.db, &mut self.state, self.ctx, self.arena);
+        self.state.names_seen = true;
+        node
     }
 
     fn number(&mut self, number: &NumberElement) -> Self::Output {

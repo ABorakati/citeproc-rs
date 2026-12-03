@@ -255,6 +255,12 @@ pub struct IrState {
     /// For each macro currently being expanded, the value of
     /// [`NameOverrider::direct_in_substitute`] at the call site, restored by [`IrState::pop_macro`].
     macro_scopes: Vec<bool>,
+    /// A `<names>` element has been built. citeproc-js sets `term_predecessor` after every
+    /// `<names>` once the session has made a `notSerious` append, which is true from the first
+    /// rendered names on (`term_predecessor_name`, citeproc_commonjs.js:12130-12133), so a term
+    /// after any `<names>`, even an empty one, is not capitalized as the first of an entry
+    /// (:15530).
+    pub names_seen: bool,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
@@ -358,6 +364,10 @@ impl NameOverrider {
                         .name
                         .name_part_family
                         .or_else(|| stacked.name.name_part_family.clone());
+                    fresh.name.institution_family = fresh
+                        .name
+                        .institution_family
+                        .or_else(|| stacked.name.institution_family.clone());
                     fresh.name.name_part_given = fresh
                         .name
                         .name_part_given

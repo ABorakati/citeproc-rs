@@ -83,6 +83,9 @@ pub trait IrDatabase:
     fn ir_gen2_add_given_name(&self, key: CiteId) -> Arc<IrGen>;
     fn ir_gen2_matching_refs(&self, id: CiteId) -> Arc<Vec<Atom>>;
     fn year_suffixes(&self) -> Arc<FnvHashMap<Atom, u32>>;
+    /// References that `citeproc-js` registers with `disambig.disambiguate` set, because a group
+    /// of items sharing an ambiguity key reached `disExtraText`. See [`disamb_group_flagged`].
+    fn disamb_group_flagged(&self) -> Arc<fnv::FnvHashSet<Atom>>;
     fn year_suffix_for(&self, ref_id: Atom) -> Option<u32>;
     fn ir_fully_disambiguated(&self, key: CiteId) -> Arc<IrGen>;
     fn built_cluster(&self, key: ClusterId) -> Arc<MarkupOutput>;
@@ -558,6 +561,134 @@ fn year_suffixes(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, u32>> {
         }
     }
     Arc::new(suffixes)
+}
+
+/// The `citeproc-js` ambiguity key of a reference (`CSL.getAmbiguousCite`, JS:7862-7935, called
+/// from `CSL.Registry.prototype.doinserts`, JS:23151): the cite rendered in the subsequent,
+/// near-note position with no disambiguation and no first-reference-note-number (JS:7894-7903
+/// adds it only for scan renders of by-cite styles), as a string. Also returns the number of
+/// names of every `<names>` block evaluated (`CSL.getMaxVals`, JS:12991-13007), which
+/// `CSL.Disambiguation.prototype.initVars` (JS:24345-24432) sorts a group by.
+fn ambiguity_key(db: &dyn IrDatabase, ref_id: &Atom) -> Option<(SmartString, String)> {
+    let style = db.style();
+    let locale = db.default_locale();
+    let refr = db.reference(ref_id.clone())?;
+    let cite = db.ghost_cite(ref_id.clone());
+    let ghost_id = db.cite(CiteData::BibliographyGhost { cite: cite.clone() });
+    let (names_delimiter, name_el) = db.name_info_citation();
+    let ctx = CiteContext {
+        reference: &refr,
+        format: db.get_formatter(),
+        cite_id: Some(ghost_id),
+        cite: &cite,
+        position: (Position::NearNote, None),
+        disamb_pass: None,
+        style: &style,
+        locale: &locale,
+        bib_number: db.bib_number(ghost_id).map(|x| x.get()),
+        in_bibliography: false,
+        names_delimiter,
+        name_citation: name_el,
+        sort_key: None,
+        year_suffix: None,
+    };
+    let mut state = IrState::new();
+    let mut arena = IrArena::new();
+    let root = style
+        .citation
+        .intermediate(db, &mut state, &ctx, &mut arena);
+    let tree = IrTree::new(root, arena);
+    let fmt = db.get_formatter();
+    let text = tree
+        .tree_ref()
+        .flatten(&fmt, None)
+        .map(|built| fmt.output(built, false))
+        .unwrap_or_default();
+    let counts: Vec<String> = list_all_name_blocks(tree.tree_ref())
+        .into_iter()
+        .filter_map(|nid| match tree.arena.get(nid).map(|n| &n.get().0) {
+            Some(IR::Name(nir)) => Some(nir.disamb_names.len().to_string()),
+            _ => None,
+        })
+        .collect();
+    Some((text, counts.join(",")))
+}
+
+/// The references `citeproc-js` registers with `disambig.disambiguate` set, which makes
+/// `<if disambiguate="true">` render its branch for every cite of the item (JS:15817-15836).
+///
+/// `citeproc-js` does not disambiguate cite by cite. `CSL.Registry.prototype.setdisambigs`
+/// (JS:23324-23346) runs `CSL.Disambiguation.prototype.run` (JS:23940-23956) once per group of
+/// registry items that share an ambiguity key ([`ambiguity_key`]). A style that tests
+/// `disambiguate="true"` in its subsequent branch renders nothing there for any item, so every
+/// cited item lands in one group, and the whole group takes the `disambiguate="true"` branch as
+/// soon as `disExtraText` (JS:24145-24204) runs on it:
+///
+/// - With a `disNames` mode (`CSL.Disambiguation.prototype.configModes`, JS:24448-24474),
+///   `runDisambig` (JS:23956-23984) takes the first item of the group (sorted by number of names,
+///   then id, JS:24380-24394). While it clashes with nobody, `disNames` resolves it alone (cases
+///   [a] and [b], JS:24077-24096) and it keeps `disambiguate` unset. Once the first item clashes
+///   with another one, names cannot help any more, the rest of the group moves on to
+///   `disExtraText` (case [e], JS:24120-24146) and all of it is registered with `disambiguate`.
+/// - Without one, the group is a single list: it is done at once only if it has two items that do
+///   not clash (JS:24154), otherwise every item is registered with `disambiguate`.
+///
+/// With `disambiguate-add-year-suffix`, `disYears` consumes the list before `disExtraText` (the
+/// default mode order, JS:24463-24470), so nothing is added here.
+///
+/// Not ported: every item of a run is registered with a clone of one shared `betterbase`
+/// (JS:24475-24520), which each resolved `disNames` step extends (`captureStepToBase`,
+/// JS:24523-24537) and whose `disambiguate` counter rises with every further `disExtraText`
+/// pass. Members of the group therefore also end with the group's given-name levels and with a
+/// `disambiguate` level above 1 when their list needed more passes.
+fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<fnv::FnvHashSet<Atom>> {
+    let style = db.style();
+    let mut flagged = fnv::FnvHashSet::default();
+    if !db.style_has_disambiguate_cond() || style.citation.disambiguate_add_year_suffix {
+        return Arc::new(flagged);
+    }
+    let has_names_mode = style.citation.disambiguate_add_names
+        || (style.citation.disambiguate_add_givenname
+            && style.citation.givenname_disambiguation_rule == GNDR::ByCite);
+
+    let mut groups: Vec<(SmartString, Vec<(String, Atom)>)> = Vec::new();
+    for ref_id in db.disamb_participants().iter() {
+        let Some((key, names)) = ambiguity_key(db, ref_id) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, members)) => members.push((names, ref_id.clone())),
+            None => groups.push((key, vec![(names, ref_id.clone())])),
+        }
+    }
+
+    let clashing = |a: &Atom| -> Arc<Vec<Atom>> {
+        let cite = db.ghost_cite(a.clone());
+        let ghost_id = db.cite(CiteData::BibliographyGhost { cite });
+        db.ir_gen2_matching_refs(ghost_id)
+    };
+    for (_, mut members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (*a.1).cmp(&*b.1)));
+        let flagged_from = if has_names_mode {
+            (0..members.len() - 1).find(|&start| {
+                let matching = clashing(&members[start].1);
+                members[start + 1..]
+                    .iter()
+                    .any(|(_, other)| matching.contains(other))
+            })
+        } else if members.len() > 2 || clashing(&members[0].1).contains(&members[1].1) {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(from) = flagged_from {
+            flagged.extend(members[from..].iter().map(|(_, id)| id.clone()));
+        }
+    }
+    Arc::new(flagged)
 }
 
 // Not cached
@@ -1083,10 +1214,6 @@ fn get_ys_mut(yid: NodeId, arena: &mut IrArena<Markup>) -> (&mut YearSuffix, &mu
     let both = arena.get_mut(yid).unwrap().get_mut();
     (both.0.unwrap_year_suffix_mut(), &mut both.1)
 }
-fn get_cond_mut(cid: NodeId, arena: &mut IrArena) -> (&mut ConditionalDisambIR, &mut GroupVars) {
-    let both = arena.get_mut(cid).unwrap().get_mut();
-    (both.0.unwrap_cond_disamb_mut(), &mut both.1)
-}
 
 fn disambiguate_add_names(
     db: &dyn IrDatabase,
@@ -1405,7 +1532,7 @@ fn disambiguate_add_year_suffix(
         let (ys, _) = get_ys_mut(yid, &mut tree.arena);
         let sum: IrSum<Markup> = match &ys.hook {
             // This produces GroupVars::Important
-            YearSuffixHook::Plain => ys.hook.render(ctx, suffix),
+            YearSuffixHook::Plain(_) => ys.hook.render(ctx, suffix),
             _ => continue,
         };
         let gv = sum.1;
@@ -1430,6 +1557,10 @@ fn disambiguate_true(
     tree: &mut IrTree,
     state: &mut IrState,
     ctx: &CiteContext<'_, Markup>,
+    // Set when the reference's `citeproc-js` ambiguity group reached `disExtraText`
+    // (`disamb_group_flagged`): the cite takes the `disambiguate="true"` branch even if it
+    // clashes with nothing itself.
+    group_flagged: bool,
 ) -> bool {
     debug!(
         "attempting to disambiguate {:?} ({}) with {:?}",
@@ -1440,7 +1571,7 @@ fn disambiguate_true(
         return false;
     }
     let un = is_unambiguous(db, tree.tree_ref(), &ctx.reference.id, Some(ctx));
-    if un {
+    if un && !group_flagged {
         return false;
     }
 
@@ -1788,12 +1919,21 @@ impl IrGenCow {
     }
 
     fn disambiguate_conditionals(&mut self, db: &dyn IrDatabase, ctx: &mut CiteContext<Markup>) {
-        if self.disambiguation_finished {
+        // `disYears` runs before `disExtraText` (`CSL.Disambiguation.prototype.configModes`,
+        // JS:24448-24474) and registers every item left in its list, so a reference in a
+        // year-suffix group never reaches `disExtraText`, whether or not the cite shows the suffix.
+        if ctx.style.citation.disambiguate_add_year_suffix
+            && db.year_suffix_for(ctx.reference.id.clone()).is_some()
+        {
+            return;
+        }
+        let group_flagged = db.disamb_group_flagged().contains(&ctx.reference.id);
+        if self.disambiguation_finished && !group_flagged {
             return;
         }
         let cloned = self.to_mut();
         ctx.disamb_pass = Some(DisambPass::Conditionals);
-        if disambiguate_true(db, &mut cloned.tree, &mut cloned.state, &ctx) {
+        if disambiguate_true(db, &mut cloned.tree, &mut cloned.state, &ctx, group_flagged) {
             cloned.used_disambiguate_true = true;
         }
     }
@@ -2092,8 +2232,7 @@ fn built_cluster(
     cluster_id: ClusterId,
 ) -> Arc<<Markup as OutputFormat>::Output> {
     let fmt = db.get_formatter();
-    let build = cluster::built_cluster_before_output(db, cluster_id, &fmt);
-    let string = fmt.output(build, get_piq(db));
+    let string = cluster::built_cluster_before_output(db, cluster_id, &fmt).output(&fmt, get_piq(db));
     Arc::new(string)
 }
 
@@ -2102,8 +2241,7 @@ pub fn built_cluster_preview(
     cluster_id: ClusterId,
     fmt: &Markup,
 ) -> Arc<<Markup as OutputFormat>::Output> {
-    let build = cluster::built_cluster_before_output(db, cluster_id, &fmt);
-    let string = fmt.output(build, get_piq(db));
+    let string = cluster::built_cluster_before_output(db, cluster_id, &fmt).output(&fmt, get_piq(db));
     Arc::new(string)
 }
 
@@ -2266,10 +2404,15 @@ fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
     bib_item_gen0_acontextual(db, ref_id, refr_arc.as_deref(), Some(bib_number))
 }
 
-fn format_single_bib_item(ir_gen: Option<&IrGen>, fmt: &Markup, piq: bool) -> SmartString {
+fn format_single_bib_item(
+    ir_gen: Option<&IrGen>,
+    fmt: &Markup,
+    bib: Option<&csl::Bibliography>,
+    piq: bool,
+) -> SmartString {
     ir_gen
         .and_then(|ir_gen| {
-            let flat = ir_gen.tree_ref().flatten(&fmt, None)?;
+            let flat = cluster::bib::bib_entry_roots(fmt, ir_gen.tree_ref(), bib)?;
             let string = fmt.output(flat, piq);
             if string.is_empty() {
                 return None;
@@ -2282,9 +2425,11 @@ fn format_single_bib_item(ir_gen: Option<&IrGen>, fmt: &Markup, piq: bool) -> Sm
 fn bib_item(db: &dyn IrDatabase, ref_id: Atom) -> Arc<MarkupOutput> {
     let fmt = db.get_formatter();
     let gen0_arc = db.bib_item_gen0(ref_id);
+    let style = db.style();
     Arc::new(format_single_bib_item(
         gen0_arc.as_deref(),
         &fmt,
+        style.bibliography.as_ref(),
         get_piq(db),
     ))
 }
@@ -2299,7 +2444,13 @@ pub fn bib_item_preview(
 ) -> SmartString {
     // Pretend it's the first item in the bibliography
     let gen0_arc = bib_item_gen0_acontextual(db, ref_id, Some(refr), Some(1));
-    format_single_bib_item(gen0_arc.as_deref(), fmt, get_piq(db))
+    let style = db.style();
+    format_single_bib_item(
+        gen0_arc.as_deref(),
+        fmt,
+        style.bibliography.as_ref(),
+        get_piq(db),
+    )
 }
 
 fn bib_item_gen0_acontextual(
@@ -2358,16 +2509,6 @@ fn bib_item_gen0_acontextual(
                 log::debug!("bib_ir add_year_suffix: {}", tree);
             }
 
-            if bib.second_field_align.is_some() {
-                if let Some(new_root) = IR::split_first_field(tree.root, &mut tree.arena) {
-                    tree.root = new_root;
-                }
-            }
-
-            // Pull affixes off layout into the right-inlines etc, after we may have created those
-            // divs in split_first_field
-            transforms::fix_left_right_layout_affixes(tree.root, &mut tree.arena);
-
             if tree.tree_ref().is_empty() {
                 log::warn!("tree empty for bibliography ref {}", &ref_id);
                 None
@@ -2376,7 +2517,7 @@ fn bib_item_gen0_acontextual(
                 Some(Arc::new(IrGen::new(tree, state, true)))
             }
         },
-        |bib, ctx, _just_empty_output| {
+        |_bib, ctx, _just_empty_output| {
             let mut state = IrState::new();
 
             // Re the ? operator here: sort_omittedBibRefMixedNonNumericStyle.txt
@@ -2384,7 +2525,7 @@ fn bib_item_gen0_acontextual(
             let (el_ref, maybe_delim) =
                 transforms::style_is_mixed_numeric(ctx.style, CiteOrBib::Bibliography)?;
             // Render it as "1. [CSL STYLE ERROR ...]"
-            let mut tree = {
+            let tree = {
                 let mut arena = IrArena::new();
                 let msg = ctx.format.plain(CSL_STYLE_ERROR);
                 let msg_node = arena.new_node((
@@ -2405,32 +2546,29 @@ fn bib_item_gen0_acontextual(
                 }
             };
 
-            if bib.second_field_align.is_some() {
-                if let Some(new_root) = IR::split_first_field(tree.root, &mut tree.arena) {
-                    tree.root = new_root;
-                }
-            }
-
-            // Pull affixes off layout into the right-inlines etc, after we may have created those
-            // divs in split_first_field
-            transforms::fix_left_right_layout_affixes(tree.root, &mut tree.arena);
-
             // Disambiguation is over already
             Some(Arc::new(IrGen::new(tree, state, true)))
         },
     )
 }
 
+/// citeproc-js (`@disambiguate="true"`, JS:15822-15825) reads the registry's per-item
+/// `disambig.disambiguate` in the bibliography, which exists for uncited items too:
+/// an item without a real cite uses its bibliography ghost cite.
 fn first_cite_used_disambiguate_true(db: &dyn IrDatabase, ref_id: Atom) -> bool {
     let all_cites = db.all_cite_ids();
     let first = all_cites.iter().find(|cite_id| {
         let cite = cite_id.lookup(db);
         cite.ref_id == ref_id
     });
-    first.map_or(false, |&id| {
-        let gen4 = db.ir_fully_disambiguated(id);
-        gen4.used_disambiguate_true
-    })
+    let id = match first {
+        Some(&id) => id,
+        None => {
+            let cite = db.ghost_cite(ref_id);
+            db.cite(CiteData::BibliographyGhost { cite })
+        }
+    };
+    db.ir_fully_disambiguated(id).used_disambiguate_true
 }
 
 fn get_bibliography_map(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<MarkupOutput>>> {
@@ -2489,9 +2627,7 @@ fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
                     mutated.tree_mut().recompute_group_vars();
                 }
             }
-            let flat = gen0
-                .tree_ref()
-                .flatten(&fmt, None)
+            let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), style.bibliography.as_ref())
                 .unwrap_or_else(|| fmt.plain(""));
             let (string, offset, spaces) = fmt.output_bib_entry(flat, get_piq(db));
             if !string.is_empty() {
@@ -3878,6 +4014,188 @@ mod phase6_audit_tests {
             db.bib_item("r2".into()).as_str(),
             "[Ahmed, 2016b] Beta (2016b)"
         );
+    }
+
+    /// Pinned to citeproc-js 1.4.63 (a bun script over `citeproc_commonjs.js` with this style and
+    /// these clusters). Every item's subsequent-position cite renders empty, so all cited items
+    /// share one ambiguity key (`CSL.getAmbiguousCite`, JS:7862, `doinserts`, JS:23151). Once
+    /// two items first cited in the same note clash, `disExtraText` registers the whole group with
+    /// `disambiguate` (JS:24145-24204), and `j1` and `j2` take the `disambiguate="true"` branch
+    /// although neither clashes with anything.
+    fn group_disambiguate_style(modes: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <citation {modes}>
+    <layout suffix="." delimiter="; ">
+      <choose>
+        <if position="subsequent">
+          <group delimiter=", ">
+            <text variable="first-reference-note-number" prefix="See reference "/>
+            <choose>
+              <if disambiguate="true">
+                <group delimiter=" ">
+                  <names variable="author"><name form="short"/></names>
+                  <date variable="issued" prefix="(" suffix=")"><date-part name="year"/></date>
+                </group>
+              </if>
+            </choose>
+          </group>
+        </if>
+        <else>
+          <group delimiter=", ">
+            <names variable="author"><name/></names>
+            <text variable="title"/>
+          </group>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>"#
+        )
+    }
+
+    fn group_disambiguate_db(modes: &str, second_note_for_t1: u32) -> MockProcessor {
+        let mut db = MockProcessor::new();
+        db.set_style_text(&group_disambiguate_style(modes));
+        let mk = |id: &str, family: &str, given: &str, year: i32, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.name
+                .insert(NameVariable::Author, vec![mk_person(family, given)]);
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(year, 0, 0)));
+            r
+        };
+        db.insert_references(vec![
+            mk("j1", "Okonkwo", "Ifeoma", 2019, "Hepatic"),
+            mk("j2", "Brandt", "Lars", 2018, "Renal"),
+            mk("c1", "Lee", "Joon", 2021, "Indexing"),
+            mk("t1", "Ferreira", "Lucia", 2016, "Dosing"),
+        ]);
+        let note = |n: u32| ClusterNumber::Note(IntraNote::Single(n));
+        let mut clusters = vec![
+            (ClusterId::new(1), note(1), vec![Cite::basic("j1")]),
+            (ClusterId::new(2), note(2), vec![Cite::basic("j2")]),
+        ];
+        if second_note_for_t1 == 3 {
+            clusters.push((
+                ClusterId::new(3),
+                note(3),
+                vec![Cite::basic("c1"), Cite::basic("t1")],
+            ));
+        } else {
+            clusters.push((ClusterId::new(3), note(3), vec![Cite::basic("c1")]));
+            clusters.push((
+                ClusterId::new(6),
+                note(second_note_for_t1),
+                vec![Cite::basic("t1")],
+            ));
+        }
+        clusters.push((ClusterId::new(4), note(4), vec![Cite::basic("j1")]));
+        clusters.push((ClusterId::new(5), note(5), vec![Cite::basic("j2")]));
+        let order: Vec<ClusterId> = {
+            let mut ids: Vec<(u32, ClusterId)> = clusters
+                .iter()
+                .map(|(id, n, _)| match n {
+                    ClusterNumber::Note(IntraNote::Single(n)) => (*n, *id),
+                    _ => unreachable!(),
+                })
+                .collect();
+            ids.sort_by_key(|(n, _)| *n);
+            ids.into_iter().map(|(_, id)| id).collect()
+        };
+        db.init_clusters(clusters);
+        db.set_clusters_ordered(Arc::new(order));
+        db
+    }
+
+    #[test]
+    fn test_ambiguity_group_flags_items_that_clash_with_nobody() {
+        for modes in [
+            r#"disambiguate-add-names="true" disambiguate-add-givenname="true""#,
+            "",
+        ] {
+            let db = group_disambiguate_db(modes, 3);
+            assert_eq!(
+                db.built_cluster(ClusterId::new(4)).as_str(),
+                "See reference 1, Okonkwo (2019).",
+                "modes: {modes:?}"
+            );
+            assert_eq!(
+                db.built_cluster(ClusterId::new(5)).as_str(),
+                "See reference 2, Brandt (2018).",
+                "modes: {modes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ambiguity_group_without_clash_stays_unflagged() {
+        // `c1` and `t1` first cited in different notes render differently ("See reference 3" vs
+        // "See reference 6"), so no list reaches `disExtraText` and nobody is registered with
+        // `disambiguate`. citeproc-js prints just the first-reference-note-number.
+        let db = group_disambiguate_db(
+            r#"disambiguate-add-names="true" disambiguate-add-givenname="true""#,
+            6,
+        );
+        assert_eq!(db.built_cluster(ClusterId::new(4)).as_str(), "See reference 1.");
+        assert_eq!(db.built_cluster(ClusterId::new(5)).as_str(), "See reference 2.");
+    }
+
+    #[test]
+    fn test_year_suffix_group_never_reaches_dis_extra_text() {
+        // Pinned to citeproc-js 1.4.63: `disYears` consumes the clashing list, so `r1` is not
+        // registered with `disambiguate` and its subsequent cite omits the title, although the
+        // subsequent branch shows no year-suffix (`Brandt, art. cit.`).
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <citation disambiguate-add-year-suffix="true">
+    <layout suffix="." delimiter="; ">
+      <choose>
+        <if position="subsequent">
+          <group delimiter=", ">
+            <names variable="author"><name form="short"/></names>
+            <choose>
+              <if disambiguate="true">
+                <text variable="title"/>
+              </if>
+            </choose>
+            <text value="art. cit."/>
+          </group>
+        </if>
+        <else>
+          <group delimiter=", ">
+            <names variable="author"><name/></names>
+            <text variable="title"/>
+            <date variable="issued"><date-part name="year"/></date>
+          </group>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        let mk = |id: &str, title: &str| {
+            let mut r = Reference::empty(id.into(), CslType::ArticleJournal);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.name
+                .insert(NameVariable::Author, vec![mk_person("Brandt", "Lars")]);
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2018, 0, 0)));
+            r
+        };
+        db.insert_references(vec![mk("r1", "Renal"), mk("r2", "Cardiac")]);
+        let note = |n: u32| ClusterNumber::Note(IntraNote::Single(n));
+        db.init_clusters(vec![
+            (ClusterId::new(1), note(1), vec![Cite::basic("r1")]),
+            (ClusterId::new(2), note(2), vec![Cite::basic("r2")]),
+            (ClusterId::new(3), note(3), vec![Cite::basic("r1")]),
+        ]);
+        db.set_clusters_ordered(Arc::new((1..=3).map(ClusterId::new).collect()));
+        assert_eq!(db.built_cluster(ClusterId::new(3)).as_str(), "Brandt, art. cit.");
     }
 }
 

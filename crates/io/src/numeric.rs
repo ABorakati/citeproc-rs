@@ -217,21 +217,32 @@ use nom::{
     branch::alt,
     bytes::complete::{escaped, is_not, tag},
     character::complete::{char, digit1, one_of},
-    combinator::{map, map_parser, opt},
+    combinator::{map, map_parser},
     multi::{fold_many1, many0, many0_count},
     sequence::{delimited, tuple},
     IResult,
 };
 
+/// `and` between numbers needs whitespace on both sides (`S12–S15` is a range even where the
+/// localized term for `and` is an en dash), and may follow a comma.
 fn sep_and<'a>(and_term: &'a str) -> impl Fn(&'a str) -> IResult<&'a str, NumericToken> + 'a {
     move |inp| {
-        let (inp, comma) = opt(tag(", "))(inp)?;
+        let (inp, comma) = alt((
+            map(tuple((many0_count(char(' ')), char(','))), |_| true),
+            map(nom::character::complete::space1, |_| false),
+        ))(inp)?;
+        let (inp, _) = if comma {
+            nom::character::complete::space1(inp)?
+        } else {
+            (inp, "")
+        };
         let (inp, _and) = alt((tag(and_term), tag("and")))(inp)?;
-        Ok((inp, if comma.is_some() { CommaAnd } else { And }))
+        let (inp, _) = nom::character::complete::space1(inp)?;
+        Ok((inp, if comma { CommaAnd } else { And }))
     }
 }
 
-fn sep_or_and<'a>(and_term: &'a str) -> impl Fn(&'a str) -> IResult<&'a str, NumericToken> + 'a {
+fn sep_punctuation(inp: &str) -> IResult<&str, NumericToken> {
     fn sep_from(input: char) -> NumericToken {
         match input {
             ',' => Comma,
@@ -240,17 +251,15 @@ fn sep_or_and<'a>(and_term: &'a str) -> impl Fn(&'a str) -> IResult<&'a str, Num
             _ => unreachable!(),
         }
     }
-    move |inp| alt((sep_and(and_term), map(one_of(",&-\u{2013}"), sep_from)))(inp)
+    delimited(
+        many0_count(char(' ')),
+        map(one_of(",&-\u{2013}"), sep_from),
+        many0_count(char(' ')),
+    )(inp)
 }
 
 fn sep<'a>(and_term: &'a str) -> impl Fn(&'a str) -> IResult<&'a str, NumericToken> + 'a {
-    move |inp| {
-        delimited(
-            many0_count(char(' ')),
-            sep_or_and(and_term),
-            many0_count(char(' ')),
-        )(inp)
-    }
+    move |inp| alt((sep_and(and_term), sep_punctuation))(inp)
 }
 
 /// Parses and counts leading zeros

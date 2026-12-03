@@ -18,8 +18,8 @@ pub mod markup;
 
 pub mod links;
 pub mod micro_html;
-mod parse_quotes;
-mod puncttable;
+mod flip_flopper;
+pub mod queue;
 mod superscript;
 
 use csl::{Affixes, DisplayMode, Formatting};
@@ -176,31 +176,20 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
 
     fn quoted(&self, b: Self::Build, quotes: LocalizedQuotes) -> Self::Build;
 
-    /// Marks `b` as a number that citeproc-js renders as a `CSL.NumericBlob` with a numeric
-    /// `num` (`CSL.Util.outputNumericField`, citeproc_commonjs.js:20921-20926). Its punctuation
-    /// pass never merges an ancestor's suffix into a node that ends in such a number
-    /// (`downward()`, `blobEndsInNumber`, :6193). Call it on the formatted content, before the
-    /// affixes are added. The default leaves `b` as it is.
-    fn numeric_blob(&self, b: Self::Build) -> Self::Build {
+    /// Marks the last blob of `b` as a `CSL.NumericBlob` (`CSL.Util.outputNumericField`,
+    /// citeproc_commonjs.js:20921-20926) with the real `CSL.NumericBlob` fields (`num`,
+    /// `kind`, the prefixes). Call it on the formatted content, before the affixes are added,
+    /// so that the affixes land on the same blob. The default leaves `b` as it is.
+    fn numeric_blob_info(&self, b: Self::Build, _info: self::queue::NumericInfo) -> Self::Build {
         b
     }
 
-    /// Called on a group's output: when it ends in a number marked by
-    /// [`numeric_blob`](Self::numeric_blob), records the group's own empty suffix there, so that
-    /// the number's suffixes and its ancestors' stay apart in citeproc-js's order. The default
-    /// does nothing.
-    fn numeric_group_slot(&self, _b: &mut Self::Build) {}
-
-    /// Called on a group's output, before the group's own affixes are added: citeproc-js's
-    /// `upward()` moves one trailing space of the last child's suffix to the group's suffix
-    /// unless the group is decorated (citeproc_commonjs.js:6054-6064). `parent_suffix_first` is
-    /// the first character of the group's suffix. The default does nothing.
-    fn upward_last_space(
-        &self,
-        _b: &mut Self::Build,
-        _parent_decorated: bool,
-        _parent_suffix_first: Option<char>,
-    ) {
+    /// Sets who sees the decorations of the blob(s) of `b` in `normalDecorIsOrphan`
+    /// (citeproc_commonjs.js:4769-4796), which reads the `alldecor` that `Blob.push` built
+    /// (see [`DecorScope`](self::queue::DecorScope)). Call it on the level a wrapper makes
+    /// around finished blobs. The default leaves `b` as it is.
+    fn decor_scope(&self, b: Self::Build, _scope: self::queue::DecorScope) -> Self::Build {
+        b
     }
 
     #[inline]
@@ -213,29 +202,6 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
         b: Self::Build,
         affixes: Option<&Affixes>,
         quotes: Option<LocalizedQuotes>,
-    ) -> Self::Build {
-        self.affixed_owner(b, affixes, quotes, None)
-    }
-
-    /// Like [`affixed_quoted`](Self::affixed_quoted) for a group, whose own decorations are
-    /// known (`decorated`: it has a font, vertical-align or quote decoration), unlike those of
-    /// its last child, which are all `affixed_quoted` can see.
-    fn affixed_group(
-        &self,
-        b: Self::Build,
-        affixes: Option<&Affixes>,
-        quotes: Option<LocalizedQuotes>,
-        decorated: bool,
-    ) -> Self::Build {
-        self.affixed_owner(b, affixes, quotes, Some(decorated))
-    }
-
-    fn affixed_owner(
-        &self,
-        b: Self::Build,
-        affixes: Option<&Affixes>,
-        quotes: Option<LocalizedQuotes>,
-        group_decorated: Option<bool>,
     ) -> Self::Build {
         let b = if let Some(lq) = quotes {
             self.quoted(b, lq)
@@ -253,28 +219,13 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
         };
         if let Some(suffix) = affixes.as_ref().map(|a| &a.suffix) {
             if !suffix.is_empty() {
-                match group_decorated {
-                    Some(decorated) => {
-                        self.append_group_suffix(&mut pre_and_content, suffix, decorated)
-                    }
-                    None => self.append_suffix(&mut pre_and_content, suffix),
-                }
+                self.append_suffix(&mut pre_and_content, suffix);
             }
         }
         pre_and_content
     }
 
     fn append_suffix(&self, pre_and_content: &mut Self::Build, suffix: &str);
-
-    /// [`append_suffix`](Self::append_suffix) for a group whose own decorations are known.
-    fn append_group_suffix(
-        &self,
-        pre_and_content: &mut Self::Build,
-        suffix: &str,
-        _decorated: bool,
-    ) {
-        self.append_suffix(pre_and_content, suffix)
-    }
 
     /// Puts an ingested prefix before `b`. The default concatenates them.
     #[inline]

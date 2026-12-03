@@ -1,0 +1,576 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! The string side of `CSL.Output.Queue.prototype.append` and `CSL.Util.FlipFlopper.processTags`
+//! (citeproc_commonjs.js 1.4.63, `JS:` lines below): finding the markup tags and quote marks of
+//! a field string, pairing them (`_doppelString`, `_pushNestingState`), and turning what is left
+//! into nested nodes (`_undoppelToQueue`). Which value each tag gets (`italic` or `normal`,
+//! outer or inner quotes) depends on the decorations around the text, which the finished tree
+//! knows: `flip_flop::resolve` decides that.
+//!
+//! citeproc-js does not parse HTML. It only knows the tags of `_nestingData` and the straight and
+//! locale quote marks; every other `<` or `&` is text.
+
+use crate::output::micro_html::MicroNode;
+use crate::output::{FormatCmd, LocalizedQuotes};
+use std::borrow::Cow;
+
+/// `CSL.ROMANESQUE_REGEXP` (JS:705), one character.
+pub(crate) fn is_romanesque(c: char) -> bool {
+    matches!(c,
+        '-' | '0'..='9' | 'a'..='z' | 'A'..='Z'
+        | '\u{0e01}'..='\u{0e5b}' | '\u{00c0}'..='\u{017f}' | '\u{0370}'..='\u{03ff}'
+        | '\u{0400}'..='\u{052f}' | '\u{0590}'..='\u{05d4}' | '\u{05d6}'..='\u{05ff}'
+        | '\u{1f00}'..='\u{1fff}' | '\u{0600}'..='\u{06ff}' | '\u{200c}' | '\u{200d}'
+        | '\u{200e}' | '\u{0218}' | '\u{0219}' | '\u{021a}' | '\u{021b}'
+        | '\u{202a}'..='\u{202e}')
+}
+
+/// `\s` of a JavaScript regular expression.
+fn is_js_space(c: char) -> bool {
+    matches!(c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}'
+        | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}'
+        | '\u{3000}' | '\u{feff}')
+}
+
+/// `str.replace(/\s+'/g, " '")`, and, unless `not_serious`, `str.replace(/^'/g, " '")`.
+/// JS:5300-5304.
+pub(crate) fn space_before_apostrophes(s: &str, not_serious: bool) -> Cow<'_, str> {
+    if !s.contains('\'') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = std::string::String::with_capacity(s.len() + 1);
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if is_js_space(c) {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, d)) = chars.peek() {
+                if !is_js_space(d) {
+                    break;
+                }
+                end = j + d.len_utf8();
+                chars.next();
+            }
+            if s[end..].starts_with('\'') {
+                chars.next();
+                out.push_str(" '");
+            } else {
+                out.push_str(&s[i..end]);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if !not_serious && out.starts_with('\'') {
+        out.replace_range(..1, " '");
+    }
+    Cow::Owned(out)
+}
+
+/// The run of `CSL.TERMINAL_PUNCTUATION` at the start of the string that `Queue.append` moves
+/// into the prefix, and the rest. Nothing moves when the string starts with a space or when
+/// nothing would be left. JS:5336-5347.
+pub(crate) fn split_leading_punctuation(s: &str) -> (&str, &str) {
+    if s.starts_with(' ') {
+        return ("", s);
+    }
+    let rest = s.trim_start_matches(|c| matches!(c, ':' | '.' | ';' | '!' | '?' | ' '));
+    let lead = &s[..s.len() - rest.len()];
+    if rest.is_empty() || lead.is_empty() {
+        ("", s)
+    } else {
+        (lead, rest)
+    }
+}
+
+/// `romanesque ’ romanesque` becomes `romanesque ' romanesque`, matches not overlapping. JS:21634.
+fn straighten_apostrophes(s: &str) -> Cow<'_, str> {
+    if !s.contains('\u{2019}') {
+        return Cow::Borrowed(s);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = std::string::String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 2 < chars.len()
+            && is_romanesque(chars[i])
+            && chars[i + 1] == '\u{2019}'
+            && is_romanesque(chars[i + 2])
+        {
+            out.push(chars[i]);
+            out.push('\'');
+            out.push(chars[i + 2]);
+            i += 3;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The two `_doppelString` normalizations of `<span>` (JS:21433-21434): the small-caps span and
+/// the `nocase` and `nodecor` spans lose their stray whitespace and attributes.
+fn normalize_spans(s: &str) -> Cow<'_, str> {
+    if !s.contains("<span") {
+        return Cow::Borrowed(s);
+    }
+    let mut out = std::string::String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(p) = rest.find("<span") {
+        out.push_str(&rest[..p]);
+        let after = &rest[p + 5..];
+        let a2 = after.trim_start_matches(is_js_space);
+        let mut replaced = None;
+        if a2.len() < after.len() {
+            if let Some(r) = a2.strip_prefix("style=\"font-variant:") {
+                let r = r.trim_start_matches(is_js_space);
+                if let Some(r) = r.strip_prefix("small-caps") {
+                    let r = r.strip_prefix(';').unwrap_or(r);
+                    if let Some(r) = r.strip_prefix('"') {
+                        if let Some(gt) = r.find('>') {
+                            replaced = Some((&r[gt + 1..], "<span style=\"font-variant:small-caps;\">"));
+                        }
+                    }
+                }
+            } else {
+                for (attr, tag) in [
+                    ("class=\"nocase\"", "<span class=\"nocase\">"),
+                    ("class=\"nodecor\"", "<span class=\"nodecor\">"),
+                ] {
+                    if let Some(r) = a2.strip_prefix(attr) {
+                        if let Some(gt) = r.find('>') {
+                            replaced = Some((&r[gt + 1..], tag));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        match replaced {
+            Some((tail, tag)) => {
+                out.push_str(tag);
+                rest = tail;
+            }
+            None => {
+                out.push_str("<span");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    NoCase,
+    NoDecor,
+    Format(FormatCmd),
+    /// ` "` and `("`
+    DoubleQuote,
+    /// ` '` and `('`
+    SingleQuote,
+    /// The opening quote of the locale (`open-quote`).
+    LocaleOuter,
+    /// The opening inner quote of the locale (`open-inner-quote`).
+    LocaleInner,
+}
+
+/// An entry of `_nestingData`.
+struct Opener {
+    key: std::string::String,
+    kind: Kind,
+    closer: std::string::String,
+}
+
+/// `_nestingData`, `_tagRex` and the quote form (`_setOuterQuoteForm`) of one `processTags` run.
+struct Registry {
+    openers: Vec<Opener>,
+    /// The alternatives of `_tagRex.matchAll`: openers, then closers (JS:21343-21369).
+    alts: Vec<std::string::String>,
+}
+
+impl Registry {
+    /// JS:21173-21369.
+    fn new(quotes: &LocalizedQuotes) -> Registry {
+        let mut openers: Vec<Opener> = Vec::new();
+        let mut add = |key: &str, kind: Kind, closer: &str| {
+            let opener = Opener {
+                key: key.into(),
+                kind,
+                closer: closer.into(),
+            };
+            // an object property: a repeated key replaces the entry
+            match openers.iter_mut().find(|o| o.key == key) {
+                Some(slot) => *slot = opener,
+                None => openers.push(opener),
+            }
+        };
+        add("<span class=\"nocase\">", Kind::NoCase, "</span>");
+        add("<span class=\"nodecor\">", Kind::NoDecor, "</span>");
+        add(
+            "<span style=\"font-variant:small-caps;\">",
+            Kind::Format(FormatCmd::FontVariantSmallCaps),
+            "</span>",
+        );
+        add("<sc>", Kind::Format(FormatCmd::FontVariantSmallCaps), "</sc>");
+        add("<i>", Kind::Format(FormatCmd::FontStyleItalic), "</i>");
+        add("<b>", Kind::Format(FormatCmd::FontWeightBold), "</b>");
+        add("<sup>", Kind::Format(FormatCmd::VerticalAlignmentSuperscript), "</sup>");
+        add("<sub>", Kind::Format(FormatCmd::VerticalAlignmentSubscript), "</sub>");
+        add(" \"", Kind::DoubleQuote, "\"");
+        add(" '", Kind::SingleQuote, "'");
+        add("(\"", Kind::DoubleQuote, "\"");
+        add("('", Kind::SingleQuote, "'");
+        // If the locale uses straight quotes, they are not registered again (JS:21292-21304).
+        let straight = |s: &str| matches!(s, " \"" | " '" | "\"" | "'");
+        let (open, close) = (quotes.outer.0.as_ref(), quotes.outer.1.as_ref());
+        if !open.is_empty() && !close.is_empty() && !straight(open) {
+            add(open, Kind::LocaleOuter, close);
+        }
+        let (open, close) = (quotes.inner.0.as_ref(), quotes.inner.1.as_ref());
+        if !open.is_empty() && !close.is_empty() && !straight(open) {
+            add(open, Kind::LocaleInner, close);
+        }
+        let mut alts: Vec<std::string::String> = openers.iter().map(|o| o.key.clone()).collect();
+        let mut closers: Vec<&str> = Vec::new();
+        for o in &openers {
+            if !closers.contains(&o.closer.as_str()) {
+                closers.push(&o.closer);
+            }
+        }
+        alts.extend(closers.into_iter().map(Into::into));
+        Registry { openers, alts }
+    }
+
+    fn opener(&self, tag: &str) -> Option<&Opener> {
+        self.openers.iter().find(|o| o.key == tag)
+    }
+}
+
+/// `_tagRex.matchAll` and `_tagRex.splitAll`: the strings between the tags, and the tags.
+fn tokenize(s: &str, alts: &[std::string::String]) -> (Vec<std::string::String>, Vec<std::string::String>) {
+    let mut strings = Vec::new();
+    let mut tags = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    'scan: while i < s.len() {
+        for alt in alts {
+            if !alt.is_empty() && s[i..].starts_with(alt.as_str()) {
+                strings.push(s[start..i].to_string());
+                tags.push(alt.clone());
+                i += alt.len();
+                start = i;
+                continue 'scan;
+            }
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    strings.push(s[start..].to_string());
+    (strings, tags)
+}
+
+/// What `_tryOpen` and `_tryClose` return when something is wrong (JS:21371-21420).
+enum Info {
+    /// `{fixtag: pos}`: the tag at `pos` has no partner.
+    Fix(usize),
+    /// `{nocase: {open, close}}`
+    NoCase(usize, usize),
+}
+
+/// An entry of `_nestingState`.
+struct State {
+    kind: Kind,
+    closer: std::string::String,
+    pos: usize,
+}
+
+/// `_apostropheForce` (JS:21507-21516).
+fn apostrophe_force(tag: &str, s: &str) -> Option<&'static str> {
+    if tag == "'" {
+        if s.chars().next().map_or(false, |c| !matches!(c, ',' | '.' | '?' | ':' | ';' | ' ')) {
+            return Some("\u{2019}");
+        }
+    } else if tag == " '" && s.starts_with(' ') {
+        return Some(" \u{2019}");
+    }
+    None
+}
+
+/// `CSL.Util.FlipFlopper.processTags` (JS:21628-21732) on the string of a leaf: the children it
+/// builds, or `None` when the string holds no tag and the leaf stays as it is (JS:21637).
+///
+/// A tag becomes a node of its own kind whose decoration is not resolved yet: `Formatted` holds
+/// the tag's own command, `Quoted::is_inner` the value `outer` of `_nestingData` (after
+/// `_setOuterQuoteForm`) that the tag takes outside of any other quote.
+pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<MicroNode>> {
+    let reg = Registry::new(quotes);
+    // JS:21630-21633
+    let leading_space = blob.starts_with(' ') && {
+        let rest = blob.trim_start_matches(is_js_space);
+        !(rest.len() < blob.len() && rest.starts_with(|c| c == '\'' || c == '"'))
+    };
+    // JS:21634-21635
+    let mut src = std::string::String::from(" ");
+    src.push_str(&straighten_apostrophes(blob));
+    let src = normalize_spans(&src);
+    let (mut strings, mut tags) = tokenize(&src, &reg.alts);
+    if tags.is_empty() {
+        return None;
+    }
+    // _doppelString: a quote that follows an opener directly gets a forced space (JS:21446-21455)
+    let mut forced: Vec<bool> = Vec::new();
+    for i in 0..tags.len() - 1 {
+        if reg.opener(&tags[i]).is_some() {
+            if strings[i + 1].is_empty() && (tags[i + 1] == "\"" || tags[i + 1] == "'") {
+                tags[i + 1] = format!(" {}", tags[i + 1]);
+                forced.push(true);
+            } else {
+                forced.push(false);
+            }
+        }
+    }
+    // `doppel.forcedSpaces[i]` with JS indexing: negative or past the end is `undefined`
+    let forced_at = |i: isize| i >= 0 && forced.get(i as usize) == Some(&true);
+
+    // The tags of a `nocase` pair that closed: citeproc-js blanks them (JS:21677-21680); here they
+    // stay, as the `NoCase` nodes the text-case code needs, and no longer count as tags.
+    let mut nocase = vec![false; tags.len()];
+    let mut nesting: Vec<State> = Vec::new();
+    for i in 0..tags.len() {
+        let tag = tags[i].clone();
+        let following = strings[i + 1].clone();
+        if let Some(apostrophe) = apostrophe_force(&tag, &following) {
+            strings[i + 1] = format!("{}{}", apostrophe, strings[i + 1]);
+            tags[i].clear();
+            continue;
+        }
+        let mut info;
+        loop {
+            // _pushNestingState (JS:21422-21428)
+            info = if let Some(op) = reg.opener(&tag) {
+                // _tryOpen (JS:21371-21393). The opener expression of a quote matches every
+                // tag; the one of any other tag matches every opener.
+                nesting.push(State {
+                    kind: op.kind,
+                    closer: op.closer.clone(),
+                    pos: i,
+                });
+                None
+            } else {
+                // _tryClose (JS:21395-21420)
+                match nesting.last() {
+                    Some(top) if tag == top.closer => {
+                        let top = nesting.pop().unwrap();
+                        if top.kind == Kind::NoCase {
+                            Some(Info::NoCase(top.pos, i))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(top) => Some(Info::Fix(top.pos)),
+                    None => Some(Info::Fix(i)),
+                }
+            };
+            match info {
+                Some(Info::Fix(fixtag)) => {
+                    if reg.opener(&tag).is_none() && tag == "'" {
+                        strings[i + 1] = format!("\u{2019}{}", strings[i + 1]);
+                        tags[i].clear();
+                    } else {
+                        let mut failed = tags[fixtag].clone();
+                        if forced_at(fixtag as isize - 1) {
+                            failed.remove(0);
+                        }
+                        strings[fixtag + 1] = format!("{}{}", failed, strings[fixtag + 1]);
+                        tags[fixtag].clear();
+                    }
+                    if !nesting.is_empty() {
+                        if tag != "'" {
+                            nesting.pop();
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Some(Info::NoCase(open, close)) => {
+                    nocase[open] = true;
+                    nocase[close] = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        if let Some(Info::Fix(_)) = info {
+            strings[i + 1] = format!("{}{}", tags[i], strings[i + 1]);
+            tags[i].clear();
+        }
+    }
+    // Stray tags are neutralized here (JS:21694-21706)
+    while let Some(state) = nesting.pop() {
+        let pos = state.pos;
+        if tags[pos] == " '" || tags[pos] == "'" {
+            strings[pos + 1] = format!(" \u{2019}{}", strings[pos + 1]);
+        } else {
+            strings[pos + 1] = format!("{}{}", tags[pos], strings[pos + 1]);
+        }
+        tags[pos].clear();
+    }
+    // Neutralized tags merge the strings around them (JS:21707-21713)
+    for i in (0..tags.len()).rev() {
+        if tags[i].is_empty() {
+            tags.remove(i);
+            nocase.remove(i);
+            let next = strings.remove(i + 1);
+            strings[i].push_str(&next);
+        }
+    }
+    // Sniff the outer quote form and add the leading spaces (JS:21714-21728)
+    let mut quote_form_seen = false;
+    let mut double_outer = true; // ` "`: outer "true"
+    let mut single_outer = false; // ` '`: outer "inner"
+    let mut js_index: isize = 0;
+    for i in 0..tags.len() {
+        if nocase[i] {
+            continue;
+        }
+        let this_index = js_index;
+        js_index += 1;
+        let tag = tags[i].as_str();
+        if matches!(tag, " \"" | " '" | "(\"" | "('") {
+            if !quote_form_seen {
+                // _setOuterQuoteForm (JS:21306-21315)
+                let double = tag.ends_with('"');
+                double_outer = double;
+                single_outer = !double;
+                quote_form_seen = true;
+            }
+            if !forced_at(this_index - 1) {
+                let first: std::string::String = tag.chars().take(1).collect();
+                strings[i].push_str(&first);
+            }
+        }
+    }
+    // _undoppelToQueue (JS:21518-21622)
+    struct Frame {
+        open: Option<Kind>,
+        children: Vec<MicroNode>,
+    }
+    let mut stack: Vec<Frame> = vec![Frame {
+        open: None,
+        children: Vec::new(),
+    }];
+    // The first string loses up to two leading spaces: the one `processTags` added, and the
+    // one `leadingSpace` gave back. The first string runs up to the first tag citeproc-js sees,
+    // so it goes on across the `nocase` tags that are kept here.
+    let strip_budget = std::cell::Cell::new(2u8);
+    let mut add_styling = |stack: &mut Vec<Frame>, text: &str, decor: Option<Kind>| {
+        let mut text = text;
+        while strip_budget.get() > 0 {
+            match text.strip_prefix(' ') {
+                Some(t) => {
+                    text = t;
+                    strip_budget.set(strip_budget.get() - 1);
+                }
+                None => break,
+            }
+        }
+        if !text.is_empty() {
+            strip_budget.set(0);
+        }
+        if let Some(kind) = decor {
+            stack.push(Frame {
+                open: Some(kind),
+                children: Vec::new(),
+            });
+        }
+        if !text.is_empty() {
+            stack.last_mut().unwrap().children.push(MicroNode::Text(text.into()));
+        }
+    };
+    let mut head = std::string::String::new();
+    if leading_space {
+        head.push(' ');
+    }
+    head.push_str(&strings[0]);
+    add_styling(&mut stack, &head, None);
+    for i in 0..tags.len() {
+        let text = strings[i + 1].as_str();
+        if !nocase[i] {
+            strip_budget.set(0);
+        }
+        if let Some(op) = reg.opener(&tags[i]) {
+            add_styling(&mut stack, text, Some(op.kind));
+        } else {
+            // popStyling
+            let frame = stack.pop().unwrap();
+            let node = match frame.open.unwrap() {
+                Kind::NoCase => MicroNode::NoCase(frame.children),
+                Kind::NoDecor => MicroNode::NoDecor(frame.children),
+                Kind::Format(cmd) => MicroNode::Formatted(frame.children, cmd),
+                kind => MicroNode::Quoted {
+                    is_inner: match kind {
+                        Kind::DoubleQuote => !double_outer,
+                        Kind::SingleQuote => !single_outer,
+                        Kind::LocaleOuter => false,
+                        _ => true,
+                    },
+                    localized: quotes.clone(),
+                    children: frame.children,
+                },
+            };
+            stack.last_mut().unwrap().children.push(node);
+            add_styling(&mut stack, text, None);
+        }
+    }
+    debug_assert_eq!(stack.len(), 1);
+    Some(stack.pop().unwrap().children)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::markup::Markup;
+    use crate::output::OutputFormat;
+    use crate::IngestOptions;
+
+    fn render(s: &str) -> std::string::String {
+        let fmt = Markup::test_html();
+        fmt.output(fmt.ingest(s, &IngestOptions::default()), false).to_string()
+    }
+
+    #[test]
+    fn leading_apostrophes() {
+        assert_eq!(space_before_apostrophes("'a'", false), " 'a'");
+        assert_eq!(space_before_apostrophes("'a'", true), "'a'");
+        assert_eq!(space_before_apostrophes("a \u{a0}'b", false), "a 'b");
+        assert_eq!(space_before_apostrophes("a 'b ' c", false), "a 'b ' c");
+    }
+
+    #[test]
+    fn leading_punctuation() {
+        assert_eq!(split_leading_punctuation(".x"), (".", "x"));
+        assert_eq!(split_leading_punctuation(". x"), (". ", "x"));
+        assert_eq!(split_leading_punctuation(" .x"), ("", " .x"));
+        assert_eq!(split_leading_punctuation(".."), ("", ".."));
+    }
+
+    #[test]
+    fn straight_apostrophes_do_not_overlap() {
+        assert_eq!(straighten_apostrophes("a\u{2019}b\u{2019}c"), "a'b\u{2019}c");
+    }
+
+    // The expected strings are citeproc-js 1.4.63 output (scratch/queuecore/gen_ingest_fuzz.js).
+    #[test]
+    fn quotes_like_citeproc_js() {
+        assert_eq!(render("<i>'it'</i>"), "<i>\u{201c}it\u{201d}</i>");
+        assert_eq!(render("rock 'n' roll"), "rock \u{201c}n\u{201d} roll");
+        assert_eq!(render("O'Brien"), "O\u{2019}Brien");
+        assert_eq!(render("d\u{2019}\"q\""), "d\u{2019}\"q\"");
+    }
+}

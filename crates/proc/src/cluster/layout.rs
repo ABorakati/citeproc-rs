@@ -6,229 +6,450 @@
 
 use super::CiteInCluster;
 use crate::prelude::*;
-use citeproc_io::TrimInPlace;
+pub(crate) use citeproc_io::output::markup::CiteRoot;
+use citeproc_io::output::markup::{Blob, Content};
 use std::borrow::Cow;
+
+/// `CSL.checkNestedBrace` (citeproc_commonjs.js:272-302): in `class="note"` styles it flips the
+/// parentheses of the strings it is given, between `(` `)` and `[` `]`, by the nesting depth it has
+/// seen so far. `depth` is a plain counter that goes below zero on an unbalanced `)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NestedBrace {
+    enabled: bool,
+    depth: i64,
+}
+
+impl NestedBrace {
+    pub(crate) fn new(enabled: bool) -> Self {
+        NestedBrace { enabled, depth: 0 }
+    }
+
+    /// JS:275-296. `str.split(/([\(\)])/)`, then each `(` or `)` is flipped by `depth % 2`.
+    pub(crate) fn update(&mut self, s: &str) -> SmartString {
+        if !self.enabled || !s.contains(|c| c == '(' || c == ')') {
+            return s.into();
+        }
+        let mut out = SmartString::new();
+        for c in s.chars() {
+            match c {
+                '(' => {
+                    // `1 === (depth % 2)`: JS `%` keeps the sign of the dividend
+                    out.push(if self.depth % 2 == 1 { '[' } else { '(' });
+                    self.depth += 1;
+                }
+                ')' => {
+                    out.push(if self.depth % 2 == 0 { ']' } else { ')' });
+                    self.depth -= 1;
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// `openLevel` (JS:5211-5213) updates the prefix of a level when it opens, `closeLevel`
+    /// (JS:5232-5234) its suffix when it closes. Leaves made by `Queue.append` are not touched.
+    pub(crate) fn levels(&mut self, blobs: &mut [Blob]) {
+        if !self.enabled {
+            return;
+        }
+        for blob in blobs {
+            let is_level = matches!(blob.content, Content::Blobs(_)) && !blob.rich_leaf;
+            if is_level && !blob.prefix.is_empty() {
+                blob.prefix = self.update(&blob.prefix);
+            }
+            if let Content::Blobs(kids) = &mut blob.content {
+                self.levels(kids);
+            }
+            if is_level && !blob.suffix.is_empty() {
+                blob.suffix = self.update(&blob.suffix);
+            }
+        }
+    }
+}
+
+fn is_js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'..='\u{d}'
+            | ' '
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+/// The letters of `CSL.ROMANESQUE_REGEXP` (JS:705-709), without `-0-9`, `&`, `.;:`.
+fn is_romanesque_letter(c: char) -> bool {
+    matches!(c,
+        'a'..='z' | 'A'..='Z'
+        | '\u{0e01}'..='\u{0e5b}'
+        | '\u{00c0}'..='\u{017f}'
+        | '\u{0370}'..='\u{03ff}'
+        | '\u{0400}'..='\u{052f}'
+        | '\u{0590}'..='\u{05d4}'
+        | '\u{05d6}'..='\u{05ff}'
+        | '\u{1f00}'..='\u{1fff}'
+        | '\u{0600}'..='\u{06ff}'
+        | '\u{200c}' | '\u{200d}' | '\u{200e}'
+        | '\u{0218}' | '\u{0219}' | '\u{021a}' | '\u{021b}'
+        | '\u{202a}'..='\u{202e}')
+}
+
+/// The prefix without its markup and without the quotes and spaces at its end
+/// (JS:550, 567: `replace(/<[^>]+>/g, "").replace(/["'\u201d\u2019\u00bb\u202f\u00a0 ]+$/g, "")`).
+fn stripped_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len());
+    let mut in_tag = false;
+    for (i, c) in prefix.char_indices() {
+        if in_tag {
+            if c == '>' {
+                in_tag = false;
+            }
+        } else if c == '<' && prefix[i + 1..].contains('>') {
+            in_tag = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out.truncate(
+        out.trim_end_matches(|c| {
+            matches!(c, '"' | '\'' | '\u{201d}' | '\u{2019}' | '\u{bb}' | '\u{202f}' | '\u{a0}' | ' ')
+        })
+        .len(),
+    );
+    out
+}
+
+/// `CSL.checkPrefixSpaceAppend` (JS:536-563).
+pub(crate) fn check_prefix_space_append(prefix: &str) -> SmartString {
+    let test_prefix = stripped_prefix(prefix);
+    let test_char = test_prefix.chars().next_back();
+    let sp = match test_char {
+        Some(c)
+            if is_romanesque_letter(c) || matches!(c, '.' | ';' | ':' | '&') =>
+        {
+            " "
+        }
+        Some(c) if matches!(c, ':' | '.' | ';' | '!' | '?') => " ",
+        Some(c) if matches!(c, ')' | ']' | ',' | '0'..='9') => " ",
+        _ => "",
+    };
+    let mut out = SmartString::new();
+    let mut in_space = false;
+    for c in prefix.chars().chain(sp.chars()) {
+        if is_js_space(c) {
+            if !in_space {
+                out.push(' ');
+            }
+            in_space = true;
+        } else {
+            out.push(c);
+            in_space = false;
+        }
+    }
+    out
+}
+
+/// `CSL.checkSuffixSpacePrepend` (JS:576-584).
+pub(crate) fn check_suffix_space_prepend(suffix: &str) -> SmartString {
+    let first = suffix.chars().next();
+    let romanesque = first.map_or(false, |c| c == '&' || is_romanesque_letter(c));
+    if romanesque || matches!(first, Some('[') | Some('(')) {
+        let mut out = SmartString::from(" ");
+        out.push_str(suffix);
+        out
+    } else {
+        SmartString::from(suffix)
+    }
+}
+
+/// One rendered cite: `getCite` leaves one top-level blob per cite (JS:8405).
+#[derive(Debug)]
+struct CiteChunk {
+    /// The cite's top-level blob (`openLevel(new CSL.Token())` of `cs:layout`, JS:11478-11482).
+    root: Blob,
+    /// The cite's position in the cluster's input list.
+    pos: usize,
+    prefix: Option<SmartString>,
+    /// The item before it in the input list, as `getCitationCluster` reads it (JS:8176-8189).
+    prev_suffix: Option<SmartString>,
+    /// Which splice delimiter follows this cite.
+    delim_after: Option<DelimKind>,
+}
 
 #[derive(Debug)]
 pub(crate) struct LayoutStream<'a> {
-    chunks: Vec<Chunk>,
+    chunks: Vec<CiteChunk>,
     delimiters: LayoutDelimiters<'a>,
     fmt: &'a Markup,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Chunk {
-    Cite { built: MarkupBuild },
-    Prefix(SmartString),
-    Suffix(SmartString),
-    Delim(DelimKind),
-}
-
-impl Chunk {
-    fn as_delim_mut(&mut self) -> Option<&mut DelimKind> {
-        match self {
-            Chunk::Delim(d) => Some(d),
-            _ => None,
-        }
-    }
-    fn as_prefix_mut(&mut self) -> Option<&mut SmartString> {
-        match self {
-            Chunk::Prefix(d) => Some(d),
-            _ => None,
-        }
-    }
+    brace: NestedBrace,
+    /// `use_layout_prefix` (JS:8042), computed before any cite renders.
+    use_layout_prefix: SmartString,
+    /// Whether the first / last cite of the input list rendered nothing and has no affixes.
+    first_empty: bool,
+    last_empty: bool,
+    /// `item["suppress-author"]` of the last cite (a stale variable in JS:8288).
+    suppress_author: bool,
 }
 
 impl<'a> LayoutStream<'a> {
     pub(crate) fn new(cap: usize, delimiters: LayoutDelimiters<'a>, fmt: &'a Markup) -> Self {
+        let mut brace = NestedBrace::new(delimiters.flip_flop_parens);
+        let layout_prefix = delimiters
+            .affixes
+            .as_ref()
+            .map_or("", |a| a.prefix.as_str());
+        let use_layout_prefix = brace.update(layout_prefix);
         Self {
             chunks: Vec::with_capacity(cap),
             delimiters,
             fmt,
+            brace,
+            use_layout_prefix,
+            first_empty: false,
+            last_empty: false,
+            suppress_author: false,
         }
     }
+
     pub(crate) fn write_interspersed(
         &mut self,
         iter: impl IntoIterator<Item = MarkupBuild>,
         delim_kind: DelimKind,
     ) {
-        use itertools::Itertools;
-        self.chunks.extend(Itertools::intersperse(
-            iter.into_iter().map(|built| Chunk::Cite { built }),
-            Chunk::Delim(delim_kind),
-        ))
-    }
-
-    pub(crate) fn overwrite_and_position(&mut self) {
-        if let Some(_) = self.delimiters.and_last_delimiter {
-            if let Some(last_delim) = self.chunks.iter_mut().rev().find_map(Chunk::as_delim_mut) {
-                *last_delim = DelimKind::And;
+        for (pos, built) in iter.into_iter().enumerate() {
+            if let Some(last) = self.chunks.last_mut() {
+                last.delim_after = Some(delim_kind);
             }
+            self.chunks.push(CiteChunk {
+                root: Blob::level(built),
+                pos,
+                prefix: None,
+                prev_suffix: None,
+                delim_after: None,
+            });
         }
     }
 
-    pub(crate) fn trim_first_last_affixes(&mut self) {
-        if let Some(prefix_initial) = self.chunks.iter_mut().nth(0).and_then(Chunk::as_prefix_mut) {
-            prefix_initial.trim_start_in_place();
-        }
-    }
-
+    /// `getCite` for one cite (JS:8405) with the prefix and suffix tokens of `cs:layout`
+    /// (JS:11485-11499, 11599-11613).
     pub(crate) fn write_flat(
         &mut self,
         single: &CiteInCluster<Markup>,
         override_delim_kind: Option<DelimKind>,
         cite_pos: usize,
+        prev_suffix: Option<SmartString>,
         suppress_author: bool,
     ) {
-        let Some((pre, built, suf)) =
-            flatten_with_affixes(single, self.fmt, cite_pos, suppress_author)
-        else {
+        self.suppress_author = suppress_author;
+        let root = self.cite_root(single);
+        let empty = root.is_none();
+        if cite_pos == 0 {
+            self.first_empty = empty;
+        }
+        self.last_empty = empty;
+        let Some(root) = root else {
             return;
         };
-        self.write_cite(pre, built, suf);
-        self.write_delim(override_delim_kind.or(single.own_delimiter));
+        self.chunks.push(CiteChunk {
+            root,
+            pos: cite_pos,
+            prefix: single.prefix_str().map(SmartString::from),
+            prev_suffix,
+            delim_after: override_delim_kind.or(single.own_delimiter),
+        });
     }
 
-    /// Replaces an existing delimiter, which means you can write delimiters unconditionally and
-    /// replace them with more appropriate ones later
-    pub(crate) fn write_cite(
-        &mut self,
-        prefix: Option<SmartString>,
-        built: MarkupBuild,
-        suffix: Option<SmartString>,
-    ) {
-        if let Some(pre) = prefix {
-            // Per citeproc-js (api_cite.js:1257-1264): when the preceding cite has no suffix and
-            // this prefix starts with ';', '.', or ',', suppress the inter-cite delimiter.
-            if starts_punc(pre.as_ref()) {
-                let prev_before_delim = match self.chunks.as_slice() {
-                    [.., prev, Chunk::Delim(_)] => Some(prev),
-                    [.., prev] => Some(prev),
-                    [] => None,
-                };
-                if !matches!(prev_before_delim, Some(Chunk::Suffix(_))) {
-                    self.pop_delim();
-                }
-            }
-            self.chunks.push(Chunk::Prefix(pre))
-        }
-        self.chunks.push(Chunk::Cite { built });
-        if let Some(text) = suffix {
-            self.chunks.push(Chunk::Suffix(text))
-        }
-    }
-
-    // If you pass None, this calls pop_delim.
-    pub(crate) fn write_delim(&mut self, delim_kind: Option<DelimKind>) {
-        let delim_kind = if let Some(dnew) = delim_kind {
-            dnew
-        } else {
-            self.pop_delim();
-            return;
-        };
-        let push_chunk = match self.chunks.last_mut() {
-            Some(Chunk::Suffix(_)) => true,
-            Some(Chunk::Prefix(_)) => true,
-            Some(Chunk::Cite { .. }) => true,
-            Some(Chunk::Delim(d)) => {
-                *d = delim_kind;
-                return;
-            }
-            None => false,
-        };
-        if push_chunk {
-            self.chunks.push(Chunk::Delim(delim_kind))
-        }
-    }
-
-    pub(crate) fn pop_delim(&mut self) -> Option<DelimKind> {
-        match self.chunks.last() {
-            Some(Chunk::Delim(d)) => {
-                // we know it's a delim now, so don't bother matching again
-                let d = *d;
-                self.chunks.pop().map(|_| d)
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn finish(mut self) -> Option<MarkupBuild> {
-        self.pop_delim();
-        self.overwrite_and_position();
-        self.trim_first_last_affixes();
-        if self.chunks.is_empty() {
+    /// The top-level blob of a cite, `None` when the cite renders nothing at all.
+    fn cite_root(&mut self, single: &CiteInCluster<Markup>) -> Option<Blob> {
+        let built = single.gen4.tree_ref().flatten(self.fmt, None);
+        let prefix = single.prefix_str().filter(|p| !p.is_empty());
+        let suffix = single.suffix_str().filter(|s| !s.is_empty());
+        if built.is_none() && prefix.is_none() && suffix.is_none() {
             return None;
         }
-        let fmt = self.fmt;
-        let delimiters = self.delimiters;
-        let external = IngestOptions {
-            is_external: true,
-            ..Default::default()
+        let mut root = match built {
+            Some(mut b) => {
+                if b.len() == 1
+                    && matches!(b[0].content, Content::Blobs(_))
+                    && !b[0].rich_leaf
+                    && b[0].prefix.is_empty()
+                    && b[0].suffix.is_empty()
+                    && b[0].decorations.is_empty()
+                {
+                    b.pop().unwrap()
+                } else {
+                    Blob::level(b)
+                }
+            }
+            None => Blob::level(Vec::new()),
         };
-        let has_cite_affix_parens = self.chunks.iter().any(|c| match c {
-            Chunk::Prefix(s) | Chunk::Suffix(s) => s.contains('(') || s.contains(')'),
-            _ => false,
+        let external = IngestOptions::default();
+        // JS:11488-11494: the prefix goes through the nested-brace flip, then `append`.
+        let prefix_blobs = prefix.map(|p| {
+            let p = check_prefix_space_append(p);
+            let p = self.brace.update(&p);
+            self.fmt.ingest(&p, &external)
         });
-        let mut prev_suffix_ends_delim_punc = false;
-        let seq = self.chunks.into_iter().filter_map(|x| match x {
-            Chunk::Cite { built, .. } => {
-                prev_suffix_ends_delim_punc = false;
-                Some(built)
+        if let Content::Blobs(kids) = &mut root.content {
+            self.brace.levels(kids);
+            if let Some(pre) = prefix_blobs {
+                kids.splice(0..0, pre);
             }
-            Chunk::Prefix(s) => {
-                prev_suffix_ends_delim_punc = false;
-                if !s.is_empty() {
-                    Some(fmt.ingest(&s, &external))
-                } else {
-                    None
-                }
-            }
-            Chunk::Suffix(s) => {
-                prev_suffix_ends_delim_punc = ends_delim_punc(&s);
-                if !s.is_empty() {
-                    let ingested = fmt.ingest(&s, &external);
-                    if suffix_allows_leftward_punc_migration(&s) {
-                        Some(ingested)
-                    } else {
-                        // Per citeproc-js (`queue.js:266-277`, `load.js:615`, `queue.js:1033`):
-                        // cite-level suffixes starting with `,` (e.g. `, passim`) or consisting
-                        // solely of terminal punctuation (e.g. `.`) are not lifted into
-                        // `blob.strings.prefix`, so they do not pull inside a preceding closing
-                        // quote. Wrapping in an empty `Formatted` blocks `move_punctuation`'s
-                        // leftward quote pull while emitting no markup tags and preserving
-                        // trailing punctuation merging with the following delimiter.
-                        Some(vec![citeproc_io::output::markup::InlineElement::Formatted(
-                            ingested,
-                            Formatting::default(),
-                        )])
-                    }
-                } else {
-                    None
-                }
-            }
-            Chunk::Delim(d) => {
-                let trim_to_space = prev_suffix_ends_delim_punc;
-                prev_suffix_ends_delim_punc = false;
-                delimiters.delim(d).and_then(|delim_str| {
-                    if trim_to_space {
-                        // Per citeproc-js (api_cite.js:1256-1265): when the preceding suffix ends
-                        // with ';', '.', or ',', keep only from the first space in the delimiter
-                        // (e.g. "; " -> " ", "," -> "", "" -> "").
-                        delim_str.find(' ').map(|idx| fmt.plain(&delim_str[idx..]))
-                    } else {
-                        Some(fmt.plain(delim_str))
-                    }
-                })
-            }
-        });
-        let mut built = fmt.with_format(
-            fmt.affixed(fmt.seq(seq), delimiters.affixes.as_deref()),
-            delimiters.formatting,
-        );
-        if delimiters.flip_flop_parens && has_cite_affix_parens {
-            fmt.flip_flop_parens(&mut built);
         }
-        Some(built).filter(|x| !x.is_empty())
+        // JS:11603-11608
+        if let Some(s) = suffix {
+            let s = check_suffix_space_prepend(s);
+            let s = self.brace.update(&s);
+            let blobs = self.fmt.ingest(&s, &external);
+            if let Content::Blobs(kids) = &mut root.content {
+                kids.extend(blobs);
+            }
+        }
+        Some(root)
+    }
+
+    /// `getSpliceDelimiter` has chosen `kind`; `getCitationCluster` then cuts it back when the
+    /// affixes of the neighbouring cites end or start in `; . ,` (JS:8175-8190).
+    fn splice_delimiter(&self, kind: Option<DelimKind>, chunk: &CiteChunk) -> SmartString {
+        let mut d = SmartString::from(kind.and_then(|k| self.delimiters.delim(k)).unwrap_or(""));
+        if chunk.pos == 0 {
+            return d;
+        }
+        let ends_in = |s: &str| s.chars().next_back().map_or(false, is_delim_suppress_punc);
+        let prev_suffix = chunk.prev_suffix.as_deref().unwrap_or("");
+        let preceding_ends_in_period_or_comma = !prev_suffix.is_empty() && ends_in(prev_suffix);
+        let prefix = chunk.prefix.as_deref().unwrap_or("");
+        let current_starts_with_period_or_comma = prev_suffix.is_empty()
+            && prefix.chars().next().map_or(false, is_delim_suppress_punc);
+        if preceding_ends_in_period_or_comma || current_starts_with_period_or_comma {
+            match d.find(' ') {
+                Some(i) if !current_starts_with_period_or_comma => {
+                    d = SmartString::from(&d[i..]);
+                }
+                _ => d = SmartString::new(),
+            }
+        }
+        d
+    }
+
+    /// The queue of the render: each cite's blob, the splice delimiters between them as text blobs
+    /// (JS:8329, 8346 prepend `txt_esc(splice_delimiter)` to the rendered cite), and the layout
+    /// prefix and suffix on the first and the last blob (JS:8232-8243).
+    pub(crate) fn finish(mut self) -> Option<Vec<CiteRoot>> {
+        // `And` replaces the last delimiter between two cites (the intext layout).
+        if self.delimiters.and_last_delimiter.is_some() && self.chunks.len() > 1 {
+            let n = self.chunks.len() - 1;
+            if let Some(c) = self.chunks[..n]
+                .iter_mut()
+                .rev()
+                .find(|c| c.delim_after.is_some())
+            {
+                c.delim_after = Some(DelimKind::And);
+            }
+        }
+        // JS:8215-8226
+        let mut suffix = self
+            .delimiters
+            .affixes
+            .as_ref()
+            .map_or(SmartString::new(), |a| a.suffix.as_str().into());
+        let raw_layout_suffix = suffix.clone();
+        let raw_layout_prefix: SmartString = self
+            .delimiters
+            .affixes
+            .as_ref()
+            .map_or(SmartString::new(), |a| a.prefix.as_str().into());
+        if suffix
+            .chars()
+            .next()
+            .map_or(false, |c| matches!(c, ':' | '.' | ';' | '!' | '?'))
+        {
+            suffix = suffix.chars().take(1).collect();
+        }
+        let suffix = self.brace.update(&suffix);
+        let use_layout_prefix = std::mem::take(&mut self.use_layout_prefix);
+
+        let n = self.chunks.len();
+        let mut roots: Vec<CiteRoot> = Vec::with_capacity(n + 2);
+        let text_root = |s: &str| CiteRoot {
+            root: Blob::text(s),
+            splice: SmartString::new(),
+        };
+        // JS:8288-8297: a first cite with no printed form gets the error message in place of
+        // everything, the layout prefix (and suffix when it is the only cite) around it.
+        let lone_empty = self.first_empty && !self.suppress_author;
+        if lone_empty {
+            let mut s = String::new();
+            s.push_str(&raw_layout_prefix);
+            s.push_str(CSL_STYLE_ERROR);
+            if n == 0 {
+                s.push_str(&raw_layout_suffix);
+            }
+            roots.push(text_root(&s));
+        }
+        let suppress_suffix = self.delimiters.suppress_suffix;
+        let delim_kinds_vec: Vec<Option<DelimKind>> = self.chunks.iter().map(|c| c.delim_after).collect();
+        let splices: Vec<SmartString> = (0..n)
+            .map(|k| {
+                // JS:8344-8347: every cite after the first one is preceded by its splice
+                // delimiter (so is the first one when an empty cite came before it)
+                if k == 0 && !self.first_empty {
+                    return SmartString::new();
+                }
+                let kind = if k == 0 {
+                    Some(DelimKind::Layout)
+                } else {
+                    self.chunks[k - 1].delim_after
+                };
+                self.splice_delimiter(kind, &self.chunks[k])
+            })
+            .collect();
+        for (k, mut chunk) in std::mem::take(&mut self.chunks).into_iter().enumerate() {
+            if k == 0 && !self.first_empty {
+                chunk.root.prefix = use_layout_prefix.clone();
+            }
+            if k == n - 1 && !self.last_empty && !suppress_suffix {
+                chunk.root.suffix = suffix.clone();
+            }
+            // The year-suffix and range delimiters sit between cites that citeproc-js joins
+            // into one run of numeric blobs: `successor_prefix` / `range_prefix` supply them
+            // (JS:18724-18766), not the splice delimiter, so they stay text between the blobs.
+            let joined = k > 0
+                && matches!(
+                    delim_kinds_vec[k - 1],
+                    Some(DelimKind::YearSuffix) | Some(DelimKind::Range)
+                );
+            let splice = if joined {
+                if !splices[k].is_empty() {
+                    roots.push(text_root(&splices[k]));
+                }
+                SmartString::new()
+            } else {
+                splices[k].clone()
+            };
+            roots.push(CiteRoot {
+                root: chunk.root,
+                splice,
+            });
+        }
+        // JS:8294-8301: the last cite rendered nothing, so the suffix it would have carried is
+        // added to the cite before it as plain, unadjusted text.
+        if self.last_empty && !self.first_empty && !raw_layout_suffix.is_empty() {
+            roots.push(text_root(&raw_layout_suffix));
+        }
+        if roots.is_empty() {
+            None
+        } else {
+            Some(roots)
+        }
     }
 }
 
@@ -266,6 +487,8 @@ pub(crate) struct LayoutDelimiters<'a> {
     pub formatting: Option<Formatting>,
     pub and_last_delimiter: Option<SmartString>,
     pub flip_flop_parens: bool,
+    /// `suppressTrailingPunctuation`: the layout suffix is not put on the last cite (JS:8238).
+    pub suppress_suffix: bool,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -292,15 +515,11 @@ fn decode_non_empty<'a>(s: Option<&'a str>) -> Option<Cow<'a, str>> {
 }
 
 impl<'a> LayoutDelimiters<'a> {
-    /// Drops the layout suffix, as `citeproc-js` does when `suppressTrailingPunctuation` is set:
-    /// it skips assigning the suffix to the last cite (`CSL.getCitationCluster`,
-    /// citeproc_commonjs.js:8238) and leaves the layout prefix, delimiters and cite affixes alone.
+    /// `suppressTrailingPunctuation`: citeproc-js skips assigning the layout suffix to the last
+    /// cite (`CSL.getCitationCluster`, citeproc_commonjs.js:8238) and leaves the layout prefix,
+    /// delimiters and cite affixes alone.
     pub(crate) fn suppress_layout_suffix(&mut self) {
-        if let Some(affixes) = self.affixes.as_mut() {
-            if !affixes.suffix.is_empty() {
-                affixes.to_mut().suffix = Default::default();
-            }
-        }
+        self.suppress_suffix = true;
     }
     pub(crate) fn delim(&self, post: DelimKind) -> Option<&str> {
         Some(match post {
@@ -361,6 +580,7 @@ impl<'a> LayoutDelimiters<'a> {
             and_last_delimiter: None,
             // Per citeproc-js (load.js:251): parenthesis flip-flopping applies to note styles.
             flip_flop_parens: style_class == csl::StyleClass::Note,
+            suppress_suffix: false,
         }
     }
     pub(crate) fn from_intext(
@@ -403,77 +623,67 @@ impl<'a> LayoutDelimiters<'a> {
                 formatting,
                 and_last_delimiter,
                 flip_flop_parens: false,
+                suppress_suffix: false,
             }
         }
         citation
     }
 }
 
-fn suffix_allows_leftward_punc_migration(s: &str) -> bool {
-    // Leading space has no punctuation to pull into a quote and allows
-    // `punctuation-in-quote="false"` to pull inner punctuation out before the space.
-    if s.starts_with(' ') {
-        return true;
-    }
-    // Per citeproc-js (`queue.js:266-277`, `load.js:615`):
-    // `CSL.TERMINAL_PUNCTUATION = [":", ".", ";", "!", "?", " "]` (comma `,` excluded).
-    // Leading terminal punctuation is only promoted to `blob.strings.prefix` when
-    // non-empty text follows it (`if (blobBlobs && blobPrefix)`).
-    let rest = s.trim_start_matches(|c: char| matches!(c, ':' | '.' | ';' | '!' | '?' | ' '));
-    rest.len() < s.len() && !rest.is_empty()
-}
-
 fn is_delim_suppress_punc(c: char) -> bool {
     c == ';' || c == '.' || c == ','
 }
-fn ends_delim_punc(string: &str) -> bool {
-    // Match citeproc-js (api_cite.js:1256): check the actual final character (without trimming
-    // trailing spaces, so an explicit trailing space like " This. " keeps the delimiter).
-    string.chars().next_back().map_or(false, is_delim_suppress_punc)
-}
-fn starts_punc(string: &str) -> bool {
-    string
-        .trim_start()
-        .chars()
-        .next()
-        .map_or(false, is_delim_suppress_punc)
-}
 
-pub(crate) fn flatten_with_affixes(
-    cite_in_cluster: &CiteInCluster<Markup>,
-    fmt: &Markup,
-    cite_pos: usize,
-    suppress_author: bool,
-) -> Option<(Option<SmartString>, MarkupBuild, Option<SmartString>)> {
-    let CiteInCluster { gen4, .. } = cite_in_cluster;
-    // Per citeproc-js (`api_cite.js:1364-1378`): when a cite renders no printed form
-    // and has no cite affixes, only the first cite (`pos == 0`, when not `suppress-author`)
-    // emits `[CSL STYLE ERROR: reference with no printed form.]`; subsequent empty cites
-    // (`pos > 0`) are dropped.
-    let flattened = match gen4.tree_ref().flatten(fmt, None) {
-        Some(built) => built,
-        None if cite_in_cluster.cite.has_affix() => Vec::new(),
-        None if cite_pos == 0 && !suppress_author => fmt.plain(CSL_STYLE_ERROR),
-        None => return None,
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // we treat the None cases as empty strings because we would otherwise need a case
-    // explosion for fmt.seq below. When they're empty they stay empty and don't allocate.
-    //
-    let mut pre = cite_in_cluster.prefix_str().map(SmartString::from);
-    let mut suf = cite_in_cluster.suffix_str().map(SmartString::from);
-    if let Some(pre) = pre.as_mut() {
-        if !pre.is_empty() && !pre.ends_with(' ') {
-            pre.push(' ');
+    /// Values from citeproc-js 1.4.63 (`CSL.checkPrefixSpaceAppend`, `CSL.checkSuffixSpacePrepend`,
+    /// `CSL.checkNestedBrace`).
+    #[test]
+    fn affix_helpers_match_citeproc_js() {
+        for (given, want) in [
+            ("see", "see "),
+            ("see.", "see. "),
+            (", x", ", x "),
+            ("(a)", "(a) "),
+            ("a \u{a0} b", "a b "),
+            ("<i>x</i>", "<i>x</i> "),
+            ("\u{201d}", "\u{201d}"),
+            ("a b \u{2019}", "a b \u{2019} "),
+            ("1", "1 "),
+            ("\u{2014}", "\u{2014}"),
+            ("-", "-"),
+        ] {
+            assert_eq!(check_prefix_space_append(given), want, "prefix {given:?}");
+        }
+        for (given, want) in [
+            ("end", " end"),
+            ("(x)", " (x)"),
+            ("[a", " [a"),
+            ("&b", " &b"),
+            (", x", ", x"),
+            ("1", "1"),
+            ("-", "-"),
+        ] {
+            assert_eq!(check_suffix_space_prepend(given), want, "suffix {given:?}");
         }
     }
-    if let Some(suf) = suf.as_mut() {
-        let suf_first = suf.chars().next();
-        if suf_first.map_or(false, |x| {
-            x != ' ' && !citeproc_io::output::markup::is_punc(x)
-        }) {
-            suf.insert_str(0, " ");
-        }
+
+    #[test]
+    fn nested_brace_matches_citeproc_js() {
+        let mut nb = NestedBrace::new(true);
+        let got: Vec<_> = ["(a", "(b)", ")", ")", "(c"]
+            .iter()
+            .map(|s| nb.update(s).to_string())
+            .collect();
+        assert_eq!(got, ["(a", "[b]", ")", "]", "(c"]);
+        // an unbalanced `)` takes the depth below zero, where neither flip applies
+        let mut nb = NestedBrace::new(true);
+        let got: Vec<_> = [")", "(x", "(y)", ")"]
+            .iter()
+            .map(|s| nb.update(s).to_string())
+            .collect();
+        assert_eq!(got, ["]", "(x", "(y)", "]"]);
     }
-    Some((pre, flattened, suf))
 }

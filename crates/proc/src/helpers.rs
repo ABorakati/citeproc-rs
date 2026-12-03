@@ -28,6 +28,30 @@ fn resets_variable_attempt(
     is_group_or_macro && !rendered && overall == GroupVars::Missing && child == GroupVars::Plain
 }
 
+/// Elements that leave an empty blob in the level of citeproc-js when they render nothing: a
+/// `<text macro>` (its outer group), `<names>` (its level), and in a bibliography a top-level
+/// element with `@display` (its `bib_first` wrapper level is opened at the start of the element,
+/// `substituteStart`, citeproc_commonjs.js:19651).
+pub(crate) fn leaves_empty_blob(el: &Element, in_bibliography: bool) -> bool {
+    let display = match el {
+        Element::Names(_) => return true,
+        Element::Text(t) => {
+            if matches!(t.source, csl::TextSource::Macro(_)) {
+                return true;
+            }
+            t.display
+        }
+        Element::Number(n) => n.display,
+        Element::Group(g) => g.display,
+        Element::Date(d) => match &**d {
+            csl::BodyDate::Indep(d) => d.display,
+            csl::BodyDate::Local(d) => d.display,
+        },
+        Element::Label(_) | Element::Choose(_) => None,
+    };
+    in_bibliography && display.is_some()
+}
+
 pub fn sequence<'c, O, I>(
     db: &dyn IrDatabase,
     state: &mut IrState,
@@ -51,7 +75,8 @@ where
     }
 
     let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
-    for el in els {
+    let (mut head_blob, mut tail_blob) = (false, false);
+    for (idx, el) in els.iter().enumerate() {
         let child = el.intermediate(db, state, ctx, arena);
         let (ref ch_ir, ch_gv) = *arena.get(child).unwrap().get();
         // we either append the child node to our node, or add it to the "dropped_gv" which means
@@ -77,8 +102,11 @@ where
                 true
             }
         };
-        overall_gv = if implicit_conditional && resets_variable_attempt(el, overall_gv, ch_gv, rendered)
-        {
+        if !rendered && leaves_empty_blob(el, ctx.in_bibliography) {
+            head_blob |= idx == 0;
+            tail_blob |= idx + 1 == els.len();
+        }
+        overall_gv = if resets_variable_attempt(el, overall_gv, ch_gv, rendered) {
             GroupVars::Plain
         } else {
             overall_gv.neighbour(ch_gv)
@@ -107,6 +135,8 @@ where
                 Default::default()
             }
         };
+        seq.layout_head_blob = seq.is_layout && head_blob;
+        seq.layout_tail_blob = seq.is_layout && tail_blob;
         if !ctx.in_bibliography {
             seq.display = None;
         }
@@ -156,8 +186,7 @@ pub fn ref_sequence<'c>(
                 true
             }
         };
-        overall_gv = if implicit_conditional && resets_variable_attempt(el, overall_gv, ch_gv, rendered)
-        {
+        overall_gv = if resets_variable_attempt(el, overall_gv, ch_gv, rendered) {
             GroupVars::Plain
         } else {
             overall_gv.neighbour(ch_gv)

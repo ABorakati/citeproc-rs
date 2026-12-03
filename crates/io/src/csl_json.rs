@@ -26,7 +26,6 @@ use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Lang, NumberVariab
 use super::date::{Date, DateOrRange};
 use super::reference::Reference;
 use fnv::FnvHashMap;
-use std::marker::PhantomData;
 
 struct LanguageVisitor;
 
@@ -124,23 +123,6 @@ impl<'de> Deserialize<'de> for WrapLang {
         deserializer
             .deserialize_any(LanguageVisitor)
             .map(|(lang, raw)| WrapLang(lang, raw))
-    }
-}
-
-struct CslVariantVisitor<T>(Features, &'static [&'static str], PhantomData<T>);
-
-impl<'de, T: GetAttribute> Visitor<'de> for CslVariantVisitor<T> {
-    type Value = T;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("any variable")
-    }
-
-    fn visit_str<E>(self, key: &str) -> Result<T, E>
-    where
-        E: de::Error,
-    {
-        T::get_attr(key, &self.0).map_err(|_e| de::Error::unknown_field(key, self.1))
     }
 }
 
@@ -554,25 +536,6 @@ impl<'de> Deserialize<'de> for WrapType {
             }
         }
         deserializer.deserialize_any(V)
-    }
-}
-
-#[derive(Debug)]
-struct WrapVar(AnyVariable);
-
-impl<'de> Deserialize<'de> for WrapVar {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        const FIELDS: &[&str] = &["any CSL variable"];
-        deserializer
-            .deserialize_identifier(CslVariantVisitor(
-                Features::new(),
-                FIELDS,
-                Default::default(),
-            ))
-            .map(WrapVar)
     }
 }
 

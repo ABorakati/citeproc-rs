@@ -406,7 +406,7 @@ mod wave2b_tests {
         let out = db.built_cluster(ClusterId::new(1));
         assert_eq!(
             out.as_str(),
-            "custom label | III | First | 1496\u{2013}504 | 令和2 | 100 bc"
+            "custom label | III | First | 1496\u{2013}504 | 令和2 | 100 BC"
         );
     }
 

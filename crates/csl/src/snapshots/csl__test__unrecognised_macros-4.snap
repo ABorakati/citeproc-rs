@@ -53,6 +53,7 @@ Style {
             affixes: None,
             name_part_given: None,
             name_part_family: None,
+            institution_family: None,
         },
         names_delimiter: None,
         near_note_distance: 5,
@@ -104,6 +105,7 @@ Style {
         affixes: None,
         name_part_given: None,
         name_part_family: None,
+        institution_family: None,
     },
     names_delimiter: None,
     locale_overrides: {},
@@ -137,4 +139,5 @@ Style {
     page_range_format: None,
     demote_non_dropping_particle: DisplayAndSort,
     initialize_with_hyphen: true,
+    tracks_position: false,
 }

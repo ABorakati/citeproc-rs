@@ -1589,6 +1589,7 @@ impl FromNode for Name {
             formatting: Option::from_node(node, info)?,
             affixes: Option::from_node(node, info)?,
             name_part_given,
+            institution_family: name_part_family.clone(),
             name_part_family,
         })
     }
@@ -2105,7 +2106,7 @@ impl Style {
             assign_build_name_parts(&mut it.layout.elements, &mut macros, &mut build);
         }
 
-        Ok(Style {
+        let mut style = Style {
             macros,
             version_req,
             locale_overrides,
@@ -2130,7 +2131,10 @@ impl Style {
                 true,
             )?,
             names_delimiter: attribute_option(node, "names-delimiter", &parse_info)?,
-        })
+            tracks_position: false,
+        };
+        style.tracks_position = style.update_mode_is_position();
+        Ok(style)
     }
 }
 
@@ -2193,6 +2197,104 @@ fn strip_nested_display(el: &mut Element, allow_top_level: bool) {
             }
         }
         Element::Label(_) => {}
+    }
+}
+
+impl Style {
+    /// Whether citeproc-js ends its build with `state.opt.update_mode === CSL.POSITION`, the
+    /// only mode in which it assigns `item.position` to cites (citeproc_commonjs.js:7178,
+    /// :7196, :7282). The mode is set by `@position` on a condition (:15927) and by a `cs:name`
+    /// whose `et-al-subsequent-min` / `et-al-subsequent-use-first` differ from the plain
+    /// option (:14741-14750), and reset to numeric by a `citation-number` variable in the
+    /// citation (:15389-15393), so the last of these in build order wins. The build order is
+    /// the citation layout, the bibliography layout, the in-text layout, each macro the
+    /// first time it is called (`CSL.getMacroTarget`, :3009-3018).
+    pub(crate) fn update_mode_is_position(&self) -> bool {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mode {
+            None,
+            Position,
+            Numeric,
+        }
+        struct Walk<'a> {
+            style: &'a Style,
+            base: Name,
+            built: std::collections::HashSet<&'a SmartString>,
+            mode: Mode,
+            in_citation: bool,
+        }
+        impl<'a> Walk<'a> {
+            fn name_el(&mut self, own: Option<&Name>) {
+                let inherited = match own {
+                    Some(own) => self.base.merge(own),
+                    None => self.base.clone(),
+                };
+                let differs = |sub: Option<u32>, plain: Option<u32>| matches!(sub, Some(s) if s != 0 && Some(s) != plain);
+                if differs(inherited.et_al_subsequent_min, inherited.et_al_min)
+                    || differs(inherited.et_al_subsequent_use_first, inherited.et_al_use_first)
+                {
+                    self.mode = Mode::Position;
+                }
+            }
+            fn elements(&mut self, elements: &'a [Element]) {
+                for el in elements {
+                    match el {
+                        Element::Text(t) => match &t.source {
+                            TextSource::Macro(name) => {
+                                if self.built.insert(name) {
+                                    if let Some(body) = self.style.macros.get(name) {
+                                        self.elements(body);
+                                    }
+                                }
+                            }
+                            TextSource::Variable(
+                                StandardVariable::Number(NumberVariable::CitationNumber),
+                                _,
+                            ) if self.in_citation => self.mode = Mode::Numeric,
+                            _ => {}
+                        },
+                        Element::Group(g) => self.elements(&g.elements),
+                        Element::Choose(c) => {
+                            let Choose(if_, else_ifs, else_) = &**c;
+                            for branch in std::iter::once(if_).chain(else_ifs.iter()) {
+                                let Conditions(_, sets) = &branch.0;
+                                if sets
+                                    .iter()
+                                    .any(|s| s.conds.iter().any(|c| matches!(c, Cond::Position(_) | Cond::CustomPosition(_))))
+                                {
+                                    self.mode = Mode::Position;
+                                }
+                                self.elements(&branch.1);
+                            }
+                            self.elements(&else_.0);
+                        }
+                        Element::Names(n) => {
+                            self.name_el(n.name.as_ref());
+                            if let Some(subst) = &n.substitute {
+                                self.elements(&subst.0);
+                            }
+                        }
+                        Element::Number(_) | Element::Date(_) | Element::Label(_) => {}
+                    }
+                }
+            }
+        }
+        let mut walk = Walk {
+            style: self,
+            base: self.name_citation(),
+            built: Default::default(),
+            mode: Mode::None,
+            in_citation: true,
+        };
+        walk.elements(&self.citation.layout.elements);
+        walk.in_citation = false;
+        if let Some(bib) = &self.bibliography {
+            walk.elements(&bib.layout.elements);
+        }
+        if let Some(it) = &self.intext {
+            walk.elements(&it.layout.elements);
+        }
+        walk.mode == Mode::Position
     }
 }
 

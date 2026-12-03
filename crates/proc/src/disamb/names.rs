@@ -44,6 +44,7 @@ impl Disambiguation<Markup> for Names {
             fmt,
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            style_tracks_position: style.tracks_position,
             name_part_space: crate::names::name_part_space(&db.default_lang()),
         };
 
@@ -406,6 +407,7 @@ impl DisambNameData {
             bump_name_count: 0,
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            style_tracks_position: style.tracks_position,
             name_part_space: crate::names::name_part_space(&db.default_lang()),
         };
         let built = builder.render_person_name(&self.value, !self.primary);
@@ -868,10 +870,15 @@ pub struct NameIR<O: OutputFormat> {
     // or make name tokens.
     pub demote_non_dropping_particle: DemoteNonDroppingParticle,
     pub initialize_with_hyphen: bool,
+    pub style_tracks_position: bool,
     /// The space between name particles and the family name (`crate::names::name_part_space`).
     pub name_part_space: &'static str,
     pub etal_term: Option<(SmartString, Option<Formatting>)>,
     pub and_term: Option<SmartString>,
+    /// The output tree of this variable as of the last [`NameIR::intermediate_custom`] (see
+    /// [`NameIR::build_tree`]), which `IR::Name` flattens instead of its token nodes. `None` for
+    /// sort keys, and until the first render.
+    pub(crate) tree: Option<O::Build>,
 }
 
 impl<O> NameIR<O>
@@ -902,10 +909,12 @@ where
             achieved_at: (u16::MAX, NameCounter::default()),
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            style_tracks_position: style.tracks_position,
             name_part_space,
             etal_term,
             and_term,
             built_label,
+            tree: None,
         }
     }
 

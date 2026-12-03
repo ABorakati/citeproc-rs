@@ -71,15 +71,10 @@ pub struct IngestOptions {
     /// Optional effective BCP-47 locale tag for locale-aware Unicode case conversion.
     pub locale: Option<csl::Atom>,
 
-    /// For `flipflop_LeadingMarkupWithApostrophe.txt`
-    ///
-    /// Set this for an affix on a whole cluster. You don't want to mess with people's quoting just
-    /// because they put it in a cluster prefix. They know their style better than we do. For
-    /// fields on a reference it's very different.
-    pub is_external: bool,
-
-    /// For names
-    pub no_parse_quotes: bool,
+    /// citeproc-js's `notSerious` argument of `Queue.append`, which names and other pieces
+    /// of a name use: a string that starts with `'` is not given a space before it
+    /// (citeproc_commonjs.js:5300-5304).
+    pub not_serious: bool,
     /// For affixes in a csl style, etc. No HTML parsing, but does parse super/subscript.
     pub is_attribute: bool,
     /// The text is a numeric variable or a `cs:number`. citeproc-js renders those through blobs
