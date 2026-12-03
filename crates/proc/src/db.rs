@@ -2292,7 +2292,7 @@ pub fn test_preview_unicode_escape_issue_91() {
     println!("{}", built);
     assert_eq!(
         built.as_str(),
-        "text: \\uc0\\u268 otar, name: \\uc0\\u268 otar, number: \\uc0\\u268 otar"
+        "text: \\uc0\\u268{}otar, name: \\uc0\\u268{}otar, number: \\uc0\\u268{}otar"
     );
 
     let plain = Markup::plain();

@@ -1,7 +1,7 @@
 mode: citation
 format: rtf
 
-result: 'Pre {\i italic} post; Pre {\b bold multiword} post; Pre {\b {\b0 flipped}} post'
+result: 'Pre {\i{}italic} post; Pre {\b{}bold multiword} post; Pre {\b{}{\b0{}flipped}} post'
 
 input:
   - id: ITEM-1

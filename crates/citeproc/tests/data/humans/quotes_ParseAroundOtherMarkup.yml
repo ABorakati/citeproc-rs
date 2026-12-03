@@ -1,5 +1,5 @@
 mode: citation
-result: Test [should {\i pass} instead] of failing
+result: Test [should {\i{}pass} instead] of failing
 format: rtf
 
 input:
