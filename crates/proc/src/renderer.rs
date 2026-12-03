@@ -1607,7 +1607,8 @@ mod phase4_renderer_tests {
 
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "Verão 2021 | Verão.2021 | 2022–4-7890 | sv-SE"
+            // citeproc-js makes a range of the last hyphen pair only (fixRanges).
+            "Verão 2021 | Verão.2021 | 2022-4–7890 | sv-SE"
         );
     }
 }

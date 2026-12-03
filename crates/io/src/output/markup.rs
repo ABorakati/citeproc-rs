@@ -474,6 +474,8 @@ impl TrailingSpaces {
         match inline {
             Text(text) => self.text(text.trim_start_if(trim_start)),
             Micro(micros) => self.micros(micros, trim_start),
+            // Renders its children with no markup (see the writers).
+            Numeric(inner) => self.inlines(inner, trim_start),
             Formatted(inner, _) => self.inlines(inner, false),
             Div(display, inner) => {
                 let stack = tag_stack(Formatting::default(), Some(*display));

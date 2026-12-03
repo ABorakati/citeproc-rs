@@ -670,8 +670,9 @@ impl<'a, O: OutputFormat, I: OutputFormat> StyleWalker for ProcWalker<'a, O, I> 
 
 #[cfg(test)]
 mod year_suffix_group_tests {
+    use crate::db::IrDatabase;
     use crate::test::MockProcessor;
-    use citeproc_db::{ClusterId, ClusterNumber};
+    use citeproc_db::{CiteDatabase, ClusterId, ClusterNumber};
     use citeproc_io::{Cite, Name, PersonName, Reference};
     use csl::{CslType, NameVariable};
     use std::sync::Arc;
