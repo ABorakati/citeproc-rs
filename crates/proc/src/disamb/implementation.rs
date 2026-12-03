@@ -34,17 +34,23 @@ fn ref_sequence_with_stack<'c>(
     let mut contents = Vec::with_capacity(els.len());
     let mut overall_gv = GroupVars::new();
 
+    let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
     for el in els {
         let (ch_ir, ch_gv) = el.ref_ir(db, ctx, state, child_stack);
         // keep this in sync with helpers::ref_sequence and helpers::sequence
-        match &ch_ir {
-            RefIR::Edge(None) if !ch_gv.is_unresolved() => {}
+        let rendered = match &ch_ir {
+            RefIR::Edge(None) if !ch_gv.is_unresolved() => false,
             _ => {
                 contents.push(ch_ir);
+                true
             }
-        }
+        };
         overall_gv = overall_gv.neighbour(ch_gv);
+        if rendered && stop_after_first {
+            break;
+        }
     }
+    state.name_override.leave_sequence(saved_guard);
 
     if !contents.iter().any(|x| !matches!(x, RefIR::Edge(None))) {
         (RefIR::Edge(None), overall_gv)
@@ -193,7 +199,10 @@ impl Disambiguation<Markup> for Element {
                                 let gv = GroupVars::rendered_if(edge.is_some());
                                 return (RefIR::Edge(edge), gv);
                             } else {
-                                return (RefIR::Edge(None), GroupVars::Missing);
+                                // Match citeproc-js (citeproc_commonjs.js:16098-16104):
+                                // `year-suffix` always signals a successful variable, even when
+                                // no suffix is assigned. Same as `IR::year_suffix`.
+                                return (RefIR::Edge(None), GroupVars::Important);
                             }
                         }
                         StandardVariable::Ordinary(v @ Variable::CitationLabel) => {
@@ -258,11 +267,9 @@ impl Disambiguation<Markup> for Element {
                     (RefIR::Edge(content), GroupVars::new())
                 }
                 TextSource::Term(term_selector, plural) => {
-                    let gv = if term_selector == csl::MiscTerm::NoDate {
-                        GroupVars::Important // Make this Important (same for element.rs) to have no-date act as a variable
-                    } else {
-                        GroupVars::Plain
-                    };
+                    // Match citeproc-js (`CSL.Node.text` term branch,
+                    // citeproc_commonjs.js:15521-15523): terms only set `term_intended`.
+                    let gv = GroupVars::Plain;
                     let has_outer_wrapper = text.text_case == TextCase::None
                         && (text.affixes.is_some()
                             || text.formatting.is_some()

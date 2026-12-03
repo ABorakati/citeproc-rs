@@ -527,38 +527,119 @@ impl<O: OutputFormat> IrTree<O> {
         }
     }
 
-    /// For author-only: prune the tree down to the path from the layout to `names_node`, and
-    /// return the topmost node of that path, detached from the layout.
+    /// For author-only: keep the first `<names>` block and every `<label>`, and drop the rest of
+    /// the cite. Returns the names block, if there is one. The caller renders the whole tree, so
+    /// the affixes and delimiters of every `cs:group` and macro call that still has output
+    /// survive, and only the `cs:layout` affixes are gone.
     ///
-    /// citeproc-js renders the whole cite with `suppress_decorations` and every other element
-    /// suppressed (`CSL.Node.names` `element_trace`, citeproc_commonjs.js:19596-19637;
-    /// `author-only` loop, :8199), so the affixes of the `cs:names` and of every `cs:group` or
-    /// macro call around it survive (`<names suffix=", ">` gives `Yamamoto et al.,`). Only the
-    /// `cs:layout` affixes are dropped, and formatting is stripped by the caller.
-    pub(crate) fn keep_author_only_ancestors(&mut self, names_node: NodeId) -> NodeId {
-        let mut top = names_node;
-        let mut child = names_node;
-        while let Some(parent) = self.arena.get(child).and_then(|n| n.parent()) {
-            let keep = match &mut self.arena.get_mut(parent).unwrap().get_mut().0 {
-                IR::Seq(seq) if !seq.is_layout => {
-                    seq.formatting = None;
-                    true
-                }
-                IR::ConditionalDisamb(_) => true,
-                _ => false,
-            };
-            if !keep {
-                break;
-            }
-            let others: Vec<NodeId> = parent.children(&self.arena).filter(|c| *c != child).collect();
-            for other in others {
-                other.remove_subtree(&mut self.arena);
-            }
-            top = parent;
-            child = parent;
+    /// citeproc-js renders the whole cite with `suppress_decorations` set (`CSL.getCitationCluster`,
+    /// citeproc_commonjs.js:8171-8173, `:8199` for the single author-only item). In
+    /// `CSL.Util.substituteStart` (:19596-19637) every `cs:text`, `cs:number`, `cs:date` and
+    /// `cs:names` node pushes `suppress-me` onto `state.tmp.element_trace` once something has
+    /// been rendered (`state.tmp.probably_rendered_something`, set by the first `cs:names`), and
+    /// `CSL.Output.Queue.append` (:5266) then drops what the node would have output. A
+    /// `cs:label` never reaches that check (`CSL.Node.label`, :11303), so citeproc-js keeps its
+    /// term: `YAMAMOTO/LİNDQVİST/MENSAH, ss.` for `<label variable="page"/>`, `Yamamoto,
+    /// Lindqvist and Mensah (n)` for `<label variable="first-reference-note-number"/>`. Groups
+    /// are decided before any of this by the variables they call (`@variable`, :16045-16192),
+    /// so a group keeps its label only when its variable exists, as in an ordinary cite.
+    ///
+    /// `text` elements are suppressed even in front of the names (`state.tmp.can_block_substitute`
+    /// is only true inside `cs:substitute`, :15313), so the names block need not come first. What
+    /// does stop it is a `cs:date` or a `cs:text` of a title that ran before it: they set
+    /// `state.tmp.probably_rendered_something` (:10105, :18358, :18438) and the names block is
+    /// then suppressed too. citeproc-js renders such a date (`CSL.Util.substituteStart` lets the
+    /// first `cs:date` through); citeproc-rs does not extract dates (see `snapshot.txt`).
+    /// citeproc-js also puts `locator` in `state.tmp.done_vars` for an author-only item (:11442),
+    /// so `<group><label variable="locator"/><text variable="locator"/></group>` is dropped as a
+    /// whole: `drop_locator_label` removes the label that such a group would have lost.
+    pub(crate) fn author_only_prune(&mut self, drop_locator_label: bool) -> Option<NodeId> {
+        enum Action {
+            Recurse,
+            Names,
+            Clear { sets_rendered: bool },
+            Keep,
         }
-        top.detach(&mut self.arena);
-        top
+        fn go<O: OutputFormat>(
+            arena: &mut IrArena<O>,
+            node: NodeId,
+            names: &mut Option<NodeId>,
+            rendered: &mut bool,
+            drop_locator_label: bool,
+        ) {
+            let action = match &mut arena.get_mut(node).unwrap().get_mut().0 {
+                IR::Seq(seq) => {
+                    // `suppress_decorations`: no formatting, but the affixes stay.
+                    seq.formatting = None;
+                    Action::Recurse
+                }
+                IR::ConditionalDisamb(_) => Action::Recurse,
+                IR::Name(_) | IR::Substitute | IR::NameCounter(_) => Action::Names,
+                IR::Rendered(None) => Action::Keep,
+                IR::Rendered(Some(edge)) => {
+                    let is_dropped_locator_label =
+                        drop_locator_label && matches!(edge, CiteEdgeData::LocatorLabel(_));
+                    if edge.is_label() && !is_dropped_locator_label {
+                        Action::Keep
+                    } else {
+                        Action::Clear {
+                            sets_rendered: matches!(
+                                edge,
+                                CiteEdgeData::Year(_)
+                                    | CiteEdgeData::Accessed(_)
+                                    | CiteEdgeData::Title(_)
+                            ),
+                        }
+                    }
+                }
+                IR::YearSuffix(_) => Action::Clear {
+                    sets_rendered: false,
+                },
+            };
+            let action = match action {
+                Action::Names
+                    if names.is_none()
+                        && !*rendered
+                        && !IrTreeRef::new(node, arena).is_empty() =>
+                {
+                    *names = Some(node);
+                    *rendered = true;
+                    Action::Keep
+                }
+                Action::Names => Action::Clear {
+                    sets_rendered: false,
+                },
+                other => other,
+            };
+            match action {
+                Action::Recurse => {
+                    let children: Vec<NodeId> = node.children(arena).collect();
+                    for child in children {
+                        go(arena, child, names, rendered, drop_locator_label);
+                    }
+                }
+                Action::Clear { sets_rendered } => {
+                    let children: Vec<NodeId> = node.children(arena).collect();
+                    for child in children {
+                        child.remove_subtree(arena);
+                    }
+                    // keep the group vars, the enclosing groups were decided with them
+                    arena.get_mut(node).unwrap().get_mut().0 = IR::Rendered(None);
+                    *rendered |= sets_rendered;
+                }
+                Action::Names | Action::Keep => {}
+            }
+        }
+        let mut names = None;
+        let mut rendered = false;
+        go(
+            &mut self.arena,
+            self.root,
+            &mut names,
+            &mut rendered,
+            drop_locator_label,
+        );
+        names
     }
     pub fn author_only_strip_formatting(
         &mut self,
@@ -658,13 +739,42 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
             IR::Substitute => Some(self.node),
 
             IR::ConditionalDisamb(_) | IR::Seq(_) => {
-                // it must be at the start of the cite
+                // It must be at the start of the cite. A `<text term/>` or a `<label/>` in front
+                // of it does not count: citeproc-js only suppresses a `cs:names` node while
+                // `state.tmp.probably_rendered_something` is false (citeproc_commonjs.js:19606),
+                // and terms and labels never set it (:10105, :12102, :18358, :18438).
                 self.children()
                     .filter(|x| !x.is_empty())
-                    .nth(0)
+                    .find(|x| !x.renders_only_terms_and_labels())
                     .and_then(|child| child.leading_names_block_or_title(in_substitute))
             }
             _ => None,
+        }
+    }
+
+    /// True if every leaf below renders a `<text term/>`, a `<label/>` or a numeric
+    /// `<text variable/>` that never sets `probably_rendered_something` (`first-reference-note-number`,
+    /// `citation-number`, `locator`: citeproc-js renders them through the numeric branch of
+    /// `CSL.Node.text`, which does not touch it), or nothing.
+    fn renders_only_terms_and_labels(&self) -> bool {
+        let Some(node) = self.get_node() else {
+            return true;
+        };
+        match &node.get().0 {
+            IR::Rendered(None) => true,
+            IR::Rendered(Some(edge)) => {
+                matches!(
+                    edge,
+                    CiteEdgeData::Term(_)
+                        | CiteEdgeData::Frnn(_)
+                        | CiteEdgeData::CitationNumber(_)
+                        | CiteEdgeData::Locator(_)
+                ) || edge.is_label()
+            }
+            IR::ConditionalDisamb(_) | IR::Seq(_) => self
+                .children()
+                .all(|child| child.renders_only_terms_and_labels()),
+            _ => false,
         }
     }
 }
@@ -680,18 +790,14 @@ fn apply_author_only(
         // completely replace with the intext arena, no need to copy
         // into the old arena in gen4.
         cite.gen4 = intext;
-    } else if let Some(names_node) = cite.gen4.tree_ref().leading_names_block_or_title(false) {
+    } else {
+        let drop_locator_label = cite.has_input_locator;
         let gen4 = Arc::make_mut(&mut cite.gen4);
         let tree = gen4.tree_mut();
-        let new_root = tree.keep_author_only_ancestors(names_node);
-        if tree.root != new_root {
-            tree.root.remove_subtree(&mut tree.arena);
+        if let Some(names_node) = tree.author_only_prune(drop_locator_label) {
+            tree.author_only_strip_formatting(names_node, position, fmt);
         }
-        tree.root = new_root;
-
-        tree.author_only_strip_formatting(names_node, position, fmt);
-    } else {
-        success = false;
+        success = tree.tree_ref().flatten(fmt, None).is_some();
     }
     cite.destination = WhichStream::MainToIntext { success };
 }

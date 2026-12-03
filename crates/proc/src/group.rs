@@ -26,9 +26,10 @@ pub enum GroupVars {
     /// whether the surrounding group should render before disambiguation comes around.
     UnresolvedImportant,
 
-    /// For e.g. an explicit `<text variable="year-suffix" />`, which would otherwise cause a
-    /// surrounding group to be Missing initially and be discarded too soon. Just means "don't
-    /// render, but also don't throw it out yet."
+    /// For a `<choose>` branch left unresolved because it may change when `disambiguate="true"`
+    /// is tried, whose content is currently Missing. Just means "don't render, but also don't
+    /// throw it out yet." (`<text variable="year-suffix" />` is not one of these: like
+    /// citeproc-js it is always `Important`, see `IR::year_suffix`.)
     UnresolvedMissing,
 
     /// Not instantiated directly; computed value for groups containing only Plain and Unresolved

@@ -1,12 +1,12 @@
 mode: citation
-# The prefix should show up with either the date or an explicit year-suffix.
-# But it should not show up if neither are present.
+# citeproc-js (citeproc_commonjs.js:16098-16104) treats `year-suffix` as a successful variable
+# even when no suffix is assigned, so the group, and its prefix, renders whenever it is reached:
+# with the date, with an explicit year-suffix, and also for Cuarón, who has neither.
 result: >
   Smith pfx-1999a; Smith pfx-1999b;
   Smith pfx-2000;
   Jones pfx-a; Jones pfx-b;
-  Cuarón
-
+  Cuarón pfx-
 input:
   - id: smith-1999-1
     author: [{family: "Smith"}]

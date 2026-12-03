@@ -102,6 +102,9 @@ use prelude::*;
 #[cfg(test)]
 mod test;
 
+#[cfg(test)]
+mod author_only_tests;
+
 pub use self::ir::IR;
 
 // TODO: function to walk the entire tree for a <text variable="year-suffix"> to work out which
@@ -249,15 +252,82 @@ pub struct IrState {
     suppressed: FnvHashSet<AnyVariable>,
     pub disamb_count: u32,
     strip_periods_depth: u32,
+    /// For each macro currently being expanded, the value of
+    /// [`NameOverrider::direct_in_substitute`] at the call site, restored by [`IrState::pop_macro`].
+    macro_scopes: Vec<bool>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
 pub struct NameOverrider {
     name_override: Option<NamesInheritance>,
     pub in_substitute: bool,
+    /// `true` while the nearest lexical container of the element being rendered is a
+    /// `<substitute>` (not a macro definition called from one).
+    ///
+    /// citeproc-js adds an implicit `<name/>` to every `<names>` outside a `<substitute>`
+    /// (`CSL.XmlJSON.prototype.addMissingNameNodes`, `isChildOfSubstitute`,
+    /// citeproc_commonjs.js:1900-1965), so a childless `<names variable="..."/>` is a
+    /// `CSL.SINGLETON` token only when it is written directly inside `<substitute>`. A macro
+    /// expanded from a substitute always contains `CSL.START` names tokens.
+    direct_in_substitute: bool,
+    /// `true` while rendering an element that citeproc-js wraps in its own
+    /// `<choose><if can_substitute>` guard: a direct child of `<substitute>`, or a leaf inside
+    /// `<choose>` branches that are themselves direct children of `<substitute>`
+    /// (`CSL.Util.substituteStart`/`substituteEnd` when `state.build.substitute_level` is 1,
+    /// citeproc_commonjs.js:19675-19710, 19826-19830). `<group>` raises `substitute_level`
+    /// (:10425) and a macro call is a `<group>`, so leaves inside them are not guarded.
+    ///
+    /// Once one guarded element renders, `state.tmp.can_substitute` is false and every
+    /// following guarded element is skipped.
+    substitute_guard: bool,
+}
+
+/// The part of [`NameOverrider`] that [`NameOverrider::replace_name_overrides_for_substitute`]
+/// replaces, to be given back to [`NameOverrider::restore_name_overrides`].
+#[derive(Debug, Clone)]
+pub struct SavedNameOverrides {
+    inheritance: Option<NamesInheritance>,
+    direct_in_substitute: bool,
+    substitute_guard: bool,
+}
+
+/// How a `<names>` inside `<substitute>` takes its options from the `<names>` around the
+/// `<substitute>`.
+enum SubstituteScope {
+    /// A childless `<names variable="..."/>` written directly inside `<substitute>`.
+    ///
+    /// citeproc-js `CSL.NameOutput.prototype.reinit` (citeproc_commonjs.js:11871-11912) only
+    /// swaps the variables: `this.names` stays the outer `<names>` token, so the outer
+    /// formatting, affixes, delimiter, label, et-al, name and name parts are all used, and
+    /// attributes written on the substitute `<names>` itself are never read.
+    Reuse,
+    /// A `<names>` with a `<name>` child, or one inside a macro called from the substitute.
+    ///
+    /// It is a `CSL.START` token, so `CSL.NameOutput.prototype.init` (:11810) points
+    /// `this.names` at it and none of the outer `<names>` options apply, except the name parts:
+    /// `CSL.Node["name-part"]` stores them in `state.build`, which is only reset when the
+    /// outermost `<names>` ends (`CSL.Node.names` build, :14950-14960).
+    Fresh,
+    /// A directly nested `<names>` with children but without `<name>`.
+    Inherit,
 }
 
 impl NameOverrider {
+    fn substitute_scope(&self, own_names: &Names) -> SubstituteScope {
+        if !self.direct_in_substitute || own_names.name.is_some() {
+            SubstituteScope::Fresh
+        } else if own_names.label.is_none()
+            && own_names.et_al.is_none()
+            && own_names.institution.is_none()
+            && own_names.with.is_none()
+            && own_names.substitute.is_none()
+        {
+            SubstituteScope::Reuse
+        } else {
+            SubstituteScope::Inherit
+        }
+    }
+
     pub fn inherited_names_options(
         &self,
         ctx_name: &Name,
@@ -267,7 +337,35 @@ impl NameOverrider {
         let over = NamesInheritance::from_names(ctx_name, ctx_delim, own_names);
         match &self.name_override {
             None => over,
-            Some(stacked) => stacked.override_with(ctx_name, ctx_delim, over),
+            Some(stacked) => match self.substitute_scope(own_names) {
+                SubstituteScope::Reuse => stacked.override_with(
+                    ctx_name,
+                    ctx_delim,
+                    NamesInheritance {
+                        delimiter: None,
+                        formatting: None,
+                        display: None,
+                        affixes: None,
+                        ..over
+                    },
+                ),
+                SubstituteScope::Fresh => {
+                    let mut fresh = over;
+                    // `display` is applied once, around the outer `<names>` and everything it
+                    // substitutes (`render_nesting_level`, :19640-19672 and :19787-19824).
+                    fresh.display = stacked.display;
+                    fresh.name.name_part_family = fresh
+                        .name
+                        .name_part_family
+                        .or_else(|| stacked.name.name_part_family.clone());
+                    fresh.name.name_part_given = fresh
+                        .name
+                        .name_part_given
+                        .or_else(|| stacked.name.name_part_given.clone());
+                    fresh
+                }
+                SubstituteScope::Inherit => stacked.override_with(ctx_name, ctx_delim, over),
+            },
         }
     }
 
@@ -288,26 +386,45 @@ impl NameOverrider {
         }
     }
 
-    pub fn replace_name_overrides(
-        &mut self,
-        inheritance: NamesInheritance,
-    ) -> Option<NamesInheritance> {
-        std::mem::replace(&mut self.name_override, Some(inheritance))
-    }
-
     pub fn replace_name_overrides_for_substitute(
         &mut self,
         inheritance: NamesInheritance,
-    ) -> Option<NamesInheritance> {
+    ) -> SavedNameOverrides {
+        let saved = SavedNameOverrides {
+            inheritance: std::mem::replace(&mut self.name_override, Some(inheritance)),
+            direct_in_substitute: self.direct_in_substitute,
+            substitute_guard: self.substitute_guard,
+        };
         self.in_substitute = true;
-        std::mem::replace(&mut self.name_override, Some(inheritance))
+        self.direct_in_substitute = true;
+        self.substitute_guard = true;
+        saved
     }
 
-    pub fn restore_name_overrides(&mut self, old: Option<NamesInheritance>) {
-        if old.is_none() {
+    pub fn restore_name_overrides(&mut self, saved: SavedNameOverrides) {
+        if saved.inheritance.is_none() {
             self.in_substitute = false;
         }
-        self.name_override = old;
+        self.name_override = saved.inheritance;
+        self.direct_in_substitute = saved.direct_in_substitute;
+        self.substitute_guard = saved.substitute_guard;
+    }
+
+    /// Called by a sequence of elements before it renders them. Returns the value to give
+    /// [`NameOverrider::leave_sequence`] and whether the sequence must stop after the first
+    /// element that renders. That is the case for `<choose>` branch elements
+    /// (`implicit_conditional == false`) that citeproc-js guards one by one while substituting.
+    /// A `<group>` or macro call hides its children from the guard while it renders.
+    pub(crate) fn enter_sequence(&mut self, implicit_conditional: bool) -> (bool, bool) {
+        let saved = self.substitute_guard;
+        if implicit_conditional {
+            self.substitute_guard = false;
+        }
+        (saved, saved && !implicit_conditional)
+    }
+
+    pub(crate) fn leave_sequence(&mut self, saved_guard: bool) {
+        self.substitute_guard = saved_guard;
     }
 }
 
@@ -410,11 +527,17 @@ impl IrState {
             return false;
         }
         self.macro_stack.insert(macro_name.clone());
+        // The macro body is not lexically inside the `<substitute>` that called it.
+        self.macro_scopes
+            .push(std::mem::replace(&mut self.name_override.direct_in_substitute, false));
         true
     }
 
     pub fn pop_macro(&mut self, macro_name: &SmartString) {
         self.macro_stack.remove(macro_name);
+        if let Some(direct_in_substitute) = self.macro_scopes.pop() {
+            self.name_override.direct_in_substitute = direct_in_substitute;
+        }
     }
 
     pub fn strip_periods(&self) -> bool {

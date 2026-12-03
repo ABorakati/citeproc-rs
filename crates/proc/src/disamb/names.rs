@@ -44,6 +44,7 @@ impl Disambiguation<Markup> for Names {
             fmt,
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            nbsp_particles: crate::names::particles_use_nbsp(&db.default_lang()),
         };
 
         let mut seq = RefIrSeq {
@@ -361,6 +362,7 @@ impl DisambNameData {
             bump_name_count: 0,
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            nbsp_particles: crate::names::particles_use_nbsp(&db.default_lang()),
         };
         let built = builder.render_person_name(&self.value, !self.primary);
         let o = fmt.output_in_context(built, stack, None);
@@ -822,6 +824,7 @@ pub struct NameIR<O: OutputFormat> {
     // or make name tokens.
     pub demote_non_dropping_particle: DemoteNonDroppingParticle,
     pub initialize_with_hyphen: bool,
+    pub nbsp_particles: bool,
     pub etal_term: Option<(SmartString, Option<Formatting>)>,
     pub and_term: Option<SmartString>,
 }
@@ -837,6 +840,7 @@ where
         label_variable: NameVariable,
         ratchets: Vec<DisambNameRatchet<O::Build>>,
         style: &Style,
+        nbsp_particles: bool,
         etal_term: Option<(SmartString, Option<Formatting>)>,
         and_term: Option<SmartString>,
     ) -> Self {
@@ -853,6 +857,7 @@ where
             achieved_at: (u16::MAX, NameCounter::default()),
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
+            nbsp_particles,
             etal_term,
             and_term,
             built_label,

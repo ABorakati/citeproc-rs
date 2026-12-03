@@ -515,6 +515,11 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         has_inner_decor: bool,
     ) -> (O::Build, Option<Affixes>) {
         let fmt = self.fmt();
+        // citeproc-js (CSL.Node.text URL/DOI branch, citeproc_commonjs.js:15648-15717)
+        // appends the URL/DOI as a plain string through `Queue.append`, which applies
+        // `text-case` to it (citeproc_commonjs.js:5349-5359). Anchors are only built under
+        // `wrap_url_and_doi`, so a text-cased URL is never the original link text.
+        let hyper = hyper.filter(|_| options.text_case == csl::TextCase::None);
         if let Some(var) = hyper {
             if let Some((link, fixed_af)) =
                 citeproc_io::output::links::try_link_affixed_opt(var, string, affixes)
@@ -1185,6 +1190,84 @@ mod phase4_renderer_tests {
         assert_eq!(
             bib.get(&csl::Atom::from("r1")).unwrap().as_str(),
             "Anon. (2021)\u{00a0}: Guidance on data sharing"
+        );
+    }
+
+    #[test]
+    fn url_text_case_applies_to_plain_url_text_like_citeproc_js() {
+        // alcohol-and-alcoholism/bibliography: citeproc-js prints
+        // `Https://example.org/guidance/data-sharing` for
+        // `<text variable="URL" text-case="capitalize-first"/>`.
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Report);
+        r1.ordinary.insert(
+            Variable::URL,
+            "https://example.org/guidance/data-sharing".into(),
+        );
+        db.insert_references(vec![r1]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <text variable="URL" text-case="capitalize-first"/>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "Https://example.org/guidance/data-sharing"
+        );
+    }
+
+    #[test]
+    fn locator_condition_is_false_without_a_locator_like_citeproc_js() {
+        // journal-of-emerging-investigators/citation: a cite without a locator takes the `else`
+        // branch of `<if locator="page line" match="any">` (`(citation1)`), a cite with a page
+        // locator takes the `if` branch (`(2 p. 45)`).
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![
+            Reference::empty("r1".into(), CslType::Book),
+            Reference::empty("r2".into(), CslType::Book),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter="; ">
+                  <choose>
+                    <if locator="page line" match="any">
+                      <text value="WITH-LOCATOR"/>
+                    </if>
+                    <else>
+                      <text value="NO-LOCATOR"/>
+                    </else>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        let mut c_page = Cite::basic("r2");
+        c_page.locators = Some(citeproc_io::Locators::Single(citeproc_io::Locator {
+            locator: NumberLike::Str("45".into()),
+            loc_type: csl::LocatorType::Page,
+        }));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), c_page],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "NO-LOCATOR; WITH-LOCATOR"
         );
     }
 

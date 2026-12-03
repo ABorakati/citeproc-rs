@@ -326,11 +326,10 @@ where
                         if has_outer_wrapper {
                             if let Some(inner) = renderer.text_term_bare(text, term_selector, plural)
                             {
-                                let gv = if term_selector == csl::MiscTerm::NoDate {
-                                    GroupVars::Important
-                                } else {
-                                    GroupVars::Plain
-                                };
+                                // Match citeproc-js (`CSL.Node.text` term branch,
+                                // citeproc_commonjs.js:15521-15523): a term only sets
+                                // `term_intended`, so `no date` is a plain term like any other.
+                                let gv = GroupVars::Plain;
                                 let leaf = arena.new_node((
                                     IR::Rendered(Some(CiteEdgeData::Term(inner))),
                                     gv,
@@ -360,16 +359,13 @@ where
                         let content = renderer
                             .text_term(text, term_selector, plural)
                             .map(edge);
-                        // Keep `no date` as `GroupVars::Important` (when non-empty) so
-                        // `<group><text term="no date"/><text variable="year-suffix"/></group>`
-                        // renders `n.d.` when no year-suffix is assigned (matching
-                        // `date_YearSuffixImplicitWithNoDateOneOnly` & `group_ComplexNesting`,
-                        // where `citeproc-js` marks `year-suffix` itself as always-producing-output).
-                        let gv = if content.is_some() && term_selector == csl::MiscTerm::NoDate {
-                            GroupVars::Important
-                        } else {
-                            GroupVars::Plain
-                        };
+                        // Match citeproc-js (`CSL.Node.text` term branch,
+                        // citeproc_commonjs.js:15521-15523): `no date` only sets `term_intended`.
+                        // A group holding just that term and an unassigned `year-suffix` still
+                        // renders because `year-suffix` counts as a successful variable
+                        // (citeproc_commonjs.js:16098-16104, see `IR::year_suffix`), not because
+                        // of any special treatment of the term.
+                        let gv = GroupVars::Plain;
                         arena.new_node((IR::Rendered(content), gv))
                     }
                     TextSource::CustomTerm(ref name, form, plural) => {

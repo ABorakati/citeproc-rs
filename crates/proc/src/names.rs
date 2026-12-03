@@ -67,6 +67,7 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
     let style = ctx.style();
     let locale = ctx.locale();
     let refr = ctx.reference();
+    let nbsp_particles = particles_use_nbsp(&db.default_lang());
     let get_name_ir = move |(var, label_var, value): (NameVariable, NameVariable, Vec<Name>)| {
         // fullstyles_APA.txt
         let all_same_family_name = disamb::all_same_family_name(&value);
@@ -132,6 +133,7 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
             label_var,
             ratchets,
             style,
+            nbsp_particles,
             etal_term,
             locale.and_term(None).map(|x| x.into()),
         )
@@ -228,6 +230,7 @@ pub(crate) fn sort_strings_for_names(
         bump_name_count: 0,
         demote_non_dropping_particle: style.demote_non_dropping_particle,
         initialize_with_hyphen: style.initialize_with_hyphen,
+        nbsp_particles: particles_use_nbsp(&db.default_lang()),
         fmt: &fmt,
     };
     let mut out = Vec::new();
@@ -601,6 +604,7 @@ impl<'c, O: OutputFormat> NameIR<O> {
             bump_name_count: self.name_counter.bump,
             demote_non_dropping_particle: self.demote_non_dropping_particle,
             initialize_with_hyphen: self.initialize_with_hyphen,
+            nbsp_particles: self.nbsp_particles,
         }
     }
 
@@ -879,6 +883,8 @@ pub struct OneNameVar<'a, O: OutputFormat> {
     // From Style
     pub demote_non_dropping_particle: DemoteNonDroppingParticle,
     pub initialize_with_hyphen: bool,
+    /// Join particles and family names with a no-break space, see [`particles_use_nbsp`].
+    pub nbsp_particles: bool,
     pub fmt: &'a O,
 }
 
@@ -889,6 +895,15 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
             None => false,
             Some(NameAsSortOrder::First) => !seen_one,
             Some(NameAsSortOrder::All) => true,
+        }
+    }
+
+    #[inline]
+    fn particle_space(&self) -> &'static str {
+        if self.nbsp_particles {
+            "\u{a0}"
+        } else {
+            " "
         }
     }
 
@@ -969,7 +984,24 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     ) -> Vec<NameToken> {
         let name_count = names_slice.len();
         let ea_min = self.ea_min(position);
-        let ea_use_first = self.ea_use_first(position);
+        let mut ea_use_first = self.ea_use_first(position);
+        // Mirror citeproc-js `CSL.NameOutput.prototype._imposeNameConstraints`
+        // (citeproc_commonjs.js:13051-13053): with `et-al-use-last` the names kept before the
+        // ellipsis never exceed `et-al-min - 2`, whatever `et-al-use-first` (or a disambiguation
+        // bump) asks for. The clamp is skipped for sort keys (`suppress_decorations`
+        // branch, :13022-13030) and when `et-al-min - 2` would be zero.
+        if !is_sort_key && self.name_el.et_al_use_last == Some(true) {
+            let first_min = self.name_el.et_al_min.unwrap_or(0);
+            let raw_min = if position == Position::First {
+                first_min as usize
+            } else {
+                self.name_el.et_al_subsequent_min.unwrap_or(first_min) as usize
+            };
+            let cap = raw_min.saturating_sub(2);
+            if cap > 0 && ea_use_first > cap {
+                ea_use_first = cap;
+            }
+        }
         if self.et_al_enabled(position) && name_count >= ea_min {
             // etal_UseZeroFirst
             if ea_use_first == 0 {
@@ -1365,7 +1397,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                         let string = dp.clone();
                         parts.push(self.format_with_part(given_part, string, is_english, locale));
                         if dp_should_append_space(dp) {
-                            parts.push(fmt.plain(" "));
+                            parts.push(fmt.plain(self.particle_space()));
                         }
                     }
                     // Match citeproc-js (`util_names_render.js:661-706`): apply `family`
@@ -1380,7 +1412,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                             locale,
                         ));
                         if dp_should_append_space(ndp) {
-                            parts.push(fmt.plain(" "));
+                            parts.push(fmt.plain(self.particle_space()));
                         }
                     }
                     parts.push(self.format_with_part(
@@ -1765,6 +1797,19 @@ fn dp_should_append_space(s: &str) -> bool {
     })
 }
 
+/// Whether a particle is joined to what follows it with a no-break space.
+///
+/// citeproc-js `CSL.NameOutput.prototype._renderPersonalName` joins dropping particle,
+/// non-dropping particle and family name with `nbspace`, which is U+00A0 when the first
+/// `default-locale` (the style's, else the processor's) is French, Russian or Czech and a plain
+/// space otherwise (citeproc_commonjs.js:13802-13806, 13814-13903).
+pub(crate) fn particles_use_nbsp(default_lang: &csl::Lang) -> bool {
+    let lang = default_lang.to_string();
+    matches!(lang.get(..2), Some(prefix) if ["fr", "ru", "cs"]
+        .iter()
+        .any(|code| prefix.eq_ignore_ascii_case(code)))
+}
+
 #[cfg(test)]
 mod phase3_names_tests {
     use crate::prelude::*;
@@ -1875,6 +1920,179 @@ mod phase3_names_tests {
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         let out = db.built_cluster(ClusterId::new(1));
         assert_eq!(out.as_str(), "A. Kovac");
+    }
+
+    fn substitute_scope_fixture(style_body: &str, refs: Vec<Reference>, ids: &[&str]) -> String {
+        let mut db = MockProcessor::new();
+        db.insert_references(refs);
+        db.set_style_text(&format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              {}
+            </style>"#,
+            style_body
+        ));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            ids.iter().map(|id| Cite::basic(*id)).collect(),
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        db.built_cluster(ClusterId::new(1)).as_str().to_owned()
+    }
+
+    /// citeproc-js `CSL.Node["name-part"]` stores `state.build.family`, which a `<names>`
+    /// nested in the `<substitute>` (here through a macro) picks up when it has no `<name-part>`
+    /// of its own, while its `font-weight` and affixes stay its own: the outer `<names>` is
+    /// not the `this.names` token any more (`CSL.NameOutput.prototype.init`).
+    /// Pinned to the `ankara-universitesi-sosyal-bilimler-enstitusu-hukuk-fakultesi` and
+    /// `zeitschrift-fur-die-geschichte-des-oberrheins` jobs: citeproc-js renders
+    /// `FELDMAN Ruth, OSEİ Daniel, (ed.)` unbold and `<span smallcaps>Feldman</span>, Ruth`.
+    #[test]
+    fn substituted_macro_names_inherit_name_parts_but_not_outer_formatting() {
+        let mut book = Reference::empty("book1".into(), CslType::Book);
+        book.name.insert(
+            NameVariable::Editor,
+            vec![person("Feldman", "Ruth"), person("Osei", "Daniel")],
+        );
+        let out = substitute_scope_fixture(
+            r#"<macro name="editor">
+                 <names variable="editor">
+                   <name name-as-sort-order="all" sort-separator=" "/>
+                   <label form="short" prefix=", (" suffix=")"/>
+                 </names>
+               </macro>
+               <citation>
+                 <layout>
+                   <names variable="author" font-weight="bold">
+                     <name name-as-sort-order="all" sort-separator=", ">
+                       <name-part name="family" text-case="uppercase"/>
+                     </name>
+                     <substitute>
+                       <text macro="editor"/>
+                     </substitute>
+                   </names>
+                 </layout>
+               </citation>"#,
+            vec![book],
+            &["book1"],
+        );
+        assert_eq!(out, "FELDMAN Ruth, OSEI Daniel, (eds.)");
+    }
+
+    /// citeproc-js `CSL.NameOutput.prototype.reinit` only swaps the variables for a childless
+    /// `<names variable="..."/>` written directly in `<substitute>`: the attributes written on
+    /// it (`suffix`, `font-style`, `prefix`) are never read, and the outer `<label>` is used.
+    /// Pinned to the `raffles-bulletin-of-zoology`, `spiritual-care`, `r-and-d-management` and
+    /// `griffith-college-harvard` jobs: citeproc-js renders `Feldman R & Osei D (eds)` where
+    /// the substitute asks for `suffix="(ed)"`.
+    #[test]
+    fn childless_substitute_names_ignore_their_own_formatting_and_affixes() {
+        let mut book = Reference::empty("book1".into(), CslType::Book);
+        book.name.insert(
+            NameVariable::Editor,
+            vec![person("Feldman", "Ruth"), person("Osei", "Daniel")],
+        );
+        let out = substitute_scope_fixture(
+            r#"<citation>
+                 <layout>
+                   <names variable="author">
+                     <name name-as-sort-order="all" sort-separator=" " initialize-with=""/>
+                     <label form="short" prefix=" (" suffix=")"/>
+                     <substitute>
+                       <names variable="editor" prefix="[" suffix="(ed)" font-style="italic"/>
+                     </substitute>
+                   </names>
+                 </layout>
+               </citation>"#,
+            vec![book],
+            &["book1"],
+        );
+        assert_eq!(out, "Feldman R, Osei D (eds.)");
+    }
+
+    /// citeproc-js guards every leaf of a `<choose>` branch inside `<substitute>` with
+    /// `can_substitute` (`CSL.Util.substituteStart`, `substitute_level` 1), so the
+    /// `<text macro="anon"/>` after a director that rendered is skipped. Pinned to the
+    /// `arts-university-bournemouth`, `the-open-university-harvard` and `alkoholizmus` jobs:
+    /// citeproc-js renders `(Kovac, 2009)` where citeproc-rs rendered `(KovacAnon, 2009)`.
+    #[test]
+    fn choose_leaves_in_substitute_stop_after_the_first_that_renders() {
+        let mut film = Reference::empty("film1".into(), CslType::MotionPicture);
+        film.name
+            .insert(NameVariable::Director, vec![person("Kovac", "Ana")]);
+        let untitled = Reference::empty("untitled1".into(), CslType::Book);
+        let out = substitute_scope_fixture(
+            r#"<macro name="anon">
+                 <text term="anonymous" form="short" text-case="capitalize-first" strip-periods="true"/>
+               </macro>
+               <citation>
+                 <layout delimiter="; ">
+                   <names variable="author">
+                     <name form="short"/>
+                     <substitute>
+                       <choose>
+                         <if type="webpage">
+                           <text variable="title"/>
+                         </if>
+                         <else>
+                           <names variable="editor"/>
+                           <names variable="director"/>
+                           <text macro="anon"/>
+                         </else>
+                       </choose>
+                     </substitute>
+                   </names>
+                 </layout>
+               </citation>"#,
+            vec![film, untitled],
+            &["film1", "untitled1"],
+        );
+        assert_eq!(out, "Kovac; Anon");
+    }
+
+    /// citeproc-js joins the non-dropping particle and the family name with U+00A0 when the
+    /// first `default-locale` is French, Russian or Czech (`nbspace`,
+    /// citeproc_commonjs.js:13802-13822). Pinned to the `universite-de-sherbrooke-histoire`,
+    /// `l-homme`, `zilsel` and `presses-universitaires-de-rennes` jobs: citeproc-js renders
+    /// `van der\u{a0}Berg` and `de la\u{a0}Cruz`.
+    #[test]
+    fn particle_and_family_are_joined_with_nbsp_for_fr_ru_cs_default_locale() {
+        use super::{particles_use_nbsp, OneNameVar};
+        use csl::{DemoteNonDroppingParticle, Lang};
+
+        for (lang, nbsp) in [
+            ("fr-FR", true),
+            ("ru-RU", true),
+            ("cs-CZ", true),
+            ("en-US", false),
+            ("de-DE", false),
+        ] {
+            assert_eq!(particles_use_nbsp(&lang.parse::<Lang>().unwrap()), nbsp);
+        }
+
+        let pn = PersonName {
+            family: Some("Berg".into()),
+            given: Some("Jan".into()),
+            non_dropping_particle: Some("van der".into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        };
+        let fmt = Markup::html();
+        let name_el = csl::Name::root_default();
+        for (nbsp_particles, expected) in [(true, "Jan van der\u{a0}Berg"), (false, "Jan van der Berg")]
+        {
+            let runner = OneNameVar {
+                name_el: &name_el,
+                bump_name_count: 0,
+                demote_non_dropping_particle: DemoteNonDroppingParticle::DisplayAndSort,
+                initialize_with_hyphen: true,
+                nbsp_particles,
+                fmt: &fmt,
+            };
+            let built = runner.render_person_name(&pn, false);
+            assert_eq!(fmt.output(built, false), expected);
+        }
     }
 
     #[test]
@@ -2373,6 +2591,64 @@ mod phase3_names_tests {
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
             "Berg, Van der, +Smith | One … Three"
+        );
+    }
+
+    #[test]
+    fn et_al_use_last_keeps_at_most_et_al_min_minus_two_names() {
+        // citeproc-js `_imposeNameConstraints` (citeproc_commonjs.js:13051-13053): with
+        // `et-al-use-last`, `et-al-min="6" et-al-use-first="5"` keeps 4 names (not 5) before the
+        // ellipsis. Expected string follows the citeproc-js 1.4.63 output of the
+        // avocetta-journal-of-ornithology bibliography (`Abbott A., Bello T., Castro E.,
+        // Dimitrov I., … Young H.`).
+        let mut db = MockProcessor::new();
+        let mut r1 = Reference::empty("r1".into(), CslType::Book);
+        r1.name.insert(
+            NameVariable::Author,
+            vec![
+                person("One", "A."),
+                person("Two", "B."),
+                person("Three", "C."),
+                person("Four", "D."),
+                person("Five", "E."),
+                person("Six", "F."),
+                person("Seven", "G."),
+            ],
+        );
+        let mut r2 = Reference::empty("r2".into(), CslType::Book);
+        r2.name.insert(
+            NameVariable::Author,
+            vec![
+                person("One", "A."),
+                person("Two", "B."),
+                person("Three", "C."),
+                person("Four", "D."),
+                person("Five", "E."),
+            ],
+        );
+        db.insert_references(vec![r1, r2]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout delimiter=" | ">
+                  <names variable="author">
+                    <name form="short" et-al-min="6" et-al-use-first="5" et-al-use-last="true"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1"), Cite::basic("r2")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        // r1 has 7 names (>= 6): 4 names, ellipsis, last. r2 has 5 names (< 6): all names.
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "One, Two, Three, Four, … Seven | One, Two, Three, Four, Five"
         );
     }
 

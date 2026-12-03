@@ -30,6 +30,7 @@ where
         return self_node;
     }
 
+    let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
     for el in els {
         let child = el.intermediate(db, state, ctx, arena);
         let (ref ch_ir, ch_gv) = *arena.get(child).unwrap().get();
@@ -46,16 +47,25 @@ where
         // determined by collapsing a seq with no child nodes at all into IR::Rendered(None)
         //
         // keep this in sync with same bit in implementation of `ref_sequence` below
-        match ch_ir {
+        let rendered = match ch_ir {
             IR::Rendered(None) if !ch_gv.is_unresolved() => {
                 dropped_gv = dropped_gv.neighbour(ch_gv);
+                false
             }
             _ => {
                 self_node.append(child, arena);
+                true
             }
+        };
+        overall_gv = overall_gv.neighbour(ch_gv);
+        // Match citeproc-js (`CSL.Util.substituteStart`, citeproc_commonjs.js:19675-19710): the
+        // elements of a `<choose>` branch inside `<substitute>` are guarded one by one, so
+        // once one renders the rest are skipped.
+        if rendered && stop_after_first {
+            break;
         }
-        overall_gv = overall_gv.neighbour(ch_gv)
     }
+    state.name_override.leave_sequence(saved_guard);
 
     let ir = if self_node.children(arena).next().is_none() {
         IR::Rendered(None)
@@ -106,20 +116,27 @@ pub fn ref_sequence<'c>(
     let mut overall_gv = GroupVars::new();
     let fmting = formatting.unwrap_or_default();
 
+    let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
     for el in els {
         let (ch_ir, ch_gv) = el.ref_ir(db, ctx, state, fmting);
         // keep this in sync with same bit in implementation of `sequence` above
-        match &ch_ir {
+        let rendered = match &ch_ir {
             RefIR::Edge(None) if !ch_gv.is_unresolved() => {
                 // drop these, no need to keep dropped_gv as RefIR does not need to be mutated
                 // later so storing overall_gv is sufficient to know if it needs to be output.
+                false
             }
             _ => {
                 contents.push(ch_ir);
+                true
             }
-        }
+        };
         overall_gv = overall_gv.neighbour(ch_gv);
+        if rendered && stop_after_first {
+            break;
+        }
     }
+    state.name_override.leave_sequence(saved_guard);
 
     if !contents.iter().any(|x| !matches!(x, RefIR::Edge(None))) {
         (RefIR::Edge(None), overall_gv)
