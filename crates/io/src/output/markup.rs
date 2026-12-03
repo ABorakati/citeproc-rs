@@ -200,7 +200,16 @@ impl OutputFormat for Markup {
             self.fmt_vec(nodes.into_iter().nth(0).unwrap(), formatting)
         } else {
             let delim = self.plain(delimiter);
-            self.fmt_vec(nodes.join_many(&delim), formatting)
+            let mut joined = Vec::new();
+            for (ix, mut node) in nodes.into_iter().enumerate() {
+                if ix > 0 {
+                    let mut sep = delim.clone();
+                    move_punctuation::keep_delimiter_apart(&mut sep, &mut node);
+                    joined.extend(sep);
+                }
+                joined.extend(node);
+            }
+            self.fmt_vec(joined, formatting)
         }
     }
 

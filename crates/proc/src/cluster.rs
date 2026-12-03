@@ -135,6 +135,33 @@ pub fn built_cluster_before_output(
         .after_collapse_delimiter
         .as_opt_str()
         .is_some();
+    // The splice-delimiter replay below needs the names as rendered before `collapse_cites` cuts
+    // repeated ones, to know which cites had a `<names>` block at all.
+    let has_year_suffix_delimiter = style
+        .citation
+        .year_suffix_delimiter
+        .as_opt_str()
+        .map_or(false, |s| !s.is_empty());
+    let replay_splice = !has_explicit_after_collapse
+        && style.citation.collapse != Some(Collapse::CitationNumber)
+        && (style.citation.collapse.is_some()
+            || has_non_empty_cite_group
+            || has_year_suffix_delimiter);
+    let rendered_names_before_collapse: Option<Vec<Option<SmartString>>> = if replay_splice {
+        Some(
+            irs.iter()
+                .map(|cite| {
+                    let tree = cite.gen4.tree_ref();
+                    tree.first_names_block()
+                        .and_then(|node| tree.with_node(node).flatten(fmt, None))
+                        .map(|flat| fmt.output(flat, false))
+                        .filter(|s| !s.is_empty())
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
     if let Some(Some(collapse)) = style.citation.group_collapsing() {
         collapse_cites(&fmt, collapse, has_explicit_after_collapse, &mut irs);
     } else if has_explicit_after_collapse {
@@ -144,6 +171,15 @@ pub fn built_cluster_before_output(
         for cite in &mut irs {
             cite.own_delimiter = Some(DelimKind::AfterCollapse);
         }
+    }
+    if let Some(names) = &rendered_names_before_collapse {
+        replay_splice_delimiter(
+            names,
+            style.citation.collapse.is_some(),
+            has_non_empty_cite_group,
+            has_year_suffix_delimiter,
+            &mut irs,
+        );
     }
 
     // Cite capitalization
@@ -878,6 +914,83 @@ fn eval_element_have_collapsed<'a>(
     }
 }
 
+/// Replays the parts of citeproc-js's splice delimiter that `group_by_name` and `collapse_cites`
+/// do not model.
+///
+/// `CSL.getSpliceDelimiter` (citeproc_commonjs.js:7958-7973) is evaluated after each cite has
+/// rendered and picks the delimiter in front of it from state left behind by earlier cites:
+/// - `tmp.use_cite_group_delimiter` (:12317-12318, :12339-12340) is only touched by a cite that
+///   renders a `<names>` block (true when its names equal the previous cite's, false otherwise)
+///   and only when `cite-group-delimiter` is set, so a cite without names inherits it;
+/// - otherwise `tmp.have_collapsed` (:8467, cleared by `<text variable>` at :15566 and by a
+///   names block that is not cut at :12337) is still true for any style with `collapse`, and the
+///   delimiter is the default in-text `", "` (numeric styles keep the layout delimiter);
+/// - otherwise the delimiter stays whatever the cite's own rendering left in
+///   `tmp.splice_delimiter`: the layout delimiter (:8520), or `year-suffix-delimiter` when the
+///   cite's year-suffix ran as "first output" (:15474-15484, see
+///   `IrTreeRef::explicit_year_suffix_leaks_delimiter`).
+///
+/// The delimiter belongs to the preceding visible cite. Cites with names only take part in the
+/// last case; the other cases for them, and styles with an explicit `after-collapse-delimiter`,
+/// are handled by `group_by_name` / `collapse_cites`.
+fn replay_splice_delimiter<O: OutputFormat>(
+    rendered_names: &[Option<SmartString>],
+    has_collapse: bool,
+    has_cite_group_delimiter: bool,
+    has_year_suffix_delimiter: bool,
+    cites: &mut [CiteInCluster<O>],
+) {
+    let mut last_primary: Option<&SmartString> = None;
+    let mut use_cite_group_delimiter = false;
+    let mut prev_visible: Option<usize> = None;
+    for ix in 0..cites.len() {
+        let visible = cites[ix].destination != WhichStream::Nowhere;
+        let (authorless, have_collapsed) = match rendered_names.get(ix).and_then(|n| n.as_ref()) {
+            // The names comparison only runs when `collapse` or `cite-group-delimiter` is set
+            // (citeproc_commonjs.js:12281-12284).
+            Some(names) if has_collapse || has_cite_group_delimiter => {
+                if last_primary == Some(names) {
+                    use_cite_group_delimiter = has_cite_group_delimiter;
+                    (false, has_collapse)
+                } else {
+                    last_primary = Some(names);
+                    use_cite_group_delimiter = false;
+                    (false, false)
+                }
+            }
+            Some(_) => (false, false),
+            None => (true, has_collapse && !cites[ix].clears_have_collapsed),
+        };
+        if let (Some(prev), true) = (prev_visible, visible) {
+            let delim = if authorless && use_cite_group_delimiter {
+                Some(DelimKind::CiteGroup)
+            } else if authorless && have_collapsed && !cites[ix].renders_citation_number {
+                Some(DelimKind::DefaultCiteGroup)
+            } else if !use_cite_group_delimiter
+                && !have_collapsed
+                && has_year_suffix_delimiter
+                && cites[ix].gen4.tree_ref().explicit_year_suffix_leaks_delimiter()
+            {
+                Some(DelimKind::YearSuffixSplice)
+            } else {
+                None
+            };
+            // Cites joined into one numeric blob (a collapsed year-suffix or range) never reach
+            // the splice delimiter: `NumericBlob` successors supply the separator (queue.js).
+            let joined_as_blob = matches!(
+                cites[prev].own_delimiter,
+                Some(DelimKind::YearSuffix) | Some(DelimKind::Range)
+            );
+            if let (Some(delim), false) = (delim, joined_as_blob) {
+                cites[prev].own_delimiter = Some(delim);
+            }
+        }
+        if visible {
+            prev_visible = Some(ix);
+        }
+    }
+}
+
 pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
     fmt: &Markup,
     collapse: Option<Collapse>,
@@ -1125,7 +1238,9 @@ fn cite_ends_with_bare_numeric<O: OutputFormat>(cite: &CiteInCluster<O>, fmt: &M
     };
     let s = plain_fmt.output(flat, false);
     let last_tok = s
-        .rsplit(|c: char| c.is_whitespace() || matches!(c, '-' | '\u{2013}' | '.' | ':'))
+        .rsplit(|c: char| {
+            c.is_whitespace() || matches!(c, '-' | '\u{2011}' | '\u{2013}' | '.' | ':')
+        })
         .next()
         .unwrap_or("");
     !last_tok.is_empty() && last_tok.bytes().all(|b| b.is_ascii_digit())
@@ -2421,6 +2536,68 @@ mod phase4_cluster_sort_tests {
         assert_eq!(
             db_year_only.built_cluster(ClusterId::new(1)).as_str(),
             "(1965a,b)"
+        );
+    }
+
+    /// Pinned to citeproc-js 1.4.63 (`CSL.getSpliceDelimiter`, citeproc_commonjs.js:7958-7973):
+    /// a cite without a `<names>` block keeps `have_collapsed` (default `", "`) or
+    /// `use_cite_group_delimiter` (explicit `cite-group-delimiter`) from the cite before it, and a
+    /// year-suffix that is the first output of a nested group leaks `year-suffix-delimiter`.
+    #[test]
+    fn splice_delimiter_replay_matches_citeproc_js() {
+        fn run(attrs: &str, layout: &str, order: &[&str]) -> String {
+            let mut db = MockProcessor::new();
+            db.insert_references(vec![
+                ref_item("a1", vec![person("Smith", "A")], 2020, "T1"),
+                ref_item("a2", vec![person("Smith", "A")], 2021, "T2"),
+                ref_item("a3", vec![person("Smith", "A")], 2020, "T6"),
+                ref_item("n1", vec![], 2015, "T3"),
+                ref_item("b1", vec![person("Jones", "B")], 2019, "T4"),
+                ref_item("c1", vec![person("Zed", "B")], 2021, "T5"),
+                ref_item("z1", vec![person("Zed", "B")], 2019, "T7"),
+            ]);
+            db.set_style_text(&format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+                <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+                  <macro name="au"><names variable="author"><name form="short"/></names></macro>
+                  <macro name="yr"><date variable="issued"><date-part name="year"/></date></macro>
+                  <citation {attrs}>
+                    <layout prefix="(" suffix=")" delimiter="; ">{layout}</layout>
+                  </citation>
+                </style>"#
+            ));
+            db.init_clusters(vec![(
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                order.iter().map(|id| Cite::basic(*id)).collect(),
+            )]);
+            db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+            db.built_cluster(ClusterId::new(1)).to_string()
+        }
+        let plain = r#"<group delimiter=", "><text macro="au"/><text macro="yr"/></group>"#;
+        // authorless cite after a collapsed run: default in-text ", "
+        assert_eq!(
+            run(r#"collapse="year""#, plain, &["a1", "a2", "n1", "z1"]),
+            "(Smith, 2020, 2021, 2015; Zed, 2019)"
+        );
+        // authorless cite after a cite group: the explicit cite-group-delimiter
+        assert_eq!(
+            run(r#"cite-group-delimiter=" | ""#, plain, &["a1", "a2", "n1", "z1"]),
+            "(Smith, 2020 | Smith, 2021 | 2015; Zed, 2019)"
+        );
+        // year-suffix as the first output of a nested group: `year-suffix-delimiter` leaks in
+        // front of the cite, whereas a flatter group does not.
+        let nested = r#"<group delimiter=", "><group><group delimiter=" "><text macro="au"/><text macro="yr"/></group><text variable="year-suffix"/></group></group>"#;
+        let flat = r#"<group delimiter=", "><group delimiter=" "><text macro="au"/><text macro="yr"/></group><text variable="year-suffix"/></group>"#;
+        let attrs =
+            r#"collapse="year-suffix" year-suffix-delimiter="|" disambiguate-add-year-suffix="true""#;
+        assert_eq!(
+            run(attrs, nested, &["b1", "a1", "a3", "c1"]),
+            "(Jones 2019|Smith 2020a|b; Zed 2021)"
+        );
+        assert_eq!(
+            run(attrs, flat, &["b1", "a1", "a3", "c1"]),
+            "(Jones 2019; Smith 2020, a|b; Zed 2021)"
         );
     }
 

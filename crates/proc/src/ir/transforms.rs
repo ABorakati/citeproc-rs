@@ -415,6 +415,87 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
         // }
         Some((self.find_first_year()?, self.find_year_suffix()?))
     }
+
+    /// citeproc-js leaks `year-suffix-delimiter` into the delimiter in front of a cite when its
+    /// `<text variable="year-suffix"/>` runs while some enclosing `<group>` has not had any
+    /// output yet (`firstoutput`, citeproc_commonjs.js:15474-15484, which assigns
+    /// `tmp.splice_delimiter`). The group stack at that point holds the `<group>`s from the
+    /// layout down to the year-suffix; the innermost one already counts as successful, the
+    /// layout level is never looked at, and an outer group only gains success once an earlier
+    /// variable or an earlier child group closed with output. Macros and `<choose>` branches
+    /// are transparent: their output counts towards the enclosing group.
+    ///
+    /// Returns true if the first rendered explicit year-suffix sits inside two or more nested
+    /// groups and any of the outer ones has no earlier output.
+    pub fn explicit_year_suffix_leaks_delimiter(&self) -> bool {
+        fn find_path<O: OutputFormat>(tree: IrTreeRef<'_, O>, out: &mut Vec<NodeId>) -> bool {
+            let Some(node) = tree.get_node() else {
+                return false;
+            };
+            match &node.get().0 {
+                IR::YearSuffix(YearSuffix {
+                    hook: YearSuffixHook::Explicit(_),
+                    ..
+                }) if !tree.is_empty() => {
+                    out.push(tree.node);
+                    true
+                }
+                IR::Seq(_) | IR::ConditionalDisamb(_) | IR::Substitute => {
+                    out.push(tree.node);
+                    for child in tree.children() {
+                        if find_path(child, out) {
+                            return true;
+                        }
+                    }
+                    out.pop();
+                    false
+                }
+                _ => false,
+            }
+        }
+        fn has_output<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool {
+            match tree.get_node().map(|n| &n.get().0) {
+                Some(IR::Rendered(Some(_))) => true,
+                Some(IR::Name(_)) | Some(IR::YearSuffix(_)) => !tree.is_empty(),
+                Some(IR::Seq(_)) | Some(IR::ConditionalDisamb(_)) | Some(IR::Substitute) => {
+                    tree.children().any(|c| has_output(c))
+                }
+                _ => false,
+            }
+        }
+        let mut path = Vec::new();
+        if !find_path(*self, &mut path) {
+            return false;
+        }
+        let is_group = |id: NodeId| {
+            matches!(
+                self.arena.get(id).map(|n| &n.get().0),
+                Some(IR::Seq(seq)) if seq.is_implicit_conditional() && !seq.is_macro
+            )
+        };
+        // Output before the path child, per enclosing `<group>` (transparent nodes are folded
+        // into the group above them).
+        let mut groups: Vec<bool> = Vec::new();
+        for pair in path.windows(2) {
+            let (parent, child) = (pair[0], pair[1]);
+            if is_group(parent) {
+                groups.push(false);
+            }
+            let before = self
+                .with_node(parent)
+                .children()
+                .take_while(|c| c.node != child)
+                .any(|c| has_output(c));
+            if before {
+                if let Some(last) = groups.last_mut() {
+                    *last = true;
+                }
+            }
+        }
+        // The innermost group never counts: it is the one the year-suffix itself is in.
+        groups.pop();
+        groups.iter().any(|filled| !filled)
+    }
 }
 
 impl<O: OutputFormat> IrTree<O> {

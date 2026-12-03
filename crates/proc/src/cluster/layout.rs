@@ -258,6 +258,8 @@ pub(crate) struct LayoutDelimiters<'a> {
     pub cite_group: Cow<'a, str>,
     pub default_cite_group: Cow<'a, str>,
     pub year_suffix: Cow<'a, str>,
+    /// Only the explicit, non-empty `year-suffix-delimiter` (see `DelimKind::YearSuffixSplice`).
+    pub year_suffix_splice: Cow<'a, str>,
     pub after_collapse: Cow<'a, str>,
     pub layout_delim: Cow<'a, str>,
     pub affixes: Option<Cow<'a, Affixes>>,
@@ -273,6 +275,9 @@ pub(crate) enum DelimKind {
     DefaultCiteGroup,
     AfterCollapse,
     YearSuffix,
+    /// `year-suffix-delimiter` as left in citeproc-js's `tmp.splice_delimiter` by a cite whose
+    /// year-suffix rendered as "first output" (citeproc_commonjs.js:15481-15484).
+    YearSuffixSplice,
     Range,
     And,
 }
@@ -303,6 +308,7 @@ impl<'a> LayoutDelimiters<'a> {
             DelimKind::DefaultCiteGroup => self.default_cite_group.as_ref(),
             DelimKind::AfterCollapse => self.after_collapse.as_ref(),
             DelimKind::YearSuffix => self.year_suffix.as_ref(),
+            DelimKind::YearSuffixSplice => self.year_suffix_splice.as_ref(),
             DelimKind::Layout => self.layout_delim.as_ref(),
             DelimKind::Range => "\u{2013}",
             // should not have to observe None here, simply don't write any Ands until you are sure
@@ -331,6 +337,8 @@ impl<'a> LayoutDelimiters<'a> {
         // Per citeproc-js (`node_datepart.js:287-293`, `node_text.js:115-131`):
         // year-suffix `successor_prefix` uses explicit non-empty `cite-group-delimiter` first,
         // then explicit non-empty `year-suffix-delimiter`, then `layout/@delimiter`.
+        let year_suffix_splice = decode_non_empty(citation.year_suffix_delimiter.as_opt_str())
+            .unwrap_or(Cow::Borrowed(""));
         let year_suffix = explicit_cite_group
             .or_else(|| decode_non_empty(citation.year_suffix_delimiter.as_opt_str()))
             .or_else(|| layout_opt.clone())
@@ -345,6 +353,7 @@ impl<'a> LayoutDelimiters<'a> {
             cite_group,
             default_cite_group,
             year_suffix,
+            year_suffix_splice,
             after_collapse,
             layout_delim,
             affixes,
@@ -387,6 +396,7 @@ impl<'a> LayoutDelimiters<'a> {
                 cite_group,
                 default_cite_group: citation.default_cite_group,
                 year_suffix: citation.year_suffix,
+                year_suffix_splice: citation.year_suffix_splice,
                 after_collapse,
                 layout_delim,
                 affixes,
