@@ -320,9 +320,15 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         };
         let b = fmt.ingest(&string, &options);
         let b = fmt.with_format(b, strip_non_romanesque_font_style(&string, number.formatting));
+        let in_bib = self.ctx.in_bibliography();
+        let numeric_blob = renders_numeric_blob(number.variable, val, false, in_bib);
+        let b = if numeric_blob { fmt.numeric_blob(b) } else { b };
         let decoded_af = decode_affixes(number.affixes.as_ref());
-        let b = fmt.affixed_quoted(b, decoded_af.as_deref(), self.quotes_if(quotes));
-        fmt.with_display(b, number.display, self.ctx.in_bibliography())
+        let mut b = fmt.affixed_quoted(b, decoded_af.as_deref(), self.quotes_if(quotes));
+        if numeric_blob && !quotes {
+            own_suffix_slot(fmt, &mut b, decoded_af.as_deref());
+        }
+        fmt.with_display(b, number.display, in_bib)
     }
 
     /// `text-case="title"` and `"sentence"` are only gated on English for item variables
@@ -368,7 +374,14 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         } else if let Some(js) = self.js_number_ranges(variable, val) {
             self.text_variable(text, StandardVariable::Number(variable), &js)
         } else {
-            self.text_variable(text, StandardVariable::Number(variable), val.verbatim())
+            let numeric_blob =
+                renders_numeric_blob(variable, val, true, self.ctx.in_bibliography());
+            self.text_variable_inner(
+                text,
+                StandardVariable::Number(variable),
+                val.verbatim(),
+                numeric_blob,
+            )
         }
     }
 
@@ -377,6 +390,16 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         text: &TextElement,
         var: StandardVariable,
         value: &str,
+    ) -> O::Build {
+        self.text_variable_inner(text, var, value, false)
+    }
+
+    fn text_variable_inner(
+        &self,
+        text: &TextElement,
+        var: StandardVariable,
+        value: &str,
+        numeric_blob: bool,
     ) -> O::Build {
         let options = IngestOptions {
             replace_hyphens: match var {
@@ -395,7 +418,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             StandardVariable::Ordinary(v) => Some(v),
             StandardVariable::Number(_) => None,
         };
-        self.render_text_el(value, text, &options, hyper)
+        self.render_text_el(value, text, &options, hyper, numeric_blob)
     }
 
     pub fn text_custom_variable(&self, text: &TextElement, value: &str) -> O::Build {
@@ -407,7 +430,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             locale: self.ctx.effective_locale(),
             ..Default::default()
         };
-        self.render_text_el(value, text, &options, None)
+        self.render_text_el(value, text, &options, None, false)
     }
 
     pub fn text_value(&self, text: &TextElement, value: &str) -> Option<O::Build> {
@@ -424,7 +447,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             locale,
             ..Default::default()
         };
-        Some(self.render_text_el(decoded.as_ref(), text, &options, None))
+        Some(self.render_text_el(decoded.as_ref(), text, &options, None, false))
     }
 
     pub fn text_term(
@@ -448,7 +471,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     locale: eff_locale,
                     ..Default::default()
                 };
-                self.render_text_el(decoded.as_ref(), text, &options, None)
+                self.render_text_el(decoded.as_ref(), text, &options, None, false)
             })
     }
 
@@ -474,7 +497,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     locale: eff_locale,
                     ..Default::default()
                 };
-                self.render_text_el(decoded.as_ref(), text, &options, None)
+                self.render_text_el(decoded.as_ref(), text, &options, None, false)
             })
     }
 
@@ -520,6 +543,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         text: &TextElement,
         options: &IngestOptions,
         hyper: Option<Variable>,
+        numeric_blob: bool,
     ) -> O::Build {
         let fmt = self.fmt();
         let decoded_af = decode_affixes(text.affixes.as_ref());
@@ -530,7 +554,13 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         let (mut b, fixed_af) = self.try_link(string, options, hyper, affixes, has_inner_decor);
         affixes = fixed_af.as_ref().or(affixes);
         b = fmt.with_format(b, eff_formatting);
+        if numeric_blob {
+            b = fmt.numeric_blob(b);
+        }
         b = fmt.affixed_quoted(b, affixes, self.quotes_if(text.quotes));
+        if numeric_blob && !text.quotes {
+            own_suffix_slot(fmt, &mut b, affixes);
+        }
         fmt.with_display(b, text.display, self.ctx.in_bibliography())
     }
 
@@ -742,6 +772,62 @@ pub(crate) fn strip_non_romanesque_font_style(
     Some(f)
 }
 
+/// Gives a number chain the slot of its own suffix when the element has none, so that the
+/// suffixes that follow belong to its ancestors (`move_punctuation::join_numeric_chain` tells a
+/// `CSL.NumericBlob`'s own suffix from its parents' by position). An empty suffix renders nothing.
+fn own_suffix_slot<O: OutputFormat>(fmt: &O, b: &mut O::Build, affixes: Option<&Affixes>) {
+    if affixes.map_or(true, |a| a.suffix.is_empty()) {
+        fmt.append_suffix(b, "");
+    }
+}
+
+/// Whether citeproc-js renders `val` of `var` as a `CSL.NumericBlob` with a numeric `num` at its
+/// end: `processNumber` and `CSL.Util.outputNumericField` make one for a last part that is
+/// collapsible and matches `^[1-9][0-9]*$` (citeproc_commonjs.js:20921-20926, collapsible at
+/// :20396-20404). A `cs:text` sends only these variables there (:15618-15647); a `cs:number`
+/// sends all of them (:15204). `citation-number` is always a `CSL.NumericBlob`
+/// (`CSL.Node.text`, :15434); it is marked only in the bibliography, because the citation
+/// collapses it with its own code.
+fn renders_numeric_blob(
+    var: NumberVariable,
+    val: &NumericValue<'_>,
+    is_text: bool,
+    in_bib: bool,
+) -> bool {
+    let numeric_field = match var {
+        NumberVariable::CitationNumber => in_bib,
+        NumberVariable::Page
+        | NumberVariable::PageFirst
+        | NumberVariable::ChapterNumber
+        | NumberVariable::CollectionNumber
+        | NumberVariable::Edition
+        | NumberVariable::Issue
+        | NumberVariable::Number
+        | NumberVariable::NumberOfPages
+        | NumberVariable::NumberOfVolumes
+        | NumberVariable::Volume
+        | NumberVariable::Locator
+        | NumberVariable::LocatorExtra
+        | NumberVariable::FirstReferenceNoteNumber
+        | NumberVariable::FirstContainerReferenceNoteNumber => true,
+        _ => !is_text,
+    };
+    if !numeric_field {
+        return false;
+    }
+    match val {
+        NumericValue::Tokens(verbatim, tokens, true) => {
+            matches!(tokens.last(), Some(NumericToken::Num(_)))
+                && verbatim
+                    .trim_end()
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .map_or(false, |digits| !digits.is_empty() && !digits.starts_with('0'))
+        }
+        _ => false,
+    }
+}
+
 /// Decode double-escaped numeric XML character references (`&#160;`, `&#x00A0;`,
 /// `&#8211;`, `&#8212;`, etc.) in CSL style-sourced strings (delimiters, affixes,
 /// literal values, terms), matching `citeproc-js` (`xmljson.js:563-576`), which
@@ -814,6 +900,88 @@ mod phase4_renderer_tests {
     use citeproc_io::{Cite, Name, NumberLike, PersonName, Reference};
     use csl::{CslType, NameVariable, NumberVariable, Variable};
     use std::sync::Arc;
+
+    fn render_volume(volume: &str, volume_suffix: &str) -> String {
+        let mut db = MockProcessor::new();
+        let mut art = Reference::empty("a1".into(), CslType::ArticleJournal);
+        art.number
+            .insert(NumberVariable::Volume, NumberLike::Str(volume.into()));
+        db.insert_references(vec![art]);
+        db.set_style_text(&format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <group suffix=".">
+                    <group delimiter=" ">
+                      <group>
+                        <text variable="volume" font-weight="bold" suffix="{}"/>
+                      </group>
+                      <text variable="page"/>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+            volume_suffix
+        ));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        db.built_cluster(ClusterId::new(1)).as_str().to_owned()
+    }
+
+    /// citeproc-js never merges a parent's suffix into a child that ends in a number
+    /// (`downward()`, `blobEndsInNumber`, citeproc_commonjs.js:6193). The style is the
+    /// `locators` macro of acta-ophthalmologica; citeproc-js 1.4.63 renders its styles-repo job
+    /// (volume 8, no page) as `Monthly Review of Examples <b>8</b>:.`.
+    #[test]
+    fn suffix_does_not_merge_into_a_number() {
+        assert_eq!(render_volume("8", ":"), "<b>8</b>:.");
+        // A repeated mark is still dropped (`matchLastChar`, :6222-6224).
+        assert_eq!(render_volume("8", "."), "<b>8</b>.");
+        // `8a` is no `CSL.NumericBlob` (:20921-20926), so the marks merge as elsewhere.
+        assert_eq!(render_volume("8a", ":"), "<b>8a</b>:");
+    }
+
+    /// citeproc-js never merges a prefix with the prefix of the first child under it
+    /// (`upward()`, citeproc_commonjs.js:6047-6052). The group is from acta-physiologica, which
+    /// citeproc-js 1.4.63 renders for its styles-repo newspaper item (page `A4`, no volume) as
+    /// `The Daily Example. 2023;:A4.`.
+    #[test]
+    fn prefix_does_not_merge_with_first_child_prefix() {
+        let mut db = MockProcessor::new();
+        let mut art = Reference::empty("a1".into(), CslType::ArticleNewspaper);
+        art.number
+            .insert(NumberVariable::Page, NumberLike::Str("A4".into()));
+        db.insert_references(vec![art]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <group suffix=".">
+                    <group prefix=";">
+                      <text variable="volume" font-weight="normal"/>
+                      <text variable="issue" prefix="(" suffix=")"/>
+                      <text variable="page" prefix=":"/>
+                    </group>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), ";:A4.");
+    }
 
     #[test]
     fn label_locator_in_page_group_renders_default_page_term() {

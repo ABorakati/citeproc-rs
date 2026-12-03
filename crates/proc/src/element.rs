@@ -239,6 +239,7 @@ where
                                 locale: renderer.effective_locale(),
                                 strip_periods: text.strip_periods,
                                 should_inherit_delim: false,
+                                is_macro: true,
                                 ..Default::default()
                             }),
                         );
