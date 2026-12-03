@@ -9,13 +9,6 @@ flipflop_ItalicsSimple.txt
 # command-terminator, it uses a single space. That includes the '\uc0\u160 '.
 bugreports_NonBreakingSpaceJoinFail.txt
 
-# The issue variable is not mentioned in the spec as needing its hyphens replaced.
-# The underlying problem is that cs:number is dramatically underused, mostly
-# because you have to remember whether or not each variable is a number
-# variable in order to use it. Not clear what direction to go on that yet either,
-# but for now, this hyphen can stay a hyphen.
-fullstyles_ABdNT.txt
-
 # locator parsing is not yet implemented
 locator_TrickyEntryForPlurals.txt
 

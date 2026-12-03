@@ -445,4 +445,54 @@ mod wave2b_tests {
         )]);
         assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "multi");
     }
+
+    /// citeproc-js 1.4.63 parity corpus: report number `2022-4-7890` renders as `2022-4–7890`
+    /// through `<text variable="number"/>` (e.g. academy-of-management-perspectives) and
+    /// `<number variable="number"/>` (e.g. bioscience). A legal_case `number` keeps its
+    /// hyphens (`citeproc_commonjs.js:20726-20728`).
+    #[test]
+    fn number_hyphen_chain_puts_the_range_on_the_last_pair() {
+        let mut db = MockProcessor::new();
+        let mut report = Reference::empty("r1".into(), CslType::Report);
+        report
+            .number
+            .insert(NumberVariable::Number, NumberLike::Str("2022-4-7890".into()));
+        let mut case = Reference::empty("r2".into(), CslType::LegalCase);
+        case.number
+            .insert(NumberVariable::Number, NumberLike::Str("2022-4-7890".into()));
+        db.insert_references(vec![report, case]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+              <citation>
+                <layout>
+                  <group delimiter=" | ">
+                    <text variable="number"/>
+                    <number variable="number"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("r1")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::InText(2),
+                vec![Cite::basic("r2")],
+            ),
+        ]);
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "2022-4\u{2013}7890 | 2022-4\u{2013}7890"
+        );
+        assert!(db
+            .built_cluster(ClusterId::new(2))
+            .as_str()
+            .starts_with("2022-4-7890 | "));
+    }
 }

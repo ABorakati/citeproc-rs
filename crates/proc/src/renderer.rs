@@ -188,6 +188,26 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         })
     }
 
+    /// citeproc-js range handling for the number variables without page-range handling of
+    /// their own; see [`crate::number::js_fix_ranges`].
+    fn js_number_ranges(
+        &self,
+        variable: NumberVariable,
+        val: &NumericValue<'_>,
+    ) -> Option<SmartString> {
+        // `processNumber` (`citeproc_commonjs.js:20726-20728`) escapes every hyphen of a
+        // legal_case `number`, so none of them starts a range.
+        if variable == NumberVariable::Number && self.ctx.csl_type() == CslType::LegalCase {
+            return None;
+        }
+        crate::number::js_fix_ranges(
+            val.verbatim(),
+            self.ctx.locale(),
+            variable,
+            self.ctx.style().page_range_format.is_some(),
+        )
+    }
+
     /// The spec is slightly impractical to implement:
     ///
     /// > Number variables rendered within the macro with cs:number and date variables are treated
@@ -264,8 +284,14 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         } else {
             None
         };
+        let js_ranges = || match number.form {
+            NumericForm::Numeric => self.js_number_ranges(number.variable, val),
+            _ => None,
+        };
         let string = if let Some(emb) = embedded {
             emb
+        } else if let Some(js) = js_ranges() {
+            js
         } else if let NumericValue::Tokens(_s, ts, true) = val {
             match number.form {
                 NumericForm::Roman if roman_representable(&val) => {
@@ -339,6 +365,8 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 display: text.display,
             };
             self.number_inner(&number, val, text.quotes, text.strip_periods)
+        } else if let Some(js) = self.js_number_ranges(variable, val) {
+            self.text_variable(text, StandardVariable::Number(variable), &js)
         } else {
             self.text_variable(text, StandardVariable::Number(variable), val.verbatim())
         }
