@@ -125,8 +125,13 @@ impl GetAttribute for Lang {
 #[test]
 fn test_inline_iter() {
     let de_at = Lang::Iso(IsoLang::Deutsch, Some(IsoCountry::AT));
+    let de_de = Lang::Iso(IsoLang::Deutsch, Some(IsoCountry::DE));
     let de = Lang::Iso(IsoLang::Deutsch, None);
-    assert_eq!(de_at.inline_iter().collect::<Vec<_>>(), &[de_at, de]);
+    assert_eq!(
+        de_at.inline_iter().collect::<Vec<_>>(),
+        &[de_at, de_de.clone(), de.clone()]
+    );
+    assert_eq!(de_de.inline_iter().collect::<Vec<_>>(), &[de_de, de]);
 }
 
 #[test]
@@ -361,15 +366,23 @@ impl Iterator for FileIter {
     }
 }
 
+/// `localeConfigure` (JS:9351-9356) applies the style's `<locale>` elements for `""`, the bare
+/// language, the base dialect of the language (`CSL.LANG_BASES`) and the language itself, each
+/// over the one before. This is the same order, most specific first.
 impl Iterator for InlineIter {
     type Item = Lang;
     fn next(&mut self) -> Option<Lang> {
         use self::Lang::*;
-        let next = self.current.as_ref().and_then(|curr| match curr {
-            Iso(lang, Some(_)) => Some(Iso(lang.clone(), None)),
+        let curr = self.current.take()?;
+        self.current = match &curr {
+            Iso(lang, Some(country)) => match primary_dialect_country(lang) {
+                // the base dialect comes after the dialect and before the bare language
+                Some(Some(primary)) if primary != *country => Some(Iso(lang.clone(), Some(primary))),
+                _ => Some(Iso(lang.clone(), None)),
+            },
             _ => None,
-        });
-        mem::replace(&mut self.current, next)
+        };
+        Some(curr)
     }
 }
 

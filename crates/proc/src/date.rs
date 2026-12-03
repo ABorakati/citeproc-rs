@@ -10,8 +10,6 @@ use crate::number::render_ordinal;
 use citeproc_io::{lazy, Date, DateOrRange};
 use csl::terms::*;
 use csl::LocaleDate;
-#[cfg(test)]
-use csl::RangeDelimiter;
 use csl::{
     BodyDate, DatePart, DatePartForm, DateParts, DateVariable, DayForm, IndependentDate, Locale,
     LocalizedDate, MonthForm, NumberVariable, SortKey, YearForm,
@@ -19,7 +17,6 @@ use csl::{
 #[cfg(test)]
 use pretty_assertions::assert_eq;
 use std::fmt::Write;
-use std::mem;
 
 #[derive(Debug)]
 enum Either<O: OutputFormat> {
@@ -224,116 +221,128 @@ struct GenericDateBits<'a> {
     locale: &'a Locale,
 }
 
-struct PartBuilder<'a, O: OutputFormat> {
-    bits: GenericDateBits<'a>,
-    acc: PartAccumulator<O>,
+/// A child of a date level before it becomes a blob. The variants are the queue calls of
+/// `CSL.Node.date` and `CSL.Node["date-part"]` (citeproc_commonjs.js:9890-10370), so the blobs
+/// they make are the tree citeproc-js builds.
+enum Piece<'a> {
+    /// `append(value, <date-part token>)` (JS:10296): a leaf with the strings of the part.
+    /// `clear_prefix` and `clear_suffix` are `blob.strings.prefix = ""` (JS:10230, 10279) and
+    /// `blob.strings.suffix = ""` (JS:10240).
+    Leaf {
+        text: SmartString,
+        part: &'a DatePart,
+        clear_prefix: bool,
+        clear_suffix: bool,
+    },
+    /// `append(string)` with the empty token: the era terms (JS:10301-10305) and the range
+    /// delimiter (JS:10244-10246).
+    Bare(SmartString),
+    /// A level: `openLevel("empty")` (JS:10188), or, with `date_token`, the level of the
+    /// `dateput` queue (JS:9901, 10255), which has the delimiter and the decorations of the
+    /// cs:date token (`cloneToken`, JS:9898).
+    Level {
+        children: Vec<Piece<'a>>,
+        date_token: bool,
+    },
 }
 
-enum PartAccumulator<O: OutputFormat> {
-    Builds(Vec<O::Build>),
-    Seq(NodeId),
+/// A child of the `date` level.
+enum Top<'a> {
+    Plain(Piece<'a>),
+    /// The level of the year part: the node that year-suffix collapsing looks for.
+    Year(Piece<'a>),
+    /// The year-suffix `NumericBlob`, which takes the strings of the year part (JS:10341).
+    YearSuffix(&'a DatePart),
 }
 
-impl<'a, O: OutputFormat> PartBuilder<'a, O> {
-    fn new(bits: GenericDateBits<'a>, len_hint: usize) -> Self {
-        PartBuilder {
-            bits,
-            acc: PartAccumulator::Builds(Vec::with_capacity(len_hint)),
+/// What a date part renders for one date: the text and the `ad`/`bc` term that follows it
+/// (JS:10146-10163).
+struct DpText {
+    text: SmartString,
+    era: Option<SmartString>,
+}
+
+struct PieceEnv<'e, O: OutputFormat> {
+    fmt: &'e O,
+    is_english: bool,
+    locale: Option<csl::Atom>,
+    macro_strip_periods: bool,
+    /// The delimiter of the cs:date token.
+    delimiter: SmartString,
+    /// The delimiter and the decorations of `state.tmp.date_token`, the token of the cs:date
+    /// that citeproc-js built last (JS:9898); the `dateput` levels of a range have them.
+    token_delimiter: SmartString,
+    token_formatting: Option<Formatting>,
+}
+
+impl<'e, O: OutputFormat> PieceEnv<'e, O> {
+    /// `Queue.append(string, token)` for a date-part token: the strings of the token (prefix,
+    /// suffix, decorations, text-case) sit on one blob (JS:5242-5386).
+    fn leaf(
+        &self,
+        text: &str,
+        part: &DatePart,
+        clear_prefix: bool,
+        clear_suffix: bool,
+    ) -> O::Build {
+        let options = IngestOptions {
+            text_case: part.text_case.unwrap_or_default(),
+            is_english: self.is_english,
+            locale: self.locale.clone(),
+            ..Default::default()
+        };
+        let built = self.fmt.ingest(text, &options);
+        let formatting = crate::renderer::strip_non_romanesque_font_style(text, part.formatting);
+        let built = self.fmt.with_format(built, formatting);
+        let mut affixes = part.affixes.clone();
+        if let Some(aff) = affixes.as_mut() {
+            if clear_prefix {
+                aff.prefix = "".into();
+            }
+            if clear_suffix {
+                aff.suffix = "".into();
+            }
         }
+        let decoded = crate::renderer::decode_affixes(affixes.as_ref());
+        self.fmt.affixed(built, decoded.as_deref())
     }
 
-    fn upgrade(&mut self, arena: &mut IrArena<O>) {
-        let PartBuilder {
-            ref mut acc,
-            ref mut bits,
-        } = self;
-        *acc = match acc {
-            PartAccumulator::Builds(ref mut vec) => {
-                let vec = mem::replace(vec, Vec::new());
-                let seq_node = arena.new_node((
-                    IR::Seq(IrSeq {
-                        formatting: bits.overall_formatting,
-                        affixes: bits.overall_affixes.clone(),
-                        text_case: bits.overall_text_case,
-                        is_english: bits.is_english,
-                        locale: bits.effective_locale.clone(),
-                        display: bits.display,
-                        ..Default::default()
-                    }),
-                    GroupVars::Important,
-                ));
-                for built in vec {
-                    let node = arena.new_node((
-                        IR::Rendered(Some(CiteEdgeData::Output(built))),
-                        GroupVars::Important,
-                    ));
-                    seq_node.append(node, arena);
-                }
-                PartAccumulator::Seq(seq_node)
-            }
-            _ => return,
-        }
+    /// `Queue.append(string)` without a token.
+    fn bare(&self, text: &str) -> O::Build {
+        let text: SmartString = if self.macro_strip_periods {
+            strip_periods_not_before_lower(text.into())
+        } else {
+            text.into()
+        };
+        let options = IngestOptions {
+            is_english: self.is_english,
+            locale: self.locale.clone(),
+            ..Default::default()
+        };
+        self.fmt.ingest(&text, &options)
     }
 
-    fn push_either(&mut self, arena: &mut IrArena<O>, either: Either<O>) {
-        match either {
-            Either::Ir(ir) => {
-                self.upgrade(arena);
-                match &mut self.acc {
-                    PartAccumulator::Seq(ref mut seq) => {
-                        seq.append(ir, arena);
-                    }
-                    _ => unreachable!(),
+    fn build(&self, piece: &Piece<'_>) -> O::Build {
+        match piece {
+            Piece::Leaf {
+                text,
+                part,
+                clear_prefix,
+                clear_suffix,
+            } => self.leaf(text, part, *clear_prefix, *clear_suffix),
+            Piece::Bare(text) => self.bare(text),
+            Piece::Level {
+                children,
+                date_token,
+            } => {
+                let kids: Vec<O::Build> = children.iter().map(|c| self.build(c)).collect();
+                if *date_token {
+                    self.fmt
+                        .group(kids, &self.token_delimiter, self.token_formatting)
+                } else {
+                    self.fmt.group(kids, "", None)
                 }
             }
-            Either::Build(Some(built)) => match &mut self.acc {
-                PartAccumulator::Builds(ref mut vec) => {
-                    vec.push(built);
-                }
-                PartAccumulator::Seq(seq_node) => seq_node.append(
-                    arena.new_node((
-                        IR::Rendered(Some(CiteEdgeData::Output(built))),
-                        GroupVars::Important,
-                    )),
-                    arena,
-                ),
-            },
-            Either::Build(None) => {}
-        }
-    }
-
-    pub fn into_either(self, fmt: &O) -> Either<O> {
-        let PartBuilder { bits, acc } = self;
-        match acc {
-            PartAccumulator::Builds(each) => {
-                if each.is_empty() {
-                    return Either::Build(None);
-                }
-                let mut inner = fmt.group(each, "", bits.overall_formatting);
-                if bits.overall_text_case != TextCase::None {
-                    let options = IngestOptions {
-                        text_case: bits.overall_text_case,
-                        is_english: bits.is_english,
-                        locale: bits.effective_locale.clone(),
-                        ..Default::default()
-                    };
-                    fmt.apply_text_case(&mut inner, &options);
-                }
-                let decoded_af = crate::renderer::decode_affixes(bits.overall_affixes.as_ref());
-                // As for a group (`IrSeq::flatten_seq`): `upward()` moves one trailing space of the
-                // last part's suffix up to the date's suffix (citeproc_commonjs.js:6054-6064).
-                let decorated = bits
-                    .overall_formatting
-                    .map_or(false, |f| f != csl::Formatting::default());
-                let suffix_first = decoded_af
-                    .as_deref()
-                    .and_then(|a| a.suffix.chars().next());
-                fmt.upward_last_space(&mut inner, decorated, suffix_first);
-                let built = fmt.affixed_group(inner, decoded_af.as_deref(), None, decorated);
-                let built = fmt.with_display(built, bits.display, true);
-                Either::Build(Some(built))
-            }
-            PartAccumulator::Seq(seq) => Either::Ir(seq),
         }
     }
 }
@@ -353,6 +362,81 @@ impl<'a> GenericDateBits<'a> {
             locale,
         }
     }
+}
+
+/// The cs:date that citeproc-js builds last: `state.tmp.date_token` (JS:9898) and the `dateput`
+/// queue (JS:9901) are set whenever a cs:date is built, and the range code reads them at render
+/// time (JS:10255). The areas are built in the order citation, bibliography (JS:3901-3907), the
+/// sort of an area before its layout. A macro is expanded in place the first time a layout
+/// uses it (`getMacroTarget`, JS:3009-3017), and again for every use as a sort key
+/// (`build.extension`, JS:3011).
+fn last_built_date(style: &csl::Style) -> Option<&BodyDate> {
+    use csl::{Element, TextSource};
+    struct Walk<'s> {
+        style: &'s csl::Style,
+        built: fnv::FnvHashSet<&'s str>,
+        stack: Vec<&'s str>,
+        last: Option<&'s BodyDate>,
+    }
+    impl<'s> Walk<'s> {
+        fn elements(&mut self, elements: &'s [Element], extension: bool) {
+            for el in elements {
+                match el {
+                    Element::Date(date) => self.last = Some(&**date),
+                    Element::Group(group) => self.elements(&group.elements, extension),
+                    Element::Choose(choose) => {
+                        let csl::Choose(first, rest, last) = &**choose;
+                        for branch in std::iter::once(first).chain(rest.iter()) {
+                            self.elements(&branch.1, extension);
+                        }
+                        self.elements(&last.0, extension);
+                    }
+                    Element::Names(names) => {
+                        if let Some(substitute) = &names.substitute {
+                            self.elements(&substitute.0, extension);
+                        }
+                    }
+                    Element::Text(text) => {
+                        if let TextSource::Macro(name) = &text.source {
+                            self.macro_body(name, extension);
+                        }
+                    }
+                    Element::Label(_) | Element::Number(_) => {}
+                }
+            }
+        }
+        fn macro_body(&mut self, name: &'s str, extension: bool) {
+            if self.stack.contains(&name) || (!extension && !self.built.insert(name)) {
+                return;
+            }
+            if let Some(body) = self.style.macros.get(name) {
+                self.stack.push(name);
+                self.elements(body, extension);
+                self.stack.pop();
+            }
+        }
+        fn area(&mut self, sort: Option<&'s csl::Sort>, layout: &'s csl::Layout) {
+            if let Some(sort) = sort {
+                for key in &sort.keys {
+                    if let csl::SortSource::Macro(name) = &key.sort_source {
+                        self.macro_body(name, true);
+                    }
+                }
+            }
+            self.elements(&layout.elements, false);
+        }
+    }
+    let mut walk = Walk {
+        style,
+        built: Default::default(),
+        stack: Vec::new(),
+        last: None,
+    };
+    walk.area(style.citation.sort.as_ref(), &style.citation.layout);
+    if let Some(bib) = &style.bibliography {
+        walk.area(bib.sort.as_ref(), &bib.layout);
+    }
+    walk.last
 }
 
 fn intermediate_generic_local<'c, O, I>(
@@ -521,6 +605,10 @@ where
     build_parts(&ctx, arena, indep.variable, gen_date, parts_slice, None)
 }
 
+/// `CSL.Node.date` / `CSL.Node["date-part"]` (citeproc_commonjs.js:9890-10370): the `date` level
+/// holds one level per part (JS:10188), the year-suffix `NumericBlob` follows the year level
+/// (JS:10357), and a range puts the end of the date into the level of the collapsing part
+/// (JS:10189-10293).
 fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
     ctx: &GenericContext<'c, O, I>,
     arena: &mut IrArena<O>,
@@ -530,132 +618,152 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
     selector: Option<DateParts>,
 ) -> Option<Either<O>> {
     let fmt = ctx.format();
-    let len_hint = parts.len();
-    let mut val = ctx.reference().date.get(&var)?.clone();
-    let sorting = gen_date.sorting;
-    let strip_periods = gen_date.strip_periods;
+    let val = ctx.reference().date.get(&var)?.clone();
     if gen_date.sorting {
-        // force range with zeroes on the end date if single
-        val = match val {
-            DateOrRange::Single(single) => DateOrRange::Range(single, Date::new(0, 0, 0)),
-            _ => val,
-        };
+        return build_sort_parts(ctx, gen_date, parts, selector, val);
     }
-    let do_single =
-        |builder: &mut PartBuilder<O>, single: &Date, delim: &str, arena: &mut IrArena<O>| {
-            let mut seen_one = false;
-            for dp in parts.iter() {
-                if let Some((_form, either)) = {
-                    let matches = selector.map_or(true, |sel| dp_matches(dp, sel));
-                    if sorting || matches {
-                        let is_filtered =
-                            !matches && ctx.sort_key().map_or(false, |k| k.is_macro());
-                        dp_render_either(
-                            var,
-                            dp,
-                            ctx.clone(),
-                            arena,
-                            single,
-                            AffixStrip::None,
-                            is_filtered,
-                            strip_periods,
-                        )
-                    } else {
-                        None
-                    }
-                } {
-                    if seen_one && !delim.is_empty() {
-                        builder.push_either(arena, Either::Build(Some(fmt.plain(delim))))
-                    }
-                    seen_one = true;
-                    builder.push_either(arena, either);
-                }
-            }
-            if sorting {
-                // citeproc-js writes month and day of a sort key whether or not the `<date>` has a
-                // part for them, as zeros (`CSL.dateAsSortKey`, citeproc_commonjs.js:18948-18973).
-                let has_month = parts
-                    .iter()
-                    .any(|p| matches!(p.form, DatePartForm::Month(..)));
-                let has_day = parts.iter().any(|p| matches!(p.form, DatePartForm::Day(_)));
-                let zero = || Either::Build(Some(fmt.text_node("00".into(), None)));
-                if !has_month && !has_day {
-                    builder.push_either(arena, zero());
-                }
-                if !has_day {
-                    builder.push_either(arena, zero());
-                }
-            }
-        };
-    match &val {
-        DateOrRange::Single(single) => {
-            let delim = gen_date.overall_delimiter.clone();
-            let mut builder = PartBuilder::new(gen_date, len_hint);
-            do_single(&mut builder, single, &delim, arena);
-            Some(builder.into_either(fmt))
-        }
-        DateOrRange::Range(first, second) => {
-            let sorting = gen_date.sorting;
-            let delim = gen_date.overall_delimiter.clone();
-            if sorting {
-                let mut builder = PartBuilder::new(gen_date, len_hint);
-                do_single(&mut builder, first, &delim, arena);
-                builder.push_either(arena, Either::Build(Some(fmt.plain("/"))));
-                do_single(&mut builder, second, &delim, arena);
-                return Some(builder.into_either(fmt));
-            }
-            let default_range_delim = gen_date
+    let visible: Vec<&DatePart> = parts
+        .iter()
+        .filter(|part| selector.map_or(true, |sel| dp_matches(part, sel)))
+        .collect();
+    let default_range_delim = gen_date
+        .locale
+        .get_simple_term(SimpleTermSelector::Misc(
+            MiscTerm::YearRangeDelimiter,
+            TermFormExtended::Long,
+        ))
+        .map(|tp| tp.singular())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("\u{2013}");
+    // A date with a year is an `IR::Seq` with a node for the year whether or not a suffix is
+    // added, so that the edges of a cite, with and without the suffix, and of its reference are
+    // the same (`EdgeData::Output` of each part).
+    let year_node = var != DateVariable::Accessed;
+    let want_year_suffix = year_node && ctx.should_add_year_suffix_hook();
+    let top = plan_parts(
+        ctx,
+        &visible,
+        &val,
+        gen_date.strip_periods,
+        default_range_delim,
+        year_node,
+        want_year_suffix,
+    );
+    // JS:9898, 10255: the end of a range sits in a level made from the token of the cs:date
+    // that was built last, which is not the date being rendered.
+    let (token_delimiter, token_formatting) = if matches!(val, DateOrRange::Range(..)) {
+        match last_built_date(ctx.style()) {
+            Some(BodyDate::Indep(last)) => (
+                last.delimiter.clone().unwrap_or_default(),
+                last.formatting,
+            ),
+            Some(BodyDate::Local(last)) => gen_date
                 .locale
-                .get_simple_term(SimpleTermSelector::Misc(
-                    MiscTerm::YearRangeDelimiter,
-                    TermFormExtended::Long,
-                ))
-                .map(|tp| tp.singular())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("\u{2013}");
-            let tokens = DateRangePartsIter::new(
-                gen_date.sorting,
-                parts,
-                selector,
-                first,
-                second,
-                default_range_delim,
-            );
-            let mut builder = PartBuilder::new(gen_date, len_hint);
-            let mut seen_one = false;
-            let mut last_rdel = false;
-            for token in tokens {
-                match token {
-                    DateToken::RangeDelim(mut range_delim) => {
-                        if sorting {
-                            range_delim = "/";
-                        }
-                        builder.push_either(arena, Either::Build(Some(fmt.plain(range_delim))));
-                        last_rdel = true;
-                    }
-                    DateToken::Part(date, part, strip) => {
-                        if let Some((_form, either)) = dp_render_either(
-                            var,
-                            part,
-                            ctx.clone(),
-                            arena,
-                            date,
-                            strip,
-                            false,
-                            strip_periods,
-                        ) {
-                            if !last_rdel && seen_one && !delim.is_empty() {
-                                builder.push_either(arena, Either::Build(Some(fmt.plain(&delim))))
-                            }
-                            last_rdel = false;
-                            seen_one = true;
-                            builder.push_either(arena, either);
-                        }
-                    }
-                }
-            }
-            Some(builder.into_either(fmt))
+                .dates
+                .get(&last.form)
+                .map(|d| (d.delimiter.clone().unwrap_or_default(), d.formatting))
+                .unwrap_or_default(),
+            None => (
+                gen_date.overall_delimiter.clone(),
+                gen_date.overall_formatting,
+            ),
         }
+    } else {
+        Default::default()
+    };
+    let env = PieceEnv {
+        fmt,
+        is_english: gen_date.is_english,
+        locale: gen_date.effective_locale.clone(),
+        macro_strip_periods: gen_date.strip_periods,
+        delimiter: crate::renderer::decode_xml_numeric_entities(&gen_date.overall_delimiter)
+            .as_ref()
+            .into(),
+        token_delimiter: crate::renderer::decode_xml_numeric_entities(&token_delimiter)
+            .as_ref()
+            .into(),
+        token_formatting,
+    };
+    if top
+        .iter()
+        .any(|t| matches!(t, Top::Year(_) | Top::YearSuffix(_)))
+    {
+        // The year part and its suffix are siblings in the `date` level; the suffix is only
+        // known once disambiguation has run, so the level is a `Seq` with a hook.
+        let seq = arena.new_node((
+            IR::Seq(IrSeq {
+                formatting: gen_date.overall_formatting,
+                affixes: gen_date.overall_affixes.clone(),
+                delimiter: if gen_date.overall_delimiter.is_empty() {
+                    None
+                } else {
+                    Some(gen_date.overall_delimiter.clone())
+                },
+                display: gen_date.display,
+                is_english: gen_date.is_english,
+                locale: gen_date.effective_locale.clone(),
+                ..Default::default()
+            }),
+            GroupVars::Important,
+        ));
+        for t in &top {
+            let node = match t {
+                Top::Plain(piece) | Top::Year(piece) => {
+                    let built = env.build(piece);
+                    if fmt.is_empty(&built) {
+                        continue;
+                    }
+                    let edge = if matches!(t, Top::Year(_)) {
+                        CiteEdgeData::Year(built)
+                    } else {
+                        CiteEdgeData::Output(built)
+                    };
+                    arena.new_node((IR::Rendered(Some(edge)), GroupVars::Important))
+                }
+                Top::YearSuffix(part) => {
+                    let mut text = crate::helpers::plain_text_element(csl::Variable::YearSuffix);
+                    text.formatting = part.formatting;
+                    text.affixes = part.affixes.clone();
+                    text.text_case = part.text_case.unwrap_or_default();
+                    arena.new_node(IR::year_suffix(YearSuffixHook::Plain(Some(text))))
+                }
+            };
+            seq.append(node, arena);
+        }
+        return Some(Either::Ir(seq));
+    }
+    let kids: Vec<O::Build> = top
+        .iter()
+        .filter_map(|t| match t {
+            Top::Plain(piece) | Top::Year(piece) => Some(env.build(piece)),
+            Top::YearSuffix(_) => None,
+        })
+        .collect();
+    let level = fmt.group(kids, &env.delimiter, gen_date.overall_formatting);
+    if fmt.is_empty(&level) {
+        return Some(Either::Build(None));
+    }
+    let decoded_af = crate::renderer::decode_affixes(gen_date.overall_affixes.as_ref());
+    let built = fmt.affixed(level, decoded_af.as_deref());
+    let built = fmt.with_display(built, gen_date.display, true);
+    Some(Either::Build(Some(built)))
+}
+
+/// The sort key of a date (`CSL.dateAsSortKey`, citeproc_commonjs.js:18925-18977).
+fn build_sort_parts<'c, O: OutputFormat, I: OutputFormat>(
+    ctx: &GenericContext<'c, O, I>,
+    gen_date: GenericDateBits,
+    parts: &[DatePart],
+    selector: Option<DateParts>,
+    val: DateOrRange,
+) -> Option<Either<O>> {
+    let fmt = ctx.format();
+    let key = ctx.sort_key()?;
+    let decoded_af = crate::renderer::decode_affixes(gen_date.overall_affixes.as_ref());
+    // force range with zeroes on the end date if single
+    let (first, second) = match val {
+        DateOrRange::Single(single) => (single, Date::new(0, 0, 0)),
+        DateOrRange::Range(first, second) => (first, second),
         DateOrRange::Literal { literal, circa: _ } => {
             let options = IngestOptions {
                 text_case: gen_date.overall_text_case,
@@ -666,38 +774,50 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
             };
             let b = fmt.ingest(&literal, &options);
             let b = fmt.with_format(b, gen_date.overall_formatting);
-            let decoded_af = crate::renderer::decode_affixes(gen_date.overall_affixes.as_ref());
             let b = fmt.affixed(b, decoded_af.as_deref());
             let b = fmt.with_display(b, gen_date.display, true);
-            Some(Either::Build(Some(b)))
+            return Some(Either::Build(Some(b)));
         }
+    };
+    let push_date = |builds: &mut Vec<O::Build>, date: &Date| {
+        for dp in parts.iter() {
+            let matches = selector.map_or(true, |sel| dp_matches(dp, sel));
+            let is_filtered = !matches && key.is_macro();
+            if let Some(s) = dp_render_sort_string(dp, date, key, is_filtered) {
+                builds.push(fmt.text_node(s, None));
+            }
+        }
+        // citeproc-js writes month and day of a sort key whether or not the `<date>` has a
+        // part for them, as zeros (`CSL.dateAsSortKey`, citeproc_commonjs.js:18948-18973).
+        let has_month = parts
+            .iter()
+            .any(|p| matches!(p.form, DatePartForm::Month(..)));
+        let has_day = parts.iter().any(|p| matches!(p.form, DatePartForm::Day(_)));
+        if !has_month && !has_day {
+            builds.push(fmt.text_node("00".into(), None));
+        }
+        if !has_day {
+            builds.push(fmt.text_node("00".into(), None));
+        }
+    };
+    let mut builds = Vec::with_capacity(parts.len() * 2 + 1);
+    push_date(&mut builds, &first);
+    builds.push(fmt.plain("/"));
+    push_date(&mut builds, &second);
+    let level = fmt.group(builds, "", gen_date.overall_formatting);
+    if fmt.is_empty(&level) {
+        return Some(Either::Build(None));
     }
+    let built = fmt.affixed(level, decoded_af.as_deref());
+    let built = fmt.with_display(built, gen_date.display, true);
+    Some(Either::Build(Some(built)))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AffixStrip {
-    None,
-    Prefix,
-    Suffix,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum DateToken<'a> {
-    Part(&'a Date, &'a DatePart, AffixStrip),
-    RangeDelim(&'a str),
-}
-
-struct DateRangePartsIter<'a> {
-    tokens: std::vec::IntoIter<DateToken<'a>>,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-#[repr(u8)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum WhichDelim {
-    None = 0,
-    Day = 1,
-    Month = 2,
-    Year = 3,
+    Day,
+    Month,
+    Year,
 }
 impl WhichDelim {
     fn matches_form(&self, form: &DatePartForm) -> bool {
@@ -710,272 +830,207 @@ impl WhichDelim {
             DatePartForm::Year(_) => WhichDelim::Year,
         }
     }
-    fn diff(
-        parts: &[DatePart],
-        selector: Option<DateParts>,
-        sorting: bool,
-        first: &Date,
-        second: &Date,
-    ) -> Self {
-        // Find the biggest differing visible date part.
-        let mut max_diff = WhichDelim::None;
-        for part in parts {
-            let visible = selector.map_or(true, |sel| sorting || dp_matches(part, sel));
-            if !visible {
-                continue;
-            }
-            use std::cmp::max;
-            match part.form {
-                DatePartForm::Day(_) if first.day != second.day => {
-                    max_diff = max(max_diff, WhichDelim::Day)
+}
+
+/// `date_object[part]`: 0 stands for a value that is not there.
+fn part_value(date: &Date, which: WhichDelim) -> i64 {
+    match which {
+        WhichDelim::Year => date.year as i64,
+        WhichDelim::Month => date.month as i64,
+        WhichDelim::Day => date.day as i64,
+    }
+}
+
+/// A range whose collapsing part has no start value (an input citeproc-js cannot render: it
+/// either rejects it or prints a `0`) still puts the range delimiter and the end of the date
+/// after the last piece of the start.
+fn attach_range_to_previous<'a>(top: &mut [Top<'a>], delimiter: SmartString, dateput: Piece<'a>) {
+    for t in top.iter_mut().rev() {
+        if let Top::Plain(Piece::Level { children, .. }) | Top::Year(Piece::Level { children, .. }) =
+            t
+        {
+            if let Some(i) = children
+                .iter()
+                .rposition(|c| matches!(c, Piece::Leaf { .. }))
+            {
+                if let Piece::Leaf { clear_suffix, .. } = &mut children[i] {
+                    *clear_suffix = true;
                 }
-                DatePartForm::Month(form, _) => {
-                    let norm = |m: u32| match form {
-                        MonthForm::Numeric | MonthForm::NumericLeadingZeros if m > 12 => 0,
-                        _ => m,
-                    };
-                    if norm(first.month) != norm(second.month) {
-                        max_diff = max(max_diff, WhichDelim::Month)
-                    }
-                }
-                DatePartForm::Year(_) if first.year != second.year => {
-                    max_diff = max(max_diff, WhichDelim::Year)
-                }
-                _ => {}
+                children.push(Piece::Bare(delimiter));
+                children.push(dateput);
+                return;
             }
         }
-        max_diff
     }
 }
 
-fn part_has_value(part: &DatePart, date: &Date) -> bool {
-    match part.form {
-        DatePartForm::Day(_) => date.day != 0,
-        DatePartForm::Month(form, _) => match form {
-            MonthForm::Numeric | MonthForm::NumericLeadingZeros => {
-                date.month > 0 && date.month <= 12
-            }
-            _ => date.month > 0 && date.month <= 16,
-        },
-        DatePartForm::Year(_) => date.year != 0,
-    }
-}
+/// Runs the exec of every `cs:date-part` of the date in order (citeproc_commonjs.js:10100-10366)
+/// and returns the children of the `date` level.
+///
+/// `date_collapse_at` (JS:9945-9985) names the parts from the first one whose start and end
+/// differ. While a part is not the last of them (`donesies`, JS:10195) its end goes into the
+/// `dateput` queue (JS:10261-10291); the last one puts its start, the range delimiter and the
+/// whole `dateput` level into its own level (JS:10200-10256).
+fn plan_parts<'a, O: OutputFormat, I: OutputFormat>(
+    ctx: &GenericContext<'_, O, I>,
+    visible: &[&'a DatePart],
+    val: &DateOrRange,
+    macro_strip_periods: bool,
+    default_range_delim: &str,
+    year_node: bool,
+    year_suffix: bool,
+) -> Vec<Top<'a>> {
+    let (first, second) = match val {
+        DateOrRange::Single(date) => (date, None),
+        DateOrRange::Range(first, second) => (first, Some(second)),
+        DateOrRange::Literal { literal, .. } => {
+            // JS:10116-10119: only the year part renders the literal, straight into the `date`
+            // level.
+            let text: SmartString = if macro_strip_periods {
+                strip_periods_not_before_lower(literal.as_str().into())
+            } else {
+                literal.as_str().into()
+            };
+            return visible
+                .iter()
+                .copied()
+                .find(|p| matches!(p.form, DatePartForm::Year(_)))
+                .map(|part| {
+                    vec![Top::Plain(Piece::Leaf {
+                        text,
+                        part,
+                        clear_prefix: false,
+                        clear_suffix: false,
+                    })]
+                })
+                .unwrap_or_default();
+        }
+    };
 
-impl<'a> DateRangePartsIter<'a> {
-    fn new(
-        sorting: bool,
-        parts: &'a [DatePart],
-        selector: Option<DateParts>,
-        first: &'a Date,
-        second: &'a Date,
-        default_range_delim: &'a str,
-    ) -> Self {
-        let mut vec = Vec::with_capacity(parts.len() * 2 + 1);
-
-        let max_diff = WhichDelim::diff(parts, selector, sorting, first, second);
-        let visible: Vec<&'a DatePart> = parts
+    // `*_end` is defined where the end has a value. An open range keeps the parts of its start,
+    // as the end `[0]` of `[[1987], [0]]`.
+    let open_end = second.map_or(false, |s| s.year == 0 && s.month == 0 && s.day == 0);
+    let end_defined = |which: WhichDelim| {
+        second.map_or(false, |s| {
+            part_value(s, which) != 0 || (open_end && part_value(first, which) != 0)
+        })
+    };
+    let mut collapse_at: Vec<WhichDelim> = Vec::new();
+    if let Some(second) = second {
+        let dp: Vec<WhichDelim> = [WhichDelim::Year, WhichDelim::Month, WhichDelim::Day]
             .iter()
-            .filter(|part| {
-                if let Some(selector) = selector {
-                    // Don't filter out if we're sorting -- just render zeroes later
-                    sorting || dp_matches(part, selector)
-                } else {
-                    true
-                }
+            .copied()
+            .filter(|&which| {
+                end_defined(which) && visible.iter().any(|p| which.matches_form(&p.form))
             })
             .collect();
+        let mypos = dp
+            .iter()
+            .position(|&which| part_value(first, which) != part_value(second, which))
+            .unwrap_or(2);
+        collapse_at = dp.get(mypos..).map(<[_]>::to_vec).unwrap_or_default();
+    }
 
-        // Mirror citeproc-js (`node_datepart.js:127-231`): locate the display-order
-        // span `[first_diff_idx..=last_diff_idx]` of parts `<= max_diff` that actually
-        // have a non-zero value on either side.
-        let diff_span = if max_diff != WhichDelim::None {
-            let mut first_idx = None;
-            let mut last_idx = None;
-            for (i, part) in visible.iter().enumerate() {
-                if WhichDelim::from_form(&part.form) <= max_diff
-                    && (part_has_value(part, first) || part_has_value(part, second))
-                {
-                    if first_idx.is_none() {
-                        first_idx = Some(i);
+    let range_delimiter = |part: &DatePart| -> SmartString {
+        part.range_delimiter
+            .as_ref()
+            .filter(|rd| !rd.0.is_empty())
+            .map(|rd| rd.0.clone())
+            .unwrap_or_else(|| default_range_delim.into())
+    };
+
+    let mut top: Vec<Top<'a>> = Vec::new();
+    let mut donesies: Vec<WhichDelim> = Vec::new();
+    let mut dateput: Vec<Piece<'a>> = Vec::new();
+    let mut done_year_suffix = false;
+    for &part in visible {
+        let which = WhichDelim::from_form(&part.form);
+        donesies.push(which);
+        let start = dp_render(part, ctx, first, macro_strip_periods);
+        let end = second
+            .filter(|_| end_defined(which))
+            .and_then(|s| dp_render(part, ctx, s, macro_strip_periods));
+        let leaf = |text: &SmartString, clear_prefix: bool, clear_suffix: bool| Piece::Leaf {
+            text: text.clone(),
+            part,
+            clear_prefix,
+            clear_suffix,
+        };
+        // A season with no month (JS:10309-10331) is a leaf of the `date` level, with the strings
+        // of the month part.
+        if let (Some(start), DatePartForm::Month(..)) = (&start, part.form) {
+            if (13..=16).contains(&first.month) && second.map_or(true, |s| s.month == 0) {
+                top.push(Top::Plain(leaf(&start.text, false, false)));
+                continue;
+            }
+        }
+        if start.is_none() && end.is_none() {
+            continue;
+        }
+        let mut level: Vec<Piece<'a>> = Vec::new();
+        if !collapse_at.is_empty() {
+            let ready = collapse_at.iter().all(|c| donesies.contains(c));
+            if ready {
+                if let Some(end) = &end {
+                    // `dateput.current.value().blobs[0].strings.prefix = ""` (JS:10227-10233) reaches the
+                    // end only when it is the first child of the `dateput` level.
+                    let first_child = dateput.is_empty();
+                    dateput.push(leaf(&end.text, first_child, false));
+                }
+                let delimiter = range_delimiter(part);
+                let dateput_level = Piece::Level {
+                    children: std::mem::take(&mut dateput),
+                    date_token: true,
+                };
+                collapse_at.clear();
+                match &start {
+                    Some(start) => {
+                        level.push(leaf(&start.text, false, true));
+                        level.push(Piece::Bare(delimiter));
+                        level.push(dateput_level);
                     }
-                    last_idx = Some(i);
+                    None => attach_range_to_previous(&mut top, delimiter, dateput_level),
+                }
+            } else {
+                if let Some(start) = &start {
+                    level.push(leaf(&start.text, false, false));
+                }
+                if collapse_at.contains(&which) {
+                    if let Some(end) = &end {
+                        let mut kids = vec![leaf(&end.text, true, false)];
+                        if let Some(era) = &end.era {
+                            kids.push(Piece::Bare(era.clone()));
+                        }
+                        dateput.push(Piece::Level {
+                            children: kids,
+                            date_token: false,
+                        });
+                    }
                 }
             }
-            first_idx.zip(last_idx)
-        } else {
-            None
-        };
-
-        if let Some((first_diff_idx, last_diff_idx)) = diff_span {
-            let first_strip_idx = (0..=last_diff_idx)
-                .rev()
-                .find(|&i| part_has_value(visible[i], first))
-                .unwrap_or(last_diff_idx);
-            let second_strip_idx = (first_diff_idx..=last_diff_idx)
-                .find(|&i| part_has_value(visible[i], second))
-                .unwrap_or(first_diff_idx);
-
-            for (i, &part) in visible[..=last_diff_idx].iter().enumerate() {
-                let strip = if i == first_strip_idx {
-                    AffixStrip::Suffix
-                } else {
-                    AffixStrip::None
-                };
-                vec.push(DateToken::Part(first, part, strip));
+        } else if let Some(start) = &start {
+            level.push(leaf(&start.text, false, false));
+        }
+        if let Some(start) = &start {
+            if let Some(era) = &start.era {
+                level.push(Piece::Bare(era.clone()));
             }
-
-            let range_delim = visible[last_diff_idx]
-                .range_delimiter
-                .as_ref()
-                .filter(|rd| !rd.0.is_empty())
-                .or_else(|| {
-                    visible[first_diff_idx..=last_diff_idx]
-                        .iter()
-                        .find(|p| max_diff.matches_form(&p.form))
-                        .and_then(|p| p.range_delimiter.as_ref())
-                        .filter(|rd| !rd.0.is_empty())
-                })
-                .map(|rd| rd.0.as_ref())
-                .unwrap_or(default_range_delim);
-            vec.push(DateToken::RangeDelim(range_delim));
-
-            for (offset, &part) in visible[first_diff_idx..=last_diff_idx].iter().enumerate() {
-                let i = first_diff_idx + offset;
-                let strip = if i == second_strip_idx {
-                    AffixStrip::Prefix
-                } else {
-                    AffixStrip::None
-                };
-                vec.push(DateToken::Part(second, part, strip));
-            }
-
-            for &part in &visible[last_diff_idx + 1..] {
-                vec.push(DateToken::Part(first, part, AffixStrip::None));
-            }
-        } else {
-            for &part in &visible {
-                vec.push(DateToken::Part(first, part, AffixStrip::None));
+            let level = Piece::Level {
+                children: level,
+                date_token: false,
+            };
+            if which == WhichDelim::Year && year_node {
+                top.push(Top::Year(level));
+                if year_suffix && !done_year_suffix {
+                    done_year_suffix = true;
+                    top.push(Top::YearSuffix(part));
+                }
+            } else {
+                top.push(Top::Plain(level));
             }
         }
-
-        DateRangePartsIter {
-            tokens: vec.into_iter(),
-        }
     }
-}
-
-impl<'a> Iterator for DateRangePartsIter<'a> {
-    type Item = DateToken<'a>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.tokens.next()
-    }
-}
-
-#[test]
-fn test_range_dp_sequence() {
-    let parts = vec![
-        DatePart {
-            form: DatePartForm::Day(DayForm::Numeric),
-            range_delimiter: Some(RangeDelimiter("..".into())),
-            ..Default::default()
-        },
-        DatePart {
-            form: DatePartForm::Month(MonthForm::Numeric, false),
-            range_delimiter: Some(RangeDelimiter("-".into())),
-            ..Default::default()
-        },
-        DatePart {
-            form: DatePartForm::Year(YearForm::Long),
-            range_delimiter: Some(RangeDelimiter(" to ".into())),
-            ..Default::default()
-        },
-    ];
-
-    let day = &parts[0];
-    let month = &parts[1];
-    let year = &parts[2];
-
-    let first = Date::new(1998, 3, 27);
-    let second = Date::new(1998, 3, 29);
-    let iter = DateRangePartsIter::new(false, &parts, None, &first, &second, "\u{2013}");
-    assert_eq!(
-        iter.collect::<Vec<_>>(),
-        vec![
-            DateToken::Part(&first, day, AffixStrip::Suffix),
-            DateToken::RangeDelim(".."),
-            DateToken::Part(&second, day, AffixStrip::Prefix),
-            DateToken::Part(&first, month, AffixStrip::None),
-            DateToken::Part(&first, year, AffixStrip::None),
-        ]
-    );
-
-    let first = Date::new(1998, 3, 27);
-    let second = Date::new(1998, 4, 29);
-    let iter = DateRangePartsIter::new(false, &parts, None, &first, &second, "\u{2013}");
-    assert_eq!(
-        iter.collect::<Vec<_>>(),
-        vec![
-            DateToken::Part(&first, day, AffixStrip::None),
-            DateToken::Part(&first, month, AffixStrip::Suffix),
-            DateToken::RangeDelim("-"),
-            DateToken::Part(&second, day, AffixStrip::Prefix),
-            DateToken::Part(&second, month, AffixStrip::None),
-            DateToken::Part(&first, &parts[2], AffixStrip::None),
-        ]
-    );
-
-    // Same-year range with date-parts="year" must collapse to a single year without range delimiter.
-    let first = Date::new(2020, 3, 10);
-    let second = Date::new(2020, 3, 14);
-    let iter = DateRangePartsIter::new(
-        false,
-        &parts,
-        Some(DateParts::Year),
-        &first,
-        &second,
-        "\u{2013}",
-    );
-    assert_eq!(
-        iter.collect::<Vec<_>>(),
-        vec![DateToken::Part(&first, year, AffixStrip::None)]
-    );
-
-    // Same-year, same-month range with date-parts="year-month" also collapses cleanly.
-    let iter = DateRangePartsIter::new(
-        false,
-        &parts,
-        Some(DateParts::YearMonth),
-        &first,
-        &second,
-        "\u{2013}",
-    );
-    assert_eq!(
-        iter.collect::<Vec<_>>(),
-        vec![
-            DateToken::Part(&first, month, AffixStrip::None),
-            DateToken::Part(&first, year, AffixStrip::None),
-        ]
-    );
-
-    // Same-year, different-month range with date-parts="year-month" keeps the month range delimiter.
-    let second_apr = Date::new(2020, 4, 14);
-    let iter = DateRangePartsIter::new(
-        false,
-        &parts,
-        Some(DateParts::YearMonth),
-        &first,
-        &second_apr,
-        "\u{2013}",
-    );
-    assert_eq!(
-        iter.collect::<Vec<_>>(),
-        vec![
-            DateToken::Part(&first, month, AffixStrip::Suffix),
-            DateToken::RangeDelim("-"),
-            DateToken::Part(&second_apr, month, AffixStrip::Prefix),
-            DateToken::Part(&first, year, AffixStrip::None),
-        ]
-    );
+    top
 }
 
 #[test]
@@ -1278,7 +1333,8 @@ mod phase6_date_tests {
         let bib = db.get_bibliography_map();
         assert_eq!(
             bib.get(&csl::Atom::from("r1")).unwrap().as_str(),
-            "<div class=\"csl-block\">2020</div><div class=\"csl-block\">Spring 2021</div>"
+            // citeproc-js 1.4.63 (display levels write their own line breaks)
+            "\n\n    <div class=\"csl-block\">2020</div>\n\n\n    <div class=\"csl-block\">Spring 2021</div>\n"
         );
     }
 
@@ -1328,92 +1384,6 @@ fn dp_matches(part: &DatePart, selector: DateParts) -> bool {
         DatePartForm::Month(..) => selector != DateParts::Year,
         DatePartForm::Year(_) => true,
     }
-}
-
-fn dp_render_either<'c, O: OutputFormat, I: OutputFormat>(
-    var: DateVariable,
-    part: &DatePart,
-    ctx: GenericContext<'c, O, I>,
-    arena: &mut IrArena<O>,
-    date: &Date,
-    strip: AffixStrip,
-    is_filtered: bool,
-    macro_strip_periods: bool,
-) -> Option<(DatePartForm, Either<O>)> {
-    let fmt = ctx.format();
-    if let Some(key) = ctx.sort_key() {
-        let string = dp_render_sort_string(part, date, key, is_filtered);
-        return string.map(|s| (part.form, Either::Build(Some(fmt.text_node(s, None)))));
-    }
-    let string = dp_render_string(part, &ctx, date, macro_strip_periods);
-    string
-        .map(|s| {
-            let mut affixes = part.affixes.clone();
-            if let Some(ref mut aff) = affixes {
-                match strip {
-                    AffixStrip::None => {}
-                    AffixStrip::Prefix => aff.prefix = "".into(),
-                    AffixStrip::Suffix => aff.suffix = "".into(),
-                }
-            }
-            let part_text_case = part.text_case.unwrap_or_default();
-            let options = IngestOptions {
-                text_case: part_text_case,
-                is_english: ctx.is_english(),
-                locale: ctx.effective_locale(),
-                ..Default::default()
-            };
-            let eff_part_formatting =
-                crate::renderer::strip_non_romanesque_font_style(&s, part.formatting);
-            if let DatePartForm::Year(_) = part.form {
-                if var == DateVariable::Accessed {
-                    let b = if part_text_case != TextCase::None {
-                        let b = fmt.ingest(&s, &options);
-                        let b = fmt.with_format(b, eff_part_formatting);
-                        fmt.affixed(b, affixes.as_ref())
-                    } else {
-                        fmt.affixed_text(s, eff_part_formatting, affixes.as_ref())
-                    };
-                    Either::Build(Some(b))
-                } else {
-                    let b = if part_text_case != TextCase::None {
-                        fmt.ingest(&s, &options)
-                    } else {
-                        fmt.plain(&s)
-                    };
-                    let seq = arena.new_node((
-                        IR::Seq(IrSeq {
-                            affixes,
-                            formatting: eff_part_formatting,
-                            ..Default::default()
-                        }),
-                        GroupVars::Important,
-                    ));
-                    let year_part = IR::Rendered(Some(CiteEdgeData::Year(b)));
-                    // Important because we got it from a date variable.
-                    let year_node = arena.new_node((year_part, GroupVars::Important));
-                    seq.append(year_node, arena);
-                    // Why not move this if branch up and emit Either::Build?
-                    //
-                    // We don't emit Either::Build for normal date vars with
-                    // ctx.should_add_year_suffix_hook, because otherwise there is a mismatch
-                    // between the edges produced by {cite with year-suffix not filled} and RefIR,
-                    // specifically when affixes are nonzero. Like: ["(", "1986", ")"] vs
-                    // ["(1986)"]
-                    if ctx.should_add_year_suffix_hook() {
-                        let suffix = arena.new_node(IR::year_suffix(YearSuffixHook::Plain));
-                        seq.append(suffix, arena);
-                    }
-                    Either::Ir(seq)
-                }
-            } else {
-                let b = fmt.ingest(&s, &options);
-                let b = fmt.with_format(b, eff_part_formatting);
-                let b = fmt.affixed(b, affixes.as_ref());
-                Either::Build(Some(b))
-            }
-        })
-        .map(|x| (part.form, x))
 }
 
 fn dp_render_sort_string(
@@ -1485,7 +1455,8 @@ fn render_imperial_year(date: &Date) -> Option<SmartString> {
     Some(smart_format!("{}{}", era, date.year - offset))
 }
 
-fn render_year(date: &Date, form: YearForm, locale: &Locale) -> SmartString {
+/// The digits of the year (`CSL.Util.Dates.year`, citeproc_commonjs.js:19283-19393).
+fn render_year(date: &Date, form: YearForm) -> SmartString {
     let year = date.year;
     let mut s = SmartString::new();
     if year == 0 {
@@ -1504,24 +1475,26 @@ fn render_year(date: &Date, form: YearForm, locale: &Locale) -> SmartString {
             write!(s, "{}", year.unsigned_abs()).unwrap()
         }
     }
-    if year < 0 {
-        let sel = SimpleTermSelector::Misc(MiscTerm::Bc, TermFormExtended::Long);
-        let sel = TextTermSelector::Simple(sel);
-        if let Some(bc) = locale.get_text_term(sel, false) {
-            s.push_str(bc);
-        } else {
-            s.push_str("BC");
-        }
-    } else if year < 500 {
-        let sel = SimpleTermSelector::Misc(MiscTerm::Ad, TermFormExtended::Long);
-        let sel = TextTermSelector::Simple(sel);
-        if let Some(ad) = locale.get_text_term(sel, false) {
-            s.push_str(ad);
-        } else {
-            s.push_str("AD");
-        }
-    }
     s
+}
+
+/// The `bc` or `ad` term that follows the digits of a year (citeproc_commonjs.js:10146-10163).
+/// citeproc-js appends it as a leaf of its own.
+fn year_era(date: &Date, form: YearForm, locale: &Locale) -> Option<SmartString> {
+    let year = date.year;
+    if year == 0 || (form == YearForm::Imperial && render_imperial_year(date).is_some()) {
+        return None;
+    }
+    let (term, fallback) = if year < 0 {
+        (MiscTerm::Bc, "BC")
+    } else if year < 500 {
+        (MiscTerm::Ad, "AD")
+    } else {
+        return None;
+    };
+    let sel = SimpleTermSelector::Misc(term, TermFormExtended::Long);
+    let sel = TextTermSelector::Simple(sel);
+    Some(locale.get_text_term(sel, false).unwrap_or(fallback).into())
 }
 
 /// Mirrors citeproc-js `queue.js:290-292` (`blob.blobs.replace(/\.([^a-z]|$)/g, "$1")`)
@@ -1541,6 +1514,29 @@ fn strip_periods_not_before_lower(s: SmartString) -> SmartString {
     out
 }
 
+/// The text of a date part for one date, and the term that follows it.
+fn dp_render<'c, O: OutputFormat, I: OutputFormat>(
+    part: &DatePart,
+    ctx: &GenericContext<'c, O, I>,
+    date: &Date,
+    macro_strip_periods: bool,
+) -> Option<DpText> {
+    let text = dp_render_string(part, ctx, date, macro_strip_periods)?;
+    let era = match part.form {
+        DatePartForm::Year(form) => {
+            year_era(date, form, ctx.locale()).map(|era| {
+                if macro_strip_periods {
+                    strip_periods_not_before_lower(era)
+                } else {
+                    era
+                }
+            })
+        }
+        _ => None,
+    };
+    Some(DpText { text, era })
+}
+
 fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
     part: &DatePart,
     ctx: &GenericContext<'c, O, I>,
@@ -1553,7 +1549,7 @@ fn dp_render_string<'c, O: OutputFormat, I: OutputFormat>(
             if date.year == 0 {
                 None
             } else {
-                let s = render_year(date, form, ctx.locale());
+                let s = render_year(date, form);
                 Some(if macro_strip_periods {
                     strip_periods_not_before_lower(s)
                 } else {
@@ -1688,35 +1684,185 @@ mod phase8_date_tests {
     use super::*;
 
     #[test]
-    fn empty_range_delimiter_falls_back_to_default() {
-        let parts = vec![
-            DatePart {
-                form: DatePartForm::Day(DayForm::Numeric),
-                range_delimiter: Some(RangeDelimiter("".into())),
-                ..Default::default()
-            },
-            DatePart {
-                form: DatePartForm::Month(MonthForm::Long, false),
-                range_delimiter: Some(RangeDelimiter("".into())),
-                ..Default::default()
-            },
-            DatePart {
-                form: DatePartForm::Year(YearForm::Long),
-                range_delimiter: Some(RangeDelimiter("".into())),
-                ..Default::default()
-            },
-        ];
-        let first = Date::new(2021, 9, 14);
-        let second = Date::new(2021, 9, 17);
-        let tokens: Vec<_> =
-            DateRangePartsIter::new(false, &parts, None, &first, &second, "-").collect();
-        assert!(tokens.contains(&DateToken::RangeDelim("-")));
-    }
-
-    #[test]
     fn strip_periods_not_before_lower_matches_citeproc_js() {
         std::assert_eq!(strip_periods_not_before_lower("5.".into()), "5");
         std::assert_eq!(strip_periods_not_before_lower("100 B.C.".into()), "100 BC");
         std::assert_eq!(strip_periods_not_before_lower("e.g.".into()), "e.g");
+    }
+}
+
+/// Strings of citeproc-js 1.4.63 for the trees of `cs:date` (citeproc_commonjs.js:9890-10370).
+#[cfg(test)]
+mod tree_shape_tests {
+    use crate::prelude::*;
+    use crate::test::MockProcessor;
+    use citeproc_db::{ClusterId, ClusterNumber};
+    use citeproc_io::{Cite, Date, DateOrRange, Reference};
+    use csl::{CslType, DateVariable};
+    use std::sync::Arc;
+
+    fn dated(id: &str, date: DateOrRange) -> Reference {
+        let mut r = Reference::empty(id.into(), CslType::Book);
+        r.date.insert(DateVariable::Issued, date);
+        r
+    }
+
+    fn year(y: i32) -> DateOrRange {
+        DateOrRange::Single(Date::new(y, 0, 0))
+    }
+
+    /// One cluster holding a cite of every reference.
+    fn render(layout: &str, citation_attrs: &str, refs: Vec<Reference>) -> String {
+        let ids: Vec<_> = refs.iter().map(|r| r.id.clone()).collect();
+        let style = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation {}><layout delimiter="; ">{}</layout></citation>
+        </style>"#,
+            citation_attrs, layout
+        );
+        let mut db = MockProcessor::new();
+        db.insert_references(refs);
+        db.set_style_text(&style);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            ids.iter().map(|id| Cite::basic(id.as_ref())).collect(),
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        db.built_cluster(ClusterId::new(1)).to_string()
+    }
+
+    fn two_of_2001() -> Vec<Reference> {
+        vec![dated("a", year(2001)), dated("b", year(2001))]
+    }
+
+    const SUFFIX: &str = r#"disambiguate-add-year-suffix="true""#;
+
+    #[test]
+    fn localized_text_date_has_single_spaces() {
+        let refs = vec![dated("a", DateOrRange::Single(Date::new(2024, 3, 5)))];
+        assert_eq!(
+            render(r#"<date variable="issued" form="text"/>"#, "", refs),
+            "March 5, 2024"
+        );
+    }
+
+    #[test]
+    fn year_suffix_is_a_sibling_of_the_year_level_with_its_strings() {
+        // `NumericBlob` strings come from the year part (JS:10341), so the affixes and the
+        // decorations of the year are on the suffix too.
+        assert_eq!(
+            render(
+                r#"<date variable="issued"><date-part name="year" prefix="[" suffix="]"/></date>"#,
+                SUFFIX,
+                two_of_2001()
+            ),
+            "[2001][a]; [2001][b]"
+        );
+        assert_eq!(
+            render(
+                r#"<date variable="issued"><date-part name="year" font-style="italic" prefix="(" suffix=")"/></date>"#,
+                SUFFIX,
+                two_of_2001()
+            ),
+            "(<i>2001</i>)(<i>a</i>); (<i>2001</i>)(<i>b</i>)"
+        );
+    }
+
+    #[test]
+    fn year_suffix_stays_inside_the_affixes_of_the_date() {
+        assert_eq!(
+            render(
+                r#"<date variable="issued" prefix="[" suffix="]"><date-part name="year"/></date>"#,
+                SUFFIX,
+                two_of_2001()
+            ),
+            "[2001a]; [2001b]"
+        );
+        assert_eq!(
+            render(
+                r#"<date variable="issued" form="text" prefix="(" suffix=")"/>"#,
+                SUFFIX,
+                two_of_2001()
+            ),
+            "(2001a); (2001b)"
+        );
+    }
+
+    #[test]
+    fn year_suffix_gets_no_date_delimiter() {
+        let refs = vec![
+            dated("a", DateOrRange::Single(Date::new(2001, 5, 0))),
+            dated("b", DateOrRange::Single(Date::new(2001, 5, 0))),
+        ];
+        assert_eq!(
+            render(
+                r#"<date variable="issued" delimiter="-"><date-part name="month"/><date-part name="year"/></date>"#,
+                SUFFIX,
+                refs
+            ),
+            "May-2001a; May-2001b"
+        );
+    }
+
+    #[test]
+    fn range_end_level_has_the_decorations_of_the_date() {
+        // The end of the range sits in a level made from the cs:date token (JS:9898, 10255).
+        let refs = vec![dated(
+            "a",
+            DateOrRange::Range(Date::new(2003, 8, 3), Date::new(2003, 8, 23)),
+        )];
+        assert_eq!(
+            render(
+                r#"<date variable="issued" font-weight="bold" delimiter=" "><date-part name="month" suffix=" "/><date-part name="day" suffix=", "/><date-part name="year"/></date>"#,
+                "",
+                refs
+            ),
+            "<b>August 3\u{2013}<b>23, </b> 2003</b>"
+        );
+    }
+
+    #[test]
+    fn range_of_years_takes_the_year_affixes_around_the_whole_range() {
+        let refs = vec![dated(
+            "a",
+            DateOrRange::Range(Date::new(2001, 0, 0), Date::new(2003, 0, 0)),
+        )];
+        assert_eq!(
+            render(
+                r#"<date variable="issued"><date-part name="year" prefix="(" suffix=")"/></date>"#,
+                "",
+                refs
+            ),
+            "(2001\u{2013}2003)"
+        );
+    }
+
+    #[test]
+    fn range_keeps_the_era_of_the_start_after_the_range_and_drops_the_one_of_the_end() {
+        // JS:10299-10306: the era of the start is appended after the whole range level, and the
+        // `ready` branch never appends the era of the end.
+        let refs = vec![dated(
+            "a",
+            DateOrRange::Range(Date::new(-150, 0, 0), Date::new(-100, 0, 0)),
+        )];
+        assert_eq!(
+            render(
+                r#"<date variable="issued"><date-part name="year" prefix="(" suffix=")"/></date>"#,
+                "",
+                refs
+            ),
+            "(150\u{2013}100) BC"
+        );
+    }
+
+    #[test]
+    fn season_is_a_leaf_of_the_date_level_with_the_strings_of_the_month_part() {
+        let refs = vec![dated("a", DateOrRange::Single(Date::new(2021, 14, 0)))];
+        assert_eq!(
+            render(r#"<date variable="issued" form="text"/>"#, "", refs),
+            "Summer 2021"
+        );
     }
 }

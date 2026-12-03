@@ -1,4 +1,4 @@
-use crate::output::markup::InlineElement;
+use crate::output::queue::{Blob, Content, Decor};
 use crate::output::micro_html::MicroNode;
 use crate::output::FormatCmd;
 use crate::output::LocalizedQuotes;
@@ -6,7 +6,7 @@ use crate::{lazy, IngestOptions, SmartCow, String};
 use citeproc_unicode::casemap::{
     is_english_locale, transform_chunks, CaseChunk, TextCaseMode, TextCaseOptions,
 };
-use csl::{FontVariant, TextCase, VerticalAlignment};
+use csl::TextCase;
 
 fn to_casemap_mode(tc: TextCase) -> Option<TextCaseMode> {
     match tc {
@@ -18,12 +18,6 @@ fn to_casemap_mode(tc: TextCase) -> Option<TextCaseMode> {
         TextCase::Title => Some(TextCaseMode::Title),
         TextCase::None => None,
     }
-}
-
-fn is_protected_formatting(formatting: &csl::Formatting) -> bool {
-    formatting.font_variant == Some(FontVariant::SmallCaps)
-        || formatting.vertical_alignment == Some(VerticalAlignment::Superscript)
-        || formatting.vertical_alignment == Some(VerticalAlignment::Subscript)
 }
 
 fn is_protected_micro_cmd(cmd: FormatCmd) -> bool {
@@ -112,17 +106,53 @@ fn write_back_micro_chunks(
     seen_word
 }
 
-fn collect_inline_chunks<'a>(
-    inlines: &'a [InlineElement],
+/// Whether the decorations of a blob protect its text from text-case (small caps, super- and
+/// subscript, `nocase` and `nodecor` spans).
+fn blob_protects(blob: &Blob) -> bool {
+    blob.decorations.iter().any(|d| match d {
+        Decor::NoCase | Decor::NoDecor => true,
+        Decor::Tag(cmd) | Decor::Format(cmd) => is_protected_micro_cmd(*cmd),
+        _ => false,
+    })
+}
+
+fn blob_is_link(blob: &Blob) -> bool {
+    blob.decorations.iter().any(|d| matches!(d, Decor::Link(_)))
+}
+
+fn collect_blob_chunks<'a>(
+    blobs: &'a [Blob],
     protected: bool,
     quote_depth: usize,
     chunks: &mut Vec<CaseChunk<'a>>,
     writable: &mut Vec<bool>,
 ) {
-    for inline in inlines {
-        match inline {
-            InlineElement::Text(txt) => {
-                if protected {
+    for blob in blobs {
+        let quoted = blob
+            .decorations
+            .iter()
+            .any(|d| matches!(d, Decor::Quotes { .. } | Decor::TextQuote { .. }));
+        if blob_is_link(blob) {
+            // Links are never case-transformed, and count as non-empty protected content.
+            chunks.push(CaseChunk::Protected("link"));
+            writable.push(false);
+            continue;
+        }
+        let child_protected = protected || blob_protects(blob);
+        let mut depth = quote_depth;
+        if quoted && !child_protected {
+            let (open, _) = if quote_depth % 2 == 0 {
+                ("\u{201C}", "\u{201D}")
+            } else {
+                ("\u{2018}", "\u{2019}")
+            };
+            chunks.push(CaseChunk::Text(open));
+            writable.push(false);
+            depth += 1;
+        }
+        match &blob.content {
+            Content::Text(txt) => {
+                if child_protected {
                     chunks.push(CaseChunk::Protected(txt.as_str()));
                     writable.push(false);
                 } else {
@@ -130,71 +160,43 @@ fn collect_inline_chunks<'a>(
                     writable.push(true);
                 }
             }
-            InlineElement::Micro(micros) => {
-                collect_micro_chunks(micros, protected, quote_depth, chunks, writable);
-            }
-            InlineElement::Div(_, content) | InlineElement::Numeric(content) => {
-                collect_inline_chunks(content, protected, quote_depth, chunks, writable);
-            }
-            InlineElement::Formatted(content, formatting) => {
-                let child_protected = protected || is_protected_formatting(formatting);
-                collect_inline_chunks(content, child_protected, quote_depth, chunks, writable);
-            }
-            InlineElement::Quoted { inlines: content, .. } => {
-                if protected {
-                    collect_inline_chunks(content, true, quote_depth, chunks, writable);
-                } else {
-                    let (open, close) = if quote_depth % 2 == 0 {
-                        ("\u{201C}", "\u{201D}")
-                    } else {
-                        ("\u{2018}", "\u{2019}")
-                    };
-                    chunks.push(CaseChunk::Text(open));
-                    writable.push(false);
-                    collect_inline_chunks(content, false, quote_depth + 1, chunks, writable);
-                    chunks.push(CaseChunk::Text(close));
-                    writable.push(false);
-                }
-            }
-            InlineElement::Linked(_) => {
-                // Links are never case-transformed, and count as non-empty protected content.
-                chunks.push(CaseChunk::Protected("link"));
-                writable.push(false);
-            }
+            Content::Blobs(kids) => collect_blob_chunks(kids, child_protected, depth, chunks, writable),
+        }
+        if quoted && !child_protected {
+            let (_, close) = if quote_depth % 2 == 0 {
+                ("\u{201C}", "\u{201D}")
+            } else {
+                ("\u{2018}", "\u{2019}")
+            };
+            chunks.push(CaseChunk::Text(close));
+            writable.push(false);
         }
     }
 }
 
-fn write_back_inline_chunks(
-    inlines: &mut [InlineElement],
+fn write_back_blob_chunks(
+    blobs: &mut [Blob],
     protected: bool,
     iter: &mut impl Iterator<Item = std::string::String>,
 ) -> bool {
     let mut seen_word = false;
-    for inline in inlines {
-        match inline {
-            InlineElement::Text(txt) => {
-                if !protected {
+    for blob in blobs {
+        if blob_is_link(blob) {
+            continue;
+        }
+        let child_protected = protected || blob_protects(blob);
+        match &mut blob.content {
+            Content::Text(txt) => {
+                if !child_protected {
                     if let Some(updated) = iter.next() {
                         *txt = updated.into();
                     }
                 }
                 seen_word = seen_word || string_contains_word(txt.as_str());
             }
-            InlineElement::Micro(micros) => {
-                seen_word = write_back_micro_chunks(micros, protected, iter) || seen_word;
+            Content::Blobs(kids) => {
+                seen_word = write_back_blob_chunks(kids, child_protected, iter) || seen_word;
             }
-            InlineElement::Div(_, content)
-            | InlineElement::Quoted { inlines: content, .. }
-            | InlineElement::Numeric(content) => {
-                seen_word = write_back_inline_chunks(content, protected, iter) || seen_word;
-            }
-            InlineElement::Formatted(content, formatting) => {
-                let child_protected = protected || is_protected_formatting(formatting);
-                seen_word =
-                    write_back_inline_chunks(content, child_protected, iter) || seen_word;
-            }
-            InlineElement::Linked(_) => {}
         }
     }
     seen_word
@@ -246,12 +248,12 @@ impl IngestOptions {
 
     pub fn apply_text_case_inner(
         &self,
-        inlines: &mut [InlineElement],
+        inlines: &mut [Blob],
         seen_one: bool,
         _is_uppercase: bool,
     ) -> bool {
         let Some(mode) = self.effective_casemap_mode() else {
-            return seen_one || any_inlines(string_contains_word, false, inlines);
+            return seen_one || any_blobs(string_contains_word, false, inlines);
         };
         let opts = self.casemap_options();
         let transformed = {
@@ -261,7 +263,7 @@ impl IngestOptions {
                 chunks.push(CaseChunk::Protected("x"));
                 writable.push(false);
             }
-            collect_inline_chunks(inlines, false, 0, &mut chunks, &mut writable);
+            collect_blob_chunks(inlines, false, 0, &mut chunks, &mut writable);
             let out = transform_chunks(&chunks, mode, &opts);
             out.into_iter()
                 .zip(writable.into_iter())
@@ -269,7 +271,7 @@ impl IngestOptions {
                 .collect::<Vec<_>>()
         };
         let mut iter = transformed.into_iter();
-        let found_word = write_back_inline_chunks(inlines, false, &mut iter);
+        let found_word = write_back_blob_chunks(inlines, false, &mut iter);
         seen_one || found_word
     }
 
@@ -310,8 +312,8 @@ impl IngestOptions {
         seen_one || found_word
     }
 
-    pub fn is_uppercase(&self, inlines: &[InlineElement]) -> bool {
-        any_inlines(any_lowercase, true, inlines)
+    pub fn is_uppercase(&self, inlines: &[Blob]) -> bool {
+        any_blobs(any_lowercase, true, inlines)
     }
 
     fn is_uppercase_micro(&self, micros: &[MicroNode]) -> bool {
@@ -356,15 +358,11 @@ fn any_lowercase(s: &str) -> bool {
     s.chars().any(|c| c.is_lowercase())
 }
 
-fn any_inlines<F: Fn(&str) -> bool + Copy>(f: F, invert: bool, inlines: &[InlineElement]) -> bool {
-    inlines.iter().any(|i| match i {
-        InlineElement::Text(txt) => f(txt.as_ref()),
-        InlineElement::Micro(micros) => any_micros(f, invert, micros.as_ref()),
-        InlineElement::Quoted { inlines, .. }
-        | InlineElement::Div(_, inlines)
-        | InlineElement::Formatted(inlines, _)
-        | InlineElement::Numeric(inlines) => any_inlines(f, invert, inlines.as_ref()) ^ invert,
-        InlineElement::Linked(_) => false,
+fn any_blobs<F: Fn(&str) -> bool + Copy>(f: F, invert: bool, blobs: &[Blob]) -> bool {
+    blobs.iter().any(|b| match &b.content {
+        _ if blob_is_link(b) => false,
+        Content::Text(txt) => f(txt.as_ref()),
+        Content::Blobs(kids) => any_blobs(f, invert, kids) ^ invert,
     }) ^ invert
 }
 

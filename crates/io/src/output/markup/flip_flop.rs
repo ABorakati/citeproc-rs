@@ -4,294 +4,274 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-use crate::output::markup::InlineElement;
-use crate::output::micro_html::MicroNode;
+//! The flip-flop pass: `CSL.Util.FlipFlopper.processTags` (citeproc_commonjs.js:21628-21732) and
+//! its `TagReg` / `Stack` (:21459-21526, :21528-21625) on the blob tree.
+//!
+//! citeproc-js resolves the tags of a field's text while it appends the string, against
+//! `blob.alldecor`, the decorations of the blob and of its ancestors at that moment. The tree
+//! here is built bottom-up, so the tags of an ingested leaf stay unresolved (`Decor::Tag`,
+//! `Decor::TextQuote`, `Decor::NoDecor`, `Decor::NoCase`) until this pass walks the finished tree
+//! and resolves each against the same chain of decorations.
+
+use crate::output::queue::{format_name_value, Blob, Content, Decor, DecorScope};
 use crate::output::FormatCmd;
-use csl::{FontStyle, FontVariant, FontWeight, Formatting, TextDecoration, VerticalAlignment};
 
-#[derive(Default, Debug, Copy, Clone, PartialEq)]
-pub struct FlipFlopState {
-    in_inner_quotes: bool,
-    font_style: FontStyle,
-    text_decoration: TextDecoration,
-    font_weight: FontWeight,
-    font_variant: FontVariant,
-    vertical_alignment: VerticalAlignment,
-}
+type Pair = (&'static str, std::string::String);
+/// A set of decorations as citeproc-js keeps them in `alldecor`.
+type DecorSet = Vec<Pair>;
 
-impl FlipFlopState {
-    pub fn from_formatting(f: Formatting) -> Self {
-        FlipFlopState {
-            in_inner_quotes: false,
-            font_weight: f.font_weight.unwrap_or_default(),
-            font_style: f.font_style.unwrap_or_default(),
-            font_variant: f.font_variant.unwrap_or_default(),
-            text_decoration: f.text_decoration.unwrap_or_default(),
-            vertical_alignment: f.vertical_alignment.unwrap_or_default(),
-        }
-    }
-    pub fn flip_flop_inlines(&self, inlines: &[InlineElement]) -> Vec<InlineElement> {
-        let mut new = Vec::with_capacity(inlines.len());
-        inlines.iter().for_each(|inl| match flip_flop(inl, self) {
-            Ok(x) => new.push(x),
-            Err(vec) => new.extend(vec.into_iter()),
-        });
-        new
-    }
-    /// Retval is whether any change resulted
-    pub fn push_cmd(&mut self, cmd: FormatCmd) -> bool {
-        let old = self.clone();
-        match cmd {
-            FormatCmd::FontStyleItalic => self.font_style = FontStyle::Italic,
-            FormatCmd::FontStyleOblique => self.font_style = FontStyle::Oblique,
-            FormatCmd::FontStyleNormal => self.font_style = FontStyle::Normal,
-            FormatCmd::FontWeightBold => self.font_weight = FontWeight::Bold,
-            FormatCmd::FontWeightNormal => self.font_weight = FontWeight::Normal,
-            FormatCmd::FontWeightLight => self.font_weight = FontWeight::Light,
-            FormatCmd::FontVariantSmallCaps => self.font_variant = FontVariant::SmallCaps,
-            FormatCmd::FontVariantNormal => self.font_variant = FontVariant::Normal,
-            FormatCmd::TextDecorationUnderline => self.text_decoration = TextDecoration::Underline,
-            FormatCmd::TextDecorationNone => self.text_decoration = TextDecoration::None,
-            FormatCmd::VerticalAlignmentSuperscript => {
-                self.vertical_alignment = VerticalAlignment::Superscript
-            }
-            FormatCmd::VerticalAlignmentSubscript => {
-                self.vertical_alignment = VerticalAlignment::Subscript
-            }
-            FormatCmd::VerticalAlignmentBaseline => {
-                self.vertical_alignment = VerticalAlignment::Baseline
-            }
-            _ => return false,
-            // FormatCmd::DisplayBlock,
-            // FormatCmd::DisplayIndent,
-            // FormatCmd::DisplayLeftMargin,
-            // FormatCmd::DisplayRightInline,
-        }
-        *self != old
-    }
-}
-
-fn flip_flop(
-    inline: &InlineElement,
-    state: &FlipFlopState,
-) -> Result<InlineElement, Vec<InlineElement>> {
-    match *inline {
-        InlineElement::Micro(ref nodes) => {
-            let nodes = flip_flop_nodes(nodes, state);
-            Ok(InlineElement::Micro(nodes))
-        }
-        InlineElement::Formatted(ref ils, f) => {
-            // Match citeproc-js `normalDecorIsOrphan` (`src/util_processor.js:161-186`):
-            // Only suppress orphan `"normal"` declarations (`font-style="normal"`,
-            // `font-weight="normal"`, `font-variant="normal"`) when no enclosing style
-            // decoration is active. Nested non-normal CSL style attributes (e.g. `<b>`
-            // inside `<b>`, `<i>` inside `<i>`, `text-decoration="none"`) are preserved
-            // without deduplicating or flip-flopping; inline item-data `MicroNode` markup
-            // still flip-flops against `flop`.
-            let mut flop = state.clone();
-            let mut new_f = f;
-            if let Some(fs) = f.font_style {
-                if fs == FontStyle::Normal && state.font_style == FontStyle::Normal {
-                    new_f.font_style = None;
-                }
-                flop.font_style = fs;
-            }
-            if let Some(fw) = f.font_weight {
-                if fw == FontWeight::Normal && state.font_weight == FontWeight::Normal {
-                    new_f.font_weight = None;
-                }
-                flop.font_weight = fw;
-            }
-            if let Some(fv) = f.font_variant {
-                if fv == FontVariant::Normal && state.font_variant == FontVariant::Normal {
-                    new_f.font_variant = None;
-                }
-                flop.font_variant = fv;
-            }
-            if let Some(td) = f.text_decoration {
-                flop.text_decoration = td;
-            }
-            if let Some(va) = f.vertical_alignment {
-                flop.vertical_alignment = va;
-            }
-            let nodes = flop.flip_flop_inlines(ils);
-            Ok(InlineElement::Formatted(nodes, new_f))
-        }
-
-        InlineElement::Quoted {
-            is_inner: _,
-            ref localized,
-            ref inlines,
-        } => {
-            let mut flop = state.clone();
-            flop.in_inner_quotes = !flop.in_inner_quotes;
-            let nodes = flop.flip_flop_inlines(inlines);
-            Ok(InlineElement::Quoted {
-                is_inner: flop.in_inner_quotes,
-                localized: localized.clone(),
-                inlines: nodes,
-            })
-        }
-
-        InlineElement::Div(dm, ref inlines) => {
-            let nodes = state.flip_flop_inlines(inlines);
-            Ok(InlineElement::Div(dm, nodes))
-        }
-
-        InlineElement::Numeric(ref inlines) => {
-            let nodes = state.flip_flop_inlines(inlines);
-            Ok(InlineElement::Numeric(nodes))
-        }
-
-        InlineElement::Text(ref string) if string.is_empty() => Err(vec![]),
-
-        _ => Ok(inline.clone()),
-    }
-
-    // a => a
-}
-fn flip_flop_nodes(nodes: &[MicroNode], state: &FlipFlopState) -> Vec<MicroNode> {
-    let mut new = Vec::with_capacity(nodes.len());
-    nodes
+fn pairs(decorations: &[Decor]) -> DecorSet {
+    decorations
         .iter()
-        .for_each(|node| match flip_flop_node(node, state) {
-            Ok(x) => new.push(x),
-            Err(vec) => new.extend(vec.into_iter()),
-        });
-    new
+        .map(|d| {
+            let (n, v) = d.name_value();
+            (n, v)
+        })
+        .collect()
 }
 
-fn flip_flop_node(node: &MicroNode, state: &FlipFlopState) -> Result<MicroNode, Vec<MicroNode>> {
-    match node {
-        MicroNode::Quoted {
-            ref children,
-            ref localized,
-            ..
-        } => {
-            let mut flop = state.clone();
-            flop.in_inner_quotes = !state.in_inner_quotes;
-            let nodes = flip_flop_nodes(children, &flop);
-            Ok(MicroNode::Quoted {
-                is_inner: flop.in_inner_quotes,
-                localized: localized.clone(),
-                children: nodes,
-            })
+fn format_cmd_for(attr: &str, value: &str) -> Option<FormatCmd> {
+    use FormatCmd::*;
+    Some(match (attr, value) {
+        ("@font-style", "italic") => FontStyleItalic,
+        ("@font-style", "oblique") => FontStyleOblique,
+        ("@font-style", "normal") => FontStyleNormal,
+        ("@font-weight", "bold") => FontWeightBold,
+        ("@font-weight", "normal") => FontWeightNormal,
+        ("@font-weight", "light") => FontWeightLight,
+        ("@font-variant", "small-caps") => FontVariantSmallCaps,
+        ("@font-variant", "normal") => FontVariantNormal,
+        ("@vertical-align", "sup") => VerticalAlignmentSuperscript,
+        ("@vertical-align", "sub") => VerticalAlignmentSubscript,
+        ("@vertical-align", "baseline") => VerticalAlignmentBaseline,
+        _ => return None,
+    })
+}
+
+/// `_nestingData[tag]`: the attribute, the outer value, and the flip-flop of an enclosing value.
+fn nesting_data(cmd: FormatCmd) -> Option<(&'static str, &'static str, fn(&str) -> Option<&'static str>)> {
+    use FormatCmd::*;
+    Some(match cmd {
+        FontStyleItalic => ("@font-style", "italic", |v| match v {
+            "italic" => Some("normal"),
+            "normal" => Some("italic"),
+            _ => None,
+        }),
+        FontWeightBold => ("@font-weight", "bold", |v| match v {
+            "bold" => Some("normal"),
+            "normal" => Some("bold"),
+            _ => None,
+        }),
+        FontVariantSmallCaps => ("@font-variant", "small-caps", |v| match v {
+            "small-caps" => Some("normal"),
+            "normal" => Some("small-caps"),
+            _ => None,
+        }),
+        VerticalAlignmentSuperscript => ("@vertical-align", "sup", |v| match v {
+            "sub" | "sup" => Some("sup"),
+            _ => None,
+        }),
+        VerticalAlignmentSubscript => ("@vertical-align", "sub", |v| match v {
+            "sup" | "sub" => Some("sub"),
+            _ => None,
+        }),
+        _ => return None,
+    })
+}
+
+/// The value of the first decoration named `attr` in `[layout] ++ alldecor`, searched like
+/// `TagReg.set` (:21461-21490): from the last set (the outermost ancestor) to the first (the
+/// layout decorations), each set from its end.
+fn find_decor(layout: &DecorSet, chain: &[DecorSet], attr: &str) -> Option<std::string::String> {
+    for set in chain.iter().rev() {
+        // The `normal` decorations of a `nodecor` span are in the `alldecor` of its blobs only,
+        // `TagReg` looks at its own stack, where the span is `[@class, nodecor]` (:21461-21498).
+        if is_nodecor_set(set) {
+            continue;
         }
-        MicroNode::Formatted(ref nodes, cmd) => {
-            let mut flop = state.clone();
-            match cmd {
-                FormatCmd::FontStyleItalic
-                | FormatCmd::FontStyleNormal
-                | FormatCmd::FontStyleOblique => {
-                    let is_italic = |x| x != FontStyle::Normal;
-                    let outer = state.font_style;
-                    flop.push_cmd(*cmd);
-                    let inner = flop.font_style;
-                    if is_italic(outer) && is_italic(inner) {
-                        flop.font_style = FontStyle::Normal;
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, FormatCmd::FontStyleNormal))
-                    } else if outer == inner {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Err(nodes)
-                    } else {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, *cmd))
-                    }
-                }
-                FormatCmd::FontWeightBold
-                | FormatCmd::FontWeightLight
-                | FormatCmd::FontWeightNormal => {
-                    let outer = state.font_weight;
-                    flop.push_cmd(*cmd);
-                    let inner = flop.font_weight;
-                    if outer == inner && inner != FontWeight::Normal {
-                        flop.font_weight = FontWeight::Normal;
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, FormatCmd::FontWeightNormal))
-                    } else if outer == inner {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Err(nodes)
-                    } else {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, *cmd))
-                    }
-                }
-                FormatCmd::FontVariantSmallCaps | FormatCmd::FontVariantNormal => {
-                    let outer = state.font_variant;
-                    flop.push_cmd(*cmd);
-                    let inner = flop.font_variant;
-                    if outer == inner && inner != FontVariant::Normal {
-                        flop.font_variant = FontVariant::Normal;
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, FormatCmd::FontVariantNormal))
-                    } else if outer == inner {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Err(nodes)
-                    } else {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, *cmd))
-                    }
-                }
-                FormatCmd::TextDecorationUnderline | FormatCmd::TextDecorationNone => {
-                    let outer = state.text_decoration;
-                    flop.push_cmd(*cmd);
-                    let inner = flop.text_decoration;
-                    if outer == inner && inner != TextDecoration::None {
-                        flop.text_decoration = TextDecoration::None;
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, FormatCmd::TextDecorationNone))
-                    } else if outer == inner {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Err(nodes)
-                    } else {
-                        let nodes = flip_flop_nodes(nodes, &flop);
-                        Ok(MicroNode::Formatted(nodes, *cmd))
-                    }
-                }
-                // i.e. sup and sub
-                _ => {
-                    let nodes = flip_flop_nodes(nodes, state);
-                    Ok(MicroNode::Formatted(nodes, *cmd))
-                }
-            }
-        }
-        MicroNode::Text(_) => Ok(node.clone()),
-        MicroNode::NoCase(ref nodes) => {
-            let nodes = flip_flop_nodes(nodes, state);
-            Ok(MicroNode::NoCase(nodes))
-        }
-        MicroNode::NoDecor(ref nodes) => {
-            let mut flop = state.clone();
-            flop.font_style = FontStyle::Normal;
-            let fs = state.font_style == flop.font_style;
-            flop.font_weight = FontWeight::Normal;
-            let fw = state.font_weight == flop.font_weight;
-            flop.font_variant = FontVariant::Normal;
-            let fv = state.font_variant == flop.font_variant;
-            flop.text_decoration = TextDecoration::None;
-            let td = state.text_decoration == flop.text_decoration;
-            let nodes = flip_flop_nodes(nodes, &flop);
-            if fs && fw && fv && td {
-                Err(nodes)
-            } else {
-                let mut out = nodes;
-                if !fs {
-                    out = vec![MicroNode::Formatted(out, FormatCmd::FontStyleNormal)]
-                }
-                if !fw {
-                    out = vec![MicroNode::Formatted(out, FormatCmd::FontWeightNormal)]
-                }
-                if !fv {
-                    out = vec![MicroNode::Formatted(out, FormatCmd::FontVariantNormal)]
-                }
-                if !td {
-                    out = vec![MicroNode::Formatted(out, FormatCmd::TextDecorationNone)]
-                }
-                Err(out)
+        for (n, v) in set.iter().rev() {
+            if *n == attr {
+                return Some(v.clone());
             }
         }
     }
+    for (n, v) in layout.iter().rev() {
+        if *n == attr {
+            return Some(v.clone());
+        }
+    }
+    None
+}
+
+fn is_nodecor_set(set: &DecorSet) -> bool {
+    matches!(set.first(), Some(("@class", v)) if v == "nodecor")
+}
+
+/// Resolves the pending tags of every blob under `roots` against `layout`, the decorations
+/// around the whole render (`layout_decorations`). Pending `NoCase` levels are removed.
+pub fn resolve(roots: &mut Vec<Blob>, layout: &[Decor]) {
+    let layout = pairs(layout);
+    let mut out = Vec::with_capacity(roots.len());
+    for mut root in roots.drain(..) {
+        if visit(&mut root, &[], &layout) {
+            if let Content::Blobs(inner) = root.content {
+                out.extend(inner);
+                continue;
+            }
+            continue;
+        }
+        out.push(root);
+    }
+    *roots = out;
+}
+
+fn is_pending(d: &Decor) -> bool {
+    matches!(
+        d,
+        Decor::Tag(_) | Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase
+    )
+}
+
+/// `chain` is `blob.alldecor` of the parent (parent's own set first, then its ancestors').
+/// Returns whether the blob was a `nocase` span (to be replaced by its children).
+fn visit(blob: &mut Blob, parent_chain: &[DecorSet], layout: &DecorSet) -> bool {
+    let mut chain_for_children: Vec<DecorSet>;
+    let pending = blob.decorations.first().map_or(false, is_pending);
+    let mut was_nocase = false;
+    if pending {
+        // `newblob.alldecor = latest.alldecor.slice(); newblob.alldecor.push([decor])`
+        let decor = blob.decorations[0].clone();
+        was_nocase = decor == Decor::NoCase;
+        let (resolved, set) = resolve_one(&decor, layout, parent_chain);
+        blob.decorations = resolved;
+        chain_for_children = parent_chain.to_vec();
+        chain_for_children.push(set);
+    } else if blob.scope != DecorScope::Descendants {
+        // A wrapper `append(blob, token)` made around finished blobs, or a level they were
+        // pushed into afterwards: the tags inside were resolved when they were appended, before
+        // `Blob.push` could copy its decorations (JS:18646-18653).
+        chain_for_children = parent_chain.to_vec();
+    } else {
+        // `blob.alldecor = [blob.decorations].concat(parent.alldecor)` (Blob.push)
+        chain_for_children = Vec::with_capacity(parent_chain.len() + 1);
+        chain_for_children.push(pairs(&blob.decorations));
+        chain_for_children.extend(parent_chain.iter().cloned());
+    }
+    if let Content::Blobs(kids) = &mut blob.content {
+        let mut flat: Vec<Blob> = Vec::with_capacity(kids.len());
+        // The strings on both sides of a `nocase` span are one string in citeproc-js, which
+        // blanks the tags (:21677-21680, 21707-21713).
+        let mut join_next = false;
+        let plain_text = |b: &Blob| {
+            matches!(b.content, Content::Text(_))
+                && b.decorations.is_empty()
+                && b.prefix.is_empty()
+                && b.suffix.is_empty()
+                && b.lead.is_empty()
+                && b.delimiter.is_empty()
+                && b.num.is_none()
+        };
+        let push = |flat: &mut Vec<Blob>, b: Blob, join: bool| {
+            if join && plain_text(&b) {
+                if let Some(last) = flat.last_mut() {
+                    if plain_text(last) {
+                        if let (Content::Text(a), Content::Text(t)) = (&mut last.content, &b.content) {
+                            a.push_str(t);
+                            return;
+                        }
+                    }
+                }
+            }
+            flat.push(b);
+        };
+        for mut kid in kids.drain(..) {
+            let nocase = visit(&mut kid, &chain_for_children, layout);
+            // A `nocase` span leaves no blob behind (:21700-21703).
+            if nocase {
+                if let Content::Blobs(inner) = kid.content {
+                    for (n, b) in inner.into_iter().enumerate() {
+                        push(&mut flat, b, n == 0);
+                    }
+                    join_next = true;
+                    continue;
+                }
+            }
+            push(&mut flat, kid, join_next);
+            join_next = false;
+        }
+        *kids = flat;
+    }
+    was_nocase
+}
+
+fn resolve_one(decor: &Decor, layout: &DecorSet, chain: &[DecorSet]) -> (Vec<Decor>, DecorSet) {
+    match decor {
+        Decor::Tag(cmd) => {
+            let Some((attr, outer, flip)) = nesting_data(*cmd) else {
+                return (vec![Decor::Format(*cmd)], pairs(&[Decor::Format(*cmd)]));
+            };
+            let value = match find_decor(layout, chain, attr) {
+                None => outer.to_string(),
+                Some(v) => flip(&v).map_or(v, |x| x.to_string()),
+            };
+            let resolved = format_cmd_for(attr, &value).map_or(Decor::Format(*cmd), Decor::Format);
+            let set = pairs(std::slice::from_ref(&resolved));
+            (vec![resolved], set)
+        }
+        Decor::TextQuote { inner, localized } => {
+            // `TagReg.set` (JS:21461-21498): the value of `@quotes` around the text flips
+            // (`true` to `inner` and back, `false` to `true`); without one the tag takes the
+            // form `outer` it was given.
+            let outer = if *inner { "inner" } else { "true" };
+            let value = match find_decor(layout, chain, "@quotes") {
+                None => outer,
+                Some(v) => match v.as_str() {
+                    "true" => "inner",
+                    "inner" => "true",
+                    _ => "true",
+                },
+            };
+            let resolved = Decor::Quotes {
+                inner: value == "inner",
+                localized: localized.clone(),
+            };
+            let set = pairs(std::slice::from_ref(&resolved));
+            (vec![resolved], set)
+        }
+        Decor::NoDecor => {
+            // :21542-21570: a `normal` for each of the font-weight, font-style and font-variant
+            // decorations found in `[layout] ++ alldecor`, searched from the end.
+            let mut seen: Vec<&'static str> = Vec::new();
+            let mut decorations = Vec::new();
+            let mut visit_set = |set: &DecorSet| {
+                for (n, _) in set.iter().rev() {
+                    if matches!(*n, "@font-weight" | "@font-style" | "@font-variant")
+                        && !seen.contains(n)
+                    {
+                        if let Some(cmd) = format_cmd_for(n, "normal") {
+                            decorations.push(Decor::Format(cmd));
+                        }
+                        seen.push(n);
+                    }
+                }
+            };
+            for set in chain.iter().rev() {
+                visit_set(set);
+            }
+            visit_set(layout);
+            let mut set: DecorSet = vec![("@class", "nodecor".to_string())];
+            set.extend(pairs(&decorations));
+            (decorations, set)
+        }
+        Decor::NoCase => (Vec::new(), Vec::new()),
+        other => (vec![other.clone()], pairs(std::slice::from_ref(other))),
+    }
+}
+
+/// Whether `cmd` names a `@font-*` decoration with an attribute (used by tests).
+#[allow(dead_code)]
+pub(crate) fn attr_of(cmd: FormatCmd) -> Option<&'static str> {
+    format_name_value(cmd).map(|(n, _)| n)
 }
 
 /// Stateful nested parenthesis flip-flopper matching `citeproc-js`
@@ -359,43 +339,27 @@ impl ParenFlipFlopper {
     }
 }
 
-fn flip_flop_parens_micros(micros: &mut [MicroNode], state: &mut ParenFlipFlopper) {
-    for micro in micros {
-        match micro {
-            MicroNode::Text(txt) => state.update_in_place(txt),
-            MicroNode::Formatted(children, _)
-            | MicroNode::Quoted { children, .. }
-            | MicroNode::NoCase(children)
-            | MicroNode::NoDecor(children) => flip_flop_parens_micros(children, state),
-        }
-    }
-}
-
-/// Flip-flop nested parentheses across an `InlineElement` tree, preserving
-/// links (`InlineElement::Linked`) untouched.
-pub fn flip_flop_parens_inlines(inlines: &mut [InlineElement]) {
+/// Flip-flop nested parentheses across a blob tree (prefix, content, suffix, in document
+/// order), leaving links untouched.
+pub fn flip_flop_parens_blobs(blobs: &mut [Blob]) {
     let mut state = ParenFlipFlopper::new();
-    flip_flop_parens_inlines_with_state(inlines, &mut state);
+    parens_with_state(blobs, &mut state);
 }
 
-fn flip_flop_parens_inlines_with_state(
-    inlines: &mut [InlineElement],
-    state: &mut ParenFlipFlopper,
-) {
-    for inline in inlines {
-        match inline {
-            InlineElement::Text(txt) => state.update_in_place(txt),
-            InlineElement::Micro(micros) => flip_flop_parens_micros(micros, state),
-            InlineElement::Formatted(children, _)
-            | InlineElement::Quoted {
-                inlines: children, ..
+fn parens_with_state(blobs: &mut [Blob], state: &mut ParenFlipFlopper) {
+    for blob in blobs {
+        let is_link = blob.decorations.iter().any(|d| matches!(d, Decor::Link(_)));
+        state.update_in_place(&mut blob.prefix);
+        state.update_in_place(&mut blob.lead);
+        match &mut blob.content {
+            Content::Text(t) => {
+                if !is_link {
+                    state.update_in_place(t)
+                }
             }
-            | InlineElement::Div(_, children)
-            | InlineElement::Numeric(children) => {
-                flip_flop_parens_inlines_with_state(children, state)
-            }
-            InlineElement::Linked(_) => {}
+            Content::Blobs(kids) => parens_with_state(kids, state),
         }
+        state.update_in_place(&mut blob.suffix);
     }
 }
 
@@ -434,120 +398,20 @@ mod tests {
     }
 
     #[test]
-    fn test_paren_flipflop_inlines_tree() {
+    fn test_paren_flipflop_blob_tree() {
         let mut tree = vec![
-            InlineElement::Text("Comment. (Inside ".into()),
-            InlineElement::Micro(vec![MicroNode::Text("Book (2000)".into())]),
-            InlineElement::Text(" end).".into()),
+            Blob::text("Comment. (Inside "),
+            Blob::text("Book (2000)"),
+            Blob::text(" end)."),
         ];
-        flip_flop_parens_inlines(&mut tree);
+        flip_flop_parens_blobs(&mut tree);
         assert_eq!(
             tree,
             vec![
-                InlineElement::Text("Comment. (Inside ".into()),
-                InlineElement::Micro(vec![MicroNode::Text("Book [2000]".into())]),
-                InlineElement::Text(" end).".into()),
+                Blob::text("Comment. (Inside "),
+                Blob::text("Book [2000]"),
+                Blob::text(" end)."),
             ]
         );
-    }
-
-    #[test]
-    fn test_flip_flop_text_decoration_and_nested_formatting() {
-        let state = FlipFlopState::default();
-        let underline = Formatting {
-            text_decoration: Some(TextDecoration::Underline),
-            ..Default::default()
-        };
-        let tree = vec![InlineElement::Formatted(
-            vec![InlineElement::Micro(vec![MicroNode::NoDecor(vec![
-                MicroNode::Text("plain".into()),
-            ])])],
-            underline,
-        )];
-        let flipped = state.flip_flop_inlines(&tree);
-        assert_eq!(
-            flipped,
-            vec![InlineElement::Formatted(
-                vec![InlineElement::Micro(vec![MicroNode::Formatted(
-                    vec![MicroNode::Text("plain".into())],
-                    FormatCmd::TextDecorationNone
-                )])],
-                underline,
-            )]
-        );
-
-        // Nested CSL italic/bold formatting is preserved (matching citeproc-js),
-        // without flipping to normal, while orphan `normal` is suppressed and inline
-        // MicroNode `<i>`/`<b>` still flip-flops against the enclosing CSL formatting.
-        let italic = Formatting {
-            font_style: Some(FontStyle::Italic),
-            ..Default::default()
-        };
-        let nested = vec![InlineElement::Formatted(
-            vec![InlineElement::Formatted(
-                vec![InlineElement::Micro(vec![MicroNode::Formatted(
-                    vec![MicroNode::Text("bioRxiv".into())],
-                    FormatCmd::FontStyleItalic,
-                )])],
-                italic,
-            )],
-            italic,
-        )];
-        let flipped_nested = state.flip_flop_inlines(&nested);
-        assert_eq!(
-            flipped_nested,
-            vec![InlineElement::Formatted(
-                vec![InlineElement::Formatted(
-                    vec![InlineElement::Micro(vec![MicroNode::Formatted(
-                        vec![MicroNode::Text("bioRxiv".into())],
-                        FormatCmd::FontStyleNormal,
-                    )])],
-                    italic,
-                )],
-                italic,
-            )]
-        );
-
-        let bold = Formatting {
-            font_weight: Some(FontWeight::Bold),
-            ..Default::default()
-        };
-        let nested_bold = vec![InlineElement::Formatted(
-            vec![InlineElement::Formatted(
-                vec![InlineElement::Text("Adeyemi T".into())],
-                bold,
-            )],
-            bold,
-        )];
-        assert_eq!(state.flip_flop_inlines(&nested_bold), nested_bold);
-
-        // Orphan font-weight="normal" / font-style="normal" is stripped when no outer decoration
-        let orphan_normal = vec![InlineElement::Formatted(
-            vec![InlineElement::Text("plain".into())],
-            Formatting {
-                font_style: Some(FontStyle::Normal),
-                font_weight: Some(FontWeight::Normal),
-                font_variant: Some(FontVariant::Normal),
-                ..Default::default()
-            },
-        )];
-        assert_eq!(
-            state.flip_flop_inlines(&orphan_normal),
-            vec![InlineElement::Formatted(
-                vec![InlineElement::Text("plain".into())],
-                Formatting::default(),
-            )]
-        );
-
-        // Explicit text-decoration="none" is preserved (matches citeproc-js)
-        let td_none = Formatting {
-            text_decoration: Some(TextDecoration::None),
-            ..Default::default()
-        };
-        let td_tree = vec![InlineElement::Formatted(
-            vec![InlineElement::Text("10.1000/zinc.0001".into())],
-            td_none,
-        )];
-        assert_eq!(state.flip_flop_inlines(&td_tree), td_tree);
     }
 }

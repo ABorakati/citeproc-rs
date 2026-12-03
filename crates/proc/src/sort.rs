@@ -6,17 +6,12 @@ use csl::{style::*, terms::*, variables::*, Atom};
 use fnv::FnvHashMap;
 use std::sync::Arc;
 
-use citeproc_unicode::{CollationOptions, CollationStrength, LocaleCollator};
+use citeproc_unicode::{CollationOptions, LocaleCollator};
 
+/// `CSL.getSortCompare` (JS:2721-2762): `localeCompare` with `sensitivity: "base"`,
+/// `ignorePunctuation: true` and `numeric: true`, so `Sorensen` and `Sørensen` are equal.
 fn make_collator(lang: &str) -> LocaleCollator {
-    LocaleCollator::with_options(
-        lang,
-        CollationOptions {
-            numeric: true,
-            ignore_punctuation: true,
-            strength: CollationStrength::Secondary,
-        },
-    )
+    LocaleCollator::with_options(lang, CollationOptions::citeproc_js())
 }
 
 /// Match `citeproc-js` (`node_key.js:197` + `sort.js:9-42`): replace ASCII spaces with the
@@ -512,7 +507,7 @@ pub(crate) fn grouped_sort_cluster(
     let key_collator = make_collator(&lang);
     // citeproc-js `getSortCompare` (sort.js:9-13) uses `ignorePunctuation: true, numeric: true`
     // for authorstring comparison (e.g. `disambiguate_ByCiteIncremental2`).
-    let author_collator = LocaleCollator::new(&lang);
+    let author_collator = make_collator(&lang);
     let plain_fmt = Markup::plain();
 
     let dir0 = sort.keys[0].direction;
@@ -1733,7 +1728,7 @@ mod phase3_sort_tests {
         let bib = db.get_bibliography_map();
         assert_eq!(
             bib.get(&Atom::from("alembert")).unwrap().as_str(),
-            "d&#x27;Alembert, J."
+            "d’Alembert, J."
         );
         assert_eq!(bib.get(&Atom::from("berg")).unwrap().as_str(), "van der Berg, J.");
     }
@@ -1962,6 +1957,56 @@ mod phase3_sort_tests {
         let sorted = db.sorted_refs();
         let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids, vec!["renal", "cardiac"]);
+    }
+
+    #[test]
+    fn disambiguate_true_applies_to_uncited_bibliography_items() {
+        // citeproc-js `@disambiguate="true"` in the bibliography (citeproc_commonjs.js:
+        // 15822-15825) reads the registry's per-item `disambig.disambiguate`, which uncited
+        // items have too: both ambiguous `Smith 2020` entries print `(zit.)` in a bibliography
+        // without any cite (citeproc-js 1.4.63 output).
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, title: &str, family: &str, year: i32| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.name
+                .insert(NameVariable::Author, vec![person_with_ndp(family, "A.", None)]);
+            r.ordinary.insert(Variable::Title, title.into());
+            r.date.insert(
+                DateVariable::Issued,
+                DateOrRange::Single(citeproc_io::Date::new(year, 0, 0)),
+            );
+            r
+        };
+        db.insert_references(vec![
+            mk("a", "Alpha", "Smith", 2020),
+            mk("b", "Beta", "Smith", 2020),
+            mk("c", "Gamma", "Jones", 2019),
+        ]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <names variable="author"><name form="short"/></names>
+                  <date variable="issued" prefix=" "><date-part name="year"/></date>
+                  <choose><if disambiguate="true"><text variable="title" prefix=", "/></if></choose>
+                </layout>
+              </citation>
+              <bibliography>
+                <layout suffix=".">
+                  <names variable="author"><name form="short"/></names>
+                  <text variable="title" prefix=", "/>
+                  <choose><if disambiguate="true"><text value=" (zit.)"/></if></choose>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.set_all_uncited(Arc::new(citeproc_db::Uncited::All));
+        cite_all(&mut db, &[]);
+        let bib = db.get_bibliography_map();
+        assert_eq!(bib[&Atom::from("a")].as_str(), "Smith, Alpha (zit.).");
+        assert_eq!(bib[&Atom::from("b")].as_str(), "Smith, Beta (zit.).");
+        assert_eq!(bib[&Atom::from("c")].as_str(), "Jones, Gamma.");
     }
 
     #[test]

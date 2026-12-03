@@ -1167,6 +1167,364 @@ fn tokens_to_string_with_slugs(
     s
 }
 
+/// One entry of `shadow_numbers[var].values` (`processNumber`, citeproc_commonjs.js:20233-20364)
+/// as far as the output tree needs it: the text of the value (particle included), the string
+/// that joins it to the next value (`joiningSuffix`, which `setStyling` puts on the value's
+/// suffix, :20520), and the integer of a `CSL.NumericBlob` (:20921-20926) if the value is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NumberPart {
+    pub text: String,
+    pub joiner: String,
+    pub num: Option<u64>,
+}
+
+/// The length of the joiner at the start of `s`, if one starts there: the alternatives of
+/// `joinerMatchRex` in their order (citeproc_commonjs.js:20121).
+fn joiner_len(s: &str, split_hyphens: bool, and_term: Option<&str>, range: &str) -> usize {
+    let ws = |t: &str| t.len() - t.trim_start().len();
+    let strip = s.trim_start();
+    let lead = s.len() - strip.len();
+    // `\s*&\s*`
+    if let Some(rest) = strip.strip_prefix('&') {
+        return lead + 1 + ws(rest);
+    }
+    // `,\s+and\s+` and `\s+and\s+` (and the localized "and" outside English)
+    let mut ands: Vec<&str> = vec!["and"];
+    if let Some(t) = and_term.filter(|t| !t.is_empty() && *t != "and") {
+        ands.push(t);
+    }
+    for and in &ands {
+        if let Some(rest) = strip.strip_prefix(',') {
+            let sp = ws(rest);
+            if lead == 0 && sp > 0 {
+                if let Some(after) = rest[sp..].strip_prefix(and) {
+                    let sp2 = ws(after);
+                    if sp2 > 0 {
+                        return 1 + sp + and.len() + sp2;
+                    }
+                }
+            }
+        }
+        if lead > 0 {
+            if let Some(after) = strip.strip_prefix(and) {
+                let sp2 = ws(after);
+                if sp2 > 0 {
+                    return lead + and.len() + sp2;
+                }
+            }
+        }
+    }
+    // `;\s+`
+    if let Some(rest) = strip.strip_prefix(';') {
+        let sp = ws(rest);
+        if lead == 0 && sp > 0 {
+            return 1 + sp;
+        }
+    }
+    // `,\s+`
+    if let Some(rest) = strip.strip_prefix(',') {
+        let sp = ws(rest);
+        if lead == 0 && sp > 0 {
+            return 1 + sp;
+        }
+    }
+    // `\s*\\*[-\u2013]+\s*`
+    if split_hyphens {
+        let mut end = 0;
+        let mut chars = strip.char_indices().peekable();
+        while let Some(&(i, c)) = chars.peek() {
+            if c == '\\' {
+                end = i + 1;
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut dashes = 0;
+        while let Some(&(i, c)) = chars.peek() {
+            if c == '-' || c == '\u{2013}' {
+                end = i + c.len_utf8();
+                dashes += 1;
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if dashes > 0 {
+            return lead + end + ws(&strip[end..]);
+        }
+        // The range delimiter term the value was already rendered with.
+        if !range.is_empty() && strip.starts_with(range) {
+            return lead + range.len() + ws(&strip[range.len()..]);
+        }
+    }
+    0
+}
+
+/// `fixupSubsections` test of the value before a hyphen: `p. 12a` (citeproc_commonjs.js:20224).
+fn is_subsection_head(s: &str) -> bool {
+    let mut rest = s;
+    // `(?:(?:[a-z]|[a-z][a-z]|[a-z][a-z][a-z]|[a-z][a-z][a-z][a-z])\.  *)*`
+    loop {
+        let letters = rest.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+        if (1..=4).contains(&letters) && rest[letters..].starts_with('.') {
+            let after = &rest[letters + 1..];
+            let sp = after.len() - after.trim_start_matches(' ').len();
+            if sp > 0 {
+                rest = &after[sp..];
+                continue;
+            }
+        }
+        break;
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let tail = &rest[digits..];
+    digits > 0 && !tail.is_empty() && tail.chars().all(|c| c == ',' || c.is_ascii_alphabetic())
+}
+
+/// Whether `text` holds an embedded label (the label regex of `parseString`,
+/// citeproc_commonjs.js:20307): the caller keeps such strings as one leaf.
+fn has_embedded_label(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len() {
+        if start > 0 && bytes[start - 1] != b' ' {
+            continue;
+        }
+        if !text.is_char_boundary(start) {
+            continue;
+        }
+        let rest = &text[start..];
+        let letters = rest.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+        if (1..=4).contains(&letters) {
+            if let Some(c) = rest[letters..].chars().next() {
+                if c == '.' || c == ' ' {
+                    return true;
+                }
+            }
+        }
+        for word in [
+            "subpara", "subch", "amend", "bibliog", "annot", "illus", "princ", "intro", "sched",
+            "subdiv", "subsec",
+        ] {
+            if let Some(after) = rest.strip_prefix(word) {
+                if after.starts_with('.') || after.starts_with(' ') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The `value` of `composeNumberInfo` (citeproc_commonjs.js:20206): what is left of `val` after
+/// its particle, `^([0-9]*[a-zA-Z]+0*)?([0-9]+(?:[a-zA-Z]*|[-,a-zA-Z]+))$`.
+fn value_after_particle(val: &str) -> &str {
+    let value_ok = |r: &str| {
+        let d = r.bytes().take_while(|b| b.is_ascii_digit()).count();
+        d > 0 && r[d..].chars().all(|c| c == '-' || c == ',' || c.is_ascii_alphabetic())
+    };
+    let particle_ok = |p: &str| {
+        let d = p.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let l = p[d..].bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        l > 0 && p[d + l..].bytes().all(|b| b == b'0')
+    };
+    let mut cuts: Vec<usize> = val.char_indices().map(|(i, _)| i).collect();
+    cuts.push(val.len());
+    for &cut in cuts.iter().rev() {
+        if cut == 0 {
+            break;
+        }
+        if particle_ok(&val[..cut]) && value_ok(&val[cut..]) {
+            return &val[cut..];
+        }
+    }
+    val
+}
+
+/// The regex of `manglePageNumbers` (citeproc_commonjs.js:20610) on `particle value joiner
+/// particle value`: `^((?:[0-9]*[a-zA-Z]+0*))?([0-9]+[a-z]*)(\s*[^0-9]+\s*)([-,a-zA-Z]?0*)([0-9]+[a-z]*)$`,
+/// in the priority order of its backtracking. Returns the first value (groups 1 and 2), the joiner
+/// (group 3) and the second value (groups 4 and 5).
+fn mangle_match(s: &str) -> Option<(String, String, String)> {
+    let c: Vec<char> = s.chars().collect();
+    let n = c.len();
+    let run = |from: usize, pred: &dyn Fn(char) -> bool| {
+        let mut k = from;
+        while k < n && pred(c[k]) {
+            k += 1;
+        }
+        k - from
+    };
+    let digit = |x: char| x.is_ascii_digit();
+    let alpha = |x: char| x.is_ascii_alphabetic();
+    let lower = |x: char| x.is_ascii_lowercase();
+    let zero = |x: char| x == '0';
+    // Group 1 options in priority order: (end of particle) then the no-particle alternative.
+    let mut starts: Vec<usize> = Vec::new();
+    let dmax = run(0, &digit);
+    for d in (0..=dmax).rev() {
+        let lmax = run(d, &alpha);
+        for l in (1..=lmax).rev() {
+            let zmax = run(d + l, &zero);
+            for z in (0..=zmax).rev() {
+                starts.push(d + l + z);
+            }
+        }
+    }
+    starts.push(0);
+    for p in starts {
+        // Group 2: `[0-9]+[a-z]*`
+        let d2max = run(p, &digit);
+        for d2 in (1..=d2max).rev() {
+            let l2max = run(p + d2, &lower);
+            for l2 in (0..=l2max).rev() {
+                let e2 = p + d2 + l2;
+                // Group 3: `\s*[^0-9]+\s*` = one or more non-digits.
+                let m3max = run(e2, &|x| !x.is_ascii_digit());
+                for m3 in (1..=m3max).rev() {
+                    let e3 = e2 + m3;
+                    // Group 4: `[-,a-zA-Z]?0*`, group 5: `[0-9]+[a-z]*$`.
+                    let mut opts: Vec<usize> = Vec::new();
+                    if e3 < n && (c[e3] == '-' || c[e3] == ',' || alpha(c[e3])) {
+                        let zmax = run(e3 + 1, &zero);
+                        for z in (0..=zmax).rev() {
+                            opts.push(e3 + 1 + z);
+                        }
+                    }
+                    let zmax = run(e3, &zero);
+                    for z in (0..=zmax).rev() {
+                        opts.push(e3 + z);
+                    }
+                    for e4 in opts {
+                        let d5 = run(e4, &digit);
+                        if d5 == 0 {
+                            continue;
+                        }
+                        let l5 = run(e4 + d5, &lower);
+                        if e4 + d5 + l5 == n {
+                            let g = |a: usize, b: usize| c[a..b].iter().collect::<String>();
+                            let first = g(0, e2);
+                            return Some((first, g(e2, e3), g(e3, n)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `manglePageNumbers` for the pairs of `fixRanges` (citeproc_commonjs.js:20578-20670) on the
+/// values of a page or locator: a pair joined by a range delimiter, both numeric with the same
+/// particle, is split again by the regex of :20610, which moves the particle of the second value
+/// into the joiner (`S12–S15` is `S12` + `–S` + `15`).
+fn mangle_page_pairs(parts: &mut [NumberPart], range: &str) {
+    let is_range = |j: &str| j == "-" || j == "\u{2013}" || (!range.is_empty() && j == range);
+    let n = parts.len();
+    for i in 1..n {
+        if !is_range(&parts[i - 1].joiner) || (i + 1 < n && is_range(&parts[i].joiner)) {
+            continue;
+        }
+        let (pa, va) = split_particle(&parts[i - 1].text);
+        let (pb, vb) = split_particle(&parts[i].text);
+        if pa != pb
+            || !va.bytes().next().map_or(false, |b| b.is_ascii_digit())
+            || !vb.bytes().next().map_or(false, |b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let joined = format!("{}{}{}", parts[i - 1].text, parts[i - 1].joiner, parts[i].text);
+        if let Some((a, j, b)) = mangle_match(&joined) {
+            parts[i - 1].text = a;
+            parts[i - 1].joiner = j;
+            parts[i].text = b;
+        }
+    }
+}
+
+/// `composeNumberInfo`'s `(particle, value)` split (citeproc_commonjs.js:20206).
+fn split_particle(val: &str) -> (&str, &str) {
+    let v = value_after_particle(val);
+    (&val[..val.len() - v.len()], v)
+}
+
+/// `processNumber`'s `parseString` (citeproc_commonjs.js:20233-20364) and the collapsibility of
+/// `setPluralsAndNumerics` (:20396-20413) applied to the string a number variable renders as,
+/// for the values of one label group: splits it at the joiners, and marks the values that
+/// `CSL.Util.outputNumericField` makes `CSL.NumericBlob`s with an integer `num` (:20921-20924).
+/// Returns `None` for a string with an embedded label, which the caller keeps as one leaf.
+pub(crate) fn split_number_parts(
+    s: &str,
+    split_hyphens: bool,
+    and_term: Option<&str>,
+    range: &str,
+    is_page: bool,
+) -> Option<Vec<NumberPart>> {
+    // `lst` (values) and `m` (joiners), :20263-20293.
+    let mut lst: Vec<String> = Vec::new();
+    let mut joiners: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        let n = joiner_len(&s[i..], split_hyphens, and_term, range);
+        if n > 0 {
+            lst.push(std::mem::take(&mut cur));
+            joiners.push(s[i..i + n].to_string());
+            i += n;
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            cur.push(c);
+            i += c.len_utf8();
+        }
+    }
+    lst.push(cur);
+    // `fixupSubsections`, :20219-20231.
+    let mut k = joiners.len();
+    while k > 0 {
+        k -= 1;
+        if joiners[k] == "-"
+            && is_subsection_head(&lst[k])
+            && !lst[k + 1].is_empty()
+            && lst[k + 1].chars().all(|c| c == ',' || c.is_ascii_alphabetic())
+        {
+            let merged = format!("{}-{}", lst[k], lst[k + 1]);
+            lst[k] = merged;
+            lst.remove(k + 1);
+            joiners.remove(k);
+        }
+    }
+    if lst.iter().any(|v| has_embedded_label(v)) {
+        return None;
+    }
+    let count = lst.len();
+    let mut parts: Vec<NumberPart> = lst
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| NumberPart {
+            text,
+            joiner: if idx + 1 < count { joiners[idx].clone() } else { String::new() },
+            num: None,
+        })
+        .collect();
+    if is_page {
+        mangle_page_pairs(&mut parts, range);
+    }
+    // Collapsibility of the (single) label group follows its first value (:20396-20412).
+    let first = value_after_particle(&parts[0].text);
+    let collapsible = first.bytes().next().map_or(false, |b| b.is_ascii_digit())
+        || (!first.is_empty() && first.chars().all(|c| "ivxlcmIVXLCM".contains(c)));
+    if collapsible {
+        for part in parts.iter_mut() {
+            let value = value_after_particle(&part.text);
+            if !value.is_empty() && !value.starts_with('0') && value.bytes().all(|b| b.is_ascii_digit())
+            {
+                part.num = value.parse::<u64>().ok().filter(|n| *n <= 9_007_199_254_740_991);
+            }
+        }
+    }
+    Some(parts)
+}
+
 /// Numbers bigger than 3999 are too cumbersome anyway
 pub fn roman_representable(val: &NumericValue) -> bool {
     match val {

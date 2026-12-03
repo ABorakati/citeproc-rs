@@ -17,19 +17,20 @@ use crate::db::IrGen;
 use crate::ir::transforms;
 use crate::prelude::*;
 
+pub(crate) mod bib;
 mod layout;
-use layout::DelimKind;
+use layout::{CiteRoot, DelimKind};
 pub(crate) use layout::WhichStream;
 
 pub fn built_cluster_before_output(
     db: &dyn IrDatabase,
     cluster_id: ClusterId,
     fmt: &Markup,
-) -> MarkupBuild {
+) -> ClusterBuild {
     let sorted_cite_ids = if let Some(x) = db.cluster_cites_sorted(cluster_id) {
         x
     } else {
-        return fmt.plain("");
+        return ClusterBuild::plain(fmt, "");
     };
     let style = db.style();
     let is_citation_number_collapse = style.citation.collapse == Some(Collapse::CitationNumber);
@@ -142,23 +143,35 @@ pub fn built_cluster_before_output(
         .year_suffix_delimiter
         .as_opt_str()
         .map_or(false, |s| !s.is_empty());
-    let replay_splice = !has_explicit_after_collapse
-        && style.citation.collapse != Some(Collapse::CitationNumber)
-        && (style.citation.collapse.is_some()
+    // `getSpliceDelimiter` (citeproc_commonjs.js:7946) runs after each cite rendered and reads
+    // state those renders left behind (`have_collapsed`, `last_primary_names_string`,
+    // `use_cite_group_delimiter`), so the names as rendered before `collapse_cites` cuts repeated
+    // ones, and whether a cite executes a `<text variable>`, are needed first.
+    let js_splice_input: Option<(Vec<Option<SmartString>>, Vec<bool>)> = if style.citation.collapse
+        != Some(Collapse::CitationNumber)
+        && (style.citation.collapse_fallback().is_some()
             || has_non_empty_cite_group
-            || has_year_suffix_delimiter);
-    let rendered_names_before_collapse: Option<Vec<Option<SmartString>>> = if replay_splice {
-        Some(
+            || has_explicit_after_collapse
+            || has_year_suffix_delimiter)
+    {
+        let names = irs
+            .iter()
+            .map(|cite| {
+                let tree = cite.gen4.tree_ref();
+                tree.first_names_block()
+                    .and_then(|node| tree.with_node(node).flatten(fmt, None))
+                    .map(|flat| fmt.output(flat, false))
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+        let clears = if style.citation.collapse_fallback().is_some() {
             irs.iter()
-                .map(|cite| {
-                    let tree = cite.gen4.tree_ref();
-                    tree.first_names_block()
-                        .and_then(|node| tree.with_node(node).flatten(fmt, None))
-                        .map(|flat| fmt.output(flat, false))
-                        .filter(|s| !s.is_empty())
-                })
-                .collect(),
-        )
+                .map(|cite| cite_clears_have_collapsed(db, cite))
+                .collect()
+        } else {
+            vec![false; irs.len()]
+        };
+        Some((names, clears))
     } else {
         None
     };
@@ -178,14 +191,8 @@ pub fn built_cluster_before_output(
             cite.own_delimiter = Some(DelimKind::AfterCollapse);
         }
     }
-    if let Some(names) = &rendered_names_before_collapse {
-        replay_splice_delimiter(
-            names,
-            style.citation.collapse.is_some(),
-            has_non_empty_cite_group,
-            has_year_suffix_delimiter,
-            &mut irs,
-        );
+    if let Some((names, clears)) = &js_splice_input {
+        js_splice_delimiters(style.as_ref(), has_non_empty_cite_group, names, clears, &mut irs);
     }
 
     // Cite capitalization
@@ -220,6 +227,9 @@ pub fn built_cluster_before_output(
     if db.suppress_trailing_punctuation() {
         citation_delims.suppress_layout_suffix();
     }
+    let layout_formatting = citation_delims
+        .formatting
+        .filter(|f| *f != Formatting::default());
     let intext_delimiters = layout::LayoutDelimiters::from_intext(
         style.intext.as_ref(),
         &style.citation,
@@ -284,7 +294,11 @@ pub fn built_cluster_before_output(
             _ => {
                 let suppress_author = cluster_suppress_author
                     || cite.cite.mode == Some(citeproc_io::CiteMode::SuppressAuthor);
-                citation_stream.write_flat(cite, None, pos, suppress_author);
+                let prev_suffix = pos
+                    .checked_sub(1)
+                    .and_then(|p| irs[p].suffix_str())
+                    .map(SmartString::from);
+                citation_stream.write_flat(cite, None, pos, prev_suffix, suppress_author);
             }
         }
     }
@@ -292,11 +306,16 @@ pub fn built_cluster_before_output(
     let citation_final = citation_stream.finish();
     let intext_final = intext_stream.finish();
     if intext_final.is_none() {
-        if citation_final.is_none() {
-            return fmt.plain(CLUSTER_NO_PRINTED_FORM);
-        } else {
-            return fmt.seq(citation_final.into_iter());
-        }
+        return match citation_final {
+            // citeproc-js decorates the string of the whole cluster, layout prefix, suffix and
+            // delimiters included (`layout_decorations`, citeproc_commonjs.js:8366-8381).
+            Some(cites) => ClusterBuild {
+                head: Vec::new(),
+                cites,
+                formatting: layout_formatting,
+            },
+            None => ClusterBuild::plain(fmt, CLUSTER_NO_PRINTED_FORM),
+        };
     }
     let infix = render_composite_infix(
         match &cluster_mode {
@@ -309,8 +328,93 @@ pub fn built_cluster_before_output(
         },
         fmt,
     );
-    let seq = intext_final.into_iter().chain(infix).chain(citation_final);
-    fmt.seq(seq)
+    let head: Vec<CiteRoot> = intext_final
+        .into_iter()
+        .flatten()
+        .chain(infix.into_iter().flatten().map(|root| CiteRoot {
+            root,
+            splice: SmartString::new(),
+        }))
+        .collect();
+    ClusterBuild {
+        head,
+        cites: citation_final.unwrap_or_default(),
+        formatting: layout_formatting,
+    }
+}
+
+/// The cites of a cluster as queue roots with their splice delimiters, and the decorations of
+/// `cs:layout` that citeproc-js applies to the rendered string of the cites. `head` is rendered
+/// before them, without those decorations (the in-text author part of a composite cluster).
+pub struct ClusterBuild {
+    head: Vec<CiteRoot>,
+    cites: Vec<CiteRoot>,
+    formatting: Option<Formatting>,
+}
+
+impl ClusterBuild {
+    fn plain(fmt: &Markup, text: &str) -> Self {
+        let _ = fmt;
+        ClusterBuild {
+            head: Vec::new(),
+            cites: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![CiteRoot {
+                    root: citeproc_io::output::markup::Blob::text(text),
+                    splice: SmartString::new(),
+                }]
+            },
+            formatting: None,
+        }
+    }
+
+    /// `getCitationCluster` (citeproc_commonjs.js:8258-8390): fold the cites with their splice
+    /// delimiters, then wrap the result in the layout decorations (`normal` ones produce
+    /// nothing).
+    pub fn output(self, fmt: &Markup, punctuation_in_quote: bool) -> SmartString {
+        let ClusterBuild {
+            head,
+            cites,
+            formatting,
+        } = self;
+        let had_roots = !head.is_empty() || !cites.is_empty();
+        let context = formatting.unwrap_or_default();
+        let mut main = if cites.is_empty() {
+            SmartString::new()
+        } else {
+            fmt.output_cites(cites, context, punctuation_in_quote)
+        };
+        if !main.is_empty() {
+            if let Some(f) = formatting {
+                let stack: Vec<_> = fmt
+                    .tag_stack(f, None)
+                    .into_iter()
+                    .filter(|cmd| {
+                        use citeproc_io::output::FormatCmd::*;
+                        !matches!(cmd, FontStyleNormal | FontVariantNormal | FontWeightNormal)
+                    })
+                    .collect();
+                if !stack.is_empty() {
+                    let mut wrapped = SmartString::new();
+                    fmt.stack_preorder(&mut wrapped, &stack);
+                    wrapped.push_str(&main);
+                    fmt.stack_postorder(&mut wrapped, &stack);
+                    main = wrapped;
+                }
+            }
+        }
+        let mut out = if head.is_empty() {
+            SmartString::new()
+        } else {
+            fmt.output_cites(head, Formatting::default(), punctuation_in_quote)
+        };
+        out.push_str(&main);
+        if out.is_empty() && had_roots {
+            return CLUSTER_NO_PRINTED_FORM.into();
+        }
+        out
+    }
 }
 
 /// A wrapper for Option where `a == b` evaluates to false if either is empty
@@ -345,12 +449,6 @@ impl<T> Partial<T> {
         match self {
             Self::Incomparable => Partial::Incomparable,
             Self::Filled(t) => Partial::Filled(t),
-        }
-    }
-    pub(crate) fn filter(self, enable: bool) -> Partial<T> {
-        match (self, enable) {
-            (Self::Filled(t), true) => Partial::Filled(t),
-            _ => Partial::Incomparable,
         }
     }
 }
@@ -451,10 +549,7 @@ impl CiteInCluster<Markup> {
         let prefix_parsed = cite.prefix.as_opt_str().map(|p| {
             fmt.ingest(
                 p,
-                &IngestOptions {
-                    is_external: true,
-                    ..Default::default()
-                },
+                &IngestOptions::default(),
             )
         });
         let has_input_locator = cite.locators.is_some();
@@ -498,27 +593,17 @@ impl CiteInCluster<Markup> {
 // Cite Grouping & Collapsing //
 ////////////////////////////////
 
-fn strip_author_only_decorations(inlines: MarkupBuild) -> MarkupBuild {
-    use citeproc_io::output::markup::InlineElement;
-    let mut out = Vec::with_capacity(inlines.len());
-    for el in inlines {
-        match el {
-            InlineElement::Formatted(inner, _) | InlineElement::Quoted { inlines: inner, .. } => {
-                out.extend(strip_author_only_decorations(inner));
-            }
-            InlineElement::Div(mode, inner) => {
-                out.push(InlineElement::Div(
-                    mode,
-                    strip_author_only_decorations(inner),
-                ));
-            }
-            InlineElement::Numeric(inner) => {
-                out.push(InlineElement::Numeric(strip_author_only_decorations(inner)));
-            }
-            other => out.push(other),
+fn strip_author_only_decorations(mut blobs: MarkupBuild) -> MarkupBuild {
+    use citeproc_io::output::markup::{Content, Decor};
+    for blob in blobs.iter_mut() {
+        blob.decorations
+            .retain(|d| !matches!(d, Decor::Format(_) | Decor::Quotes { .. }));
+        if let Content::Blobs(kids) = &mut blob.content {
+            let taken = std::mem::take(kids);
+            *kids = strip_author_only_decorations(taken);
         }
     }
-    out
+    blobs
 }
 
 fn is_recursively_empty<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> bool {
@@ -925,80 +1010,107 @@ fn eval_element_have_collapsed<'a>(
     }
 }
 
-/// Replays the parts of citeproc-js's splice delimiter that `group_by_name` and `collapse_cites`
-/// do not model.
+/// The splice delimiter before each cite, as `CSL.getSpliceDelimiter` picks it
+/// (citeproc_commonjs.js:7946-8004) from the state the renders of the cites leave behind:
 ///
-/// `CSL.getSpliceDelimiter` (citeproc_commonjs.js:7958-7973) is evaluated after each cite has
-/// rendered and picks the delimiter in front of it from state left behind by earlier cites:
-/// - `tmp.use_cite_group_delimiter` (:12317-12318, :12339-12340) is only touched by a cite that
-///   renders a `<names>` block (true when its names equal the previous cite's, false otherwise)
-///   and only when `cite-group-delimiter` is set, so a cite without names inherits it;
-/// - otherwise `tmp.have_collapsed` (:8467, cleared by `<text variable>` at :15566 and by a
-///   names block that is not cut at :12337) is still true for any style with `collapse`, and the
-///   delimiter is the default in-text `", "` (numeric styles keep the layout delimiter);
-/// - otherwise the delimiter stays whatever the cite's own rendering left in
-///   `tmp.splice_delimiter`: the layout delimiter (:8520), or `year-suffix-delimiter` when the
-///   cite's year-suffix ran as "first output" (:15474-15484, see
-///   `IrTreeRef::explicit_year_suffix_leaks_delimiter`).
+/// - `tmp.have_collapsed` starts true for every cite of a style with `collapse` (:8465-8470) and
+///   is cleared by a `<text variable>` other than the locator (:15566) and by a names block whose
+///   primary names string differs from the previous cite's (`_collapseAuthor`, :12337);
+/// - `tmp.last_primary_names_string` and `tmp.use_cite_group_delimiter` (:12307-12341) are only
+///   touched by a cite that renders a `<names>` block, and only when `collapse` or
+///   `cite-group-delimiter` is set;
+/// - `tmp.splice_delimiter` starts as the layout delimiter (:8520) and an explicit year-suffix
+///   that runs as "first output" replaces it with `year-suffix-delimiter` (:15481-15484).
 ///
-/// The delimiter belongs to the preceding visible cite. Cites with names only take part in the
-/// last case; the other cases for them, and styles with an explicit `after-collapse-delimiter`,
-/// are handled by `group_by_name` / `collapse_cites`.
-fn replay_splice_delimiter<O: OutputFormat>(
-    rendered_names: &[Option<SmartString>],
-    has_collapse: bool,
+/// `collapse_cites` has already joined cites into one numeric blob (a year-suffix run or a
+/// range): the separator inside such a run is the blob's own `successor_prefix`, so the
+/// delimiters it set (`YearSuffix`, `Range`) stay. Cites that render `citation-number` stay as
+/// they are too (`checkNext` / `checkLast` choose their separator, :18724-18766).
+fn js_splice_delimiters(
+    style: &csl::Style,
     has_cite_group_delimiter: bool,
-    has_year_suffix_delimiter: bool,
-    cites: &mut [CiteInCluster<O>],
+    names: &[Option<SmartString>],
+    clears_have_collapsed: &[bool],
+    cites: &mut [CiteInCluster<Markup>],
 ) {
+    let collapse = style.citation.collapse_fallback();
+    let collapse_set = collapse.is_some();
+    let after_collapse_defined = style.citation.after_collapse_delimiter.is_some();
+    let has_year_suffix_delimiter = style
+        .citation
+        .year_suffix_delimiter
+        .as_opt_str()
+        .map_or(false, |s| !s.is_empty());
+    let in_text = style.class == csl::StyleClass::InText;
     let mut last_primary: Option<&SmartString> = None;
     let mut use_cite_group_delimiter = false;
-    let mut prev_visible: Option<usize> = None;
+    let mut last_have_collapsed = false;
+    let mut kinds: Vec<Option<DelimKind>> = vec![None; cites.len()];
     for ix in 0..cites.len() {
-        let visible = cites[ix].destination != WhichStream::Nowhere;
-        let (authorless, have_collapsed) = match rendered_names.get(ix).and_then(|n| n.as_ref()) {
-            // The names comparison only runs when `collapse` or `cite-group-delimiter` is set
-            // (citeproc_commonjs.js:12281-12284).
-            Some(names) if has_collapse || has_cite_group_delimiter => {
-                if last_primary == Some(names) {
-                    use_cite_group_delimiter = has_cite_group_delimiter;
-                    (false, has_collapse)
+        let last_collapsed = last_have_collapsed;
+        let mut have_collapsed = collapse_set;
+        if collapse_set || has_cite_group_delimiter {
+            if let Some(primary) = names.get(ix).and_then(|n| n.as_ref()) {
+                if last_primary == Some(primary) {
+                    if has_cite_group_delimiter {
+                        use_cite_group_delimiter = true;
+                    }
                 } else {
-                    last_primary = Some(names);
-                    use_cite_group_delimiter = false;
-                    (false, false)
+                    last_primary = Some(primary);
+                    have_collapsed = false;
+                    if has_cite_group_delimiter {
+                        use_cite_group_delimiter = false;
+                    }
                 }
             }
-            Some(_) => (false, false),
-            None => (true, has_collapse && !cites[ix].clears_have_collapsed),
-        };
-        if let (Some(prev), true) = (prev_visible, visible) {
-            let delim = if authorless && use_cite_group_delimiter {
-                Some(DelimKind::CiteGroup)
-            } else if authorless && have_collapsed && !cites[ix].renders_citation_number {
-                Some(DelimKind::DefaultCiteGroup)
-            } else if !use_cite_group_delimiter
-                && !have_collapsed
-                && has_year_suffix_delimiter
-                && cites[ix].gen4.tree_ref().explicit_year_suffix_leaks_delimiter()
+        }
+        if clears_have_collapsed.get(ix).copied().unwrap_or(false) {
+            have_collapsed = false;
+        }
+        last_have_collapsed = have_collapsed;
+        if ix == 0 {
+            continue;
+        }
+        let last_locator = cites[ix - 1].has_input_locator;
+        kinds[ix] = Some(if after_collapse_defined {
+            if last_locator
+                || (last_collapsed && !have_collapsed)
+                || (!last_collapsed && !have_collapsed && collapse != Some(Collapse::YearSuffix))
             {
-                Some(DelimKind::YearSuffixSplice)
+                DelimKind::AfterCollapse
             } else {
-                None
-            };
-            // Cites joined into one numeric blob (a collapsed year-suffix or range) never reach
-            // the splice delimiter: `NumericBlob` successors supply the separator (queue.js).
+                DelimKind::Layout
+            }
+        } else if use_cite_group_delimiter {
+            DelimKind::CiteGroup
+        } else if have_collapsed && in_text {
+            DelimKind::DefaultCiteGroup
+        } else if has_year_suffix_delimiter
+            && cites[ix].gen4.tree_ref().explicit_year_suffix_leaks_delimiter()
+        {
+            DelimKind::YearSuffixSplice
+        } else {
+            DelimKind::Layout
+        });
+    }
+    let mut prev_visible: Option<usize> = None;
+    for ix in 0..cites.len() {
+        if cites[ix].destination == WhichStream::Nowhere {
+            continue;
+        }
+        if let Some(prev) = prev_visible {
             let joined_as_blob = matches!(
                 cites[prev].own_delimiter,
                 Some(DelimKind::YearSuffix) | Some(DelimKind::Range)
             );
-            if let (Some(delim), false) = (delim, joined_as_blob) {
-                cites[prev].own_delimiter = Some(delim);
+            if !joined_as_blob
+                && !cites[prev].renders_citation_number
+                && !cites[ix].renders_citation_number
+            {
+                cites[prev].own_delimiter = kinds[ix];
             }
         }
-        if visible {
-            prev_visible = Some(ix);
-        }
+        prev_visible = Some(ix);
     }
 }
 
@@ -1209,26 +1321,32 @@ fn citation_number_neighbours<O: OutputFormat>(tree: IrTreeRef<'_, O>) -> (bool,
 /// decorated wrapper (`Formatted` with non-default formatting, or `Quoted`), which in
 /// citeproc-js (`queue.js:565`) flattens any trailing `NumericBlob` into a plain string.
 fn trailing_formatted_flattens_blob(
-    inlines: &[citeproc_io::output::markup::InlineElement],
+    blobs: &[citeproc_io::output::markup::Blob],
     is_single_blob_text: &impl Fn(&str) -> bool,
 ) -> bool {
-    use citeproc_io::output::markup::InlineElement;
-    let Some(last) = inlines.last() else {
+    use citeproc_io::output::markup::{Content, Decor};
+    let Some(last) = blobs.last() else {
         return false;
     };
-    match last {
-        InlineElement::Formatted(inner, formatting) if *formatting != Formatting::default() => {
-            let plain_fmt = Markup::plain();
-            let inner_str = plain_fmt.output(inner.clone(), false);
-            !is_single_blob_text(inner_str.trim())
-        }
-        InlineElement::Quoted { .. } => true,
-        InlineElement::Formatted(inner, _)
-        | InlineElement::Div(_, inner)
-        | InlineElement::Numeric(inner) => {
-            trailing_formatted_flattens_blob(inner, is_single_blob_text)
-        }
-        _ => false,
+    let decorated = last
+        .decorations
+        .iter()
+        .any(|d| matches!(d, Decor::Format(_) | Decor::Quotes { .. }));
+    let is_quoted = last
+        .decorations
+        .iter()
+        .any(|d| matches!(d, Decor::Quotes { .. }));
+    if is_quoted {
+        return true;
+    }
+    if decorated {
+        let plain_fmt = Markup::plain();
+        let inner_str = plain_fmt.output(vec![last.clone()], false);
+        return !is_single_blob_text(inner_str.trim());
+    }
+    match &last.content {
+        Content::Blobs(kids) => trailing_formatted_flattens_blob(kids, is_single_blob_text),
+        Content::Text(_) => false,
     }
 }
 
@@ -1640,10 +1758,7 @@ fn render_composite_infix<O: OutputFormat>(
     }
     Some(fmt.ingest(
         &infix,
-        &IngestOptions {
-            is_external: true,
-            ..Default::default()
-        },
+        &IngestOptions::default(),
     ))
 }
 
@@ -1746,11 +1861,11 @@ mod phase4_cluster_sort_tests {
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "(Brandt &amp; Ruiz, 2018b, p. 45, 2018a)"
+            "(Brandt &#38; Ruiz, 2018b, p. 45, 2018a)"
         );
         assert_eq!(
             db.built_cluster(ClusterId::new(2)).as_str(),
-            "(Brandt &amp; Ruiz, 2018b, 2018a)"
+            "(Brandt &#38; Ruiz, 2018b, 2018a)"
         );
     }
 
@@ -3057,7 +3172,7 @@ mod phase4_cluster_sort_tests {
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "(d&#x27;Alembert 2010; see also van der Berg 2014, passim)"
+            "(d’Alembert 2010; see also van der Berg 2014, passim)"
         );
 
         // 2. `arachne`: `<date prefix="(" suffix=")">` flattens first year-suffix blob -> `", "`
@@ -3241,7 +3356,7 @@ mod phase4_cluster_sort_tests {
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "Brandt &amp; Ruiz, 2018a;\n2018b"
+            "Brandt &#38; Ruiz, 2018a;\n2018b"
         );
 
         // 2. Double-escaped tab entity in layout prefix (`prefix="&amp;#9;"`)
@@ -3268,7 +3383,7 @@ mod phase4_cluster_sort_tests {
         db2.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         assert_eq!(
             db2.built_cluster(ClusterId::new(1)).as_str(),
-            "\tBrandt &amp; Ruiz 2018."
+            "\tBrandt &#38; Ruiz 2018."
         );
     }
 
@@ -3456,7 +3571,7 @@ mod phase4_cluster_sort_tests {
         db3.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         assert_eq!(
             db3.built_cluster(ClusterId::new(1)).as_str(),
-            "(Brandt &amp; Ruiz, 2018a, 45, 2018b)"
+            "(Brandt &#38; Ruiz, 2018a, 45, 2018b)"
         );
 
         // 4. `cite-group-delimiter` takes precedence over `year-suffix-delimiter` for successor_prefix

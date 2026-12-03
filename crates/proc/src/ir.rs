@@ -5,7 +5,7 @@
 // Copyright © 2018 Corporation for Digital Scholarship
 
 use crate::prelude::*;
-use citeproc_io::output::markup::Markup;
+use citeproc_io::output::markup::{DecorScope, Markup};
 use citeproc_io::output::LocalizedQuotes;
 use core::fmt;
 use csl::{Affixes, Choose, DateVariable, Formatting, GivenNameDisambiguationRule, TextElement};
@@ -117,13 +117,26 @@ pub struct IrSeq {
     /// cites have already been combined into one tree.
     pub is_layout: bool,
     /// When `second-field-align` is enabled on `<bibliography>`, records whether the first
-    /// top-level `<layout>` element rendered empty so `split_first_field` still wraps the
-    /// remaining elements in `csl-right-inline`.
+    /// top-level `<layout>` element rendered empty, so the bibliography entry (`cluster/bib.rs`)
+    /// still wraps the remaining elements in `csl-right-inline`.
     pub first_field_empty: bool,
     /// The seq of a `<text macro="..."/>`. citeproc-js wraps a macro in two groups (the
     /// `cs:text` wrapper and the macro group, `CSL.expandMacro`, citeproc_commonjs.js:2928-2961
     /// and :2988-3004), so its punctuation pass never sees the macro's content as a lone child.
     pub is_macro: bool,
+    /// The seq of a `cs:text` whose output is ONE leaf of citeproc-js (a term, a value): the
+    /// affixes, decorations and quotes go onto that leaf and no level is made around it
+    /// (`Queue.append`, citeproc_commonjs.js:5242-5386).
+    pub is_wrapper: bool,
+    /// Layout seq only: the first XML element of the layout is a `<text macro>` or `<names>` that
+    /// rendered nothing. citeproc-js leaves an empty blob for it in the layout level, which
+    /// `purgeEmptyBlobs` removes after the layout prefix was put on it (:8945-8960).
+    pub layout_head_blob: bool,
+    /// Like `layout_head_blob`, for the last XML element and the layout suffix (:11371-11395).
+    pub layout_tail_blob: bool,
+    /// Which descendants of the blob this seq makes see its decorations (`alldecor`, JS:18646):
+    /// the cs:names and cs:name wrappers are `Wrapper`, the et-al level `Children`.
+    pub decor_scope: DecorScope,
 }
 
 impl fmt::Debug for IrSeq {
@@ -132,7 +145,8 @@ impl fmt::Debug for IrSeq {
         let Self {
             formatting, affixes, delimiter, display, quotes,
             text_case, is_english, locale, strip_periods,
-            dropped_gv, should_inherit_delim, is_layout, first_field_empty, is_macro,
+            dropped_gv, should_inherit_delim, is_layout, first_field_empty, is_macro, is_wrapper,
+            layout_head_blob, layout_tail_blob, decor_scope,
         } = self;
         let mut f = f.debug_struct("IrSeq");
         if formatting.is_some() { f.field("formatting", &formatting); }
@@ -149,6 +163,10 @@ impl fmt::Debug for IrSeq {
         if *is_layout { f.field("is_layout", &is_layout); }
         if *first_field_empty { f.field("first_field_empty", &first_field_empty); }
         if *is_macro { f.field("is_macro", &is_macro); }
+        if *is_wrapper { f.field("is_wrapper", &is_wrapper); }
+        if *layout_head_blob { f.field("layout_head_blob", &layout_head_blob); }
+        if *layout_tail_blob { f.field("layout_tail_blob", &layout_tail_blob); }
+        if *decor_scope != DecorScope::Descendants { f.field("decor_scope", &decor_scope); }
         f.finish()
     }
 }
@@ -192,7 +210,9 @@ impl<O: OutputFormat> IR<O> {
 pub enum YearSuffixHook {
     // Clone element into here, because we already know it's a <text variable="" />
     Explicit(TextElement),
-    Plain,
+    /// The implicit year-suffix of a `cs:date`: a `YearSuffix` hook in the date level that takes
+    /// the strings of the year date-part (`None`: the plain hook).
+    Plain(Option<TextElement>),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -493,11 +513,6 @@ impl IrSeq {
 /// Currently, flattening into EdgeData(String) only works when the Output type is String
 /// So Pandoc isn't ready yet; maybe you can flatten Pandoc structure into a string.
 impl<'a, O: OutputFormat<Output = SmartString>> IrTreeRef<'a, O> {
-    pub(crate) fn flatten_or_plain(&self, fmt: &O, if_empty: &str) -> O::Build {
-        self.flatten(fmt, None)
-            .unwrap_or_else(|| fmt.plain(if_empty))
-    }
-
     /// Some group vars may be in an unresolved state.
     /// Anything that's unresolved, do not render it. It might come back later.
     pub(crate) fn flatten(&self, fmt: &O, override_delim: Option<&str>) -> Option<O::Build> {
@@ -506,32 +521,50 @@ impl<'a, O: OutputFormat<Output = SmartString>> IrTreeRef<'a, O> {
         match ir {
             IR::Rendered(None) => None,
             IR::Rendered(Some(ref x)) => Some(x.inner()),
-            IR::ConditionalDisamb(_) => self.flatten_children(fmt, override_delim),
-            IR::YearSuffix(_) | IR::NameCounter(_) | IR::Name(_) | IR::Substitute => {
-                self.flatten_children(fmt, None)
+            // `cs:choose` makes no level (citeproc_commonjs.js:9780-9800).
+            IR::ConditionalDisamb(_) => self.flatten_children_seq(fmt, override_delim),
+            // A year-suffix is one `CSL.NumericBlob` pushed on the enclosing level (:15444-15490,
+            // :10335-10358), `cs:substitute` and a names count make no level either.
+            IR::YearSuffix(_) | IR::NameCounter(_) | IR::Substitute => {
+                self.flatten_children_seq(fmt, None)
             }
+            IR::Name(nir) => nir.flatten_names(*self, fmt),
             IR::Seq(seq) if gv.should_render_tree(seq.is_implicit_conditional()) => {
                 seq.flatten_seq(*self, fmt, override_delim)
             }
             _ => None,
         }
     }
+    /// The children as one level (a `startTag`/`endTag` pair around them).
     pub(crate) fn flatten_children(
         &self,
         fmt: &O,
         override_delim: Option<&str>,
     ) -> Option<O::Build> {
-        let mut group = Vec::new();
-        for child in self
+        let group: Vec<_> = self
             .children()
             .filter_map(|child| child.flatten(fmt, override_delim))
-        {
-            group.push(child)
-        }
+            .collect();
         if group.is_empty() {
             return None;
         }
         Some(fmt.group(group, "", None))
+    }
+
+    /// The children as siblings, with no level of their own.
+    pub(crate) fn flatten_children_seq(
+        &self,
+        fmt: &O,
+        override_delim: Option<&str>,
+    ) -> Option<O::Build> {
+        let group: Vec<_> = self
+            .children()
+            .filter_map(|child| child.flatten(fmt, override_delim))
+            .collect();
+        if group.is_empty() {
+            return None;
+        }
+        Some(fmt.seq(group))
     }
 }
 
@@ -573,6 +606,10 @@ impl IrSeq {
             is_layout: _,
             first_field_empty: _,
             is_macro,
+            is_wrapper,
+            layout_head_blob: _,
+            layout_tail_blob: _,
+            decor_scope,
         } = *self;
         let delim_opt = override_delim
             .filter(|_| should_inherit_delim)
@@ -584,62 +621,52 @@ impl IrSeq {
         if xs.is_empty() {
             return None;
         }
-        let child_count = xs.len();
+        let apply_case = |grp: &mut O::Build| {
+            if text_case != TextCase::None {
+                fmt.apply_text_case(
+                    grp,
+                    &IngestOptions {
+                        text_case,
+                        is_english,
+                        locale: locale.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let decoded_af = crate::renderer::decode_affixes(affixes.as_ref());
+        // A choose branch makes no level: its elements are children of the group around it, which
+        // delimits them (`cs:choose` has no output level, citeproc_commonjs.js:9780-9800).
+        if should_inherit_delim {
+            return Some(fmt.seq(xs));
+        }
+        // A `cs:text` that is one leaf of citeproc-js: affixes, decorations and quotes sit on it.
+        if is_wrapper {
+            let mut leaf = fmt.seq(xs);
+            apply_case(&mut leaf);
+            let leaf = fmt.with_format(leaf, formatting);
+            let leaf = fmt.affixed_quoted(leaf, decoded_af.as_deref(), quotes.clone());
+            return Some(fmt.with_display(leaf, display, true));
+        }
+        // `<text macro>` is two levels (`CSL.expandMacro`, citeproc_commonjs.js:2928-3004): the
+        // `cs:text` wrapper with the affixes and decorations, around the macro group.
+        if is_macro {
+            let inner = fmt.group(xs, "", None);
+            let mut outer = fmt.group(vec![inner], "", formatting);
+            apply_case(&mut outer);
+            let outer = fmt.affixed_quoted(outer, decoded_af.as_deref(), quotes.clone());
+            return Some(fmt.with_display(outer, display, true));
+        }
         let delim_raw = delim_opt.unwrap_or("");
         let delim = crate::renderer::decode_xml_numeric_entities(delim_raw);
-        let mut grp = fmt.group(xs, delim.as_ref(), formatting);
-        if text_case != TextCase::None {
-            fmt.apply_text_case(
-                &mut grp,
-                &IngestOptions {
-                    text_case,
-                    is_english,
-                    locale: locale.clone(),
-                    ..Default::default()
-                },
-            );
-        }
-        // citeproc-js keeps a group as its own blob (a choose branch makes none). Unless it holds
-        // just one child, a number it ends in is no longer a lone number for its siblings
-        // (`blobIsNumber`, citeproc_commonjs.js:5866-5868), and its suffix, empty or not, sits
-        // between the number's suffixes and its parents' (`downward()`, :6206-6224). A macro adds
-        // the macro group under the `cs:text` wrapper that carries the affixes (:2928-2961).
-        let decoded_af = crate::renderer::decode_affixes(affixes.as_ref());
-        // citeproc-js `upward()` (citeproc_commonjs.js:6054-6064): one trailing space of the last
-        // child's suffix moves up to the group, which a font, vertical-align or quote
-        // decoration on the group prevents. A macro is two blobs: the macro group, which
-        // carries nothing, under the `cs:text` wrapper with the affixes and decorations
-        // (:2928-2961). A moved space climbs both.
-        let group_decorated = formatting.map_or(false, |f| f != Formatting::default())
-            || quotes.is_some();
-        let suffix_first = decoded_af
-            .as_deref()
-            .and_then(|a| a.suffix.chars().next());
-        if is_macro {
-            fmt.upward_last_space(&mut grp, false, None);
-        }
-        fmt.upward_last_space(&mut grp, group_decorated, suffix_first);
-        if is_macro && !should_inherit_delim {
-            fmt.numeric_group_slot(&mut grp);
-        }
-        let mut grp = fmt.affixed_group(
-            grp,
-            decoded_af.as_deref(),
-            quotes.clone(),
-            group_decorated,
-        );
-        let has_suffix = decoded_af.as_deref().map_or(false, |a| !a.suffix.is_empty());
-        if !is_macro
-            && !should_inherit_delim
-            && quotes.is_none()
-            && !has_suffix
-            && child_count > 1
-        {
-            fmt.numeric_group_slot(&mut grp);
-        }
+        let grp = fmt.group(xs, delim.as_ref(), formatting);
+        let mut grp = fmt.decor_scope(grp, decor_scope);
+        apply_case(&mut grp);
+        // citeproc-js keeps a group as its own blob; the affixes and the quotes of the group sit
+        // on that blob (`fmt.group` made it).
+        let grp = fmt.affixed_quoted(grp, decoded_af.as_deref(), quotes.clone());
         // TODO: pass in_bibliography from ctx
-        let grp = fmt.with_display(grp, display, true);
-        Some(grp)
+        Some(fmt.with_display(grp, display, true))
     }
 
     fn append_edges(
@@ -673,6 +700,10 @@ impl IrSeq {
             is_layout: _,
             first_field_empty: _,
             is_macro: _,
+            is_wrapper: _,
+            layout_head_blob: _,
+            layout_tail_blob: _,
+            decor_scope: _,
         } = *self;
         let delimiter = override_delim
             .filter(|_| should_inherit_delim)

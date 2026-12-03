@@ -1,6 +1,7 @@
 use crate::cite_context::RenderContext;
 use crate::number::{arabic_number, render_ordinal, roman_lower, roman_representable};
 use crate::prelude::*;
+use citeproc_io::output::queue::NumericInfo;
 use citeproc_io::output::LocalizedQuotes;
 use citeproc_io::{Name, NumericToken, NumericValue, Reference};
 use csl::{
@@ -13,7 +14,7 @@ use csl::{
 use crate::choose::CondChecker;
 use citeproc_io::DateOrRange;
 use csl::{AnyVariable, DateVariable};
-use csl::{CslType, Position};
+use csl::{CslType, DisplayMode, Position};
 use std::borrow::Cow;
 
 #[derive(Clone)]
@@ -307,7 +308,6 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         } else {
             arabic_number(val, locale, number.variable, prf)
         };
-        let fmt = self.fmt();
         let (is_english, locale) = self.non_variable_case_locale(number.text_case);
         let options = IngestOptions {
             text_case: number.text_case,
@@ -318,17 +318,114 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             is_number: true,
             ..Default::default()
         };
-        let b = fmt.ingest(&string, &options);
-        let b = fmt.with_format(b, strip_non_romanesque_font_style(&string, number.formatting));
-        let in_bib = self.ctx.in_bibliography();
-        let numeric_blob = renders_numeric_blob(number.variable, val, false, in_bib);
-        let b = if numeric_blob { fmt.numeric_blob(b) } else { b };
         let decoded_af = decode_affixes(number.affixes.as_ref());
-        let mut b = fmt.affixed_quoted(b, decoded_af.as_deref(), self.quotes_if(quotes));
-        if numeric_blob && !quotes {
-            own_suffix_slot(fmt, &mut b, decoded_af.as_deref());
+        self.numeric_level(
+            &string,
+            &options,
+            number.variable,
+            val,
+            number.form,
+            false,
+            number.formatting,
+            decoded_af.as_deref(),
+            quotes,
+            number.display,
+        )
+    }
+
+    /// `CSL.Util.outputNumericField` (citeproc_commonjs.js:20836-20950): a level that carries the
+    /// node's prefix, suffix and decorations (`masterStyling`, :20488-20506, so neither the
+    /// quotes nor a romanesque check touch the leaves) around one leaf per value of the field.
+    /// A value that `processNumber` marks collapsible and that is an integer is a
+    /// `CSL.NumericBlob` (:20921-20926), any other value an ordinary leaf (:20933) whose suffix
+    /// is the joiner to the next value (`setStyling`, :20520).
+    #[allow(clippy::too_many_arguments)]
+    fn numeric_level(
+        &self,
+        string: &str,
+        options: &IngestOptions,
+        variable: NumberVariable,
+        val: &NumericValue<'_>,
+        form: NumericForm,
+        is_text: bool,
+        formatting: Option<Formatting>,
+        affixes: Option<&Affixes>,
+        quotes: bool,
+        display: Option<DisplayMode>,
+    ) -> O::Build {
+        let fmt = self.fmt();
+        let in_bib = self.ctx.in_bibliography();
+        let marks = numeric_field_marks(variable, is_text, in_bib);
+        // `formatter.format(1)` (:18698): only compared between neighbours.
+        let kind = match form {
+            NumericForm::Numeric => "1",
+            NumericForm::Ordinal => "1st",
+            NumericForm::LongOrdinal => "first",
+            NumericForm::Roman => "i",
+        };
+        let info = |num: u64| NumericInfo {
+            num,
+            kind: kind.into(),
+            ..Default::default()
+        };
+        let legal_number = variable == NumberVariable::Number
+            && self.ctx.csl_type() == CslType::LegalCase;
+        let locale = self.ctx.locale();
+        let and_term = if self.ctx.is_english() {
+            None
+        } else {
+            locale.and_term(None)
+        };
+        let parts = if form == NumericForm::Numeric {
+            crate::number::split_number_parts(
+                string,
+                !legal_number,
+                and_term,
+                crate::number::get_hyphen(locale, variable),
+                matches!(variable, NumberVariable::Page | NumberVariable::PageFirst)
+                    || (variable == NumberVariable::Locator
+                        && self.ctx.locator_type() == Some(LocatorType::Page)),
+            )
+        } else {
+            None
+        };
+        let mut kids: Vec<O::Build> = Vec::new();
+        match parts {
+            Some(parts) => {
+                for part in parts {
+                    let mut leaf = fmt.ingest(&part.text, options);
+                    if fmt.is_empty(&leaf) {
+                        continue;
+                    }
+                    if let Some(n) = part.num.filter(|_| marks) {
+                        leaf = fmt.numeric_blob_info(leaf, info(n));
+                    }
+                    if !part.joiner.is_empty() {
+                        let joiner = Affixes {
+                            prefix: SmartString::new(),
+                            suffix: part.joiner.as_str().into(),
+                        };
+                        leaf = fmt.affixed(leaf, Some(&joiner));
+                    }
+                    kids.push(leaf);
+                }
+            }
+            None => {
+                // An embedded label, or a form that formats the values (ordinals, roman
+                // numerals): one leaf, a numeric blob if the field ends in an integer.
+                let mut leaf = fmt.ingest(string, options);
+                if marks {
+                    if let Some(n) = last_integer(val) {
+                        leaf = fmt.numeric_blob_info(leaf, info(n));
+                    }
+                }
+                kids.push(leaf);
+            }
         }
-        fmt.with_display(b, number.display, in_bib)
+        let level = fmt.group(kids, "", None);
+        let level = fmt.with_format(level, formatting);
+        let level = fmt.affixed_quoted(level, affixes, self.quotes_if(quotes));
+        fmt.with_display(level, display, in_bib)
     }
 
     /// `text-case="title"` and `"sentence"` are only gated on English for item variables
@@ -371,16 +468,48 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 display: text.display,
             };
             self.number_inner(&number, val, text.quotes, text.strip_periods)
-        } else if let Some(js) = self.js_number_ranges(variable, val) {
-            self.text_variable(text, StandardVariable::Number(variable), &js)
+        } else if text_uses_numeric_field(variable) {
+            // `CSL.Node.text` sends these variables to `processNumber` and `outputNumericField`
+            // like `cs:number` does (citeproc_commonjs.js:15641-15647).
+            let js = self.js_number_ranges(variable, val);
+            let string: &str = js.as_deref().unwrap_or_else(|| val.verbatim());
+            let options = IngestOptions {
+                replace_hyphens: variable.should_replace_hyphens(self.ctx.style()),
+                text_case: text.text_case,
+                quotes: self.quotes(),
+                strip_periods: text.strip_periods || self.strip_periods,
+                is_english: self.ctx.is_english(),
+                locale: self.ctx.effective_locale(),
+                is_number: true,
+                ..Default::default()
+            };
+            let decoded_af = decode_affixes(text.affixes.as_ref());
+            self.numeric_level(
+                string,
+                &options,
+                variable,
+                val,
+                NumericForm::Numeric,
+                true,
+                text.formatting,
+                decoded_af.as_deref(),
+                text.quotes,
+                text.display,
+            )
         } else {
-            let numeric_blob =
-                renders_numeric_blob(variable, val, true, self.ctx.in_bibliography());
+            let numeric = numeric_field_marks(variable, true, self.ctx.in_bibliography())
+                .then(|| last_integer(val))
+                .flatten()
+                .map(|num| NumericInfo {
+                    num,
+                    kind: "1".into(),
+                    ..Default::default()
+                });
             self.text_variable_inner(
                 text,
                 StandardVariable::Number(variable),
                 val.verbatim(),
-                numeric_blob,
+                numeric,
             )
         }
     }
@@ -391,7 +520,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         var: StandardVariable,
         value: &str,
     ) -> O::Build {
-        self.text_variable_inner(text, var, value, false)
+        self.text_variable_inner(text, var, value, None)
     }
 
     fn text_variable_inner(
@@ -399,7 +528,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         text: &TextElement,
         var: StandardVariable,
         value: &str,
-        numeric_blob: bool,
+        numeric: Option<NumericInfo>,
     ) -> O::Build {
         let options = IngestOptions {
             replace_hyphens: match var {
@@ -418,7 +547,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             StandardVariable::Ordinary(v) => Some(v),
             StandardVariable::Number(_) => None,
         };
-        self.render_text_el(value, text, &options, hyper, numeric_blob)
+        self.render_text_el(value, text, &options, hyper, numeric)
     }
 
     pub fn text_custom_variable(&self, text: &TextElement, value: &str) -> O::Build {
@@ -430,10 +559,21 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             locale: self.ctx.effective_locale(),
             ..Default::default()
         };
-        self.render_text_el(value, text, &options, None, false)
+        self.render_text_el(value, text, &options, None, None)
     }
 
     pub fn text_value(&self, text: &TextElement, value: &str) -> Option<O::Build> {
+        self.text_value_numeric(text, value, None)
+    }
+
+    /// `text_value` for a value that citeproc-js makes a `CSL.NumericBlob` (a year-suffix,
+    /// citeproc_commonjs.js:15444-15490).
+    pub fn text_value_numeric(
+        &self,
+        text: &TextElement,
+        value: &str,
+        numeric: Option<NumericInfo>,
+    ) -> Option<O::Build> {
         if value.is_empty() {
             return None;
         }
@@ -447,7 +587,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             locale,
             ..Default::default()
         };
-        Some(self.render_text_el(decoded.as_ref(), text, &options, None, false))
+        Some(self.render_text_el(decoded.as_ref(), text, &options, None, numeric))
     }
 
     pub fn text_term(
@@ -471,7 +611,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     locale: eff_locale,
                     ..Default::default()
                 };
-                self.render_text_el(decoded.as_ref(), text, &options, None, false)
+                self.render_text_el(decoded.as_ref(), text, &options, None, None)
             })
     }
 
@@ -497,7 +637,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                     locale: eff_locale,
                     ..Default::default()
                 };
-                self.render_text_el(decoded.as_ref(), text, &options, None, false)
+                self.render_text_el(decoded.as_ref(), text, &options, None, None)
             })
     }
 
@@ -543,7 +683,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         text: &TextElement,
         options: &IngestOptions,
         hyper: Option<Variable>,
-        numeric_blob: bool,
+        numeric: Option<NumericInfo>,
     ) -> O::Build {
         let fmt = self.fmt();
         let decoded_af = decode_affixes(text.affixes.as_ref());
@@ -554,13 +694,10 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         let (mut b, fixed_af) = self.try_link(string, options, hyper, affixes, has_inner_decor);
         affixes = fixed_af.as_ref().or(affixes);
         b = fmt.with_format(b, eff_formatting);
-        if numeric_blob {
-            b = fmt.numeric_blob(b);
+        if let Some(info) = numeric {
+            b = fmt.numeric_blob_info(b, info);
         }
         b = fmt.affixed_quoted(b, affixes, self.quotes_if(text.quotes));
-        if numeric_blob && !text.quotes {
-            own_suffix_slot(fmt, &mut b, affixes);
-        }
         fmt.with_display(b, text.display, self.ctx.in_bibliography())
     }
 
@@ -570,7 +707,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         options: &IngestOptions,
         hyper: Option<Variable>,
         affixes: Option<&Affixes>,
-        has_inner_decor: bool,
+        _has_inner_decor: bool,
     ) -> (O::Build, Option<Affixes>) {
         let fmt = self.fmt();
         // citeproc-js applies `text-case` to a URL or DOI like any other string
@@ -581,14 +718,14 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             if let Some((link, fixed_af)) =
                 citeproc_io::output::links::try_link_affixed_opt(var, string, affixes)
             {
-                // When formatting or quotes apply to the variable (e.g.
-                // `<text variable="DOI" prefix="https://doi.org/" text-decoration="underline"/>`)
-                // and anchor wrapping (`link_anchors`) is disabled, CSL requires affixes to
-                // stay OUTSIDE formatting/quotes. `try_link_affixed_opt` folds a trailing
-                // `https://doi.org/` prefix into `Link::Id.id` for anchor generation; detect
-                // whether `fmt` renders `Link::Id` via `id` (anchors off) vs `url` (anchors on)
-                // and restore the canonical URL prefix to `affixes` when anchors are off.
-                if has_inner_decor {
+                // With anchor wrapping (`link_anchors`) disabled the DOI is plain text of
+                // citeproc-js (`wrap_url_and_doi` is off by default), its prefix stays the
+                // prefix of the leaf and, with formatting or quotes on the variable, outside
+                // them. `try_link_affixed_opt` folds a trailing `https://doi.org/` prefix into
+                // `Link::Id.id` for anchor generation; detect whether `fmt` renders `Link::Id`
+                // via `id` (anchors off) vs `url` (anchors on) and restore the canonical URL
+                // prefix to `affixes` when anchors are off.
+                {
                     if let (
                         citeproc_io::output::links::Link::Id { ref url, ref id },
                         Some(mut restored_af),
@@ -772,59 +909,56 @@ pub(crate) fn strip_non_romanesque_font_style(
     Some(f)
 }
 
-/// Gives a number chain the slot of its own suffix when the element has none, so that the
-/// suffixes that follow belong to its ancestors (`move_punctuation::join_numeric_chain` tells a
-/// `CSL.NumericBlob`'s own suffix from its parents' by position). An empty suffix renders nothing.
-fn own_suffix_slot<O: OutputFormat>(fmt: &O, b: &mut O::Build, affixes: Option<&Affixes>) {
-    if affixes.map_or(true, |a| a.suffix.is_empty()) {
-        fmt.append_suffix(b, "");
+/// Whether citeproc-js makes a `CSL.NumericBlob` for an integer value of `var`: a `cs:text` sends
+/// only the variables of [`text_uses_numeric_field`] to `CSL.Util.outputNumericField`
+/// (citeproc_commonjs.js:15618-15647); a `cs:number` sends all of them (:15204).
+/// `citation-number` is always a `CSL.NumericBlob` (`CSL.Node.text`, :15434); it is marked only in
+/// the bibliography, because the citation collapses it with its own code.
+fn numeric_field_marks(var: NumberVariable, is_text: bool, in_bib: bool) -> bool {
+    match var {
+        NumberVariable::CitationNumber => in_bib,
+        _ => !is_text || text_uses_numeric_field(var),
     }
 }
 
-/// Whether citeproc-js renders `val` of `var` as a `CSL.NumericBlob` with a numeric `num` at its
-/// end: `processNumber` and `CSL.Util.outputNumericField` make one for a last part that is
-/// collapsible and matches `^[1-9][0-9]*$` (citeproc_commonjs.js:20921-20926, collapsible at
-/// :20396-20404). A `cs:text` sends only these variables there (:15618-15647); a `cs:number`
-/// sends all of them (:15204). `citation-number` is always a `CSL.NumericBlob`
-/// (`CSL.Node.text`, :15434); it is marked only in the bibliography, because the citation
-/// collapses it with its own code.
-fn renders_numeric_blob(
-    var: NumberVariable,
-    val: &NumericValue<'_>,
-    is_text: bool,
-    in_bib: bool,
-) -> bool {
-    let numeric_field = match var {
-        NumberVariable::CitationNumber => in_bib,
+/// The variables a `cs:text` renders through `processNumber` and `outputNumericField`
+/// (citeproc_commonjs.js:15618-15647: `CITE_FIELDS` and the numeric list).
+fn text_uses_numeric_field(var: NumberVariable) -> bool {
+    matches!(
+        var,
         NumberVariable::Page
-        | NumberVariable::PageFirst
-        | NumberVariable::ChapterNumber
-        | NumberVariable::CollectionNumber
-        | NumberVariable::Edition
-        | NumberVariable::Issue
-        | NumberVariable::Number
-        | NumberVariable::NumberOfPages
-        | NumberVariable::NumberOfVolumes
-        | NumberVariable::Volume
-        | NumberVariable::Locator
-        | NumberVariable::LocatorExtra
-        | NumberVariable::FirstReferenceNoteNumber
-        | NumberVariable::FirstContainerReferenceNoteNumber => true,
-        _ => !is_text,
-    };
-    if !numeric_field {
-        return false;
-    }
+            | NumberVariable::PageFirst
+            | NumberVariable::ChapterNumber
+            | NumberVariable::CollectionNumber
+            | NumberVariable::Edition
+            | NumberVariable::Issue
+            | NumberVariable::Number
+            | NumberVariable::NumberOfPages
+            | NumberVariable::NumberOfVolumes
+            | NumberVariable::Volume
+            | NumberVariable::Locator
+            | NumberVariable::LocatorExtra
+            | NumberVariable::FirstReferenceNoteNumber
+            | NumberVariable::FirstContainerReferenceNoteNumber
+    )
+}
+
+/// The integer a one-leaf numeric field ends in (the `num` of its `CSL.NumericBlob`,
+/// citeproc_commonjs.js:20921-20924): the last token is a number and its digits do not start
+/// with a zero.
+fn last_integer(val: &NumericValue<'_>) -> Option<u64> {
     match val {
-        NumericValue::Tokens(verbatim, tokens, true) => {
-            matches!(tokens.last(), Some(NumericToken::Num(_)))
-                && verbatim
-                    .trim_end()
-                    .rsplit(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .map_or(false, |digits| !digits.is_empty() && !digits.starts_with('0'))
+        NumericValue::Tokens(verbatim, tokens, true)
+            if matches!(tokens.last(), Some(NumericToken::Num(_))) =>
+        {
+            let digits = verbatim.trim_end().rsplit(|c: char| !c.is_ascii_digit()).next()?;
+            if digits.is_empty() || digits.starts_with('0') {
+                None
+            } else {
+                digits.parse().ok()
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 

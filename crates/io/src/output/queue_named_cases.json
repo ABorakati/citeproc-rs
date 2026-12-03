@@ -1,0 +1,619 @@
+[
+ {
+  "name": "leaf suffix then parent suffix: .;",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "Title",
+     "prefix": "",
+     "suffix": ".",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": ";",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "Title.;",
+   "citation/text": "Title.;",
+   "bibliography/html": "Title.;",
+   "bibliography/text": "Title.;"
+  }
+ },
+ {
+  "name": "leaf suffix then parent suffix: ;.",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "Title",
+     "prefix": "",
+     "suffix": ";",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": ".",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "Title.;",
+   "citation/text": "Title.;",
+   "bibliography/html": "Title.;",
+   "bibliography/text": "Title.;"
+  }
+ },
+ {
+  "name": "field ends in a full stop, parent suffix full stop (ed..)",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "ed.",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": ".",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "ed.",
+   "citation/text": "ed.",
+   "bibliography/html": "ed.",
+   "bibliography/text": "ed."
+  }
+ },
+ {
+  "name": "field ends in a full stop, suffix colon (in.:)",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "in.",
+     "prefix": "",
+     "suffix": ":",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "in.:",
+   "citation/text": "in.:",
+   "bibliography/html": "in.:",
+   "bibliography/text": "in.:"
+  }
+ },
+ {
+  "name": "field ends in a full stop, parent suffix colon",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "in.",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": ":",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "in.:",
+   "citation/text": "in.:",
+   "bibliography/html": "in.:",
+   "bibliography/text": "in.:"
+  }
+ },
+ {
+  "name": "delimiter punctuation moves to the suffixes",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "a",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    },
+    {
+     "blobs": "b",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    },
+    {
+     "blobs": "c",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "(",
+   "suffix": ")",
+   "delimiter": ", ",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "(a, b, c)",
+   "citation/text": "(a, b, c)",
+   "bibliography/html": "(a, b, c)",
+   "bibliography/text": "(a, b, c)"
+  }
+ },
+ {
+  "name": "delimiter with a leading space only",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "a",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    },
+    {
+     "blobs": "b",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": " ",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "a b",
+   "citation/text": "a b",
+   "bibliography/html": "a b",
+   "bibliography/text": "a b"
+  }
+ },
+ {
+  "name": "quoted leaf, parent full stop, punctuation outside",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "x",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": [
+      [
+       "@quotes",
+       "true"
+      ]
+     ]
+    }
+   ],
+   "prefix": "",
+   "suffix": ".",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "“x”.",
+   "citation/text": "“x”.",
+   "bibliography/html": "“x”.",
+   "bibliography/text": "“x”."
+  }
+ },
+ {
+  "name": "quoted leaf, parent full stop, punctuation inside",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "x",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": [
+      [
+       "@quotes",
+       "true"
+      ]
+     ]
+    }
+   ],
+   "prefix": "",
+   "suffix": ".",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": true,
+  "out": {
+   "citation/html": "“x.”",
+   "citation/text": "“x.”",
+   "bibliography/html": "“x.”",
+   "bibliography/text": "“x.”"
+  }
+ },
+ {
+  "name": "quoted leaf, suffix comma, punctuation outside",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "x",
+     "prefix": "",
+     "suffix": ",",
+     "delimiter": "",
+     "decorations": [
+      [
+       "@quotes",
+       "true"
+      ]
+     ]
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "“x”,",
+   "citation/text": "“x”,",
+   "bibliography/html": "“x”,",
+   "bibliography/text": "“x”,"
+  }
+ },
+ {
+  "name": "quoted leaf, suffix comma, punctuation inside",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "x",
+     "prefix": "",
+     "suffix": ",",
+     "delimiter": "",
+     "decorations": [
+      [
+       "@quotes",
+       "true"
+      ]
+     ]
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": true,
+  "out": {
+   "citation/html": "“x,”",
+   "citation/text": "“x,”",
+   "bibliography/html": "“x,”",
+   "bibliography/text": "“x,”"
+  }
+ },
+ {
+  "name": "quoted leaf with a sibling prefix starting with a full stop",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "x",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": [
+      [
+       "@quotes",
+       "true"
+      ]
+     ]
+    },
+    {
+     "blobs": "y",
+     "prefix": ". ",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": true,
+  "out": {
+   "citation/html": "“x.” y",
+   "citation/text": "“x.” y",
+   "bibliography/html": "“x.” y",
+   "bibliography/text": "“x.” y"
+  }
+ },
+ {
+  "name": "content space and affix space",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "a ",
+     "prefix": "",
+     "suffix": " ",
+     "delimiter": "",
+     "decorations": []
+    },
+    {
+     "blobs": "b",
+     "prefix": " ",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "a  b",
+   "citation/text": "a  b",
+   "bibliography/html": "a  b",
+   "bibliography/text": "a  b"
+  }
+ },
+ {
+  "name": "trailing space of the last child moves to the parent",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "a",
+     "prefix": "",
+     "suffix": " ",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": ".",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "a .",
+   "citation/text": "a .",
+   "bibliography/html": "a .",
+   "bibliography/text": "a ."
+  }
+ },
+ {
+  "name": "leading space of the first child moves to the parent",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "a",
+     "prefix": " ",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": " a",
+   "citation/text": " a",
+   "bibliography/html": " a",
+   "bibliography/text": " a"
+  }
+ },
+ {
+  "name": "numeric blob keeps the parent suffix away",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": [
+      {
+       "blobs": "p. ",
+       "prefix": "",
+       "suffix": "",
+       "delimiter": "",
+       "decorations": []
+      },
+      {
+       "blobs": "12",
+       "num": 12,
+       "prefix": "",
+       "suffix": ":",
+       "delimiter": "",
+       "decorations": []
+      }
+     ],
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": ".",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "p. 12:.",
+   "citation/text": "p. 12:.",
+   "bibliography/html": "p. 12:.",
+   "bibliography/text": "p. 12:."
+  }
+ },
+ {
+  "name": "numeric blob in a group with delimiter",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "1",
+     "num": 1,
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    },
+    {
+     "blobs": "2",
+     "num": 2,
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    },
+    {
+     "blobs": "x",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "; ",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "1; 2; x",
+   "citation/text": "1; 2; x",
+   "bibliography/html": "1; 2; x",
+   "bibliography/text": "1; 2; x"
+  }
+ },
+ {
+  "name": "decorated sibling",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "a",
+     "prefix": "",
+     "suffix": ".",
+     "delimiter": "",
+     "decorations": [
+      [
+       "@font-style",
+       "italic"
+      ]
+     ]
+    },
+    {
+     "blobs": "b",
+     "prefix": ". ",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "<i>a</i>.. b",
+   "citation/text": "a.. b",
+   "bibliography/html": "<i>a</i>.. b",
+   "bibliography/text": "a.. b"
+  }
+ },
+ {
+  "name": "decorated child keeps the parent suffix",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": "a",
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": [
+      [
+       "@font-style",
+       "italic"
+      ]
+     ]
+    }
+   ],
+   "prefix": "",
+   "suffix": ".",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "<i>a</i>.",
+   "citation/text": "a.",
+   "bibliography/html": "<i>a</i>.",
+   "bibliography/text": "a."
+  }
+ },
+ {
+  "name": "nested levels move one trailing space per level",
+  "tree": {
+   "blobs": [
+    {
+     "blobs": [
+      {
+       "blobs": "a",
+       "prefix": "",
+       "suffix": "  ",
+       "delimiter": "",
+       "decorations": []
+      }
+     ],
+     "prefix": "",
+     "suffix": "",
+     "delimiter": "",
+     "decorations": []
+    }
+   ],
+   "prefix": "",
+   "suffix": "",
+   "delimiter": "",
+   "decorations": []
+  },
+  "piq": false,
+  "out": {
+   "citation/html": "a  ",
+   "citation/text": "a  ",
+   "bibliography/html": "a  ",
+   "bibliography/text": "a  "
+  }
+ }
+]

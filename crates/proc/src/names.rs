@@ -19,6 +19,7 @@ use csl::{
 };
 
 mod initials;
+mod tree;
 
 impl<B> DisambNameRatchet<B> {
     fn for_person(
@@ -230,6 +231,7 @@ pub(crate) fn sort_strings_for_names(
         bump_name_count: 0,
         demote_non_dropping_particle: style.demote_non_dropping_particle,
         initialize_with_hyphen: style.initialize_with_hyphen,
+        style_tracks_position: style.tracks_position,
         name_part_space: name_part_space(&db.default_lang()),
         fmt: &fmt,
     };
@@ -530,19 +532,29 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
     // TODO: &[editor, translator] => &[editor], and use editortranslator on
     // the label
 
-    let seq = IrSeq {
+    // citeproc-js appends the variables to a level with the `names-delimiter` (`openLevel("empty")`,
+    // :12090-12091), and puts that level in a wrapper with the strings and decorations of
+    // `cs:names` (`append(blob, namesToken)`, :12126-12130).
+    let top = IrSeq {
+        delimiter: names_inheritance.delimiter.clone(),
+        ..Default::default()
+    };
+    *arena.get_mut(seq_node).unwrap().get_mut() = (IR::Seq(top), GroupVars::Important);
+    let wrapper = IrSeq {
         formatting: names_inheritance.formatting,
         affixes: names_inheritance.affixes.clone(),
-        delimiter: names_inheritance.delimiter.clone(),
         display: if ctx.in_bibliography {
             names_inheritance.display
         } else {
             None
         },
+        // `append(blob, namesToken)`: nothing is pushed into the wrapper (JS:12130)
+        decor_scope: citeproc_io::output::markup::DecorScope::Wrapper,
         ..Default::default()
     };
-    *arena.get_mut(seq_node).unwrap().get_mut() = (IR::Seq(seq), GroupVars::Important);
-    seq_node
+    let wrapper_node = arena.new_node((IR::Seq(wrapper), GroupVars::Important));
+    wrapper_node.append(seq_node, arena);
+    wrapper_node
 }
 
 impl<'c, O, I> Proc<'c, O, I> for Names
@@ -604,6 +616,7 @@ impl<'c, O: OutputFormat> NameIR<O> {
             bump_name_count: self.name_counter.bump,
             demote_non_dropping_particle: self.demote_non_dropping_particle,
             initialize_with_hyphen: self.initialize_with_hyphen,
+            style_tracks_position: self.style_tracks_position,
             name_part_space: self.name_part_space,
         }
     }
@@ -664,6 +677,14 @@ impl<'c, O: OutputFormat> NameIR<O> {
             return None;
         }
         self.name_counter.max_recorded = self.name_counter.current;
+        // The output tree is built from the same state as the tokens below, which only serve the
+        // edge stream of disambiguation and the sort keys.
+        let tree = if is_sort_key {
+            None
+        } else {
+            self.build_tree(fmt, position, substitute)
+        };
+        self.tree = tree;
 
         let mut cloned_runner = runner.clone();
         let mut rendered = Vec::new();
@@ -897,6 +918,8 @@ pub struct OneNameVar<'a, O: OutputFormat> {
     // From Style
     pub demote_non_dropping_particle: DemoteNonDroppingParticle,
     pub initialize_with_hyphen: bool,
+    /// `Style::tracks_position`: whether citeproc-js gives cites an `item.position`.
+    pub style_tracks_position: bool,
     /// The space between name particles and the family name: see [`name_part_space`].
     pub name_part_space: &'static str,
     pub fmt: &'a O,
@@ -938,7 +961,19 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     pub(crate) fn et_al_wraps_list(&self, position: Position, name_count: usize) -> bool {
         self.et_al_enabled(position)
             && name_count >= self.ea_min(position)
-            && self.name_el.et_al_use_last != Some(true)
+            && !self.et_al_use_last(position)
+    }
+
+    /// `CSL.NameOutput.prototype.getEtAlConfig` (citeproc_commonjs.js:13229-13243) only reads
+    /// `et-al-subsequent-min` / `et-al-subsequent-use-first` when `item.position` is truthy
+    /// (every position except first) and never sets `etal_use_last` there (:13257-13264 sit in
+    /// the `else` branch), so `et-al-use-last` has no effect in subsequent, ibid and
+    /// ibid-with-locator cites. `item.position` is only assigned in `CSL.POSITION` update mode
+    /// (:7178-7196), which `Style::tracks_position` records.
+    #[inline]
+    fn et_al_use_last(&self, pos: Position) -> bool {
+        self.name_el.et_al_use_last == Some(true)
+            && !(self.style_tracks_position && pos != Position::First)
     }
 
     #[inline]
@@ -1010,14 +1045,8 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         // ellipsis never exceed `et-al-min - 2`, whatever `et-al-use-first` (or a disambiguation
         // bump) asks for. The clamp is skipped for sort keys (`suppress_decorations`
         // branch, :13022-13030) and when `et-al-min - 2` would be zero.
-        if !is_sort_key && self.name_el.et_al_use_last == Some(true) {
-            let first_min = self.name_el.et_al_min.unwrap_or(0);
-            let raw_min = if position == Position::First {
-                first_min as usize
-            } else {
-                self.name_el.et_al_subsequent_min.unwrap_or(first_min) as usize
-            };
-            let cap = raw_min.saturating_sub(2);
+        if !is_sort_key && self.et_al_use_last(position) {
+            let cap = (self.name_el.et_al_min.unwrap_or(0) as usize).saturating_sub(2);
             if cap > 0 && ea_use_first > cap {
                 ea_use_first = cap;
             }
@@ -1027,7 +1056,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
             if ea_use_first == 0 {
                 return Vec::new();
             }
-            if self.name_el.et_al_use_last == Some(true) && ea_use_first + 2 <= name_count {
+            if self.et_al_use_last(position) && ea_use_first + 2 <= name_count {
                 let last = name_count - 1;
                 let mut nms = (0..name_count)
                     .map(NameToken::Name)
@@ -1209,7 +1238,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                 // leading punctuation (e.g. `'t Horvath` -> `t Horvath`).
                 let is_punc = |c| unic_ucd_category::GeneralCategory::of(c).is_punctuation();
                 let options = IngestOptions {
-                    no_parse_quotes: true,
+                    not_serious: true,
                     ..Default::default()
                 };
                 let mut stripped = citeproc_io::micro_html_to_string(&s, &options);
@@ -1232,7 +1261,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         // We don't want quotes to be parsed in names, so don't leave MicroNodes; we just
         // want InlineElement::Text but with text-casing applied.
         let mut options = IngestOptions {
-            no_parse_quotes: true,
+            not_serious: true,
             is_english,
             locale: locale.cloned(),
             ..Default::default()
@@ -1269,14 +1298,14 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     /// (`CSL.XmlJSON.prototype.addInstitutionNodes`, citeproc_commonjs.js:1967-2023, with
     /// `CSL.INSTITUTION_KEYS`, :1088). `_renderInstitutionName` (:13416-13507) never applies the
     /// affixes of `cs:name` or `cs:name-part`, and does not apply vertical-align.
-    fn render_literal_name(
+    fn literal_leaf(
         &self,
         pn: &PersonName,
         is_english: bool,
         locale: Option<&csl::Atom>,
     ) -> O::Build {
         let fmt = self.fmt;
-        let family_part = self.name_el.name_part_family.as_ref();
+        let family_part = self.name_el.institution_family.as_ref();
         let name_fmt = self.name_el.formatting.unwrap_or_default();
         let family_fmt = family_part.and_then(|p| p.formatting).unwrap_or_default();
         let formatting = Formatting {
@@ -1288,7 +1317,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         };
         let literal = pn.family.as_deref().unwrap_or("");
         let options = IngestOptions {
-            no_parse_quotes: true,
+            not_serious: true,
             is_english,
             locale: locale.cloned(),
             text_case: family_part.map_or_else(Default::default, |p| p.text_case),
@@ -1314,8 +1343,20 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         locale: Option<&csl::Atom>,
     ) -> O::Build {
         if pn.is_literal {
-            return self.render_literal_name(pn, is_english, locale);
+            let leaf = self.literal_leaf(pn, is_english, locale);
+            if is_sort_key {
+                return leaf;
+            }
+            return self
+                .institution_piece(leaf)
+                .map_or_else(Default::default, |piece| piece.finish(self.fmt));
         }
+        if !is_sort_key {
+            return self
+                .person_piece(pn, seen_one, is_english, locale)
+                .map_or_else(Default::default, |(piece, _)| piece.finish(self.fmt));
+        }
+        // The sort key of a name keeps the flat display orders: it is only compared as a string.
         let fmt = self.fmt;
         let demote = if is_sort_key
             && self.demote_non_dropping_particle == DemoteNonDroppingParticle::SortOnly
@@ -1333,29 +1374,10 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
             is_sort_key,
         );
 
-        // citeproc-js joins the given name to the family name with the name-part space only when
-        // `initialize-with` holds U+00A0 or U+FEFF and the given name renders initialized
-        // (`initializationLevel === 1`); its sort-key branch never uses this space
-        // (`_renderOnePersonalName`, citeproc_commonjs.js:13918-13927, 13819).
-        // Level 1 is `form="long"` with `initialize-with`; disambiguation that expands the
-        // given name in full (level 2) sets `initialize="false"` on the effective `NameEl`.
-        let given_family_space = if !is_sort_key
-            && self.name_el.form != Some(NameForm::Short)
-            && self.name_el.initialize != Some(false)
-            && self
-                .name_el
-                .initialize_with
-                .as_deref()
-                .map_or(false, |w| w.chars().any(|c| c == '\u{a0}' || c == '\u{feff}'))
-        {
-            self.name_part_space
-        } else {
-            " "
-        };
+        let given_family_space = " ";
 
         let filtered_tokens = pn_filtered_parts(pn, order);
         let mut build = Vec::with_capacity(2 * filtered_tokens.len());
-        let mut prev_token: Option<NamePartToken> = None;
         for token in filtered_tokens {
             // We already tested is_some() for all these Some::unwrap() calls
             match token {
@@ -1504,30 +1526,9 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     build.push(fmt.plain(given_family_space));
                 }
                 NamePartToken::SortSeparator => {
-                    let sep = self.name_el.sort_separator.as_deref().unwrap_or(", ");
-                    let sep = if is_sort_key {
-                        sep
-                    } else {
-                        // citeproc-js appends the separator to the suffix of the family blob,
-                        // which already holds the `family` name-part suffix (citeproc_commonjs.js
-                        // :13852-13858, 13873-13885).
-                        let prev_suffix = match prev_token {
-                            Some(NamePartToken::Family)
-                            | Some(NamePartToken::FamilyDropped)
-                            | Some(NamePartToken::FamilyFull) => self
-                                .name_el
-                                .name_part_family
-                                .as_ref()
-                                .and_then(|p| p.affixes.as_ref())
-                                .map_or("", |a| a.suffix.as_str()),
-                            _ => "",
-                        };
-                        js_joined_suffix(prev_suffix, sep)
-                    };
-                    build.push(fmt.plain(sep));
+                    build.push(fmt.plain(self.name_el.sort_separator.as_deref().unwrap_or(", ")));
                 }
             }
-            prev_token = Some(token);
         }
 
         fmt.affixed(
@@ -1871,31 +1872,6 @@ pub(crate) fn name_part_space(default_lang: &csl::Lang) -> &'static str {
     }
 }
 
-/// The part of a name `sort-separator` that citeproc-js prints, given the suffix it is appended
-/// to (`prev_suffix`).
-///
-/// `NameOutput._join` appends the separator to the suffix of the family blob
-/// (citeproc_commonjs.js:12826, 12839), and `Queue.append` wraps that blob in a new, undecorated
-/// blob (:5314). `upward` then moves the last U+0020 of the suffix onto the wrapper (:6054-6063),
-/// and `downward` drops the wrapper's leading U+0020 again because the family suffix still ends
-/// in U+0020 (:6206-6208). So a suffix ending in two spaces loses one: `sort-separator="  "`
-/// prints `Abbott A`, `",  "` prints `Abbott, A.`. A single trailing space stays.
-fn js_joined_suffix<'s>(prev_suffix: &str, sep: &'s str) -> &'s str {
-    let Some(rest) = sep.strip_suffix(' ') else {
-        return sep;
-    };
-    let space_before = if rest.is_empty() {
-        prev_suffix.ends_with(' ')
-    } else {
-        rest.ends_with(' ')
-    };
-    if space_before {
-        rest
-    } else {
-        sep
-    }
-}
-
 #[cfg(test)]
 mod phase3_names_tests {
     use crate::prelude::*;
@@ -1918,6 +1894,7 @@ mod phase3_names_tests {
         Name::Person(PersonName {
             family: Some(lit.into()),
             is_latin_cyrillic: true,
+            is_literal: true,
             ..Default::default()
         })
     }
@@ -2174,6 +2151,7 @@ mod phase3_names_tests {
                 bump_name_count: 0,
                 demote_non_dropping_particle: DemoteNonDroppingParticle::DisplayAndSort,
                 initialize_with_hyphen: true,
+                style_tracks_position: false,
                 name_part_space,
                 fmt: &fmt,
             };
@@ -2226,7 +2204,7 @@ mod phase3_names_tests {
         let out = db.built_cluster(ClusterId::new(1));
         assert_eq!(
             out.as_str(),
-            "Australian Government Productivity Commission &amp; New Zealand Productivity Commission ; Weinstock, R., Leong, G. B., &amp; Silva, J. A."
+            "Australian Government Productivity Commission &#38; New Zealand Productivity Commission ; Weinstock, R., Leong, G. B., &#38; Silva, J. A."
         );
     }
 
@@ -2476,7 +2454,7 @@ mod phase3_names_tests {
         );
     }
 
-    /// A `sort-separator` ending in two spaces prints with one (`js_joined_suffix`). Expected
+    /// A `sort-separator` ending in two spaces prints with one (the `Queue.adjust` pass). Expected
     /// strings are citeproc-js 1.4.63 output: acta-orthopaedica-belgica (`initialize-with=""
     /// sort-separator="  "`): "Abbott A, Bello T"; alkoholizmus-a-drogove-zavislosti
     /// (`delimiter=" &#8211; " initialize-with=". " sort-separator=",  "`): "Abbott, A. – Bello, T.".
@@ -2654,10 +2632,10 @@ mod phase3_names_tests {
         assert_eq!(
             vals,
             vec![
-                "<div class=\"csl-block\">Shared Title</div>",
-                "<div class=\"csl-block\">---</div>",
-                "<div class=\"csl-block\">(Smith)</div>",
-                "<div class=\"csl-block\">(Alpha, Beta)</div>",
+                "\n\n    <div class=\"csl-block\">Shared Title</div>\n",
+                "\n\n    <div class=\"csl-block\">---</div>\n",
+                "\n\n    <div class=\"csl-block\">(Smith)</div>\n",
+                "\n\n    <div class=\"csl-block\">(Alpha, Beta)</div>\n",
             ]
         );
     }
@@ -2792,11 +2770,6 @@ mod phase3_names_tests {
             r#"<?xml version="1.0" encoding="utf-8"?>
             <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
                    demote-non-dropping-particle="display-and-sort">
-              <locale>
-                <terms>
-                  <term name="and" form="symbol">+</term>
-                </terms>
-              </locale>
               <citation>
                 <layout delimiter=" | ">
                   <names variable="author">
@@ -2816,12 +2789,13 @@ mod phase3_names_tests {
             vec![Cite::basic("r1"), Cite::basic("r2")],
         )]);
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
-        // r1: `Berg, van der` is inverted (`LATIN_SHORT_NASO_DEMOTED`), so `, ` precedes `+`;
-        // `+` is non-Romanesque per citeproc-js `STARTSWITH_ROMANESQUE_REGEXP`, so no space follows `+`.
-        // r2: `et-al-use-first="1"` with non-inverted `One` uses space before ellipsis: `One … Three`!
+        // r1: `Berg, van der` is inverted, so `, ` precedes `&` (`_getAfterInvertedName`).
+        // r2: every name of `name-as-sort-order="all"` is inverted for citeproc-js
+        // (`blob.isInverted`, citeproc_commonjs.js:13888), `One` too although it is short:
+        // `One, … Three` (citeproc-js 1.4.63 output).
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "Berg, Van der, +Smith | One … Three"
+            "Berg, Van der, &#38; Smith | One, … Three"
         );
     }
 
@@ -2880,6 +2854,70 @@ mod phase3_names_tests {
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
             "One, Two, Three, Four, … Seven | One, Two, Three, Four, Five"
+        );
+    }
+
+    /// citeproc-js `getEtAlConfig` (citeproc_commonjs.js:13229-13266): once `item.position` is
+    /// set (`CSL.POSITION` update mode: a style with `@position`), `et-al-use-last` is not read
+    /// for non-first cites, so they print `et al.` after the first `et-al-use-first` names.
+    /// A style without `@position` never gets `item.position`, so `et-al-use-last` applies to
+    /// every cite. Expected strings are citeproc-js 1.4.63 output.
+    #[test]
+    fn et_al_use_last_is_ignored_for_subsequent_cites_only_in_position_tracking_styles() {
+        use citeproc_db::IntraNote;
+        fn render(layout: &str) -> (String, String) {
+            let mut db = MockProcessor::new();
+            let mut r1 = Reference::empty("r1".into(), CslType::Book);
+            r1.name.insert(
+                NameVariable::Author,
+                ["One", "Two", "Three", "Four", "Five", "Six", "Seven"]
+                    .iter()
+                    .map(|f| person(f, "A."))
+                    .collect(),
+            );
+            db.insert_references(vec![r1]);
+            db.set_style_text(&format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+                <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+                  <citation et-al-min="6" et-al-use-first="5" et-al-use-last="true">
+                    <layout>{layout}</layout>
+                  </citation>
+                </style>"#
+            ));
+            db.init_clusters(vec![
+                (
+                    ClusterId::new(1),
+                    ClusterNumber::Note(IntraNote::Single(1)),
+                    vec![Cite::basic("r1")],
+                ),
+                (
+                    ClusterId::new(2),
+                    ClusterNumber::Note(IntraNote::Single(2)),
+                    vec![Cite::basic("r1")],
+                ),
+            ]);
+            db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+            (
+                db.built_cluster(ClusterId::new(1)).to_string(),
+                db.built_cluster(ClusterId::new(2)).to_string(),
+            )
+        }
+        let names = r#"<names variable="author"><name form="short"/></names>"#;
+        assert_eq!(
+            render(&format!(
+                r#"<choose><if position="first">{names}</if><else>{names}<text value="(sub)" prefix=" "/></else></choose>"#
+            )),
+            (
+                "One, Two, Three, Four, … Seven".to_string(),
+                "One, Two, Three, Four, Five, et al. (sub)".to_string()
+            )
+        );
+        assert_eq!(
+            render(names),
+            (
+                "One, Two, Three, Four, … Seven".to_string(),
+                "One, Two, Three, Four, … Seven".to_string()
+            )
         );
     }
 
@@ -2967,11 +3005,12 @@ mod phase3_names_tests {
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         // r_anon: direct `<text term="anonymous"/>` inside `<substitute>` inside macro is suppressed -> `2001`,
         // while `<text macro="anon"/>` promotes Plain -> Important -> `Anonymous`.
-        // r_part: small-caps + capitalize-first capitalizes `d'` -> `D'` and `van der` -> `Van der`,
+        // r_part: small-caps + capitalize-first capitalizes `d'` -> `D’` (citeproc-js turns the
+        // apostrophe curly in `Queue.append`, JS:21507-21516) and `van der` -> `Van der`,
         // and Arabic `" و"` attaches directly to the following name without a trailing space.
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "2001 / Anonymous | <span style=\"font-variant:small-caps;\">D&#x27;</span><span style=\"font-variant:small-caps;\">Alembert</span> و<span style=\"font-variant:small-caps;\">Van der</span> <span style=\"font-variant:small-caps;\">Berg</span> / d&#x27;Alembert, van der Berg"
+            "2001 / Anonymous | <span style=\"font-variant:small-caps;\">D’</span><span style=\"font-variant:small-caps;\">Alembert</span> و<span style=\"font-variant:small-caps;\">Van der</span> <span style=\"font-variant:small-caps;\">Berg</span> / d’Alembert, van der Berg"
         );
     }
 
@@ -3067,10 +3106,11 @@ mod phase3_names_tests {
             "got: {}",
             db.built_cluster(ClusterId::new(2))
         );
-        // Cluster 3: genuinely authorless cite capitalizes leading `<text term="in"/>` -> `In:`.
+        // Cluster 3: citeproc-js 1.4.63 renders a term after a `<names>` that is empty too in
+        // lower case (`term_predecessor` is set after every `<names>`, citeproc_commonjs.js:12130-12133).
         assert_eq!(
             db.built_cluster(ClusterId::new(3)).as_str(),
-            ", In: Smith v Jones"
+            ", in: Smith v Jones"
         );
 
         let bib = db.get_bibliography_map();
@@ -3105,7 +3145,7 @@ mod phase3_names_tests {
         let bib2 = db2.get_bibliography_map();
         assert_eq!(
             bib2[&Atom::from("r3")].as_str(),
-            "<div class=\"csl-right-inline\">Smith v Jones.</div>"
+            "<div class=\"csl-right-inline\">Smith v Jones.</div>\n  "
         );
     }
 
@@ -3165,11 +3205,11 @@ mod phase3_names_tests {
         let bib = db.get_bibliography_map();
         assert_eq!(
             bib[&Atom::from("r1")].as_str(),
-            "<div class=\"csl-left-margin\">Brandt, Lars, and Marisol Ruiz. </div><div class=\"csl-indent\">Cardiac outcomes.</div>"
+            "\n    <div class=\"csl-left-margin\">Brandt, Lars, and Marisol Ruiz. </div><div class=\"csl-indent\">Cardiac outcomes.</div>\n  "
         );
         assert_eq!(
             bib[&Atom::from("r2")].as_str(),
-            "<div class=\"csl-indent\">Renal outcomes.</div>"
+            "<div class=\"csl-indent\">Renal outcomes.</div>\n  "
         );
 
         // 2. CompleteAll SAS does not carry `<name>` formatting (`small-caps`), while preserving `<names>` formatting (`bold`).

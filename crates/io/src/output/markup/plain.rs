@@ -4,12 +4,9 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-use super::{FormatOptions, InlineElement, MarkupWriter, MaybeTrimStart};
-use crate::output::markup::Link;
-use crate::output::micro_html::MicroNode;
+use super::{FormatOptions, MarkupWriter};
 use crate::output::FormatCmd;
 use crate::String;
-use csl::Formatting;
 
 #[derive(Debug)]
 pub struct PlainWriter<'a> {
@@ -63,103 +60,16 @@ impl<'a> MarkupWriter for PlainWriter<'a> {
             }
         }
     }
-
-    fn write_micro(&mut self, micro: &MicroNode, trim_start: bool) {
-        use MicroNode::*;
-        match micro {
-            Text(text) => {
-                self.write_escaped(text.trim_start_if(trim_start));
-            }
-            Quoted {
-                is_inner,
-                localized,
-                children,
-            } => {
-                self.dest
-                    .push_str(localized.opening(*is_inner).trim_start_if(trim_start));
-                self.write_micros(children, false);
-                self.dest.push_str(localized.closing(*is_inner));
-            }
-            Formatted(nodes, _cmd) => {
-                self.write_micros(nodes, trim_start);
-            }
-            NoCase(inners) => {
-                self.write_micros(inners, trim_start);
-            }
-            NoDecor(inners) => {
-                self.write_micros(inners, trim_start);
-            }
-        }
-    }
-
-    fn write_inline(&mut self, inline: &InlineElement, trim_start: bool) {
-        use super::InlineElement::*;
-        match inline {
-            Text(text) => {
-                self.write_escaped(text.trim_start_if(trim_start));
-            }
-            Div(display, inlines) => {
-                self.stack_formats(inlines, Formatting::default(), Some(*display));
-            }
-            Micro(micros) => {
-                self.write_micros(micros, trim_start);
-            }
-            Numeric(inlines) => {
-                self.write_inlines(inlines, trim_start);
-            }
-            Formatted(inlines, formatting) => {
-                self.stack_formats(inlines, *formatting, None);
-            }
-            Quoted {
-                is_inner,
-                localized,
-                inlines,
-            } => {
-                // TODO: move punctuation
-                self.write_escaped(localized.opening(*is_inner).trim_start_if(trim_start));
-                self.write_inlines(inlines, false);
-                self.write_escaped(localized.closing(*is_inner));
-            }
-            Linked(link) => {
-                self.write_link("", link, "", "", self.options);
-            }
-        }
-    }
-    fn write_link(&mut self, _: &str, link: &Link, _: &str, _: &str, _: FormatOptions) {
-        match link {
-            Link::Url {
-                url,
-                trailing_slash,
-            } => {
-                self.write_url(url, *trailing_slash, false);
-            }
-            Link::Id { id, url: _ } => self.write_escaped(id),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::output::markup::Markup;
     use crate::output::OutputFormat;
-    use csl::DisplayMode;
 
     #[test]
-    fn test_plain_display_modes_and_unicode_sup_sub() {
+    fn test_plain_unicode_sup_sub() {
         let fmt = Markup::plain();
-
-        let left = fmt.with_display(fmt.plain("[1]"), Some(DisplayMode::LeftMargin), true);
-        assert_eq!(fmt.output(left, false), "[1] ");
-
-        let left_spaced = fmt.with_display(fmt.plain("1. "), Some(DisplayMode::LeftMargin), true);
-        // citeproc-js writes `str + " "` even when `str` already ends with a space
-        assert_eq!(fmt.output(left_spaced, false), "1.  ");
-
-        let block = fmt.with_display(fmt.plain("Heading "), Some(DisplayMode::Block), true);
-        assert_eq!(fmt.output(block, false), "\nHeading ");
-
-        let indent = fmt.with_display(fmt.plain("Note text. "), Some(DisplayMode::Indent), true);
-        assert_eq!(fmt.output(indent, false), "\n    Note text. ");
 
         // Unicode superscripts & subscripts are preserved verbatim in Plain output
         let sup_sub = fmt.ingest("1ʳᵉ édition H₂O x²", &Default::default());

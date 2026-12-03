@@ -10,7 +10,9 @@ pub enum MicroNode {
     Formatted(Vec<MicroNode>, FormatCmd),
 
     Quoted {
-        /// Holds false until flip_flop_nodes gives it a meaningful value
+        /// The form the quotes take when no other quote surrounds them: `outer` of
+        /// `_nestingData` after `_setOuterQuoteForm` (JS:21306-21315, 21714-21728). The
+        /// flip-flop pass turns it into the form the quotes really get.
         is_inner: bool,
         localized: LocalizedQuotes,
         children: Vec<MicroNode>,
@@ -19,15 +21,6 @@ pub enum MicroNode {
     NoCase(Vec<MicroNode>),
 
     NoDecor(Vec<MicroNode>),
-}
-
-impl MicroNode {
-    pub(crate) fn take_text(&mut self) -> Option<String> {
-        match self {
-            MicroNode::Text(ref mut text) => Some(std::mem::replace(text, String::new())),
-            _ => None,
-        }
-    }
 }
 
 /// Returns `true` when `fragment` can bypass `html5ever` completely with 100% identical output.
@@ -89,122 +82,56 @@ pub fn french_orthography(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Escape unmatched closing CSL rich-text tags (such as a stray `</i>` with no matching
-/// opening `<i>`) so `html5ever` preserves them as literal text (`&lt;/i&gt;`) instead of
-/// silently discarding them, matching `citeproc-js` (`util_flipflop.js` / `flipflop_ItalicsSimple`).
-fn escape_orphan_csl_closing_tags(fragment: &str) -> std::borrow::Cow<'_, str> {
-    if !fragment.contains("</") {
-        return std::borrow::Cow::Borrowed(fragment);
+impl MicroNode {
+    /// A field string as citeproc-js's `Queue.append` hands it to `FlipFlopper.processTags`
+    /// (JS:5300-5304, 21628-21732): the markup tags and quote marks it knows are paired, every
+    /// other character is text. Unicode superscript characters stay as they are: like
+    /// citeproc-js, the output writers convert them (see `superscript::citeproc_js_superscript`).
+    ///
+    /// The text-case, strip-periods and hyphen options apply to the text.
+    pub fn parse(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
+        if options.is_attribute {
+            return Self::text(fragment, options);
+        }
+        let spaced = super::flip_flopper::space_before_apostrophes(fragment, options.not_serious);
+        Self::tagged(&spaced, options).0
     }
-    let bytes = fragment.as_bytes();
-    let len = bytes.len();
-    let mut stack: Vec<&'static str> = Vec::new();
-    let mut orphan_positions: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
 
-    fn canonical_csl_tag(raw: &str) -> Option<&'static str> {
-        if raw.eq_ignore_ascii_case("i") {
-            Some("i")
-        } else if raw.eq_ignore_ascii_case("b") {
-            Some("b")
-        } else if raw.eq_ignore_ascii_case("sc") {
-            Some("sc")
-        } else if raw.eq_ignore_ascii_case("sup") {
-            Some("sup")
-        } else if raw.eq_ignore_ascii_case("sub") {
-            Some("sub")
-        } else if raw.eq_ignore_ascii_case("span") {
-            Some("span")
+    fn text(s: &str, options: &IngestOptions) -> Vec<MicroNode> {
+        let plain = options.plain(s);
+        if plain.is_empty() {
+            Vec::new()
         } else {
-            None
+            vec![MicroNode::Text(plain.into_owned().into())]
         }
     }
 
-    while i < len {
-        if bytes[i] == b'<' {
-            if let Some(rel_end) = fragment[i + 1..].find('>') {
-                let end = i + 1 + rel_end;
-                let inner = fragment[i + 1..end].trim();
-                if let Some(rest) = inner.strip_prefix('/') {
-                    let name = rest.trim();
-                    if let Some(tag) = canonical_csl_tag(name) {
-                        if let Some(pos) = stack.iter().rposition(|&t| t == tag) {
-                            stack.truncate(pos);
-                        } else {
-                            orphan_positions.push((i, end));
+    /// The nodes of a string after the string steps of `Queue.append`, and whether it held a tag
+    /// or quote mark (`processTags` then replaces the string of the leaf by children).
+    pub(crate) fn tagged(s: &str, options: &IngestOptions) -> (Vec<MicroNode>, bool) {
+        match super::flip_flopper::process_tags(s, &options.quotes) {
+            None => (Self::text(s, options), false),
+            Some(mut nodes) => {
+                if options.replace_hyphens || options.strip_periods {
+                    fn plain_text(nodes: &mut Vec<MicroNode>, options: &IngestOptions) {
+                        for node in nodes.iter_mut() {
+                            match node {
+                                MicroNode::Text(t) => {
+                                    let plain = options.plain(t).into_owned();
+                                    *t = plain.into();
+                                }
+                                MicroNode::Formatted(children, _)
+                                | MicroNode::Quoted { children, .. }
+                                | MicroNode::NoCase(children)
+                                | MicroNode::NoDecor(children) => plain_text(children, options),
+                            }
                         }
                     }
-                } else if !inner.ends_with('/') {
-                    let name = inner
-                        .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                        .next()
-                        .unwrap_or("");
-                    if let Some(tag) = canonical_csl_tag(name) {
-                        stack.push(tag);
-                    }
+                    plain_text(&mut nodes, options);
                 }
-                i = end + 1;
-                continue;
+                (nodes, true)
             }
         }
-        i += 1;
-    }
-
-    if orphan_positions.is_empty() {
-        return std::borrow::Cow::Borrowed(fragment);
-    }
-
-    let mut out = std::string::String::with_capacity(fragment.len() + orphan_positions.len() * 6);
-    let mut cursor = 0;
-    for (start, end) in orphan_positions {
-        out.push_str(&fragment[cursor..start]);
-        out.push_str("&lt;");
-        out.push_str(&fragment[start + 1..end]);
-        out.push_str("&gt;");
-        cursor = end + 1;
-    }
-    out.push_str(&fragment[cursor..]);
-    std::borrow::Cow::Owned(out)
-}
-
-impl MicroNode {
-    /// Unicode superscript characters stay as they are: like citeproc-js, the output writers
-    /// convert them (see `superscript::citeproc_js_superscript`).
-    pub fn parse(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
-        let to_nodes = |plain: &str| {
-            if plain.is_empty() {
-                Vec::new()
-            } else {
-                vec![MicroNode::Text(plain.into())]
-            }
-        };
-        if options.is_attribute {
-            let plain = options.plain(fragment);
-            to_nodes(&plain)
-        } else {
-            let result: Vec<MicroNode> = if is_plain_html5_text(fragment) {
-                if fragment.is_empty() {
-                    Vec::new()
-                } else {
-                    let plain = options.plain(fragment);
-                    to_nodes(&plain)
-                }
-            } else {
-                let sanitized = escape_orphan_csl_closing_tags(fragment);
-                let mut tag_parser = TagParser::new(sanitized.as_ref());
-                tag_parser.walk(&MicroHtmlReader { options })
-            };
-            if options.no_parse_quotes {
-                result
-            } else {
-                super::parse_quotes::parse_quotes(result, options)
-            }
-        }
-    }
-
-    /// The same as [`MicroNode::parse`]; kept for the plain-text format's callers.
-    pub fn parse_plain(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
-        Self::parse(fragment, options)
     }
 }
 
@@ -289,205 +216,19 @@ impl HtmlReader<String> for PlainHtmlReader {
     }
 }
 
-struct MicroHtmlReader<'a> {
-    options: &'a IngestOptions,
-}
-
-impl HtmlReader<MicroNode> for MicroHtmlReader<'_> {
-    fn constructor(&self, tag: &Tag, children: Vec<MicroNode>) -> Vec<MicroNode> {
-        let single = match tag.name {
-            "i" => MicroNode::Formatted(children, FormatCmd::FontStyleItalic),
-            "b" => MicroNode::Formatted(children, FormatCmd::FontWeightBold),
-            "sc" => MicroNode::Formatted(children, FormatCmd::FontVariantSmallCaps),
-            "sup" => MicroNode::Formatted(children, FormatCmd::VerticalAlignmentSuperscript),
-            "sub" => MicroNode::Formatted(children, FormatCmd::VerticalAlignmentSubscript),
-            "span" => match tag.attrs {
-                [("style", style)] if is_small_caps_style(style) => {
-                    MicroNode::Formatted(children, FormatCmd::FontVariantSmallCaps)
-                }
-                [("class", "nocase")] => MicroNode::NoCase(children),
-                [("class", "nodecor")] => MicroNode::NoDecor(children),
-                _ => return children,
-            },
-            _ => return vec![],
-        };
-        vec![single]
-    }
-
-    fn plain<'input>(&self, s: &'input str) -> Option<Vec<MicroNode>> {
-        let plain = self.options.plain(s);
-        if plain.is_empty() {
-            Some(Vec::new())
-        } else {
-            Some(vec![MicroNode::Text(plain.into_owned())])
-        }
-    }
-}
-
-#[test]
-fn test_sanitize() {
-    let fragment =
-        r#"<span class="nocase"><i class="whatever">Italic</i></span> <img src="5" /> <b>Bold</b>"#;
-    let result = MicroNode::parse(fragment, &Default::default());
-    use FormatCmd::*;
-    use MicroNode::*;
-    assert_eq!(
-        result,
-        &[
-            NoCase(vec![Formatted(
-                vec![Text("Italic".into())],
-                FontStyleItalic
-            ),]),
-            Text(" ".into()),
-            Text(" ".into()),
-            Formatted(vec![Text("Bold".into())], FontWeightBold)
-        ]
-    );
-}
-
-#[test]
-fn test_decorated_affix_tags() {
-    let external = IngestOptions {
-        is_external: true,
-        ..Default::default()
-    };
-    let parsed = MicroNode::parse("<sc>See</sc> <i>also</i> <b>note</b> <sup>1</sup><sub>a</sub>", &external);
-    use FormatCmd::*;
-    use MicroNode::*;
-    assert_eq!(
-        parsed,
-        &[
-            Formatted(vec![Text("See".into())], FontVariantSmallCaps),
-            Text(" ".into()),
-            Formatted(vec![Text("also".into())], FontStyleItalic),
-            Text(" ".into()),
-            Formatted(vec![Text("note".into())], FontWeightBold),
-            Text(" ".into()),
-            Formatted(vec![Text("1".into())], VerticalAlignmentSuperscript),
-            Formatted(vec![Text("a".into())], VerticalAlignmentSubscript),
-        ]
-    );
-}
-
 #[cfg(test)]
-mod fast_path_equivalence_tests {
+mod plain_text_tests {
     use super::*;
 
-    fn parse_via_tag_parser(fragment: &str, options: &IngestOptions) -> Vec<MicroNode> {
-        let mut tag_parser = TagParser::new(fragment);
-        let result: Vec<MicroNode> = tag_parser.walk(&MicroHtmlReader { options });
-        if options.no_parse_quotes {
-            result
-        } else {
-            super::super::parse_quotes::parse_quotes(result, options)
-        }
-    }
-
-    fn to_string_via_tag_parser(fragment: &str, options: &IngestOptions) -> String {
-        let mut parser = TagParser::new(fragment);
-        let reader = PlainHtmlReader {
-            options: options.clone(),
-        };
-        let result: Vec<String> = parser.walk(&reader);
-        let mut res: Option<String> = None;
-        for r in result {
-            res = match res {
-                Some(ref mut acc) => {
-                    acc.push_str(&r);
-                    continue;
-                }
-                None => Some(r),
-            }
-        }
-        res.unwrap_or_default()
-    }
-
     #[test]
-    fn fast_path_matches_tag_parser_bit_for_bit() {
-        let samples = [
-            "",
-            " ",
-            "   ",
-            "\n",
-            "\t",
-            "Plain ASCII title",
-            "St. Louis, Mo.",
-            "...",
-            "1999-2000",
-            "O'Connor's \"Quote\" and 'single' quotes",
-            "Don't stop rock 'n' roll",
-            "“Outer ‘inner’ quotes”",
-            "1ʳᵉ édition H₂O normalʳᵉ₉",
-            "Greater > sign without less-than",
-            "Café naïve résumé 日本語",
-            "Line1\r\nLine2\rLine3",
-            "Null\0byte",
-            "\u{FEFF}Leading BOM",
-            "Smith &amp; Jones",
-            "A &lt; B &gt; C &#x2014; D",
-            "<i>Italic</i> and <sc>Small Caps</sc>",
-            r#"<span class="nocase">DNA</span> and <span style="font-variant:small-caps;">Sc</span>"#,
-            r#"<i>"Quoted"</i> 'apostrophe' &amp; <sup>1</sup><sub>a</sub>"#,
-        ];
-
-        let option_sets = [
-            IngestOptions::default(),
-            IngestOptions {
-                strip_periods: true,
-                ..Default::default()
-            },
-            IngestOptions {
-                replace_hyphens: true,
-                ..Default::default()
-            },
-            IngestOptions {
-                strip_periods: true,
-                replace_hyphens: true,
-                ..Default::default()
-            },
-            IngestOptions {
-                no_parse_quotes: true,
-                ..Default::default()
-            },
-            IngestOptions {
-                is_external: true,
-                ..Default::default()
-            },
-            IngestOptions {
-                text_case: csl::TextCase::Title,
-                is_english: true,
-                ..Default::default()
-            },
-        ];
-
-        for opts in &option_sets {
-            for sample in &samples {
-                assert_eq!(
-                    MicroNode::parse(sample, opts),
-                    parse_via_tag_parser(sample, opts),
-                    "MicroNode::parse mismatch for sample={:?}, opts={:?}",
-                    sample,
-                    opts
-                );
-                assert_eq!(
-                    micro_html_to_string(sample, opts),
-                    to_string_via_tag_parser(sample, opts),
-                    "micro_html_to_string mismatch for sample={:?}, opts={:?}",
-                    sample,
-                    opts
-                );
-            }
-        }
-
-        // Verify the predicate routes plain strings to the fast path and HTML/entities to TagParser.
-        assert!(is_plain_html5_text("Plain title with 'quotes' and \"double\""));
-        assert!(!is_plain_html5_text("Smith &amp; Jones"));
-        assert!(!is_plain_html5_text("<i>Italic</i>"));
-        assert!(!is_plain_html5_text("<sc>Small</sc>"));
-        assert!(!is_plain_html5_text(r#"<span class="nocase">DNA</span>"#));
-        assert!(!is_plain_html5_text("a\r\nb"));
-        assert!(!is_plain_html5_text("a\0b"));
-        assert!(!is_plain_html5_text("\u{FEFF}bom"));
+    fn micro_html_to_string_drops_tags() {
+        let options = IngestOptions::default();
+        assert_eq!(
+            micro_html_to_string(r#"<i>Italic</i> and <span class="nocase">DNA</span> <sc>Sc</sc>"#, &options),
+            "Italic and DNA Sc"
+        );
+        assert_eq!(micro_html_to_string("Plain 'text'", &options), "Plain 'text'");
+        assert_eq!(micro_html_to_string("Smith &amp; Jones", &options), "Smith & Jones");
     }
 }
 
