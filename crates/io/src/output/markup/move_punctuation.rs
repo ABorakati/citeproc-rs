@@ -2545,6 +2545,8 @@ mod per_string_escape_tests {
         let rest = fmt.ingest("Rossi", &IngestOptions::default());
         let built = fmt.group(vec![term, rest], " ", None);
         assert_eq!(fmt.output(built, false), "In: Rossi");
+    }
+}
 
 #[cfg(test)]
 mod delimiter_prefix_tests {
