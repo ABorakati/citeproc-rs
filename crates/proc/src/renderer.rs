@@ -710,64 +710,44 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         _has_inner_decor: bool,
     ) -> (O::Build, Option<Affixes>) {
         let fmt = self.fmt();
+        // citeproc-js wraps a URL or DOI only when `wrap_url_and_doi` is on (it is off by default
+        // and in Zotero, citeproc_commonjs.js:15715, :15767-15777): otherwise the value is an
+        // ordinary string, kept as given, so a DOI field "https://doi.org/10.1/x" under the
+        // prefix "https://doi.org/" prints the prefix twice. A bare DOI under that prefix is
+        // percent-encoded (:15709-15713).
+        //
+        // The `true` argument of `Queue.append` for a URL or DOI is "non-suppression of periods"
+        // (:15714, :15776): `strip-periods` does not apply to them.
+        let is_url_or_doi = matches!(hyper, Some(Variable::URL | Variable::DOI));
+        let keep_periods;
+        let options = if is_url_or_doi && options.strip_periods {
+            keep_periods = IngestOptions {
+                strip_periods: false,
+                ..options.clone()
+            };
+            &keep_periods
+        } else {
+            options
+        };
+        if !fmt.wraps_links() {
+            if hyper == Some(Variable::DOI) {
+                let value = citeproc_io::output::links::doi_plain_value(string, affixes);
+                return (fmt.ingest(&value, options), None);
+            }
+            return (fmt.ingest(string, options), None);
+        }
         // citeproc-js applies `text-case` to a URL or DOI like any other string
         // (`CSL.Output.Queue.prototype.append`, citeproc_commonjs.js:5349-5358), so
         // `<text variable="URL" text-case="capitalize-first"/>` gives "Https://…". A link
         // carries no text case, so such a variable is rendered as text.
         if let Some(var) = hyper.filter(|_| options.text_case == TextCase::None) {
-            if let Some((link, fixed_af)) =
+            let linked = if var == Variable::DOI {
+                citeproc_io::output::links::try_link_doi_wrapped(string, affixes)
+            } else {
                 citeproc_io::output::links::try_link_affixed_opt(var, string, affixes)
-            {
-                // With anchor wrapping (`link_anchors`) disabled the DOI is plain text of
-                // citeproc-js (`wrap_url_and_doi` is off by default), its prefix stays the
-                // prefix of the leaf and, with formatting or quotes on the variable, outside
-                // them. `try_link_affixed_opt` folds a trailing `https://doi.org/` prefix into
-                // `Link::Id.id` for anchor generation; detect whether `fmt` renders `Link::Id`
-                // via `id` (anchors off) vs `url` (anchors on) and restore the canonical URL
-                // prefix to `affixes` when anchors are off.
-                {
-                    if let (
-                        citeproc_io::output::links::Link::Id { ref url, ref id },
-                        Some(mut restored_af),
-                    ) = (&link, fixed_af.clone())
-                    {
-                        let renders_id = fmt.output(
-                            fmt.link(citeproc_io::output::links::Link::Id {
-                                url: url.clone(),
-                                id: "a".into(),
-                            }),
-                            false,
-                        ) != fmt.output(
-                            fmt.link(citeproc_io::output::links::Link::Id {
-                                url: url.clone(),
-                                id: "b".into(),
-                            }),
-                            false,
-                        );
-                        if renders_id {
-                            if let Some((
-                                citeproc_io::output::links::Link::Id {
-                                    url: bare_url,
-                                    id: bare_id,
-                                },
-                                _,
-                            )) = citeproc_io::output::links::try_link_affixed_opt(var, string, None)
-                            {
-                                if id.ends_with(bare_id.as_str()) {
-                                    let canonical_prefix = &id[..id.len() - bare_id.len()];
-                                    restored_af.prefix.push_str(canonical_prefix);
-                                    let linked = fmt.link(citeproc_io::output::links::Link::Id {
-                                        url: bare_url,
-                                        id: bare_id,
-                                    });
-                                    return (linked, Some(restored_af));
-                                }
-                            }
-                        }
-                    }
-                }
-                let linked = fmt.link(link);
-                return (linked, fixed_af);
+            };
+            if let Some((link, fixed_af)) = linked {
+                return (fmt.link(link), fixed_af);
             }
         }
         (fmt.ingest(string, options), None)

@@ -272,7 +272,7 @@ impl Decor {
                 .to_string(),
             ),
             Decor::Link(Link::Url { .. }) => ("@URL", "true".to_string()),
-            Decor::Link(Link::Id { .. }) => ("@DOI", "true".to_string()),
+            Decor::Link(Link::Id { .. } | Link::Doi { .. }) => ("@DOI", "true".to_string()),
             Decor::NoDecor => ("@class", "nodecor".to_string()),
             Decor::NoCase => ("@class", "nocase".to_string()),
         }

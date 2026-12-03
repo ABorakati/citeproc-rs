@@ -259,7 +259,7 @@ mod test {
 
     #[test]
     fn test_rtf_display_modes_font_weight_light_and_link_id() {
-        use crate::output::links::try_link_affixed_opt;
+        use crate::output::links::try_link_doi_wrapped;
         use crate::output::markup::Markup;
         use crate::output::OutputFormat;
         use csl::{FontWeight, Formatting, Variable};
@@ -276,13 +276,12 @@ mod test {
         );
         assert_eq!(&fmt.output(light, false), "light");
 
-        // Link::Id visible display text uses RTF text escaping (not URL percent-encoding)
-        let (doi_link, _) =
-            try_link_affixed_opt(Variable::DOI, "10.1000/test[1]", None).unwrap();
+        // A wrapped DOI shows the percent-encoded value (citeproc-js `encodeDoiForUrl`)
+        let (doi_link, _) = try_link_doi_wrapped("10.1000/test[1]", None).unwrap();
         let out = fmt.output(fmt.link(doi_link), false);
         assert_eq!(
             &out,
-            r#"{\field{\*\fldinst{HYPERLINK "https://doi.org/10.1000/test%5B1%5D"}}{\fldrslt https://doi.org/10.1000/test[1]}}"#
+            r#"{\field{\*\fldinst{HYPERLINK "https://doi.org/10.1000/test%5B1%5D"}}{\fldrslt 10.1000/test%5B1%5D}}"#
         );
     }
 
