@@ -346,15 +346,22 @@ impl Markup {
         self.write_flipped(&flipped)
     }
 
-    /// Renders a bibliography entry like [`OutputFormat::output`] and also returns its offset:
-    /// the number of characters in its left margin (the `csl-left-margin` display), which
-    /// citeproc-js reports as `maxoffset` once maximised over the entries. It is counted after
-    /// punctuation has moved, as citeproc-js does, and is 0 for an entry without a left margin.
+    /// Renders a bibliography entry like [`OutputFormat::output`] and also returns its offset
+    /// and its trailing spaces.
+    ///
+    /// The offset is the number of characters in its left margin (the `csl-left-margin`
+    /// display), which citeproc-js reports as `maxoffset` once maximised over the entries. It is
+    /// counted after punctuation has moved, as citeproc-js does, and is 0 for an entry without a
+    /// left margin.
+    ///
+    /// The trailing spaces are the spaces that end the plain-text rendering of the entry (see
+    /// [`TrailingSpaces`]). `upward_trailing_space` has already moved a style's final space out of
+    /// the last display div, so this is the space citeproc-js's text output ends the entry with.
     pub fn output_bib_entry(
         &self,
         intermediate: <Self as OutputFormat>::Build,
         punctuation_in_quote: bool,
-    ) -> (<Self as OutputFormat>::Output, usize) {
+    ) -> (<Self as OutputFormat>::Output, usize, usize) {
         let flipped = self.flip_flopped(
             &intermediate,
             FlipFlopState::default(),
@@ -374,7 +381,108 @@ impl Markup {
                 }
             }
         });
-        (self.write_flipped(&flipped), offset)
+        let mut tail = TrailingSpaces::default();
+        tail.inlines(&flipped, false);
+        (self.write_flipped(&flipped), offset, tail.spaces)
+    }
+}
+
+/// Follows what `PlainWriter` writes, without writing it, and keeps only how many spaces the
+/// text ends with. Every method mirrors the `PlainWriter` method of the same name, so the
+/// count is what the plain-text output ends with, read from the render tree.
+#[derive(Default)]
+struct TrailingSpaces {
+    /// Spaces after the last character that is not a space.
+    spaces: usize,
+    /// Whether anything has been written yet (`PlainWriter`'s `dest` is not empty).
+    written: bool,
+}
+
+impl TrailingSpaces {
+    fn text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.written = true;
+        let stripped = text.trim_end_matches(' ');
+        if stripped.is_empty() {
+            self.spaces += text.len();
+        } else {
+            self.spaces = text.len() - stripped.len();
+        }
+    }
+
+    fn micros(&mut self, micros: &[MicroNode], trim_start: bool) {
+        let mut seen = false;
+        for micro in micros {
+            self.micro(micro, trim_start && !seen);
+            seen = true;
+        }
+    }
+
+    fn micro(&mut self, micro: &MicroNode, trim_start: bool) {
+        match micro {
+            MicroNode::Text(text) => self.text(text.trim_start_if(trim_start)),
+            MicroNode::Quoted {
+                is_inner,
+                localized,
+                children,
+            } => {
+                self.text(localized.opening(*is_inner).trim_start_if(trim_start));
+                self.micros(children, false);
+                self.text(localized.closing(*is_inner));
+            }
+            MicroNode::Formatted(nodes, _)
+            | MicroNode::NoCase(nodes)
+            | MicroNode::NoDecor(nodes) => self.micros(nodes, trim_start),
+        }
+    }
+
+    fn inlines(&mut self, inlines: &[InlineElement], trim_start: bool) {
+        let mut seen = false;
+        for inline in inlines {
+            self.inline(inline, trim_start && !seen);
+            seen = true;
+        }
+    }
+
+    fn inline(&mut self, inline: &InlineElement, trim_start: bool) {
+        match inline {
+            Text(text) => self.text(text.trim_start_if(trim_start)),
+            Micro(micros) => self.micros(micros, trim_start),
+            Formatted(inner, _) => self.inlines(inner, false),
+            Div(display, inner) => {
+                let stack = tag_stack(Formatting::default(), Some(*display));
+                for cmd in &stack {
+                    match cmd {
+                        FormatCmd::DisplayBlock => self.text("\n"),
+                        FormatCmd::DisplayIndent => self.text("\n    "),
+                        _ => {}
+                    }
+                }
+                self.inlines(inner, *display == DisplayMode::LeftMargin);
+                for cmd in stack.iter().rev() {
+                    // citeproc-js: `str + " "`, even when `str` already ends with a space.
+                    if *cmd == FormatCmd::DisplayLeftMargin && self.written {
+                        self.text(" ");
+                    }
+                }
+            }
+            Quoted {
+                is_inner,
+                localized,
+                inlines,
+            } => {
+                self.text(localized.opening(*is_inner).trim_start_if(trim_start));
+                self.inlines(inlines, false);
+                self.text(localized.closing(*is_inner));
+            }
+            // A link writes its URL or id, which does not end with a space.
+            Linked(_) => {
+                self.written = true;
+                self.spaces = 0;
+            }
+        }
     }
 }
 

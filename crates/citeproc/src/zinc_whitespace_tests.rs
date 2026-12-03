@@ -181,12 +181,8 @@ fn zinc_format_items_bodies_match_citeproc_js() {
     assert!(rtf.contains("18: 1321.\r\n \\par\n2. \\tab "), "{:?}", rtf);
 }
 
-#[test]
-fn zinc_doc_session_entries_keep_the_trailing_space() {
-    let expected = expected();
-    let xml = read("styles/transplantation.csl");
+fn doc_request(style_xml: String, ids: &[&str]) -> ZincFormatDocRequest {
     let all = items();
-    let ids = ["cho2018", "web2020"];
     let citation = |n: usize, id: &str| ZincDocCitationInput {
         citation_id: format!("c{n}"),
         note_index: 0,
@@ -201,8 +197,8 @@ fn zinc_doc_session_entries_keep_the_trailing_space() {
             author_only: false,
         }],
     };
-    let request = ZincFormatDocRequest {
-        style_xml: xml,
+    ZincFormatDocRequest {
+        style_xml,
         locales: HashMap::new(),
         lang: "en-US".into(),
         citations: ids.iter().enumerate().map(|(i, id)| citation(i + 1, id)).collect(),
@@ -213,7 +209,49 @@ fn zinc_doc_session_entries_keep_the_trailing_space() {
             .collect(),
         uncited: Vec::new(),
         want_bibliography: true,
-    };
+    }
+}
+
+/// The number of spaces citeproc-js's text output ends an entry with, before its newline.
+fn js_trailing_spaces(entry: &str) -> usize {
+    let line = entry.trim_end_matches('\n');
+    line.len() - line.trim_end_matches(' ').len()
+}
+
+#[test]
+fn doc_entries_trailing_equals_citeproc_js_text_trailing_spaces() {
+    let expected = expected();
+    let all_ids: Vec<String> = items()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_owned())
+        .collect();
+    let all_ids: Vec<&str> = all_ids.iter().map(String::as_str).collect();
+    let mut checked = 0;
+    let mut with_space = 0;
+    for group in ["styles", "display"] {
+        for (style, xml) in style_files(group) {
+            let (_, _, js_entries) = js_bibliography(&expected, group, &style, "text");
+            let bib = zinc_format_doc(doc_request(xml, &all_ids)).unwrap().bibliography.unwrap();
+            assert_eq!(bib.entries.len(), js_entries.len(), "{group}/{style}: entry count");
+            for (i, (entry, js_entry)) in bib.entries.iter().zip(&js_entries).enumerate() {
+                let want = js_trailing_spaces(js_entry);
+                assert!(entry.trailing.chars().all(|c| c == ' '), "{group}/{style} entry {i}");
+                assert_eq!(entry.trailing.len(), want, "{group}/{style}: entry {i} trailing");
+                checked += 1;
+                with_space += (want > 0) as usize;
+            }
+        }
+    }
+    assert_eq!(checked, 21 * 9);
+    assert!(with_space > 0, "the data has no entry that ends with a space");
+}
+
+#[test]
+fn zinc_doc_session_entries_keep_the_trailing_space() {
+    let expected = expected();
+    let xml = read("styles/transplantation.csl");
+    let ids = ["cho2018", "web2020"];
+    let request = doc_request(xml, &ids);
 
     let (mut session, opened) = ZincDocSession::open(request.clone()).unwrap();
     let from_session = session.bibliography().unwrap();
@@ -229,4 +267,6 @@ fn zinc_doc_session_entries_keep_the_trailing_space() {
     }
     assert!(one_shot.entries[0].html.ends_with("2018; 18: 1321.</div>\n   </div>"));
     assert!(one_shot.entries[1].html.ends_with("overview</div>\n  </div>"));
+    assert_eq!(one_shot.entries[0].trailing, " ");
+    assert_eq!(one_shot.entries[1].trailing, "");
 }

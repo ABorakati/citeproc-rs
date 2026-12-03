@@ -40,6 +40,7 @@ pub trait ImplementationDetails {
 pub struct RenderedBibliography {
     pub entries: Arc<FnvHashMap<Atom, Arc<MarkupOutput>>>,
     pub offsets: Arc<FnvHashMap<Atom, usize>>,
+    pub trailing: Arc<FnvHashMap<Atom, usize>>,
 }
 
 // trait ParallelIrDatabase {
@@ -95,6 +96,10 @@ pub trait IrDatabase:
     /// The offset (the length of the left margin, as `citeproc-js` counts it) of each entry in
     /// [`IrDatabase::get_bibliography_map`].
     fn get_bibliography_offsets(&self) -> Arc<FnvHashMap<Atom, usize>>;
+    /// The number of spaces each entry in [`IrDatabase::get_bibliography_map`] ends with in
+    /// plain text (`citeproc-js`'s text output ends a style's final space after the last
+    /// display div).
+    fn get_bibliography_trailing(&self) -> Arc<FnvHashMap<Atom, usize>>;
     fn bibliography_rendered(&self) -> RenderedBibliography;
 
     fn branch_runs(&self) -> Arc<FreeCondSets>;
@@ -2436,6 +2441,10 @@ fn get_bibliography_offsets(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>>
     db.bibliography_rendered().offsets
 }
 
+fn get_bibliography_trailing(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>> {
+    db.bibliography_rendered().trailing
+}
+
 fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
     let fmt = db.get_formatter();
     let style = db.style();
@@ -2443,6 +2452,10 @@ fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
     let mut m =
         FnvHashMap::with_capacity_and_hasher(sorted_refs.0.len(), fnv::FnvBuildHasher::default());
     let mut offsets = FnvHashMap::with_capacity_and_hasher(
+        sorted_refs.0.len(),
+        fnv::FnvBuildHasher::default(),
+    );
+    let mut trailing = FnvHashMap::with_capacity_and_hasher(
         sorted_refs.0.len(),
         fnv::FnvBuildHasher::default(),
     );
@@ -2480,10 +2493,11 @@ fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
                 .tree_ref()
                 .flatten(&fmt, None)
                 .unwrap_or_else(|| fmt.plain(""));
-            let (string, offset) = fmt.output_bib_entry(flat, get_piq(db));
+            let (string, offset, spaces) = fmt.output_bib_entry(flat, get_piq(db));
             if !string.is_empty() {
                 m.insert(key.clone(), Arc::new(string));
                 offsets.insert(key.clone(), offset);
+                trailing.insert(key.clone(), spaces);
             }
             prev = current.map(|cur| (cur, unmutated_gen0));
         }
@@ -2491,6 +2505,7 @@ fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
     RenderedBibliography {
         entries: Arc::new(m),
         offsets: Arc::new(offsets),
+        trailing: Arc::new(trailing),
     }
 }
 

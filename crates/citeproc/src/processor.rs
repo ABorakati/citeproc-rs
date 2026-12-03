@@ -647,6 +647,12 @@ impl Processor {
             .unwrap_or(0)
     }
 
+    /// The number of spaces the bibliography entry `id` ends with in plain text, as
+    /// `citeproc-js`'s text output ends it (see `IrDatabase::get_bibliography_trailing`).
+    pub fn bibliography_trailing_spaces(&self, id: &Atom) -> usize {
+        self.get_bibliography_trailing().get(id).copied().unwrap_or(0)
+    }
+
     fn save_and_diff_bibliography(&self) -> Option<BibliographyUpdate> {
         if self.get_style().bibliography.is_none() {
             return None;

@@ -987,7 +987,12 @@ impl ZincBibMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZincDocBibEntryOut {
     pub ids: Vec<String>,
+    /// The entry's HTML without its outer whitespace.
     pub html: String,
+    /// The spaces the entry ends with, as `citeproc-js`'s text output ends it. A style's final
+    /// space (the "transplantation" style ends an entry with `"1321. "`) is dropped by `html`'s
+    /// trim, so it is kept here.
+    pub trailing: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1923,6 +1928,12 @@ fn build_doc_bibliography(engine: &mut Engine) -> Option<ZincDocBibliographyOut>
                 .map(|(ids, html)| ZincDocBibEntryOut {
                     ids: ids.clone(),
                     html: html.trim().to_owned(),
+                    // One entry per id here; the entry's own id is `ids[0]`.
+                    trailing: " ".repeat(ids.first().map_or(0, |id| {
+                        engine
+                            .processor()
+                            .bibliography_trailing_spaces(&Atom::from(id.as_str()))
+                    })),
                 })
                 .collect();
 
