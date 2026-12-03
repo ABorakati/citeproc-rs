@@ -561,6 +561,359 @@ fn test_get_hyphen() {
     );
 }
 
+/// citeproc-js renders `chapter-number`, `collection-number`, `edition`, `issue`, `number`,
+/// `number-of-pages`, `number-of-volumes` and `volume` through `processNumber`
+/// (`citeproc_commonjs.js:20106`), for `<text variable>` (15641-15647) and `<number>`
+/// (15197-15204) alike. The value is split on joiners (`joinerMatchRex`, 20121), and
+/// `fixRanges` (20624-20670) with `manglePageNumbers` (20578-20622) turns a hyphen into a
+/// range delimiter only between the last two values of a hyphen chain, and only when the
+/// first value is numeric: `"2022-4-7890"` becomes `"2022-4–7890"`, `"3-4"` becomes `"3–4"`,
+/// and `"TR-15"` keeps its hyphen.
+///
+/// Returns `None` when the value has no hyphen joiner, or needs a part of `processNumber`
+/// not ported here (embedded labels, spaces inside a value, `&`, escapes, quotes, alphabetic
+/// particles such as `S12`, subsection ranges such as `12a-c`). Callers then keep their own
+/// rendering.
+pub fn js_fix_ranges<'a>(
+    raw: &'a str,
+    locale: &'a Locale,
+    variable: NumberVariable,
+    has_page_range_format: bool,
+) -> Option<SmartString> {
+    if !matches!(
+        variable,
+        NumberVariable::ChapterNumber
+            | NumberVariable::CollectionNumber
+            | NumberVariable::Edition
+            | NumberVariable::Issue
+            | NumberVariable::Number
+            | NumberVariable::NumberOfPages
+            | NumberVariable::NumberOfVolumes
+            | NumberVariable::Volume
+    ) {
+        return None;
+    }
+    // `normalizeFieldValue` (20163) trims the value.
+    let s = raw.trim();
+    if s.contains(|c: char| matches!(c, '\\' | '"' | '&' | '\u{feff}')) {
+        return None;
+    }
+    // `parseString` (20262-20296): split into values and the joiners between them.
+    let mut values: Vec<&'a str> = Vec::new();
+    let mut raw_joiners: Vec<&'a str> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let joiner_len = js_joiner_len(&s[i..]);
+        if joiner_len > 0 {
+            values.push(&s[start..i]);
+            raw_joiners.push(&s[i..i + joiner_len]);
+            i += joiner_len;
+            start = i;
+            continue;
+        }
+        let c = s[i..].chars().next()?;
+        if c.is_whitespace() {
+            return None;
+        }
+        i += c.len_utf8();
+    }
+    values.push(&s[start..]);
+    raw_joiners.push("");
+    if !raw_joiners.iter().any(|j| j.contains('-')) {
+        return None;
+    }
+    let and_term = locale.and_term(None).unwrap_or("and");
+    for (k, value) in values.iter().enumerate() {
+        let value: &str = value;
+        if value == "and"
+            || value == and_term
+            || js_has_label_prefix(value)
+            || js_has_particle(value)
+        {
+            return None;
+        }
+        // `fixupSubsections` (20219-20231) would merge `12a-c` into one value.
+        if k > 0 && raw_joiners[k - 1] == "-" && js_is_subsection_pair(values[k - 1], value) {
+            return None;
+        }
+    }
+    // `composeNumberInfo` (20215) drops the spaces around the first hyphen of a joiner.
+    let mut joiners: Vec<&'a str> = Vec::with_capacity(raw_joiners.len());
+    for joiner in raw_joiners {
+        joiners.push(js_normalize_joiner(joiner)?);
+    }
+    let first = values[0];
+    // `fixNumericAndCount` (20375-20414): the first value decides for every value.
+    let numeric = js_numeric_head(first);
+    let collapsible = js_parse_int(first).is_some() || js_is_roman(first);
+    let mut ranges = JsRanges {
+        values,
+        joiners,
+        numeric,
+        locale,
+        variable,
+        has_page_range_format,
+    };
+    if collapsible {
+        ranges.fix_ranges();
+    } else if numeric {
+        // `fixRanges` (20641-20645): `fixupRangeDelimiter` on every joiner.
+        let hyphen = js_fixup_hyphen(locale, variable);
+        for joiner in ranges.joiners.iter_mut() {
+            if *joiner == "-" {
+                *joiner = hyphen;
+            }
+        }
+    }
+    let mut out = SmartString::new();
+    for (value, joiner) in ranges.values.iter().zip(ranges.joiners.iter()) {
+        out.push_str(value);
+        out.push_str(joiner);
+    }
+    Some(out)
+}
+
+struct JsRanges<'a> {
+    values: Vec<&'a str>,
+    joiners: Vec<&'a str>,
+    numeric: bool,
+    locale: &'a Locale,
+    variable: NumberVariable,
+    has_page_range_format: bool,
+}
+
+impl<'a> JsRanges<'a> {
+    /// `fixRanges` (`citeproc_commonjs.js:20639-20669`) for values that share one label.
+    fn fix_ranges(&mut self) {
+        let mut count = 0u32;
+        let mut seen_label = false;
+        for i in 0..self.values.len() {
+            if seen_label && self.joiners[i] == "-" {
+                count = 1;
+            } else if seen_label {
+                count += 1;
+                if count == 2 {
+                    self.mangle(i, &mut count);
+                }
+            } else {
+                seen_label = true;
+                count = 1;
+            }
+        }
+        if count == 2 {
+            let last = self.values.len() - 1;
+            self.mangle(last, &mut count);
+        }
+    }
+
+    /// `manglePageNumbers` (`citeproc_commonjs.js:20578-20622`) outside `page` and `locator`.
+    fn mangle(&mut self, i: usize, count: &mut u32) {
+        if i < 1 || *count != 2 {
+            return;
+        }
+        if self.joiners[i - 1] != "-" {
+            *count = 1;
+            return;
+        }
+        let (prev, cur) = (self.values[i - 1], self.values[i]);
+        if !self.has_page_range_format {
+            if let (Some(a), Some(b)) = (js_parse_int(prev), js_parse_int(cur)) {
+                if a > b {
+                    self.joiners[i - 1] = js_fixup_hyphen(self.locale, self.variable);
+                    return;
+                }
+            }
+        }
+        let all_digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+        let plain = |v: &str| all_digits(v) || js_is_roman(v);
+        if plain(prev) && plain(cur) {
+            let delimiter = js_range_delimiter_term(self.locale, MiscTerm::PageRangeDelimiter);
+            // The range regex (20610) then re-reads `prev + delimiter + cur`: it matches digit
+            // pairs only, and `fixupRangeDelimiter` replaces only a bare hyphen.
+            self.joiners[i - 1] =
+                if delimiter == "-" && self.numeric && all_digits(prev) && all_digits(cur) {
+                    js_fixup_hyphen(self.locale, self.variable)
+                } else {
+                    delimiter
+                };
+        } else if self.numeric && js_range_head(prev) && js_range_tail(cur) {
+            // The range regex (20610) splits `prev-cur` with exactly `-` as its delimiter.
+            self.joiners[i - 1] = js_fixup_hyphen(self.locale, self.variable);
+        }
+        *count = 0;
+    }
+}
+
+/// `getTerm(...)` for a range delimiter; the locale loader fills a missing
+/// `page-range-delimiter` with an en dash (`citeproc_commonjs.js:9357-9369`).
+fn js_range_delimiter_term(locale: &Locale, term: MiscTerm) -> &str {
+    locale
+        .get_simple_term(SimpleTermSelector::Misc(term, TermFormExtended::Long))
+        .map(|t| t.singular())
+        .unwrap_or("\u{2013}")
+}
+
+/// `fixupRangeDelimiter` (`citeproc_commonjs.js:20553-20576`) for a numeric `-` outside
+/// `page` and `locator`.
+fn js_fixup_hyphen(locale: &Locale, variable: NumberVariable) -> &str {
+    let term = match variable {
+        NumberVariable::Issue
+        | NumberVariable::Volume
+        | NumberVariable::Edition
+        | NumberVariable::Number => MiscTerm::PageRangeDelimiter,
+        NumberVariable::CollectionNumber => MiscTerm::YearRangeDelimiter,
+        _ => return "-",
+    };
+    match js_range_delimiter_term(locale, term) {
+        "" => "\u{2013}",
+        delimiter => delimiter,
+    }
+}
+
+/// Length of the `joinerMatchRex` match (`citeproc_commonjs.js:20121`) at the start of `rest`,
+/// for the `;\s+`, `,\s+` and `\s*[\-\u2013]+\s*` alternatives (`&`, `\` and the `and` forms
+/// are rejected by the caller).
+fn js_joiner_len(rest: &str) -> usize {
+    fn space_len(t: &str) -> usize {
+        t.len() - t.trim_start_matches(char::is_whitespace).len()
+    }
+    if rest.starts_with(',') || rest.starts_with(';') {
+        let spaces = space_len(&rest[1..]);
+        return if spaces > 0 { 1 + spaces } else { 0 };
+    }
+    let lead = space_len(rest);
+    let after_lead = &rest[lead..];
+    let dashes = after_lead.len()
+        - after_lead
+            .trim_start_matches(|c: char| c == '-' || c == '\u{2013}')
+            .len();
+    if dashes == 0 {
+        return 0;
+    }
+    lead + dashes + space_len(&after_lead[dashes..])
+}
+
+/// `joiningSuffix.replace(/\s*-\s*/, "-")` (`citeproc_commonjs.js:20215`); `None` when the
+/// joiner holds more than one dash.
+fn js_normalize_joiner(joiner: &str) -> Option<&str> {
+    match joiner.find('-') {
+        None => Some(joiner),
+        Some(k) => {
+            let before = joiner[..k].trim_matches(char::is_whitespace);
+            let after = joiner[k + 1..].trim_matches(char::is_whitespace);
+            if before.is_empty() && after.is_empty() {
+                Some("-")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The label regex of `parseString` (`citeproc_commonjs.js:20307`) on a value without spaces.
+fn js_has_label_prefix(value: &str) -> bool {
+    const LONG_LABELS: [&str; 11] = [
+        "subpara", "subch", "amend", "bibliog", "annot", "illus", "princ", "intro", "sched",
+        "subdiv", "subsec",
+    ];
+    let lower = value.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+    ((1..=4).contains(&lower) && value.as_bytes().get(lower) == Some(&b'.'))
+        || LONG_LABELS
+            .iter()
+            .any(|label| value.strip_prefix(*label).map_or(false, |r| r.starts_with('.')))
+}
+
+/// A non-empty particle from `composeNumberInfo` (`citeproc_commonjs.js:20206`):
+/// `^([0-9]*[a-zA-Z]+0*)?([0-9]+(?:[a-zA-Z]*|[-,a-zA-Z]+))$`.
+fn js_has_particle(value: &str) -> bool {
+    let b = value.as_bytes();
+    let tail_ok = |t: &[u8]| {
+        let d = t.iter().take_while(|c| c.is_ascii_digit()).count();
+        d > 0
+            && t[d..]
+                .iter()
+                .all(|&c| c.is_ascii_alphabetic() || c == b'-' || c == b',')
+    };
+    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    let letters = b[digits..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .count();
+    if letters == 0 {
+        return false;
+    }
+    let letters_end = digits + letters;
+    let zeros = b[letters_end..].iter().take_while(|&&c| c == b'0').count();
+    (letters_end..=letters_end + zeros).any(|end| tail_ok(&b[end..]))
+}
+
+/// `fixupSubsections` (`citeproc_commonjs.js:20224-20225`) for values without spaces.
+fn js_is_subsection_pair(prev: &str, next: &str) -> bool {
+    let letters = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphabetic() || b == b',');
+    let d = prev.bytes().take_while(|b| b.is_ascii_digit()).count();
+    d > 0 && letters(&prev[d..]) && letters(next)
+}
+
+/// `mCurrentLabel` of `fixNumericAndCount` (`citeproc_commonjs.js:20383`) for a value without
+/// hyphens: `^(?:[0-9]+|[ixv]+)[,:a-zA-Z]*$`.
+fn js_numeric_head(value: &str) -> bool {
+    let b = value.as_bytes();
+    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    let rest = if digits > 0 {
+        &b[digits..]
+    } else if matches!(b.first(), Some(&(b'i' | b'x' | b'v'))) {
+        &b[1..]
+    } else {
+        return false;
+    };
+    rest.iter()
+        .all(|&c| c.is_ascii_alphabetic() || c == b',' || c == b':')
+}
+
+/// JavaScript `parseInt(value)` for a value without spaces or minus signs.
+fn js_parse_int(value: &str) -> Option<f64> {
+    let t = value.strip_prefix('+').unwrap_or(value);
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        None
+    } else {
+        t[..digits].parse().ok()
+    }
+}
+
+/// `/^[ivxlcmIVXLCM]+$/` (`citeproc_commonjs.js:20398`).
+fn js_is_roman(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b"ivxlcmIVXLCM".contains(&b))
+}
+
+/// The range regex of `manglePageNumbers` (`citeproc_commonjs.js:20610`), left side up to a
+/// bare `-`: `^(?:[0-9]*[a-zA-Z]+0*)?[0-9]+[a-z]*$`.
+fn js_range_head(value: &str) -> bool {
+    let b = value.as_bytes();
+    let mut end = b.len();
+    while end > 0 && b[end - 1].is_ascii_lowercase() {
+        end -= 1;
+    }
+    let digits_end = end;
+    while end > 0 && b[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    if end == digits_end {
+        return false;
+    }
+    let head = &b[..end];
+    let d = head.iter().take_while(|c| c.is_ascii_digit()).count();
+    head.is_empty() || (head.len() > d && head[d..].iter().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// The range regex of `manglePageNumbers` (`citeproc_commonjs.js:20610`), right side after a
+/// bare `-`: `^[0-9]+[a-z]*$`.
+fn js_range_tail(value: &str) -> bool {
+    let digits = value.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && value.bytes().skip(digits).all(|b| b.is_ascii_lowercase())
+}
+
 pub fn arabic_number(
     num: &NumericValue,
     locale: &Locale,
@@ -1047,5 +1400,68 @@ mod embedded_locator_tests {
             .unwrap(),
             "vol. 1, §4(a)(2)"
         );
+    }
+}
+
+#[cfg(test)]
+mod js_fix_ranges_tests {
+    use super::*;
+
+    fn locale_with_page_range_delimiter(delimiter: &str) -> Locale {
+        let mut loc = Locale::default();
+        loc.simple_terms.insert(
+            SimpleTermSelector::Misc(MiscTerm::PageRangeDelimiter, TermFormExtended::Long),
+            csl::TermPlurality::Invariant(delimiter.into()),
+        );
+        loc
+    }
+
+    /// citeproc-js 1.4.63 parity corpus, report number `2022-4-7890`: en-US styles print
+    /// `2022-4–7890` (e.g. academy-of-management-perspectives); fr-FR, whose
+    /// `page-range-delimiter` is U+2011, prints `2022-4‑7890` (e.g. archeologie-medievale).
+    #[test]
+    fn only_the_last_pair_of_a_hyphen_chain_is_a_range() {
+        let en = locale_with_page_range_delimiter("\u{2013}");
+        assert_eq!(
+            js_fix_ranges("2022-4-7890", &en, NumberVariable::Number, false).as_deref(),
+            Some("2022-4\u{2013}7890")
+        );
+        assert_eq!(
+            js_fix_ranges("2022-4-7890", &en, NumberVariable::Number, true).as_deref(),
+            Some("2022-4\u{2013}7890")
+        );
+        let fr = locale_with_page_range_delimiter("\u{2011}");
+        assert_eq!(
+            js_fix_ranges("2022-4-7890", &fr, NumberVariable::Number, false).as_deref(),
+            Some("2022-4\u{2011}7890")
+        );
+    }
+
+    /// CSL test suite: `bugreports_NumberInMacroWithVerticalAlign` (edition `3-5` -> `3–5`)
+    /// and `fullstyles_ABdNT` (`<text variable="issue"/>`, `3-4` -> `3–4`).
+    #[test]
+    fn single_numeric_pair_is_a_range() {
+        let en = locale_with_page_range_delimiter("\u{2013}");
+        assert_eq!(
+            js_fix_ranges("3-5", &en, NumberVariable::Edition, false).as_deref(),
+            Some("3\u{2013}5")
+        );
+        assert_eq!(
+            js_fix_ranges("3-4", &en, NumberVariable::Issue, false).as_deref(),
+            Some("3\u{2013}4")
+        );
+    }
+
+    /// A non-numeric first value keeps every hyphen (`TR-15`, zinc-whitespace items); pages
+    /// and locators keep their own range handling.
+    #[test]
+    fn non_numeric_values_and_page_variables_are_left_alone() {
+        let en = locale_with_page_range_delimiter("\u{2013}");
+        assert_eq!(
+            js_fix_ranges("TR-15", &en, NumberVariable::Number, false).as_deref(),
+            Some("TR-15")
+        );
+        assert_eq!(js_fix_ranges("3-5", &en, NumberVariable::Page, false), None);
+        assert_eq!(js_fix_ranges("12", &en, NumberVariable::Volume, false), None);
     }
 }
