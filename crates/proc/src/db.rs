@@ -70,6 +70,12 @@ pub trait IrDatabase:
     /// Memoized single-context fallback NFA for references whose full-style DFA exceeded budget.
     fn direct_ref_nfa(&self, key: DirectNfaKey) -> Option<Arc<CachedNfa>>;
 
+    /// Memoized name block of a reference rendered in a citation context that uses the style's
+    /// own citation name settings (see `make_identical_name_formatter`).
+    fn identical_name_formatter(&self, key: DirectNfaKey, index: u32) -> Option<Arc<RefNameIR>>;
+    /// Memoized name variants of one interned name (`NameVariantMatcher::from_disamb_name`).
+    fn name_variant_matcher(&self, id: DisambName) -> Arc<NameVariantMatcher>;
+
     // TODO: cache this
     // #[salsa::invoke(crate::disamb::create_ref_ir)]
     // fn ref_ir(&self, key: Atom) -> Arc<Vec<(FreeCond, RefIR)>>;
@@ -1129,10 +1135,66 @@ fn make_identical_name_formatter<'a>(
     cite_ctx: &'a CiteContext<'a, Markup>,
     index: u32,
 ) -> Option<RefNameIR> {
-    use crate::disamb::create_single_ref_ir;
+    // The reference's IR only depends on the reference and on the citation-context fields in
+    // `DirectNfaKey` (`RefContext::from_cite_context`), so the usual case (the citation's own
+    // name settings) is memoized per reference, as citeproc-js keeps one name registry entry per
+    // item (`CSL.Registry.prototype.namereg`) instead of re-rendering every ambiguous reference for
+    // every cite. Without this, a group of `k` ambiguous references re-rendered each of them for
+    // each of its `k` cites.
+    let (names_delimiter, name_el) = db.name_info_citation();
+    if cite_ctx.names_delimiter == names_delimiter
+        && (Arc::ptr_eq(&cite_ctx.name_citation, &name_el) || *cite_ctx.name_citation == *name_el)
+    {
+        let key = DirectNfaKey::from_cite_context(ref_id, cite_ctx);
+        return db.identical_name_formatter(key, index).map(|nir| (*nir).clone());
+    }
     let refr = db.reference(ref_id)?;
     let ref_ctx = RefContext::from_cite_context(&refr, cite_ctx);
-    let ref_ir = create_single_ref_ir::<Markup>(db, &ref_ctx);
+    nth_name_block(db, &ref_ctx, index)
+}
+
+/// Memoized [`make_identical_name_formatter`] for citation contexts using the style's own
+/// citation name settings: the same `RefContext` that `RefContext::from_cite_context` builds.
+fn identical_name_formatter(
+    db: &dyn IrDatabase,
+    key: DirectNfaKey,
+    index: u32,
+) -> Option<Arc<RefNameIR>> {
+    let refr = db.reference(key.ref_id.clone())?;
+    let style = db.style();
+    let locale = db.default_locale();
+    let fmt = db.get_formatter();
+    let (names_delimiter, name_el) = db.name_info_citation();
+    let ref_ctx = RefContext::from_parts_with_disamb_flag(
+        &fmt,
+        &style,
+        &locale,
+        &refr,
+        key.position,
+        key.locator_type,
+        key.locator_is_numeric,
+        key.locator_is_multiple,
+        key.has_frnn,
+        false,
+        names_delimiter,
+        name_el,
+        CiteOrBib::Citation,
+        true,
+    );
+    nth_name_block(db, &ref_ctx, index).map(Arc::new)
+}
+
+fn name_variant_matcher(db: &dyn IrDatabase, id: DisambName) -> Arc<NameVariantMatcher> {
+    Arc::new(NameVariantMatcher::from_disamb_name(db, id.lookup(db)))
+}
+
+fn nth_name_block(
+    db: &dyn IrDatabase,
+    ref_ctx: &RefContext<'_, Markup>,
+    index: u32,
+) -> Option<RefNameIR> {
+    use crate::disamb::create_single_ref_ir;
+    let ref_ir = create_single_ref_ir::<Markup>(db, ref_ctx);
     fn find_name_block<'a>(ref_ir: &'a RefIR, nth: &mut u32) -> Option<&'a RefNameIR> {
         match ref_ir {
             RefIR::Edge(_) => None,
@@ -1355,7 +1417,7 @@ fn expand_one_name_ir(
     nir: &mut NameIR<Markup>,
     index: u32,
 ) -> Option<Vec<MarkupBuild>> {
-    let mut double_vec: Vec<Vec<NameVariantMatcher>> = Vec::new();
+    let mut double_vec: Vec<Vec<Arc<NameVariantMatcher>>> = Vec::new();
 
     for r in refs_accepting {
         if let Some(rnir) = make_identical_name_formatter(db, r.clone(), ctx, index) {
@@ -1367,8 +1429,7 @@ fn expand_one_name_ir(
             for (n, id) in rnir.disamb_name_ids.into_iter().enumerate() {
                 // This is ad-hoc RefIR, so we don't want it to have global disamb applied already.
                 // disambiguage_AndreaEg2
-                let dn = id.lookup(db);
-                let matcher = NameVariantMatcher::from_disamb_name(db, dn);
+                let matcher = db.name_variant_matcher(id);
                 if let Some(slot) = double_vec.get_mut(n) {
                     slot.push(matcher);
                 }
@@ -1378,7 +1439,7 @@ fn expand_one_name_ir(
     use crate::disamb::names::MatchKey;
 
     let name_ambiguity_number =
-        |edge: &EdgeData, _match_key: Option<&MatchKey>, slot: &[NameVariantMatcher]| -> u32 {
+        |edge: &EdgeData, _match_key: Option<&MatchKey>, slot: &[Arc<NameVariantMatcher>]| -> u32 {
             slot.iter()
                 .filter(|matcher| matcher.accepts(edge, None))
                 .count() as u32

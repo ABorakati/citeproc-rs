@@ -639,7 +639,7 @@ impl DisambNameData {
 /// Matches a name against its possible disambiguated forms, each encoded as a single EdgeData.
 /// Used for testing the ambiguity of names, both while doing global name disambiguation and when
 /// disambiguating in other phases.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameVariantMatcher {
     edges: SmallVec<[EdgeData; 3]>,
     /// The bool means 'is_primary'
