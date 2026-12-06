@@ -2,10 +2,12 @@
 
 A pure-Rust [CSL 1.0.2](https://docs.citationstyles.org/en/stable/specification.html) and
 [CSL-M](https://citeproc-js.readthedocs.io/en/latest/csl-m/index.html) citation processor, maintained
-as the default citation engine for [Zinc](https://github.com/ABorakati/zinc).
+as the default citation engine for [Zinc](https://github.com/ABorakati/zinc) - A native port of Zotero to Rust in GPUI.
 
 Forked from [`zotero/citeproc-rs`](https://github.com/zotero/citeproc-rs) (originally by Cormac Relf
-and the Corporation for Digital Scholarship), this fork focuses on byte-level compatibility with
+and the Corporation for Digital Scholarship). Updated and near 100% effective parity with citeproc-js outputs except where upstream bugs or failures in the CSL test suite exist in js. 
+
+This fork focuses on byte-level compatibility with
 Zotero's bundled `citeproc-js`, pure-Rust Unicode and locale handling, and zero-filesystem embedding
 across desktop and WebAssembly targets.
 
