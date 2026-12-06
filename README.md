@@ -1,237 +1,262 @@
 # `citeproc-rs`
 
-A work-in-progress implementation of [CSL][] and [CSL-M][] in [Rust][]. It is 
-geared at:
+A pure-Rust [CSL 1.0.2](https://docs.citationstyles.org/en/stable/specification.html) and
+[CSL-M](https://citeproc-js.readthedocs.io/en/latest/csl-m/index.html) citation processor, maintained
+as the default citation engine for [Zinc](https://github.com/ABorakati/zinc).
 
-* replacing `citeproc-js` by providing WebAssembly bindings such that it could 
-  be embedded in Zotero or fulfil any other JavaScript-based use;
-* replacing much of `pandoc-citeproc`, by running as a Pandoc Filter;
-* making it easy to use citeproc from any programming language, and integrate 
-  into any use case; and
-* correctness and high performance.
+Forked from [`zotero/citeproc-rs`](https://github.com/zotero/citeproc-rs) (originally by Cormac Relf
+and the Corporation for Digital Scholarship), this fork focuses on byte-level compatibility with
+Zotero's bundled `citeproc-js`, pure-Rust Unicode and locale handling, and zero-filesystem embedding
+across desktop and WebAssembly targets.
 
-[CSL]: https://docs.citationstyles.org/en/stable/specification.html
-[CSL-M]: https://citeproc-js.readthedocs.io/en/latest/csl-m/index.html
-[Rust]: https://rust-lang.org/
+- **Pure Rust, zero filesystem access** — compiles on stable Rust for native targets and
+  single-threaded `wasm32-unknown-unknown`.
+- **63 bundled CSL locales** — embedded via `citeproc-locales` (default `bundled-locales` feature)
+  with primary-dialect fallback and optional caller overrides.
+- **Pure-Rust Unicode** — ICU4X (`icu_collator` / `icu_casemap` / `icu_locale`) for locale-aware
+  sorting, case mapping, title/sentence case, and Roman numerals.
+- **HTML, Plain text, and RTF output** — including Zotero-compatible `citeproc-js` output queue
+  punctuation, flip-flop formatting, and RTF escaping.
+- **Three API layers** — a `citeproc-js`-compatible [`Engine`](#high-level-engine-api), a panic-safe
+  [`zinc`](#zinc-embedding-facade-and-incremental-sessions) facade with incremental document
+  sessions, and the underlying Salsa-backed `Processor`.
 
-## Supported Rust versions
+## Parity with `citeproc-js`
 
-With a stable Rust compiler, 1.43 or later, you can:
+The goal of this fork is output that is byte-identical to `citeproc-js` as Zotero ships it (Zotero
+commit `d569d42f`), except where `citeproc-js` has a clear bug or matching it would break a passing
+CSL test-suite case.
 
-* Build `citeproc` as a library
-* Build a WebAssembly package (see below for details)
+| Suite | Result | Notes |
+| --- | --- | --- |
+| Official CSL styles repo — HTML | **5,556 / 5,728** (97.0%) byte-identical | All 2,867 official styles via `scripts/diff_fuzz.ts --mode styles-repo` |
+| Official CSL styles repo — RTF | **5,551 / 5,728** (96.9%) byte-identical | Same 5,728 citation and bibliography jobs |
+| Official CSL test suite (`master` `6eefc5b`) | **814 / 845** passing | npm `citeproc-js` passes **813 / 845** |
+| Real Microsoft Word (in Zinc) | **84 / 84** exact match | Checked against Zotero's `citeproc-js` across APA, Vancouver, IEEE, Chicago notes, OSCOLA, and Nature |
 
-For development, you need a recent nightly compiler. This is required to run 
-the test suite within the `cargo test` harness using `datatest`. Keep your 
-nightly up to date, as there are frequent breaking changes in that area at the 
-moment, and this repo will track close to the edge.
+Every remaining difference on the official CSL styles repository is intentional and documented with
+job counts and `citeproc-js` line references in
+[`docs/citeproc-js-differences.md`](docs/citeproc-js-differences.md).
 
-You should install Rust and keep it up to date with 
-[rustup](https://rustup.rs/). 
+## Performance
 
-## Try it out
+Measured in [Zinc](https://github.com/ABorakati/zinc)'s Word add-in on a 200-citation document with
+120 items (single Windows machine, hidden Word):
 
-There is a [demo](https://cormacrelf.github.io/citeproc-wasm-demo/) of 
-`citeproc-rs` in action. It includes a graph visualisation of cite ambiguity 
-testing. See if you can figure out how it works.
+- **Formatter time alone** (APA open and refresh): **0.2 s** with `citeproc-rs` vs **1.6 s** with
+  `citeproc-js`.
+- **End-to-end in Word** (most of the wall-clock time is Word itself; in Vancouver, inserting at the
+  start renumbers and rewrites every citation):
 
-To see how well `citeproc-rs` is doing on the tests, visit
-https://cormacrelf.github.io/citeproc-rs-test-viewer/
+| Action | `citeproc-rs` | `citeproc-js` |
+| --- | ---: | ---: |
+| APA: open and refresh | 4.8 s | 8.3 s |
+| APA: change style to Vancouver and back | 19.9 s | 31.5 s |
+| APA: insert one citation at the start | 2.7 s | 7.4 s |
+| Vancouver: open and refresh | 4.7 s | 6.2 s |
+| Vancouver: change style to APA and back | 24.3 s | 31.4 s |
+| Vancouver: insert one citation at the start | 9.0 s | 12.8 s |
 
-## WebAssembly usage
+These are single-machine measurements intended as a guide rather than a formal microbenchmark.
 
-The WebAssembly shell lives in `crates/wasm`. It consists of a JavaScript API 
-that wraps the `citeproc` crate, and a mechanism for asynchronous locale 
-fetching. The API works mostly by serializing to JSON and back, but this is 
-invisible. It includes TypeScript definitions, which are the main source of 
-documentation. Open up the generated `.d.ts` file or view the doc-comments with 
-your editor or IDE. A useful reference is the `js-demo`, which exercises most 
-of its functionality and demonstrates correct usage of the 
-`batchedUpdates`/`UpdateSummary` API.
+## Usage
 
-Note especially that `Driver` cannot be garbage collected. You will need to 
-`.free()` it manually, otherwise the whole engine and its cached data will be 
-leaked. Like many things with WebAssembly MVP, this might improve. Same with 
-the WASM multithreading proposal -- computing cites is synchronous and 
-single-threaded now, but it may be desirable in future to make it async and 
-multithreaded. We'll see.
+Add `citeproc` from git in `Cargo.toml`:
 
-### Building
+```toml
+[dependencies]
+citeproc = { git = "https://github.com/ABorakati/citeproc-rs", branch = "main" }
 
-1. Install [wasm-pack](https://rustwasm.github.io/wasm-pack/installer/)
-2. `cd crates/wasm`; ` wasm-pack build -h`
-
-Refer to the 
-[docs](https://rustwasm.github.io/docs/wasm-pack/commands/build.html) for on 
-how to get the output you need, particularly `--target`. 
-
-## Non-WebAssembly usage
-
-For Rust users, this package will available at some point on crates.io. The 
-`csl` crate is already available, if all you wanted to do was parse/validate 
-styles and locales. (Hint: `use std::str::FromStr; Style::from_str(xml);`.) For 
-the rest, it needs a slightly more stable API, and maybe some of the 
-crate-splitting rethought. (I don't want to claim crate names and then change 
-my mind later. They are split for compile time reasons.)
-
-It will likely be possible to support communicating via JSON messages over 
-stdio: drop me a line over at 
-https://github.com/cormacrelf/citeproc-rs/issues/13 if this interests you.
-There is currently no way to use `citeproc-rs` via C FFI. This is mostly 
-because of the complex structured data involved, which requires significant 
-conversion effort and may not be worth it. If this is something you really 
-want, file an issue.
-
-## Running the CSL test suite
-
-`citeproc-rs` comes with a full-featured test harness for the CSL test suite, 
-based on the Rust testing infrastructure. This includes colourful diffs, and 
-support for a new YAML-based test case format. However, given that at the 
-moment not all of the tests pass, a more nuanced way of detecting failure and 
-comparing results to find regressions between revisions was necessary. So now 
-it can store and diff test runs. Pull requests that cause regressions (`Ok => 
-Failure`) compared to master will fail.
-
-```sh
-# setup once
-cargo pull-locales
-cargo pull-test-suite
-
-cargo test-suite --help
-
-# the whole suite in parallel
-cargo test-suite run
-
-# the whole suite with deterministic test execution order
-# this helps show related tests alongside one another in the terminal output
-cargo test-suite run -- --test-threads 1
-
-# for a particular test, paste the file name
-cargo test-suite run -- name_ParsedDroppingParticleWithApostrophe.txt
-
-# for a subset of tests with some commonality in the name (this runs 8 of them)
-cargo test-suite run -- name_Initials
-
-# store a test run for comparison
-# this will also save a copy in 'branch_name' and 'commit_hash' if your working 
-# directory is clean
-cargo test-suite store [name] [-- filter_pattern]
-cargo test-suite store disamb -- disamb # all of the disamb tests
-
-# diff two named, commit-named or commit-hash test results
-# outputs any regressions and fixed test cases
-# exits with code 1 if any regressions
-cargo test-suite diff master # compares to ..current
-
-# only checks the intersection of the tests, especially if you're using a filter
-cargo test-suite diff master..disamb
-# test result: 0 regressions, 0 new passing tests, 0 new ignores, out of 107 intersecting tests
-
-# saves in 'current'
-cargo test-suite store
-# copies 'current' to 'blessed'
-cargo test-suite bless
-# (make some changes)
-# compares blessed..current
-cargo test-suite store && cargo test-suite diff
-
-# in a clean repo, go back in time to a commit and store the captured
-# result by its commit SHA and an optional name, then checkout HEAD again
-cargo test-suite checkout-store [name]
+# Optional: read the 63 embedded CSL locale XML files directly
+citeproc-locales = { git = "https://github.com/ABorakati/citeproc-rs", branch = "main" }
 ```
 
-<!--
+Cargo features on `citeproc`:
 
-Hidden because not currently working.
+- `bundled-locales` (enabled by default) — embeds all 63 official CSL locales via `citeproc-locales`.
+- `parallel` (optional) — enables Rayon multi-threading in `citeproc-db` and `citeproc-proc` for
+  large native documents. Leave disabled for single-threaded `wasm32-unknown-unknown`.
 
-## Try it out!
+### High-level `Engine` API
 
-Currently it can:
+`citeproc::Engine` mirrors `citeproc-js`'s `CSL.Engine` (`updateItems`, `processCitationCluster`,
+`makeBibliography`, `setOutputFormat`). Passing `None` for the locale fetcher uses
+`BundledLocaleFetcher`; pass `ChainedLocaleFetcher` to layer custom locale XMLs over the bundled
+ones.
 
-* parse a CSL style (ignoring `<info>`) with built-in validation, 
-  type-checking, error reporting, and semantic versioning,
-* parse a CSL-M style (ignoring `<info>`, probably still missing many 
-  undocumented `citeproc-js` extensions to the spec),
-* parse locale files and perform locale fallback and merging for 
-  terms/dates/etc inside it
-* parse a CSL-JSON file into references
-* pluck out a particular reference, and execute the style against only that one
-* read and write cites for an entire Pandoc JSON document
+```rust
+use citeproc::prelude::Reference;
+use citeproc::{CiteInput, ClusterInput, Engine, OutputFormatKind};
 
-### Parse a style
+fn format_example(style_xml: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = Engine::new(style_xml, Some("en-US"), false, None)?;
+    engine.set_output_format(OutputFormatKind::Html); // Html, Plain, or Rtf
 
-```sh
-git clone https://github.com/cormacrelf/citeproc-rs
-cd citeproc-rs/crates/citeproc-cli
-cargo run -- --csl ../example.csl # runs on a predefined single ref
-cargo run -- --csl ../example.csl --library path/to/csl-json/file.json
+    let item: Reference = serde_json::from_str(
+        r#"{
+            "id": "smith2020",
+            "type": "article-journal",
+            "title": "Pure-Rust Citation Formatting",
+            "author": [{ "family": "Smith", "given": "Jane" }],
+            "issued": { "date-parts": [[2020]] }
+        }"#,
+    )?;
+    engine.update_items(vec![item]);
+
+    let cluster = ClusterInput::in_text("c1", vec![CiteInput::new("smith2020")]);
+    let res = engine.process_citation_cluster(cluster, &[], &[])?;
+    for (_index, text, id) in res.updates {
+        println!("{id}: {text}");
+    }
+
+    if let Some(bib) = engine.make_bibliography(None) {
+        println!("{}{}{}", bib.params.bibstart, bib.entries.concat(), bib.params.bibend);
+    }
+    Ok(())
+}
 ```
 
-To test it across the entire styles repo:
+### Zinc embedding facade and incremental sessions
 
-```sh
-cd citeproc-rs/crates/citeproc-cli
-cargo install --path . --force
-cd ../..
-git clone https://github.com/citation-style-language/styles
-for style in styles/*.csl; do citeproc-rs --csl $style | pandoc -f json -t html; done
+`citeproc::zinc` provides panic-safe, cached entry points designed for embedding in apps, FFI/N-API,
+WASM, and word-processor add-ins:
+
+- One-shot formatting: `zinc_format_items`, `zinc_preview_items`, `zinc_format_doc` (and their JSON
+  string counterparts `zinc_format_json`, `zinc_preview_json`, `zinc_format_doc_json`), backed by a
+  thread-safe bounded LRU cache (`ZincCiteCache`).
+- Incremental document editing: `ZincDocSession` keeps a single `Engine` alive across edits
+  (`open`, `update_citation`, `remove_citations`, `update_items`, `set_uncited`, `bibliography`) and
+  returns only the citations whose rendered text changed.
+
+```rust
+use std::collections::HashMap;
+use citeproc::{
+    ZincDocCitationInput, ZincDocCitationItemInput, ZincDocSession, ZincFormatDocRequest,
+};
+use serde_json::json;
+
+fn session_example(style_xml: String) -> Result<(), citeproc::ZincError> {
+    let mut items = HashMap::new();
+    items.insert(
+        "smith2020".to_owned(),
+        json!({
+            "id": "smith2020",
+            "type": "book",
+            "title": "Citation Systems",
+            "author": [{ "family": "Smith", "given": "Jane" }],
+            "issued": { "date-parts": [[2020]] }
+        }),
+    );
+
+    let c1 = ZincDocCitationInput {
+        citation_id: "c1".into(),
+        note_index: 0,
+        unsorted: false,
+        items: vec![ZincDocCitationItemInput {
+            id: "smith2020".into(),
+            locator: Some("42".into()),
+            label: Some("page".into()),
+            prefix: None,
+            suffix: None,
+            suppress_author: false,
+            author_only: false,
+        }],
+    };
+
+    let (mut session, initial) = ZincDocSession::open(ZincFormatDocRequest {
+        style_xml,
+        locales: HashMap::new(),
+        lang: "en-US".into(),
+        citations: vec![c1],
+        items,
+        uncited: Vec::new(),
+        want_bibliography: true,
+    })?;
+    println!("initial c1: {}", initial.citations["c1"]);
+
+    // Subsequent edits reuse the live engine and return only changed citations.
+    let c2 = ZincDocCitationInput {
+        citation_id: "c2".into(),
+        note_index: 0,
+        unsorted: false,
+        items: vec![ZincDocCitationItemInput {
+            id: "smith2020".into(),
+            locator: Some("99".into()),
+            label: Some("page".into()),
+            prefix: None,
+            suffix: None,
+            suppress_author: false,
+            author_only: false,
+        }],
+    };
+    let update = session.update_citation(
+        c2,
+        &[("c1".into(), 0), ("c2".into(), 0)],
+        HashMap::new(),
+        true,
+    )?;
+    println!("updated citations: {:?}", update.citations);
+    Ok(())
+}
 ```
 
-* Some styles in the repo are possibly invalid (mostly for using terms that 
-  don't exist).
-* Some will successfully output HTML!
+## Workspace crates
 
-### Parse a locale
+| Crate | Path | Role |
+| --- | --- | --- |
+| `citeproc` | `crates/citeproc` | Public `Engine`, `zinc` facade / `ZincDocSession`, and low-level `Processor` |
+| `csl` | `crates/csl` | CSL 1.0.2 and CSL-M XML parser, locale model, and validation types |
+| `citeproc-locales` | `crates/locales` | 63 bundled official CSL locale XML files and primary-dialect resolution |
+| `citeproc-unicode` | `crates/unicode` | Pure-Rust ICU4X collation, locale-aware case folding, title/sentence case, Roman numerals |
+| `citeproc-parse` | `crates/parse` | Pure-Rust ports of `citeproc-js` page-range, numeric/locator, raw date/EDTF, and name-particle parsers |
+| `citeproc-io` | `crates/io` | CSL-JSON types (`Reference`, `Cite`, `Name`, `DateOrRange`) and `citeproc-js`-compatible output queue (HTML, Plain, RTF) |
+| `citeproc-db` | `crates/db` | Salsa incremental query definitions and locale/style caching |
+| `citeproc-proc` | `crates/proc` | Core CSL evaluation, sorting, collapsing, and bounded DFA disambiguation |
+| `citeproc-parity` | `crates/parity` | JSONL parity CLI runner comparing `citeproc-rs` against `citeproc-js` |
 
-You can also parse a locale to check for errors. It can find a locale in a 
-locales directory assuming it is structured like [the official CSL locales 
-repo](https://github.com/citation-style-language/locales), found via
-[directories](https://docs.rs/directories) (the cache directory). **Shortcut**:
+Upstream crates not part of the active workspace (`crates/wasm`, `crates/cli`, `crates/tools`,
+`crates/pandoc-types`) remain in the repository for reference.
 
-```sh
-# clones the locales repo into place for you
-cargo pull-locales
-```
+## Building, testing, and parity checks
 
-Then:
-
-```sh
-# currently broken
-cd crates/citeproc-cli
-cargo run -- parse-locale --lang en-GB
-```
-
-### The big end-to-end Pandoc filter (currently broken)
-
-#### Step 1: export a CSL-JSON library somewhere, with Zotero for example
-
-#### Step 2: create a markdown file
-
-It must contain inline `csl`/`bibliography` metadata. Currently, and contrary 
-to its documentation, Pandoc will automatically add `-F pandoc-citeproc` 
-whenever you add command line `--metadata csl=XXX` or `--metadata 
-bibliography=XXX` flags. (That is, as far as I know, only supposed to happen if 
-you use shorthand `--csl XXX` or `--bibliography XXX`.)
-
-    ---
-    csl: path-to-my-csl.csl
-    bibliography: path-to-my-csl-json-library.json
-    ---
-
-    First paragraph.[@knownCitekey]
-
-    Second paragraph.[@knownCitekey; @anotherOne]
-
-#### Step 4: Run as a filter!
+All active workspace crates build and test on **stable Rust**:
 
 ```sh
-# much quicker than `build --release` or `install --path .`
-cargo build
+# Run unit and integration tests across all workspace crates
+cargo test --workspace
 
-pandoc -F ../target/debug/citeproc-rs input.md -s -o out.html
-
-open out.html
+# Check WebAssembly compilation
+cargo check -p citeproc --target wasm32-unknown-unknown
 ```
 
--->
+### Differential fuzzing and styles-repo parity
 
+`citeproc-parity` reads JSONL jobs on `stdin` and writes JSONL results on `stdout` (using bundled
+locales by default, or `--locales-dir <path>` with bundled fallback). `scripts/diff_fuzz.ts` drives
+it against live `citeproc-js` using [Bun](https://bun.sh/):
+
+```sh
+# Build the parity runner binary
+cargo build --release -p citeproc-parity
+
+# Seeded adversarial differential fuzzing
+bun scripts/diff_fuzz.ts --mode fuzz --count 150 --seed 42
+
+# Sample styles from citation-style-language/styles
+bun scripts/diff_fuzz.ts --mode styles-repo --count 100
+
+# Run both suites
+bun scripts/diff_fuzz.ts --mode all
+```
+
+Run `bun scripts/diff_fuzz.ts --help` for the full list of options (`--binary`, `--citeproc-js`,
+`--locales-dir`, `--report`, `--timeout-ms`).
+
+## Upstream & license
+
+`citeproc-rs` was originally created by [Cormac Relf](https://github.com/cormacrelf) and the
+Corporation for Digital Scholarship in [`zotero/citeproc-rs`](https://github.com/zotero/citeproc-rs).
+This repository is an active fork maintained for [Zinc](https://github.com/ABorakati/zinc).
+
+Distributed under the **Mozilla Public License Version 2.0 (MPL-2.0)**. See
+[`LICENSE.md`](LICENSE.md) for the full text.
