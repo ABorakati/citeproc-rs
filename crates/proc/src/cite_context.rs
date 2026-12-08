@@ -56,6 +56,8 @@ pub struct CiteContext<
     /// et-al-subsequent-* are used. Also, should not be reference-specific, so none of the
     /// normally-dependent variables can be used.)
     pub year_suffix: Option<u32>,
+    /// Precomputed `style_uses_explicit_year_suffix(style)` from Salsa (`None` falls back to walk).
+    pub uses_explicit_year_suffix: Option<bool>,
 }
 
 use std::fmt;
@@ -93,6 +95,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> CiteContext<'c, O, I> {
             in_bibliography: self.in_bibliography,
             sort_key: self.sort_key.clone(),
             year_suffix: self.year_suffix,
+            uses_explicit_year_suffix: self.uses_explicit_year_suffix,
         }
     }
 }

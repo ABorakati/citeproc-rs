@@ -22,15 +22,17 @@ mod initials;
 mod tree;
 
 impl<B> DisambNameRatchet<B> {
+    #[allow(clippy::too_many_arguments)]
     fn for_person(
         db: &dyn IrDatabase,
+        style: &csl::Style,
+        globally_disambiguated: Option<&fnv::FnvHashMap<crate::disamb::DisambName, crate::disamb::names::NameDisambPass>>,
         var: NameVariable,
         value: PersonName,
         ref_id: &Atom,
         name_el: &NameEl,
         primary: bool,
         all_same_family_name: bool,
-        advance_to_global: bool,
     ) -> Self {
         let mut data = DisambNameData {
             var,
@@ -42,15 +44,13 @@ impl<B> DisambNameRatchet<B> {
         };
         let id = db.disamb_name(data.clone());
         // test disambiguate_AndreaEg2 decided that we shouldn't do this in RefIR mode.
-        //
-        if advance_to_global {
-            let globally_disambiguated = db.disambiguated_person_names();
+        if let Some(globally_disambiguated) = globally_disambiguated {
             if let Some(&global_pass) = globally_disambiguated.get(&id) {
                 data.apply_upto_pass(global_pass);
                 // optimise: should apply pass to the ratchet's iterator as well
             }
         }
-        let ratchet = PersonDisambNameRatchet::new(&db.style(), id, data);
+        let ratchet = PersonDisambNameRatchet::new(style, id, data);
         DisambNameRatchet::Person(ratchet)
     }
 }
@@ -69,9 +69,18 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
     let locale = ctx.locale();
     let refr = ctx.reference();
     let name_part_space = name_part_space(&db.default_lang());
+    let globally_disambiguated = if advance_to_global
+        && style.citation.disambiguate_add_givenname
+        && style.citation.givenname_disambiguation_rule != csl::GivenNameDisambiguationRule::ByCite
+    {
+        Some(db.disambiguated_person_names())
+    } else {
+        None
+    };
     let get_name_ir = move |(var, label_var, value): (NameVariable, NameVariable, Vec<Name>)| {
         // fullstyles_APA.txt
         let all_same_family_name = disamb::all_same_family_name(&value);
+        let global_map = globally_disambiguated.as_deref();
         let ratchets = value
             .into_iter()
             .enumerate()
@@ -81,13 +90,14 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
                 match value {
                     Name::Person(pn) => DisambNameRatchet::for_person(
                         db,
+                        style,
+                        global_map,
                         var,
                         pn,
                         &refr.id,
                         &names_inheritance.name,
                         primary,
                         all_same_family_name,
-                        advance_to_global,
                     ),
                     Name::Literal {
                         literal,

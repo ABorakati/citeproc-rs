@@ -1,18 +1,94 @@
-use super::add_to_graph;
-use super::finite_automata::{Nfa, NfaEdge};
-use super::graph_with_stack;
+use super::finite_automata::{Nfa, NfaEdge, SharedNfa};
+use super::ref_context::NameNfaCacheKey;
 use crate::names::{NameTokenBuilt, OneNameVar};
 use crate::prelude::*;
 use citeproc_io::{Name, PersonName};
 use csl::variables::*;
 use csl::{
-    Atom, DemoteNonDroppingParticle, GivenNameDisambiguationRule as GNDR, Name as NameEl, NameForm,
-    Names, Position, Style,
+    Affixes, Atom, DemoteNonDroppingParticle, GivenNameDisambiguationRule as GNDR, Name as NameEl,
+    NameForm, Names, Position, Style,
 };
 use fnv::FnvHashMap;
 use petgraph::graph::NodeIndex;
 use smallvec::SmallVec;
 use std::sync::Arc;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NameNfaStep {
+    Edge(EdgeData),
+    Person(SmallVec<[EdgeData; 4]>),
+}
+
+fn push_wrap_prefix(
+    fmt: &Markup,
+    formatting: Option<Formatting>,
+    affixes: Option<&Affixes>,
+    steps: &mut Vec<NameNfaStep>,
+) {
+    if let Some(a) = affixes {
+        if !a.prefix.is_empty() {
+            steps.push(NameNfaStep::Edge(EdgeData::Output(a.prefix.as_str().into())));
+        }
+    }
+    let stack = fmt.tag_stack(formatting.unwrap_or_default(), None);
+    let mut open_tags = SmartString::new();
+    fmt.stack_preorder(&mut open_tags, &stack);
+    if !open_tags.is_empty() {
+        steps.push(NameNfaStep::Edge(EdgeData::Output(open_tags)));
+    }
+}
+
+fn push_wrap_suffix(
+    fmt: &Markup,
+    formatting: Option<Formatting>,
+    affixes: Option<&Affixes>,
+    steps: &mut Vec<NameNfaStep>,
+) {
+    let stack = fmt.tag_stack(formatting.unwrap_or_default(), None);
+    let mut close_tags = SmartString::new();
+    fmt.stack_postorder(&mut close_tags, &stack);
+    if !close_tags.is_empty() {
+        steps.push(NameNfaStep::Edge(EdgeData::Output(close_tags)));
+    }
+    if let Some(a) = affixes {
+        if !a.suffix.is_empty() {
+            steps.push(NameNfaStep::Edge(EdgeData::Output(a.suffix.as_str().into())));
+        }
+    }
+}
+
+fn compute_expanded_person_edges(
+    style: &Style,
+    fmt: &Markup,
+    name_part_space: &'static str,
+    mut dn: DisambNameData,
+    stack: Formatting,
+) -> SmallVec<[EdgeData; 4]> {
+    let mut seen: SmallVec<[EdgeData; 4]> = SmallVec::new();
+    let first_edge = dn.single_name_edge_with(style, fmt, name_part_space, stack);
+    seen.push(first_edge);
+    if !style.citation.disambiguate_add_givenname {
+        return seen;
+    }
+    let rule = style.citation.givenname_disambiguation_rule;
+    for pass in dn.disamb_iter(rule) {
+        dn.apply_upto_pass(pass);
+        let edge = dn.single_name_edge_with(style, fmt, name_part_space, stack);
+        if !seen.contains(&edge) {
+            seen.push(edge);
+        }
+    }
+    seen
+}
+
+fn stub_non_empty_nfa() -> SharedNfa {
+    let mut nfa = Nfa::new();
+    let a = nfa.graph.add_node(());
+    let b = nfa.graph.add_node(());
+    nfa.start.insert(a);
+    nfa.accepting.insert(b);
+    SharedNfa::new(nfa)
+}
 
 impl Disambiguation<Markup> for Names {
     fn ref_ir(
@@ -33,21 +109,6 @@ impl Disambiguation<Markup> for Names {
             .formatting
             .map_or(stack, |mine| stack.override_with(mine));
 
-        // TODO: resolve which parts of name_el's Formatting are irrelevant due to 'stack'
-        // and get a reduced formatting to work with
-
-        let and_term = locale.and_term(None).map(SmartString::from);
-        let etal_term = locale.et_al_term(names_inheritance.et_al.as_ref());
-        let mut runner = OneNameVar {
-            name_el: &names_inheritance.name,
-            bump_name_count: 0,
-            fmt,
-            demote_non_dropping_particle: style.demote_non_dropping_particle,
-            initialize_with_hyphen: style.initialize_with_hyphen,
-            style_tracks_position: style.tracks_position,
-            name_part_space: crate::names::name_part_space(&db.default_lang()),
-        };
-
         let mut seq = RefIrSeq {
             contents: Vec::with_capacity(self.variables.len()),
             formatting: names_inheritance.formatting,
@@ -56,16 +117,99 @@ impl Disambiguation<Markup> for Names {
             ..Default::default()
         };
 
+        let cache_key = if !ctx.skip_name_nfa && ctx.name_nfa_cache.is_some() {
+            let mut suppressed_vars: SmallVec<[NameVariable; 4]> = SmallVec::new();
+            for &v in &self.variables {
+                if state.is_suppressed_name(v) {
+                    suppressed_vars.push(v);
+                }
+            }
+            Some(NameNfaCacheKey {
+                names_ptr: self as *const Names as usize,
+                position: ctx.position,
+                stack,
+                strip_periods: state.strip_periods(),
+                suppressed_vars,
+                names_inheritance: names_inheritance.clone(),
+            })
+        } else {
+            None
+        };
+
+        if let (Some(cache), Some(key)) = (ctx.name_nfa_cache, cache_key.as_ref()) {
+            if let Some(cached) = cache.borrow().get(key) {
+                for (rnir, nfa) in cached {
+                    seq.contents.push(RefIR::Name(rnir.clone(), nfa.clone()));
+                }
+                state.maybe_suppress_name_vars(&self.variables);
+                if seq.contents.is_empty() {
+                    if let Some(subst) = self.substitute.as_ref() {
+                        for el in subst.0.iter() {
+                            let mut new_state = state.clone();
+                            let old = new_state
+                                .name_override
+                                .replace_name_overrides_for_substitute(names_inheritance.clone());
+                            let (ir, gv) = el.ref_ir(db, ctx, &mut new_state, stack);
+                            if !ir.is_empty() {
+                                new_state.name_override.restore_name_overrides(old);
+                                *state = new_state;
+                                return (ir, gv);
+                            }
+                        }
+                    }
+                    return (RefIR::Edge(None), GroupVars::Missing);
+                }
+                return (RefIR::Seq(seq), GroupVars::Important);
+            }
+        }
+
+        let name_part_space = crate::names::name_part_space(&db.default_lang());
+        let and_term = locale.and_term(None).map(SmartString::from);
+        let etal_term = locale.et_al_term(names_inheritance.et_al.as_ref());
+        let etal_term_ref = etal_term
+            .as_ref()
+            .map(|(a, b)| (SmartString::from(a.as_str()), b.clone()));
+        let mut runner = OneNameVar {
+            name_el: &names_inheritance.name,
+            bump_name_count: 0,
+            fmt,
+            demote_non_dropping_particle: style.demote_non_dropping_particle,
+            initialize_with_hyphen: style.initialize_with_hyphen,
+            style_tracks_position: style.tracks_position,
+            name_part_space,
+        };
+
         let gen = GenericContext::<Markup, Markup>::Ref(ctx);
         let name_irs =
             crate::names::to_individual_name_irs(&gen, self, &names_inheritance, db, state, false);
+        let mut built_for_cache: Vec<(RefNameIR, SharedNfa)> = Vec::new();
         for nir in name_irs {
+            if ctx.skip_name_nfa {
+                let rnir = RefNameIR::from_name_ir(&nir);
+                seq.contents.push(RefIR::Name(rnir, stub_non_empty_nfa()));
+                continue;
+            }
+            runner.bump_name_count = 0;
             let mut nfa = Nfa::new();
             let start = nfa.graph.add_node(());
             nfa.start.insert(start);
+            let mut trie: FnvHashMap<(NodeIndex, NameNfaStep), NodeIndex> = FnvHashMap::default();
+            let mut steps: Vec<NameNfaStep> = Vec::new();
+            // Pre-computed expanded edges per person index, split by `et_al_wrap` (at most 2 stacks).
+            let mut person_edges_cache: [Vec<Option<SmallVec<[EdgeData; 4]>>>; 2] = [
+                vec![None; nir.disamb_names.len()],
+                vec![None; nir.disamb_names.len()],
+            ];
+            let label_after_name = nir
+                .names_inheritance
+                .label
+                .as_ref()
+                .map_or(false, |x| x.after_name);
+            let formatted_label = nir
+                .built_label
+                .as_ref()
+                .map(|b| EdgeData::Output(fmt.output_in_context(b.clone(), child_stack, None)));
             let mut max_counted_tokens = 0u16;
-            let mut counted_tokens;
-
             let mut once = false;
             loop {
                 if once {
@@ -75,140 +219,129 @@ impl Disambiguation<Markup> for Names {
                     runner.bump_name_count += 1;
                 }
                 once = true;
-                let label_after_name = nir
-                    .names_inheritance
-                    .label
-                    .as_ref()
-                    .map_or(false, |x| x.after_name);
                 let (ntbs, ntb_len) = runner.names_to_builds(
                     &nir.disamb_names,
                     ctx.position,
                     &self.et_al,
                     false,
                     and_term.as_ref(),
-                    etal_term
-                        .as_ref()
-                        .map(|(a, b)| (a.as_str().into(), b.clone()))
-                        .as_ref(),
+                    etal_term_ref.as_ref(),
                 );
-                counted_tokens = ntb_len;
-                if counted_tokens <= max_counted_tokens {
+                if ntb_len <= max_counted_tokens {
                     break;
                 }
 
-                // `runner.name_el.formatting` and `runner.name_el.affixes` are already applied
-                // per-person inside `single_name_edge` / `render_person_name_inner`, and
-                // `NameIR::rendered_ntbs_to_node` wraps children in a plain `IrSeq::default()`.
-                // A list that et-al cuts short gets them once more around the names and the
-                // et-al term, as in `NameIR::intermediate_custom` (citeproc-js `_joinEtAl`).
                 let et_al_wrap = runner.et_al_wraps_list(ctx.position, nir.disamb_names.len());
                 let wrap_formatting = names_inheritance.name.formatting.filter(|_| et_al_wrap);
                 let wrap_affixes = names_inheritance.name.affixes.as_ref().filter(|_| et_al_wrap);
                 let wrap_tags = wrap_formatting.map(|mine| without_orphan_normals(mine, child_stack));
                 let name_stack =
                     wrap_formatting.map_or(child_stack, |mine| child_stack.override_with(mine));
-                let one_run = graph_with_stack(
-                    fmt,
-                    &mut nfa,
-                    None,
-                    None,
-                    start,
-                    |nfa, mut spot| {
-                        // Generally, here we must match the behaviour of NameIR::rendered_ntbs_to_node
-                        let mut iter = ntbs.into_iter().peekable();
-                        let mk_label = |nfa: &mut Nfa, place: &mut NodeIndex| {
-                            if let Some(built_label) = nir.built_label.as_ref() {
-                                let formatted =
-                                    fmt.output_in_context(built_label.clone(), child_stack, None);
-                                let new = nfa.graph.add_node(());
-                                let edge = NfaEdge::Token(EdgeData::Output(formatted));
-                                nfa.graph.add_edge(*place, new, edge);
-                                *place = new;
+                let stack_slot = usize::from(et_al_wrap);
+
+                steps.clear();
+                if !label_after_name {
+                    if let Some(ref lbl) = formatted_label {
+                        steps.push(NameNfaStep::Edge(lbl.clone()));
+                    }
+                }
+                push_wrap_prefix(fmt, wrap_tags, wrap_affixes, &mut steps);
+                let mut iter = ntbs.into_iter().peekable();
+                while let Some(ntb) = iter.next() {
+                    match ntb {
+                        NameTokenBuilt::Built(b, _lat_cy) => {
+                            if !fmt.is_empty(&b) {
+                                let out = fmt.output_in_context(b.to_vec(), name_stack, None);
+                                steps.push(NameNfaStep::Edge(EdgeData::Output(out)));
                             }
-                        };
-                        if !label_after_name {
-                            mk_label(nfa, &mut spot);
                         }
-                        spot = graph_with_stack(
-                            fmt,
-                            nfa,
-                            wrap_tags,
-                            wrap_affixes,
-                            spot,
-                            |nfa, mut spot| {
-                                while let Some(ntb) = iter.next() {
-                                    match ntb {
-                                        NameTokenBuilt::Built(b, _lat_cy) => {
-                                            if !fmt.is_empty(&b) {
-                                                let out = fmt.output_in_context(
-                                                    b.to_vec(),
-                                                    name_stack,
-                                                    None,
-                                                );
-                                                let e = EdgeData::Output(out);
-                                                let ir = RefIR::Edge(Some(e));
-                                                spot = add_to_graph(fmt, nfa, &ir, spot, None);
-                                            }
-                                        }
-                                        NameTokenBuilt::Space => {
-                                            let next_is_latin = iter
-                                                .peek()
-                                                .map_or(None, |x| x.is_latin(&nir.disamb_names))
-                                                .unwrap_or(false);
-                                            if next_is_latin {
-                                                let e = EdgeData::Output(" ".into());
-                                                let ir = RefIR::Edge(Some(e));
-                                                spot = add_to_graph(fmt, nfa, &ir, spot, None);
-                                            }
-                                        }
-                                        NameTokenBuilt::Ratchet(index) => {
-                                            match &nir.disamb_names[index] {
-                                                DisambNameRatchet::Literal {
-                                                    literal,
-                                                    is_latin_cyrillic: _,
-                                                } => {
-                                                    if !fmt.is_empty(literal) {
-                                                        let out = fmt.output_in_context(
-                                                            literal.clone(),
-                                                            name_stack,
-                                                            None,
-                                                        );
-                                                        let e = EdgeData::Output(out);
-                                                        let ir = RefIR::Edge(Some(e));
-                                                        spot =
-                                                            add_to_graph(fmt, nfa, &ir, spot, None);
-                                                    }
-                                                }
-                                                DisambNameRatchet::Person(ratchet) => {
-                                                    let dn = ratchet.data.clone();
-                                                    spot = add_expanded_name_to_graph(
-                                                        db, nfa, dn, spot, name_stack,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
+                        NameTokenBuilt::Space => {
+                            let next_is_latin = iter
+                                .peek()
+                                .map_or(None, |x| x.is_latin(&nir.disamb_names))
+                                .unwrap_or(false);
+                            if next_is_latin {
+                                steps.push(NameNfaStep::Edge(EdgeData::Output(" ".into())));
+                            }
+                        }
+                        NameTokenBuilt::Ratchet(index) => match &nir.disamb_names[index] {
+                            DisambNameRatchet::Literal {
+                                literal,
+                                is_latin_cyrillic: _,
+                            } => {
+                                if !fmt.is_empty(literal) {
+                                    let out =
+                                        fmt.output_in_context(literal.clone(), name_stack, None);
+                                    steps.push(NameNfaStep::Edge(EdgeData::Output(out)));
                                 }
-                                spot
-                            },
-                        );
-                        if label_after_name {
-                            mk_label(nfa, &mut spot);
-                        }
-                        spot
-                    },
-                );
-                if one_run == start {
-                    // XXX: not sure about this
+                            }
+                            DisambNameRatchet::Person(ratchet) => {
+                                let slot = &mut person_edges_cache[stack_slot][index];
+                                let variants = slot.get_or_insert_with(|| {
+                                    compute_expanded_person_edges(
+                                        style,
+                                        fmt,
+                                        name_part_space,
+                                        ratchet.data.clone(),
+                                        name_stack,
+                                    )
+                                });
+                                if variants.len() == 1 {
+                                    steps.push(NameNfaStep::Edge(variants[0].clone()));
+                                } else {
+                                    steps.push(NameNfaStep::Person(variants.clone()));
+                                }
+                            }
+                        },
+                    }
+                }
+                push_wrap_suffix(fmt, wrap_tags, wrap_affixes, &mut steps);
+                if label_after_name {
+                    if let Some(ref lbl) = formatted_label {
+                        steps.push(NameNfaStep::Edge(lbl.clone()));
+                    }
+                }
+
+                if steps.is_empty() {
                     continue;
                 }
-                nfa.accepting.insert(one_run);
-                max_counted_tokens = counted_tokens;
+                let mut spot = start;
+                for step in steps.drain(..) {
+                    if let Some(&next) = trie.get(&(spot, step.clone())) {
+                        spot = next;
+                    } else {
+                        let next = nfa.graph.add_node(());
+                        match &step {
+                            NameNfaStep::Edge(e) => {
+                                nfa.graph.add_edge(spot, next, NfaEdge::Token(e.clone()));
+                            }
+                            NameNfaStep::Person(variants) => {
+                                for e in variants {
+                                    nfa.graph.add_edge(spot, next, NfaEdge::Token(e.clone()));
+                                }
+                            }
+                        }
+                        trie.insert((spot, step), next);
+                        spot = next;
+                    }
+                }
+                if spot != start {
+                    nfa.accepting.insert(spot);
+                }
+                max_counted_tokens = ntb_len;
             }
             if !nfa.accepting.is_empty() {
-                seq.contents
-                    .push(RefIR::Name(RefNameIR::from_name_ir(&nir), nfa))
+                let rnir = RefNameIR::from_name_ir(&nir);
+                let shared_nfa = SharedNfa::new(nfa);
+                if cache_key.is_some() {
+                    built_for_cache.push((rnir.clone(), shared_nfa.clone()));
+                }
+                seq.contents.push(RefIR::Name(rnir, shared_nfa));
             }
+        }
+
+        if let (Some(cache), Some(key)) = (ctx.name_nfa_cache, cache_key) {
+            cache.borrow_mut().insert(key, built_for_cache);
         }
 
         state.maybe_suppress_name_vars(&self.variables);
@@ -398,9 +531,13 @@ impl DisambNameData {
     /// in a formatting context `stack`.
     /// This is used directly for *global name disambiguation*, and for ratcheting one name
     /// forward in NameIR expansion.
-    pub(crate) fn single_name_edge(&self, db: &dyn IrDatabase, stack: Formatting) -> EdgeData {
-        let fmt = &db.get_formatter();
-        let style = db.style();
+    pub(crate) fn single_name_edge_with(
+        &self,
+        style: &Style,
+        fmt: &Markup,
+        name_part_space: &'static str,
+        stack: Formatting,
+    ) -> EdgeData {
         let builder = OneNameVar {
             fmt,
             name_el: &self.el,
@@ -408,11 +545,19 @@ impl DisambNameData {
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
             style_tracks_position: style.tracks_position,
-            name_part_space: crate::names::name_part_space(&db.default_lang()),
+            name_part_space,
         };
         let built = builder.render_person_name(&self.value, !self.primary);
         let o = fmt.output_in_context(built, stack, None);
         EdgeData::Output(o)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn single_name_edge(&self, db: &dyn IrDatabase, stack: Formatting) -> EdgeData {
+        let fmt = db.get_formatter();
+        let style = db.style();
+        let nps = crate::names::name_part_space(&db.default_lang());
+        self.single_name_edge_with(&style, &fmt, nps, stack)
     }
 
     fn disamb_iter(&self, rule: GNDR) -> SingleNameDisambIter {
@@ -584,43 +729,6 @@ fn test_name_disamb_iter() {
     );
 }
 
-/// Original + expansions
-fn add_expanded_name_to_graph(
-    db: &dyn IrDatabase,
-    nfa: &mut Nfa,
-    mut dn: DisambNameData,
-    spot: NodeIndex,
-    stack: Formatting,
-) -> NodeIndex {
-    let style = db.style();
-    let fmt = &db.get_formatter();
-    let next_spot = nfa.graph.add_node(());
-
-    // first, the original form
-    let first_edge = dn.single_name_edge(db, stack);
-    let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(first_edge.clone())), spot, None);
-    nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
-
-    if !style.citation.disambiguate_add_givenname {
-        return next_spot;
-    }
-
-    // then all distinct expansions the name can have
-    let rule = style.citation.givenname_disambiguation_rule;
-    let mut seen: SmallVec<[EdgeData; 4]> = SmallVec::new();
-    seen.push(first_edge);
-    for pass in dn.disamb_iter(rule) {
-        dn.apply_upto_pass(pass);
-        let edge = dn.single_name_edge(db, stack);
-        if !seen.contains(&edge) {
-            seen.push(edge.clone());
-            let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(edge)), spot, None);
-            nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
-        }
-    }
-    next_spot
-}
-
 /// The bool means 'is_primary'
 pub(crate) type MatchKey = (Atom, NameVariable, bool);
 
@@ -671,23 +779,37 @@ impl NameVariantMatcher {
         result
     }
 
-    /// Construct from a DisambNameData, which
-    pub fn from_disamb_name(db: &dyn IrDatabase, mut data: DisambNameData) -> Self {
-        let style = db.style();
+    /// Construct from a DisambNameData using pre-fetched style/formatter/name_part_space.
+    pub fn from_disamb_name_with(
+        style: &Style,
+        fmt: &Markup,
+        name_part_space: &'static str,
+        mut data: DisambNameData,
+    ) -> Self {
         let rule = style.citation.givenname_disambiguation_rule;
 
         let mut edges = SmallVec::new();
-        let edge = data.single_name_edge(db, Formatting::default());
+        let edge = data.single_name_edge_with(style, fmt, name_part_space, Formatting::default());
         edges.push(edge);
         for pass in data.disamb_iter(rule) {
             data.apply_upto_pass(pass);
-            let edge = data.single_name_edge(db, Formatting::default());
+            let edge =
+                data.single_name_edge_with(style, fmt, name_part_space, Formatting::default());
             edges.push(edge);
         }
         NameVariantMatcher {
             edges,
             family_match_key: Some((data.ref_id.clone(), data.var, data.primary)),
         }
+    }
+
+    /// Construct from a DisambNameData, which
+    #[allow(dead_code)]
+    pub fn from_disamb_name(db: &dyn IrDatabase, data: DisambNameData) -> Self {
+        let style = db.style();
+        let fmt = db.get_formatter();
+        let nps = crate::names::name_part_space(&db.default_lang());
+        Self::from_disamb_name_with(&style, &fmt, nps, data)
     }
 }
 
@@ -703,6 +825,8 @@ pub fn disambiguated_person_names(
         return Arc::new(Default::default());
     }
 
+    let fmt = db.get_formatter();
+    let name_part_space = crate::names::name_part_space(&db.default_lang());
     let dns = db.all_person_names();
     let mut results = FnvHashMap::default();
 
@@ -725,7 +849,8 @@ pub fn disambiguated_person_names(
 
         for &dn in &group_dns {
             let idx = matchers.len();
-            let matcher = NameVariantMatcher::from_disamb_name(db, dn.clone());
+            let matcher =
+                NameVariantMatcher::from_disamb_name_with(&style, &fmt, name_part_space, dn.clone());
             for (i, edge) in matcher.edges.iter().enumerate() {
                 if !matcher.edges[..i].contains(edge) {
                     edge_index.entry(edge.clone()).or_default().push(idx);
@@ -751,19 +876,16 @@ pub fn disambiguated_person_names(
             count
         };
 
-        for &orig in &group_dns {
-            let dn_id = db.disamb_name(orig.clone());
-            let mut dn = orig.clone();
-            let mut edge = dn.single_name_edge(db, Formatting::default());
-            let iter = dn.disamb_iter(rule);
-            let key = dn.family_match_key();
-            let mut min_clashes = clash_count(&edge, &orig.value, key.as_ref());
+        for (i, &orig) in group_dns.iter().enumerate() {
+            // Reuse the initial + expanded edges already computed in `matchers[i]`!
+            let matcher_edges = &matchers[i].0.edges;
+            let key = orig.family_match_key();
+            let mut min_clashes = clash_count(&matcher_edges[0], &orig.value, key.as_ref());
             let mut best_pass = NameDisambPass::Initial;
             if min_clashes > 0 {
-                for pass in iter {
-                    dn.apply_upto_pass(pass);
-                    edge = dn.single_name_edge(db, Formatting::default());
-                    let new_clashes = clash_count(&edge, &orig.value, key.as_ref());
+                for (step_idx, pass) in orig.disamb_iter(rule).enumerate() {
+                    let edge = &matcher_edges[step_idx + 1];
+                    let new_clashes = clash_count(edge, &orig.value, key.as_ref());
                     if new_clashes < min_clashes {
                         min_clashes = new_clashes;
                         best_pass = pass;
@@ -774,6 +896,7 @@ pub fn disambiguated_person_names(
                 }
             }
             if best_pass > NameDisambPass::Initial {
+                let dn_id = db.disamb_name(orig.clone());
                 results.insert(dn_id, best_pass);
             }
         }

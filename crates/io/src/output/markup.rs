@@ -716,7 +716,9 @@ impl Markup {
         for root in roots.iter_mut() {
             snapshot_numeric(root);
         }
-        let dumping = std::env::var_os("CITEPROC_BLOB_DUMP").is_some();
+        static BLOB_DUMP_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dumping = *BLOB_DUMP_ENABLED
+            .get_or_init(|| std::env::var_os("CITEPROC_BLOB_DUMP").is_some());
         let pre = if dumping { roots.clone() } else { Vec::new() };
         let adjust = Adjust::new(punctuation_in_quote.unwrap_or(false));
         for root in roots.iter_mut() {
@@ -729,10 +731,14 @@ impl Markup {
             Self::dump(&pre, &roots, &out);
         }
         let spaces = if want_tail {
-            let plain = Markup::Plain(self.options());
-            let mut q = Queue::new(&plain, base, in_citation);
-            let text = q.render(&roots);
-            text.len() - text.trim_end_matches(' ').len()
+            if matches!(self, Markup::Plain(_)) {
+                out.len() - out.trim_end_matches(' ').len()
+            } else {
+                let plain = Markup::Plain(self.options());
+                let mut q = Queue::new(&plain, base, in_citation);
+                let text = q.render(&roots);
+                text.len() - text.trim_end_matches(' ').len()
+            }
         } else {
             0
         };
@@ -761,7 +767,9 @@ impl Markup {
     ) -> String {
         let layout = decorations_from_formatting(context);
         let adjust = Adjust::new(punctuation_in_quote);
-        let dumping = std::env::var_os("CITEPROC_BLOB_DUMP").is_some();
+        static BLOB_DUMP_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dumping = *BLOB_DUMP_ENABLED
+            .get_or_init(|| std::env::var_os("CITEPROC_BLOB_DUMP").is_some());
         let mut prepared: Vec<(Vec<Blob>, std::string::String)> = Vec::with_capacity(cites.len());
         let mut dumps = Vec::new();
         for cite in cites {

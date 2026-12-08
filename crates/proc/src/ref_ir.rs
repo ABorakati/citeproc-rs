@@ -5,7 +5,7 @@
 // Copyright © 2020 Corporation for Digital Scholarship
 
 use crate::disamb::names::RefNameIR;
-use crate::disamb::Nfa;
+use crate::disamb::SharedNfa;
 use crate::prelude::*;
 use citeproc_io::output::LocalizedQuotes;
 use csl::{Affixes, Formatting};
@@ -37,7 +37,7 @@ pub enum RefIR {
     ///
     /// The Nfa represents all the edge streams that a Names block can output for one of its
     /// variables.
-    Name(RefNameIR, Nfa),
+    Name(RefNameIR, SharedNfa),
 
     /// A non-string EdgeData can be surrounded by a Seq with other strings to apply its
     /// formatting. This will use `OutputFormat::stack_preorder() / ::stack_postorder()`.

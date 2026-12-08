@@ -76,10 +76,10 @@ mod ref_context;
 
 pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
-pub use ref_context::{RefContext, MAX_DISAMB_COUNT};
+pub use ref_context::{NameNfaCache, NameNfaCacheKey, RefContext, MAX_DISAMB_COUNT};
 
 pub use finite_automata::{
-    CachedNfa, Dfa, EdgeData, FirstEdges, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES,
+    CachedNfa, Dfa, EdgeData, FirstEdges, Nfa, NfaEdge, SharedNfa, MAX_DFA_STATES, MAX_NFA_NODES,
 };
 
 use crate::choose::CondChecker;
@@ -397,6 +397,7 @@ struct RefFreeVars {
     tested_locators: u64,
     uses_frnn: bool,
     uses_year_suffix: bool,
+    uses_disambiguate: bool,
 }
 
 impl RefFreeVars {
@@ -413,6 +414,7 @@ impl RefFreeVars {
         self.tested_locators |= other.tested_locators;
         self.uses_frnn |= other.uses_frnn;
         self.uses_year_suffix |= other.uses_year_suffix;
+        self.uses_disambiguate |= other.uses_disambiguate;
     }
 
     fn record_position(&mut self, p: Position) {
@@ -481,7 +483,10 @@ impl<'a> RefFreeVarsWalker<'a> {
                 dyn_vars.tested_locators |= locator_bit(*lt);
                 Tri::Dynamic
             }
-            Cond::Disambiguate(_) => Tri::Dynamic,
+            Cond::Disambiguate(_) => {
+                dyn_vars.uses_disambiguate = true;
+                Tri::Dynamic
+            }
             Cond::Variable(AnyVariable::Number(NumberVariable::Locator)) => {
                 dyn_vars.uses_locator = true;
                 Tri::Dynamic
@@ -857,15 +862,8 @@ pub fn create_dfa<O: OutputFormat>(db: &dyn IrDatabase, refr: &Reference) -> Dfa
     let (runs, runs_exceeded) = create_ref_ir_pruned::<Markup>(db, refr);
     let mut nfa = Nfa::new();
     let fmt = db.get_formatter();
-    // Deduplicate identical RefIR trees before grafting into the NFA so Brzozowski minimization
-    // only processes distinct reachable citation shapes.
-    let mut unique_irs: Vec<RefIR> = Vec::with_capacity(runs.len());
-    for (_fc, ir) in runs {
-        if !unique_irs.iter().any(|existing| existing == &ir) {
-            unique_irs.push(ir);
-        }
-    }
-    for ir in &unique_irs {
+    // `create_ref_ir_pruned` already deduplicated identical `RefIR` trees.
+    for (_fc, ir) in &runs {
         let first = nfa.graph.add_node(());
         nfa.start.insert(first);
         let last = add_to_graph(&fmt, &mut nfa, ir, first, None);
@@ -1180,7 +1178,9 @@ pub fn create_direct_ref_nfa(
     let ysh_plain_edge = EdgeData::YearSuffixPlain;
     let ysh_edge = EdgeData::YearSuffix;
 
-    let base_ctx = RefContext::from_parts_with_disamb_flag(
+    let name_nfa_cache = std::cell::RefCell::new(NameNfaCache::default());
+    let uses_explicit_ys = db.style_uses_explicit_year_suffix();
+    let mut base_ctx = RefContext::from_parts_with_disamb_flag(
         &fmt,
         &style,
         &locale,
@@ -1196,6 +1196,8 @@ pub fn create_direct_ref_nfa(
         CiteOrBib::Citation,
         has_disamb_cond,
     );
+    base_ctx.name_nfa_cache = Some(&name_nfa_cache);
+    base_ctx.uses_explicit_year_suffix = Some(uses_explicit_ys);
 
     let year_suffix_opts: &[bool] = if style.citation.disambiguate_add_year_suffix {
         &[false, true]
@@ -1286,6 +1288,9 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         names_delimiter: names_delimiter.clone(),
         name_el: name_el.clone(),
         disamb_count: 0,
+        name_nfa_cache: None,
+        skip_name_nfa: false,
+        uses_explicit_year_suffix: None,
     };
 
     // Stage 1: discover which citation positions are actually reachable for this reference.
@@ -1324,7 +1329,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     //           first locator for `IbidWithLocator*`) so no position (e.g. `Position::Subsequent`)
     //           is ever starved by locator permutations on `Position::First`.
     //   Tier 2: all remaining locator / numeric / multiple / frnn / year-suffix permutations.
-    type RunSpec = (Position, Option<LocatorType>, bool, bool, bool, bool);
+    type RunSpec = (Position, Option<LocatorType>, bool, bool, bool, bool, bool);
     let mut tier1_specs: Vec<RunSpec> = Vec::new();
     let mut tier2_specs: Vec<RunSpec> = Vec::new();
 
@@ -1394,7 +1399,15 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                     };
                     for &loc_num in loc_num_opts {
                         for &loc_mult in loc_mult_opts {
-                            let spec = (pos, loc, loc_num, loc_mult, frnn, ys);
+                            let spec = (
+                                pos,
+                                loc,
+                                loc_num,
+                                loc_mult,
+                                frnn,
+                                ys,
+                                vars.uses_disambiguate,
+                            );
                             if loc == primary_loc
                                 && frnn == primary_frnn
                                 && !loc_num
@@ -1420,7 +1433,10 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     let mut runs_exceeded = false;
     let mut raw_evals = 0usize;
 
-    'specs: for (pos, loc, loc_num, loc_mult, has_frnn, ys) in
+    let name_nfa_cache = std::cell::RefCell::new(NameNfaCache::default());
+    let uses_explicit_ys = db.style_uses_explicit_year_suffix();
+
+    'specs: for (pos, loc, loc_num, loc_mult, has_frnn, ys, uses_disamb) in
         tier1_specs.into_iter().chain(tier2_specs.into_iter())
     {
         if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {
@@ -1428,7 +1444,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             break 'specs;
         }
         let fc = run_spec_to_free_cond(pos, loc, ys);
-        let ctx = RefContext::from_parts_with_disamb_flag(
+        let mut ctx = RefContext::from_parts_with_disamb_flag(
             &fmt,
             &style,
             &locale,
@@ -1442,8 +1458,10 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             names_delimiter.clone(),
             name_el.clone(),
             CiteOrBib::Citation,
-            has_disamb_cond,
+            has_disamb_cond && uses_disamb,
         );
+        ctx.name_nfa_cache = Some(&name_nfa_cache);
+        ctx.uses_explicit_year_suffix = Some(uses_explicit_ys);
         let count = ctx.disamb_count;
         for c in 0..=count {
             if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {
