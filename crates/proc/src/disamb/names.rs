@@ -29,6 +29,29 @@ impl Disambiguation<Markup> for Names {
             state
                 .name_override
                 .inherited_names_options(&ctx.name_el, &ctx.names_delimiter, &self);
+
+        let cache_key = if ctx.names_cache.is_some()
+            && !self.variables.iter().any(|&v| state.is_suppressed_name(v))
+        {
+            Some((
+                self as *const Names as usize,
+                ctx.position,
+                stack,
+                state.strip_periods(),
+            ))
+        } else {
+            None
+        };
+        if let (Some(cache), Some(key)) = (ctx.names_cache, cache_key) {
+            if let Some(entries) = cache.borrow().get(&key) {
+                if let Some((_, cached)) = entries.iter().find(|(inh, _)| inh == &names_inheritance)
+                {
+                    state.maybe_suppress_name_vars(&self.variables);
+                    return (cached.clone(), GroupVars::Important);
+                }
+            }
+        }
+
         let child_stack = names_inheritance
             .formatting
             .map_or(stack, |mine| stack.override_with(mine));
@@ -65,6 +88,10 @@ impl Disambiguation<Markup> for Names {
             nfa.start.insert(start);
             let mut max_counted_tokens = 0u16;
             let mut counted_tokens;
+            // Cache each person's expanded edges across `bump_name_count` iterations so an N-author
+            // list renders each author's givenname variants O(N) times instead of O(N^2).
+            let mut person_edges_cache: Vec<Option<(Formatting, SmallVec<[EdgeData; 4]>)>> =
+                vec![None; nir.disamb_names.len()];
 
             let mut once = false;
             loop {
@@ -180,9 +207,29 @@ impl Disambiguation<Markup> for Names {
                                                     }
                                                 }
                                                 DisambNameRatchet::Person(ratchet) => {
-                                                    let dn = ratchet.data.clone();
-                                                    spot = add_expanded_name_to_graph(
-                                                        db, nfa, dn, spot, name_stack,
+                                                    let edges = match &person_edges_cache[index] {
+                                                        Some((cached_stack, cached_edges))
+                                                            if *cached_stack == name_stack =>
+                                                        {
+                                                            cached_edges
+                                                        }
+                                                        _ => {
+                                                            let computed =
+                                                                compute_expanded_name_edges(
+                                                                    db,
+                                                                    ratchet.data.clone(),
+                                                                    name_stack,
+                                                                );
+                                                            person_edges_cache[index] =
+                                                                Some((name_stack, computed));
+                                                            &person_edges_cache[index]
+                                                                .as_ref()
+                                                                .unwrap()
+                                                                .1
+                                                        }
+                                                    };
+                                                    spot = add_expanded_edges_to_graph(
+                                                        fmt, nfa, edges, spot,
                                                     );
                                                 }
                                             }
@@ -207,7 +254,7 @@ impl Disambiguation<Markup> for Names {
             }
             if !nfa.accepting.is_empty() {
                 seq.contents
-                    .push(RefIR::Name(RefNameIR::from_name_ir(&nir), nfa))
+                    .push(RefIR::Name(RefNameIR::from_name_ir(&nir), Arc::new(nfa)))
             }
         }
 
@@ -233,7 +280,15 @@ impl Disambiguation<Markup> for Names {
             return (RefIR::Edge(None), GroupVars::Missing);
         }
 
-        (RefIR::Seq(seq), GroupVars::Important)
+        let out = RefIR::Seq(seq);
+        if let (Some(cache), Some(key)) = (ctx.names_cache, cache_key) {
+            cache
+                .borrow_mut()
+                .entry(key)
+                .or_default()
+                .push((names_inheritance, out.clone()));
+        }
+        (out, GroupVars::Important)
     }
 }
 
@@ -399,8 +454,19 @@ impl DisambNameData {
     /// This is used directly for *global name disambiguation*, and for ratcheting one name
     /// forward in NameIR expansion.
     pub(crate) fn single_name_edge(&self, db: &dyn IrDatabase, stack: Formatting) -> EdgeData {
-        let fmt = &db.get_formatter();
+        let fmt = db.get_formatter();
         let style = db.style();
+        let name_part_space = crate::names::name_part_space(&db.default_lang());
+        self.single_name_edge_with(&fmt, &style, name_part_space, stack)
+    }
+
+    pub(crate) fn single_name_edge_with(
+        &self,
+        fmt: &Markup,
+        style: &Style,
+        name_part_space: &'static str,
+        stack: Formatting,
+    ) -> EdgeData {
         let builder = OneNameVar {
             fmt,
             name_el: &self.el,
@@ -408,7 +474,7 @@ impl DisambNameData {
             demote_non_dropping_particle: style.demote_non_dropping_particle,
             initialize_with_hyphen: style.initialize_with_hyphen,
             style_tracks_position: style.tracks_position,
-            name_part_space: crate::names::name_part_space(&db.default_lang()),
+            name_part_space,
         };
         let built = builder.render_person_name(&self.value, !self.primary);
         let o = fmt.output_in_context(built, stack, None);
@@ -585,38 +651,41 @@ fn test_name_disamb_iter() {
 }
 
 /// Original + expansions
-fn add_expanded_name_to_graph(
+fn compute_expanded_name_edges(
     db: &dyn IrDatabase,
-    nfa: &mut Nfa,
     mut dn: DisambNameData,
-    spot: NodeIndex,
     stack: Formatting,
-) -> NodeIndex {
+) -> SmallVec<[EdgeData; 4]> {
     let style = db.style();
-    let fmt = &db.get_formatter();
-    let next_spot = nfa.graph.add_node(());
-
-    // first, the original form
+    let mut seen: SmallVec<[EdgeData; 4]> = SmallVec::new();
     let first_edge = dn.single_name_edge(db, stack);
-    let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(first_edge.clone())), spot, None);
-    nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
+    seen.push(first_edge);
 
     if !style.citation.disambiguate_add_givenname {
-        return next_spot;
+        return seen;
     }
 
-    // then all distinct expansions the name can have
     let rule = style.citation.givenname_disambiguation_rule;
-    let mut seen: SmallVec<[EdgeData; 4]> = SmallVec::new();
-    seen.push(first_edge);
     for pass in dn.disamb_iter(rule) {
         dn.apply_upto_pass(pass);
         let edge = dn.single_name_edge(db, stack);
         if !seen.contains(&edge) {
-            seen.push(edge.clone());
-            let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(edge)), spot, None);
-            nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
+            seen.push(edge);
         }
+    }
+    seen
+}
+
+fn add_expanded_edges_to_graph(
+    fmt: &Markup,
+    nfa: &mut Nfa,
+    edges: &[EdgeData],
+    spot: NodeIndex,
+) -> NodeIndex {
+    let next_spot = nfa.graph.add_node(());
+    for edge in edges {
+        let last = add_to_graph(fmt, nfa, &RefIR::Edge(Some(edge.clone())), spot, None);
+        nfa.graph.add_edge(last, next_spot, NfaEdge::Epsilon);
     }
     next_spot
 }
@@ -704,6 +773,8 @@ pub fn disambiguated_person_names(
     }
 
     let dns = db.all_person_names();
+    let fmt = db.get_formatter();
+    let name_part_space = crate::names::name_part_space(&db.default_lang());
     let mut results = FnvHashMap::default();
 
     // Group `DisambNameData` by rendering configuration (`NameEl`) so that a person
@@ -718,6 +789,11 @@ pub fn disambiguated_person_names(
     }
 
     for group_dns in groups.into_values() {
+        // Deduplicate variant edge rendering by `(&PersonName, primary)` within this `NameEl`
+        // group so repeated authors across references/positions are formatted only once, and reuse
+        // the computed `edges` directly in the pass-selection loop instead of re-rendering.
+        let mut rendered_variants: FnvHashMap<(&PersonName, bool), SmallVec<[EdgeData; 3]>> =
+            FnvHashMap::with_capacity_and_hasher(group_dns.len(), Default::default());
         let mut matchers: Vec<(NameVariantMatcher, &PersonName)> =
             Vec::with_capacity(group_dns.len());
         let mut edge_index: FnvHashMap<EdgeData, SmallVec<[usize; 4]>> =
@@ -725,12 +801,38 @@ pub fn disambiguated_person_names(
 
         for &dn in &group_dns {
             let idx = matchers.len();
-            let matcher = NameVariantMatcher::from_disamb_name(db, dn.clone());
-            for (i, edge) in matcher.edges.iter().enumerate() {
-                if !matcher.edges[..i].contains(edge) {
+            let edges = rendered_variants
+                .entry((&dn.value, dn.primary))
+                .or_insert_with(|| {
+                    let mut tmp = dn.clone();
+                    let mut es = SmallVec::new();
+                    es.push(tmp.single_name_edge_with(
+                        &fmt,
+                        &style,
+                        name_part_space,
+                        Formatting::default(),
+                    ));
+                    for pass in tmp.disamb_iter(rule) {
+                        tmp.apply_upto_pass(pass);
+                        es.push(tmp.single_name_edge_with(
+                            &fmt,
+                            &style,
+                            name_part_space,
+                            Formatting::default(),
+                        ));
+                    }
+                    es
+                })
+                .clone();
+            for (i, edge) in edges.iter().enumerate() {
+                if !edges[..i].contains(edge) {
                     edge_index.entry(edge.clone()).or_default().push(idx);
                 }
             }
+            let matcher = NameVariantMatcher {
+                edges,
+                family_match_key: Some((dn.ref_id.clone(), dn.var, dn.primary)),
+            };
             matchers.push((matcher, &dn.value));
         }
 
@@ -751,19 +853,14 @@ pub fn disambiguated_person_names(
             count
         };
 
-        for &orig in &group_dns {
-            let dn_id = db.disamb_name(orig.clone());
-            let mut dn = orig.clone();
-            let mut edge = dn.single_name_edge(db, Formatting::default());
-            let iter = dn.disamb_iter(rule);
-            let key = dn.family_match_key();
-            let mut min_clashes = clash_count(&edge, &orig.value, key.as_ref());
+        for (idx, &orig) in group_dns.iter().enumerate() {
+            let edges = &matchers[idx].0.edges;
+            let key = orig.family_match_key();
+            let mut min_clashes = clash_count(&edges[0], &orig.value, key.as_ref());
             let mut best_pass = NameDisambPass::Initial;
             if min_clashes > 0 {
-                for pass in iter {
-                    dn.apply_upto_pass(pass);
-                    edge = dn.single_name_edge(db, Formatting::default());
-                    let new_clashes = clash_count(&edge, &orig.value, key.as_ref());
+                for (step, pass) in orig.disamb_iter(rule).enumerate() {
+                    let new_clashes = clash_count(&edges[1 + step], &orig.value, key.as_ref());
                     if new_clashes < min_clashes {
                         min_clashes = new_clashes;
                         best_pass = pass;
@@ -774,6 +871,7 @@ pub fn disambiguated_person_names(
                 }
             }
             if best_pass > NameDisambPass::Initial {
+                let dn_id = db.disamb_name(orig.clone());
                 results.insert(dn_id, best_pass);
             }
         }

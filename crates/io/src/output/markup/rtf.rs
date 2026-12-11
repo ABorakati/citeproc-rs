@@ -130,33 +130,51 @@ struct RtfEscaper<'a>(&'a str);
 /// Newlines and the other ASCII control characters are left alone.
 impl fmt::Display for RtfEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut plain_from = 0;
-        for (i, c) in self.0.char_indices() {
+        let s = self.0;
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        let mut plain_from = 0usize;
+        let mut i = 0usize;
+        while i < len {
+            let b = bytes[i];
             // `0x7f` is the first code point of `[\u007F-\uFFFF]`.
-            if !matches!(c, '\\' | '{' | '}' | '\t') && (c as u32) < 0x7f {
+            if b < 0x7f && !matches!(b, b'\\' | b'{' | b'}' | b'\t') {
+                i += 1;
                 continue;
             }
-            f.write_str(&self.0[plain_from..i])?;
-            plain_from = i + c.len_utf8();
-            match c {
-                '\\' | '{' | '}' => {
-                    f.write_char('\\')?;
-                    f.write_char(c)?;
+            if plain_from < i {
+                f.write_str(&s[plain_from..i])?;
+            }
+            if b < 0x7f {
+                match b {
+                    b'\\' => f.write_str("\\\\")?,
+                    b'{' => f.write_str("\\{")?,
+                    b'}' => f.write_str("\\}")?,
+                    b'\t' => f.write_str("\\tab{}")?,
+                    _ => unreachable!(),
                 }
-                '\t' => f.write_str("\\tab{}")?,
-                _ => match citeproc_js_superscript(c) {
+                i += 1;
+                plain_from = i;
+            } else {
+                let c = s[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                plain_from = i;
+                match citeproc_js_superscript(c) {
                     Some(sup) => {
                         f.write_str("\\super ")?;
-                        for s in sup.chars() {
-                            write_char_escaped(f, s)?;
+                        for sc in sup.chars() {
+                            write_char_escaped(f, sc)?;
                         }
                         f.write_str("\\nosupersub{}")?;
                     }
                     None => write_unicode_escape(f, c)?,
-                },
+                }
             }
         }
-        f.write_str(&self.0[plain_from..])
+        if plain_from < len {
+            f.write_str(&s[plain_from..])?;
+        }
+        Ok(())
     }
 }
 

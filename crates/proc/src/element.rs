@@ -108,7 +108,7 @@ where
             let ir = if self_node.children(arena).next().is_none() {
                 IR::Rendered(None)
             } else {
-                IR::Seq(IrSeq {
+                IR::Seq(Box::new(IrSeq {
                     formatting: layout.formatting,
                     affixes: layout.affixes.clone(),
                     is_layout: true,
@@ -117,7 +117,7 @@ where
                         && crate::helpers::leaves_empty_blob(&layout.elements[0], true),
                     layout_tail_blob: last_dropped && crate::helpers::leaves_empty_blob(last_el, true),
                     ..Default::default()
-                })
+                }))
             };
             *arena.get_mut(self_node).unwrap().get_mut() = (ir, overall_gv);
             self_node
@@ -301,7 +301,7 @@ where
                                     };
                                     // the citation-label is important, so so is the seq
                                     let seq_node =
-                                        arena.new_node((IR::Seq(seq), GroupVars::Important));
+                                        arena.new_node((IR::Seq(Box::new(seq)), GroupVars::Important));
                                     seq_node.append(label_node, arena);
                                     seq_node.append(hook_node, arena);
                                     seq_node
@@ -363,7 +363,7 @@ where
                                     is_wrapper: true,
                                     ..Default::default()
                                 };
-                                let seq_node = arena.new_node((IR::Seq(seq), gv));
+                                let seq_node = arena.new_node((IR::Seq(Box::new(seq)), gv));
                                 seq_node.append(leaf, arena);
                                 return seq_node;
                             }
@@ -416,7 +416,7 @@ where
                                     is_wrapper: true,
                                     ..Default::default()
                                 };
-                                let seq_node = arena.new_node((IR::Seq(seq), GroupVars::Plain));
+                                let seq_node = arena.new_node((IR::Seq(Box::new(seq)), GroupVars::Plain));
                                 seq_node.append(leaf, arena);
                                 return seq_node;
                             }

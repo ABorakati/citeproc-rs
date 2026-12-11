@@ -46,12 +46,12 @@ pub enum Decor {
     /// `@quotes`: value `"true"` (outer, `inner == false`) or `"inner"`.
     Quotes {
         inner: bool,
-        localized: LocalizedQuotes,
+        localized: Box<LocalizedQuotes>,
     },
     /// `@display`.
     Display(DisplayMode),
     /// `@URL` / `@DOI`: the blob's text is the link text.
-    Link(Link),
+    Link(Box<Link>),
     /// An HTML tag of field text (`<i>`, `<sup>` ...), not yet resolved against the enclosing
     /// decorations (`CSL.Util.FlipFlopper`, JS:21165-21732). Resolved to `Format` by the
     /// flip-flop pass.
@@ -60,7 +60,7 @@ pub enum Decor {
     /// form the pair takes when no other quote surrounds it (`_nestingData[tag].outer`).
     TextQuote {
         inner: bool,
-        localized: LocalizedQuotes,
+        localized: Box<LocalizedQuotes>,
     },
     /// `<span class="nodecor">`, resolved to `normal` decorations by the flip-flop pass.
     NoDecor,
@@ -151,7 +151,7 @@ pub struct Blob {
     /// `decorations`, in the order of the JS token (innermost first when rendering).
     pub decorations: Vec<Decor>,
     /// Set on a `CSL.NumericBlob` whose `num` is a number (`"number" === typeof blob.num`).
-    pub num: Option<NumericInfo>,
+    pub num: Option<Box<NumericInfo>>,
     /// `strings.first_blob`: the blob whose rendered length is the `offset` of a bibliography
     /// entry (JS:5420, 5490).
     pub first_blob: bool,
@@ -271,8 +271,10 @@ impl Decor {
                 }
                 .to_string(),
             ),
-            Decor::Link(Link::Url { .. }) => ("@URL", "true".to_string()),
-            Decor::Link(Link::Id { .. } | Link::Doi { .. }) => ("@DOI", "true".to_string()),
+            Decor::Link(link) => match link.as_ref() {
+                Link::Url { .. } => ("@URL", "true".to_string()),
+                Link::Id { .. } | Link::Doi { .. } => ("@DOI", "true".to_string()),
+            },
             Decor::NoDecor => ("@class", "nodecor".to_string()),
             Decor::NoCase => ("@class", "nocase".to_string()),
         }
@@ -1549,17 +1551,17 @@ mod tests {
                 ("@vertical-align", "sup") => Decor::Format(FormatCmd::VerticalAlignmentSuperscript),
                 ("@quotes", "true") => Decor::Quotes {
                     inner: false,
-                    localized: LocalizedQuotes::simple(),
+                    localized: Box::new(LocalizedQuotes::simple()),
                 },
                 other => panic!("bad decoration {:?}", other),
             });
         }
         if let Some(n) = v.get("num").and_then(|n| n.as_u64()) {
-            blob.num = Some(NumericInfo {
+            blob.num = Some(Box::new(NumericInfo {
                 num: n,
                 kind: "1".into(),
                 ..Default::default()
-            });
+            }));
         }
         blob
     }

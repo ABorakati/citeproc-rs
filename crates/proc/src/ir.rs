@@ -22,8 +22,8 @@ pub type IrSum<O> = (IR<O>, GroupVars);
 pub enum IR<O: OutputFormat = Markup> {
     // no (further) disambiguation possible
     Rendered(Option<CiteEdgeData<O>>),
-    // the name block,
-    Name(NameIR<O>),
+    // the name block, boxed to keep `IR<O>` small (~40 B instead of ~808 B)
+    Name(Box<NameIR<O>>),
 
     Substitute,
 
@@ -31,24 +31,12 @@ pub enum IR<O: OutputFormat = Markup> {
     /// or <choose><if><conditions><condition>
     /// Should also include `if variable="year-suffix"` because that could change.
     ConditionalDisamb(ConditionalDisambIR),
-    YearSuffix(YearSuffix),
+    YearSuffix(Box<YearSuffix>),
 
-    // Think:
-    // <if disambiguate="true" ...>
-    //     <text macro="..." />
-    //     <text macro="..." />
-    //     <text variable="year-suffix" />
-    //     <text macro="..." />
-    // </if>
-    // = Seq[
-    //     Rendered(...), // collapsed multiple nodes into one rendered
-    //     YearSuffix(Explicit(Text(Variable::YearSuffix), T)),
-    //     Rendered(..)
-    // ]
-    Seq(IrSeq),
+    Seq(Box<IrSeq>),
 
     /// Only exists to aggregate the counts of names
-    NameCounter(IrNameCounter<O>),
+    NameCounter(Box<IrNameCounter<O>>),
 }
 
 /// Simplified output that's more readable
@@ -191,10 +179,10 @@ pub struct YearSuffix {
 impl<O: OutputFormat> IR<O> {
     pub(crate) fn year_suffix(hook: YearSuffixHook) -> IrSum<O> {
         (
-            IR::YearSuffix(YearSuffix {
+            IR::YearSuffix(Box::new(YearSuffix {
                 hook,
                 suffix_num: None,
-            }),
+            })),
             // Match citeproc-js (citeproc_commonjs.js:16098-16104, in the `variable` check of
             // `CSL.Node.text`): "year-suffix always signals that it produces output, even when it
             // doesn't", so it always sets `variable_success` on its group. It is never a

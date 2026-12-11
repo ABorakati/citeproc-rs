@@ -197,7 +197,7 @@ fn micro_blobs(nodes: Vec<MicroNode>, out: &mut Vec<Blob>) {
                 out.push(tagged(
                     Decor::TextQuote {
                         inner: is_inner,
-                        localized,
+                        localized: Box::new(localized),
                     },
                     children,
                 ));
@@ -375,7 +375,7 @@ impl OutputFormat for Markup {
             b,
             vec![Decor::Quotes {
                 inner: false,
-                localized: quotes,
+                localized: Box::new(quotes),
             }],
             false,
         )
@@ -385,7 +385,7 @@ impl OutputFormat for Markup {
     #[inline]
     fn numeric_blob_info(&self, mut b: Self::Build, info: NumericInfo) -> Self::Build {
         if let Some(last) = b.last_mut() {
-            last.num = Some(info);
+            last.num = Some(Box::new(info));
         }
         b
     }
@@ -440,7 +440,7 @@ impl OutputFormat for Markup {
             && self.options().link_anchors
             && allow_url_scheme(url.scheme())
         {
-            blob.decorations.push(Decor::Link(link));
+            blob.decorations.push(Decor::Link(Box::new(link)));
         }
         vec![blob]
     }

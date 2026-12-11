@@ -4,10 +4,17 @@ use crate::prelude::*;
 use citeproc_io::output::markup::Markup;
 use citeproc_io::{DateOrRange, NumericValue, Reference};
 use csl::{style::*, terms::*, variables::*, Features, Locale, Name as NameEl};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::disamb::FreeCond;
+use crate::ref_ir::RefIR;
+use crate::NamesInheritance;
 use fnv::FnvHashMap;
+use smallvec::SmallVec;
+
+pub type RefNamesCache =
+    RefCell<FnvHashMap<(usize, Position, Formatting, bool), SmallVec<[(NamesInheritance, RefIR); 1]>>>;
 
 /// Maximum number of `disambiguate="true"` increments explored per branch run.
 pub const MAX_DISAMB_COUNT: u32 = 8;
@@ -27,6 +34,7 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub names_delimiter: Option<SmartString>,
     pub name_el: Arc<NameEl>,
     pub disamb_count: u32,
+    pub names_cache: Option<&'a RefNamesCache>,
 }
 
 impl From<FreeCond> for Position {
@@ -92,6 +100,7 @@ where
             names_delimiter: ctx.names_delimiter.clone(),
             name_el: ctx.name_citation.clone(),
             disamb_count: 0,
+            names_cache: None,
         };
         ref_ctx.count_disambiguate_branches(CiteOrBib::Citation);
         ref_ctx
@@ -161,6 +170,7 @@ where
             names_delimiter,
             name_el,
             disamb_count: 0,
+            names_cache: None,
         };
         if count_disamb_branches {
             ctx.count_disambiguate_branches(location);

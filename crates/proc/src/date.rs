@@ -691,7 +691,7 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
         // The year part and its suffix are siblings in the `date` level; the suffix is only
         // known once disambiguation has run, so the level is a `Seq` with a hook.
         let seq = arena.new_node((
-            IR::Seq(IrSeq {
+            IR::Seq(Box::new(IrSeq {
                 formatting: gen_date.overall_formatting,
                 affixes: gen_date.overall_affixes.clone(),
                 delimiter: if gen_date.overall_delimiter.is_empty() {
@@ -703,7 +703,7 @@ fn build_parts<'c, O: OutputFormat, I: OutputFormat>(
                 is_english: gen_date.is_english,
                 locale: gen_date.effective_locale.clone(),
                 ..Default::default()
-            }),
+            })),
             GroupVars::Important,
         ));
         for t in &top {

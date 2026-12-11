@@ -140,7 +140,7 @@ where
         if !ctx.in_bibliography {
             seq.display = None;
         }
-        IR::Seq(seq)
+        IR::Seq(Box::new(seq))
     };
 
     let (set_ir, set_gv) = if implicit_conditional {

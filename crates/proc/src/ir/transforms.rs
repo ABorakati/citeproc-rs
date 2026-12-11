@@ -192,12 +192,12 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
     }
 
     pub fn has_explicit_year_suffix(&self) -> Option<u32> {
-        match self.get_node()?.get().0 {
-            IR::YearSuffix(YearSuffix {
-                hook: YearSuffixHook::Explicit(_),
-                suffix_num: Some(n),
-                ..
-            }) if !self.is_empty() => Some(n),
+        match &self.get_node()?.get().0 {
+            IR::YearSuffix(ys)
+                if matches!(ys.hook, YearSuffixHook::Explicit(_)) && !self.is_empty() =>
+            {
+                ys.suffix_num
+            }
             IR::ConditionalDisamb(_) | IR::Seq(_) | IR::Substitute => {
                 // assumes it's the first one that appears
                 self.children()
@@ -208,12 +208,12 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
     }
 
     pub fn has_implicit_year_suffix(&self) -> Option<u32> {
-        match self.get_node()?.get().0 {
-            IR::YearSuffix(YearSuffix {
-                hook: YearSuffixHook::Plain(_),
-                suffix_num: Some(n),
-                ..
-            }) if !self.is_empty() => Some(n),
+        match &self.get_node()?.get().0 {
+            IR::YearSuffix(ys)
+                if matches!(ys.hook, YearSuffixHook::Plain(_)) && !self.is_empty() =>
+            {
+                ys.suffix_num
+            }
             IR::ConditionalDisamb(_) | IR::Seq(_) | IR::Substitute => {
                 // assumes it's the first one that appears
                 self.children()
@@ -272,10 +272,9 @@ impl<'a, O: OutputFormat> IrTreeRef<'a, O> {
                 return false;
             };
             match &node.get().0 {
-                IR::YearSuffix(YearSuffix {
-                    hook: YearSuffixHook::Explicit(_),
-                    ..
-                }) if !tree.is_empty() => {
+                IR::YearSuffix(ys)
+                    if matches!(ys.hook, YearSuffixHook::Explicit(_)) && !tree.is_empty() =>
+                {
                     out.push(tree.node);
                     true
                 }

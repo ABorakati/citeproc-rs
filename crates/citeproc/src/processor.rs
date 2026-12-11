@@ -294,25 +294,71 @@ impl Processor {
         #[cfg(feature = "rayon")]
         let result = {
             use rayon::prelude::*;
-            use std::ops::DerefMut;
+
+            // Pre-warm per-reference DFAs in parallel so `ref_first_edges()` does not serialize
+            // all worker threads on the first `ir_gen2_add_given_name` call.
+            let participants = self.disamb_participants();
+            if participants.len() >= 32 {
+                let keys: Vec<Atom> = participants.iter().cloned().collect();
+                keys.par_iter()
+                    .for_each_with(self.snap(), |snap, key| {
+                        let _ = snap.0.ref_dfa(key.clone());
+                    });
+            }
 
             let cite_ids = self.all_cite_ids();
-            // compute ir2s, so the first year_suffixes call doesn't trigger all ir2s on a
-            // single rayon thread
-            cite_ids
-                .par_iter()
-                .for_each_with(self.snap(), |snap, &cite_id| {
-                    snap.0.ir_gen2_add_given_name(cite_id);
-                });
-            self.year_suffixes();
-            clusters
-                .par_iter()
-                .map_with(self.snap(), |snap, cluster| {
-                    let built = snap.0.built_cluster(cluster.id);
-                    let mut into_hashmap = snap.0.last_clusters.lock().unwrap();
-                    upsert_diff(into_hashmap.deref_mut(), cluster.id, built)
-                })
-                .filter_map(|x| x)
+            // Compute ir2s in parallel before `year_suffixes`.
+            if cite_ids.len() >= 32 {
+                cite_ids
+                    .par_iter()
+                    .for_each_with(self.snap(), |snap, &cite_id| {
+                        let _ = snap.0.ir_gen2_add_given_name(cite_id);
+                    });
+            } else {
+                for &cite_id in cite_ids.iter() {
+                    let _ = self.ir_gen2_add_given_name(cite_id);
+                }
+            }
+
+            // Pre-warm ghost-cite matching queries in parallel before `year_suffixes()`.
+            if self.style().citation.disambiguate_add_year_suffix {
+                let sorted_refs = self.sorted_refs();
+                if sorted_refs.0.len() >= 32 {
+                    let ghost_ids: Vec<CiteId> = sorted_refs
+                        .0
+                        .iter()
+                        .map(|id| {
+                            let cite = self.ghost_cite(id.clone());
+                            self.cite(CiteData::BibliographyGhost { cite })
+                        })
+                        .collect();
+                    ghost_ids
+                        .par_iter()
+                        .for_each_with(self.snap(), |snap, &cite_id| {
+                            let _ = snap.0.ir_gen2_matching_refs(cite_id);
+                        });
+                }
+            }
+            let _ = self.year_suffixes();
+
+            // Render clusters in parallel without holding `last_clusters` inside the parallel loop.
+            let built_all: Vec<(ClusterId, Arc<SmartString>)> = if clusters.len() >= 16 {
+                clusters
+                    .par_iter()
+                    .map_with(self.snap(), |snap, cluster| {
+                        (cluster.id, snap.0.built_cluster(cluster.id))
+                    })
+                    .collect()
+            } else {
+                clusters
+                    .iter()
+                    .map(|cluster| (cluster.id, self.built_cluster(cluster.id)))
+                    .collect()
+            };
+            let mut into_hashmap = self.last_clusters.lock().unwrap();
+            built_all
+                .into_iter()
+                .filter_map(|(id, built)| upsert_diff(&mut into_hashmap, id, built))
                 .collect()
         };
         #[cfg(not(feature = "rayon"))]
@@ -653,10 +699,26 @@ impl Processor {
         self.get_bibliography_trailing().get(id).copied().unwrap_or(0)
     }
 
+    #[cfg(feature = "rayon")]
+    fn prewarm_bibliography(&self) {
+        use rayon::prelude::*;
+        let sorted_refs = self.sorted_refs();
+        if sorted_refs.0.len() >= 32 {
+            sorted_refs
+                .0
+                .par_iter()
+                .for_each_with(self.snap(), |snap, key| {
+                    let _ = snap.0.bib_item_gen0(key.clone());
+                });
+        }
+    }
+
     fn save_and_diff_bibliography(&self) -> Option<BibliographyUpdate> {
         if self.get_style().bibliography.is_none() {
             return None;
         }
+        #[cfg(feature = "rayon")]
+        self.prewarm_bibliography();
         let mut last_bibliography = self.last_bibliography.lock().unwrap();
         let new = self.get_bibliography_map();
         let old = std::mem::replace(&mut *last_bibliography, SavedBib::new());
@@ -719,6 +781,8 @@ impl Processor {
     }
 
     pub fn get_bibliography(&self) -> Vec<BibEntry> {
+        #[cfg(feature = "rayon")]
+        self.prewarm_bibliography();
         let bib_map = self.get_bibliography_map();
         self.sorted_refs()
             .0

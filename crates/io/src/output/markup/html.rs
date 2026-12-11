@@ -108,30 +108,17 @@ impl FormatCmd {
     }
 }
 
-use nom::{bytes::complete as nbc, IResult, Parser};
-
-enum Encodable<'a> {
-    Chunk(&'a str),
-    Esc(&'static str),
-}
-
-/// Try to gobble up as many non-escaping characters as possible.
-fn scan_encodable_attr<'a>(remain: &'a str) -> IResult<&'a str, Encodable<'a>> {
-    nbc::take_till1(|x| matches!(x, '<' | '>' | '&' | '"' | '\''))
-        .map(Encodable::Chunk)
-        .or(nbc::tag("<").map(|_| Encodable::Esc("&lt;")))
-        .or(nbc::tag(">").map(|_| Encodable::Esc("&gt;")))
-        .or(nbc::tag("&").map(|_| Encodable::Esc("&amp;")))
-        .or(nbc::tag("\"").map(|_| Encodable::Esc("&quot;")))
-        .or(nbc::tag("'").map(|_| Encodable::Esc("&#x27;")))
-        .parse(remain)
-}
-
 struct HtmlEscaper<'a> {
     text: &'a str,
 }
 
+#[inline]
+fn is_ascii_js_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
+}
+
 /// JavaScript's `\s` (ECMAScript WhiteSpace and LineTerminator).
+#[inline]
 fn is_js_space(c: char) -> bool {
     matches!(
         c,
@@ -147,21 +134,103 @@ fn is_js_space(c: char) -> bool {
 /// and each Unicode superscript character in citeproc-js's table becomes its own `<sup>` element.
 impl fmt::Display for HtmlEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut chars = self.text.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '&' => f.write_str("&#38;")?,
-                '<' => f.write_str("&#60;")?,
-                '>' => f.write_str("&#62;")?,
-                c if is_js_space(c) && chars.peek().copied().map_or(false, is_js_space) => {
-                    chars.next();
-                    f.write_str("\u{A0} ")?;
+        let s = self.text;
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        let mut plain_from = 0usize;
+        let mut i = 0usize;
+        while i < len {
+            let b = bytes[i];
+            if b < 0x80 {
+                match b {
+                    b'&' => {
+                        if plain_from < i {
+                            f.write_str(&s[plain_from..i])?;
+                        }
+                        f.write_str("&#38;")?;
+                        i += 1;
+                        plain_from = i;
+                    }
+                    b'<' => {
+                        if plain_from < i {
+                            f.write_str(&s[plain_from..i])?;
+                        }
+                        f.write_str("&#60;")?;
+                        i += 1;
+                        plain_from = i;
+                    }
+                    b'>' => {
+                        if plain_from < i {
+                            f.write_str(&s[plain_from..i])?;
+                        }
+                        f.write_str("&#62;")?;
+                        i += 1;
+                        plain_from = i;
+                    }
+                    b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r' => {
+                        let next_i = i + 1;
+                        if next_i < len {
+                            let nb = bytes[next_i];
+                            if nb < 0x80 {
+                                if is_ascii_js_space(nb) {
+                                    if plain_from < i {
+                                        f.write_str(&s[plain_from..i])?;
+                                    }
+                                    f.write_str("\u{A0} ")?;
+                                    i = next_i + 1;
+                                    plain_from = i;
+                                    continue;
+                                }
+                            } else {
+                                let next_c = s[next_i..].chars().next().unwrap();
+                                if is_js_space(next_c) {
+                                    if plain_from < i {
+                                        f.write_str(&s[plain_from..i])?;
+                                    }
+                                    f.write_str("\u{A0} ")?;
+                                    i = next_i + next_c.len_utf8();
+                                    plain_from = i;
+                                    continue;
+                                }
+                            }
+                        }
+                        i = next_i;
+                    }
+                    _ => {
+                        i += 1;
+                    }
                 }
-                c => match citeproc_js_superscript(c) {
-                    Some(sup) => write!(f, "<sup>{}</sup>", sup)?,
-                    None => f.write_char(c)?,
-                },
+            } else {
+                let c = s[i..].chars().next().unwrap();
+                let next_i = i + c.len_utf8();
+                if is_js_space(c) {
+                    if let Some(next_c) = s[next_i..].chars().next() {
+                        if is_js_space(next_c) {
+                            if plain_from < i {
+                                f.write_str(&s[plain_from..i])?;
+                            }
+                            f.write_str("\u{A0} ")?;
+                            i = next_i + next_c.len_utf8();
+                            plain_from = i;
+                            continue;
+                        }
+                    }
+                } else if let Some(sup) = citeproc_js_superscript(c) {
+                    if plain_from < i {
+                        f.write_str(&s[plain_from..i])?;
+                    }
+                    f.write_str("<sup>")?;
+                    f.write_str(sup)?;
+                    f.write_str("</sup>")?;
+                    i = next_i;
+                    plain_from = i;
+                    continue;
+                }
+                i = next_i;
             }
+        }
+        if plain_from < len {
+            f.write_str(&s[plain_from..])?;
         }
         Ok(())
     }
@@ -173,13 +242,26 @@ struct HtmlAttrEscaper<'a> {
 
 impl fmt::Display for HtmlAttrEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut remain = self.attr_inner;
-        while let Ok((rest, chunk)) = scan_encodable_attr(remain) {
-            remain = rest;
-            match chunk {
-                Encodable::Chunk(s) => f.write_str(s)?,
-                Encodable::Esc(s) => f.write_str(s)?,
+        let s = self.attr_inner;
+        let bytes = s.as_bytes();
+        let mut plain_from = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc = match b {
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'&' => "&amp;",
+                b'"' => "&quot;",
+                b'\'' => "&#x27;",
+                _ => continue,
+            };
+            if plain_from < i {
+                f.write_str(&s[plain_from..i])?;
             }
+            f.write_str(esc)?;
+            plain_from = i + 1;
+        }
+        if plain_from < bytes.len() {
+            f.write_str(&s[plain_from..])?;
         }
         Ok(())
     }

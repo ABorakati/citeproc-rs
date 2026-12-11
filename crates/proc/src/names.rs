@@ -315,7 +315,7 @@ fn wrap_outer_names<O: OutputFormat>(
         display,
         ..Default::default()
     };
-    let outer = arena.new_node((IR::Seq(outer_seq), gv));
+    let outer = arena.new_node((IR::Seq(Box::new(outer_seq)), gv));
     outer.append(inner, arena);
     outer
 }
@@ -418,7 +418,7 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
         }
         let (new_ir, gv) = nc.render_cite(ctx);
         nc.group_vars = gv;
-        let nc_node = arena.new_node((IR::NameCounter(nc), GroupVars::Important));
+        let nc_node = arena.new_node((IR::NameCounter(Box::new(nc)), GroupVars::Important));
         let sub_node = arena.new_node((new_ir, gv));
         nc_node.append(sub_node, arena);
         return if ctx.sort_key.is_none() {
@@ -458,7 +458,7 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
                 label_after_name,
                 built_label.as_ref(),
             );
-            let nir_node = arena.new_node((IR::Name(nir), GroupVars::Important));
+            let nir_node = arena.new_node((IR::Name(Box::new(nir)), GroupVars::Important));
             nir_node.append(names_seq, arena);
             nir_node
         } else {
@@ -539,7 +539,7 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
         delimiter: names_inheritance.delimiter.clone(),
         ..Default::default()
     };
-    *arena.get_mut(seq_node).unwrap().get_mut() = (IR::Seq(top), GroupVars::Important);
+    *arena.get_mut(seq_node).unwrap().get_mut() = (IR::Seq(Box::new(top)), GroupVars::Important);
     let wrapper = IrSeq {
         formatting: names_inheritance.formatting,
         affixes: names_inheritance.affixes.clone(),
@@ -552,7 +552,7 @@ pub fn intermediate<'c, O: OutputFormat, I: OutputFormat>(
         decor_scope: citeproc_io::output::markup::DecorScope::Wrapper,
         ..Default::default()
     };
-    let wrapper_node = arena.new_node((IR::Seq(wrapper), GroupVars::Important));
+    let wrapper_node = arena.new_node((IR::Seq(Box::new(wrapper)), GroupVars::Important));
     wrapper_node.append(seq_node, arena);
     wrapper_node
 }
@@ -774,7 +774,7 @@ impl<'c, O: OutputFormat> NameIR<O> {
             seq_node
         } else {
             *arena.get_mut(seq_node).unwrap().get_mut() =
-                (IR::Seq(IrSeq::default()), GroupVars::Important);
+                (IR::Seq(Box::new(IrSeq::default())), GroupVars::Important);
             if !is_sort_key {
                 if let Some(label) = built_label {
                     let label_ir = IR::Rendered(Some(CiteEdgeData::Output(label.clone())));

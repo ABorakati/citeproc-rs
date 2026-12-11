@@ -60,7 +60,6 @@ use crate::prelude::*;
 use citeproc_io::output::markup::Markup;
 use citeproc_io::Reference;
 use fnv::FnvHashMap;
-use petgraph::visit::EdgeRef;
 
 // first so the macros are defined before the other modules
 #[cfg(test)]
@@ -79,7 +78,8 @@ pub use names::{DisambName, DisambNameData};
 pub use ref_context::{RefContext, MAX_DISAMB_COUNT};
 
 pub use finite_automata::{
-    CachedNfa, Dfa, EdgeData, FirstEdges, Nfa, NfaEdge, MAX_DFA_STATES, MAX_NFA_NODES,
+    CachedNfa, Dfa, EdgeData, FirstEdgeIndex, FirstEdges, Nfa, NfaEdge, MAX_DFA_STATES,
+    MAX_NFA_NODES,
 };
 
 use crate::choose::CondChecker;
@@ -857,15 +857,8 @@ pub fn create_dfa<O: OutputFormat>(db: &dyn IrDatabase, refr: &Reference) -> Dfa
     let (runs, runs_exceeded) = create_ref_ir_pruned::<Markup>(db, refr);
     let mut nfa = Nfa::new();
     let fmt = db.get_formatter();
-    // Deduplicate identical RefIR trees before grafting into the NFA so Brzozowski minimization
-    // only processes distinct reachable citation shapes.
-    let mut unique_irs: Vec<RefIR> = Vec::with_capacity(runs.len());
-    for (_fc, ir) in runs {
-        if !unique_irs.iter().any(|existing| existing == &ir) {
-            unique_irs.push(ir);
-        }
-    }
-    for ir in &unique_irs {
+    // `create_ref_ir_pruned` already deduplicates identical `RefIR` trees.
+    for (_fc, ir) in &runs {
         let first = nfa.graph.add_node(());
         nfa.start.insert(first);
         let last = add_to_graph(&fmt, &mut nfa, ir, first, None);
@@ -874,7 +867,7 @@ pub fn create_dfa<O: OutputFormat>(db: &dyn IrDatabase, refr: &Reference) -> Dfa
             return Dfa::empty_exceeded();
         }
     }
-    nfa.brzozowski_minimise_capped(MAX_DFA_STATES, runs_exceeded)
+    nfa.to_dfa_capped(MAX_DFA_STATES, runs_exceeded)
 }
 
 pub fn create_single_ref_ir<O: OutputFormat>(db: &dyn IrDatabase, ctx: &RefContext) -> RefIR {
@@ -1286,6 +1279,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         names_delimiter: names_delimiter.clone(),
         name_el: name_el.clone(),
         disamb_count: 0,
+        names_cache: None,
     };
 
     // Stage 1: discover which citation positions are actually reachable for this reference.
@@ -1420,6 +1414,8 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     let mut runs_exceeded = false;
     let mut raw_evals = 0usize;
 
+    let names_cache: ref_context::RefNamesCache = std::cell::RefCell::new(FnvHashMap::default());
+
     'specs: for (pos, loc, loc_num, loc_mult, has_frnn, ys) in
         tier1_specs.into_iter().chain(tier2_specs.into_iter())
     {
@@ -1428,7 +1424,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             break 'specs;
         }
         let fc = run_spec_to_free_cond(pos, loc, ys);
-        let ctx = RefContext::from_parts_with_disamb_flag(
+        let mut ctx = RefContext::from_parts_with_disamb_flag(
             &fmt,
             &style,
             &locale,
@@ -1444,6 +1440,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             CiteOrBib::Citation,
             has_disamb_cond,
         );
+        ctx.names_cache = Some(&names_cache);
         let count = ctx.disamb_count;
         for c in 0..=count {
             if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {
@@ -1604,27 +1601,24 @@ pub fn add_to_graph(
             })
         }
         RefIR::Name(_nvar, name_nfa) => {
-            // We're going to graft the names_nfa onto our own by translating all the node_ids, and
-            // adding the same edges between them.
-            let mut node_mapping = FnvHashMap::default();
-            let mut get_node = |nfa: &mut Nfa, incoming: NodeIndex| {
-                *node_mapping
-                    .entry(incoming)
-                    .or_insert_with(|| nfa.graph.add_node(()))
+            // Graft `name_nfa` onto `nfa` with a dense Vec mapping (zero HashMap allocations).
+            let mut node_mapping: Vec<Option<NodeIndex>> = vec![None; name_nfa.graph.node_count()];
+            let mut get_node = |nfa: &mut Nfa, incoming: NodeIndex| -> NodeIndex {
+                let slot = &mut node_mapping[incoming.index()];
+                match *slot {
+                    Some(mapped) => mapped,
+                    None => {
+                        let created = nfa.graph.add_node(());
+                        *slot = Some(created);
+                        created
+                    }
+                }
             };
-            // collected because iterator uses a mutable reference to nfa
-            let incoming_edges: Vec<_> = name_nfa
-                .graph
-                .edge_references()
-                .map(|e| {
-                    (
-                        get_node(nfa, e.source()),
-                        get_node(nfa, e.target()),
-                        e.weight(),
-                    )
-                })
-                .collect();
-            nfa.graph.extend_with_edges(incoming_edges.into_iter());
+            for edge in name_nfa.graph.raw_edges() {
+                let src = get_node(nfa, edge.source());
+                let dst = get_node(nfa, edge.target());
+                nfa.graph.add_edge(src, dst, edge.weight.clone());
+            }
             for &start_node in &name_nfa.start {
                 let start_node = get_node(nfa, start_node);
                 nfa.graph.add_edge(spot, start_node, NfaEdge::Epsilon);

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::cluster;
 use crate::disamb::names::NameDisambPass;
 use crate::disamb::{
-    CachedNfa, Dfa, DirectNfaKey, DisambName, DisambNameData, EdgeData, FirstEdges, FreeCondSets,
-    StyleDirectDeps,
+    CachedNfa, Dfa, DirectNfaKey, DisambName, DisambNameData, EdgeData, FirstEdgeIndex,
+    FreeCondSets, StyleDirectDeps,
 };
 use crate::prelude::*;
 use crate::sort::BibNumber;
@@ -58,7 +58,7 @@ pub trait IrDatabase:
     /// accept the cite. Matching a cite against every reference (`is_unambiguous`,
     /// `refs_accepting_cite`) skips the references that fail this test, which is most of them, so
     /// a document of N references no longer runs N full matches per cite.
-    fn ref_first_edges(&self) -> Arc<FnvHashMap<Atom, FirstEdges>>;
+    fn ref_first_edges(&self) -> Arc<FirstEdgeIndex>;
     /// Whether any participant's DFA exceeded its budget (asked once per cite otherwise).
     fn any_ref_dfa_exceeded(&self) -> bool;
 
@@ -419,25 +419,19 @@ fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     }
 }
 
-fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, FirstEdges>> {
-    let map = db
+fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FirstEdgeIndex> {
+    let entries = db
         .disamb_participants()
         .iter()
         .filter_map(|key| db.ref_dfa(key.clone()).map(|d| (key.clone(), d.first_edges())))
-        .collect();
-    Arc::new(map)
+        .collect::<Vec<_>>();
+    Arc::new(FirstEdgeIndex::build(entries))
 }
 
 fn any_ref_dfa_exceeded(db: &dyn IrDatabase) -> bool {
     db.disamb_participants()
         .iter()
         .any(|k| db.ref_dfa(k.clone()).map_or(false, |d| d.exceeded_budget))
-}
-
-/// Whether reference `k` passes the first-edge test for a cite whose stream starts with `first`.
-/// A reference with no DFA never matches (`ref_matches_cite_edges` returns false for it).
-fn may_match(first_edges: &FnvHashMap<Atom, FirstEdges>, k: &Atom, first: Option<&EdgeData>) -> bool {
-    first_edges.get(k).map_or(false, |fe| fe.may_start(first))
 }
 
 fn all_ref_dfas(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<Dfa>>> {
@@ -475,87 +469,79 @@ fn year_suffix_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
 ///    b. For each cite A with more than its own, find, if any, a Group whose total refs intersects A.refs
 ///    c. If found G, add A to that group, and G.total_refs = G.total_refs UNION A.refs
 fn year_suffixes(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, u32>> {
-    use fnv::FnvHashSet;
     let style = db.style();
     if !style.citation.disambiguate_add_year_suffix {
         return Arc::new(FnvHashMap::default());
     }
 
-    let mut groups: Vec<FnvHashSet<Atom>> = db
-        .all_keys()
-        .iter()
-        .cloned()
-        .map(|i| {
-            let mut s = FnvHashSet::default();
-            s.insert(i);
-            s
-        })
-        .collect();
+    // Disjoint-Set Union (Union-Find) for O(N * alpha(N)) transitive closure of ambiguity groups.
+    let mut id_to_idx: FnvHashMap<Atom, usize> = FnvHashMap::default();
+    let mut idx_to_id: Vec<Atom> = Vec::new();
+    let mut parent: Vec<usize> = Vec::new();
 
-    // equivalent to `!self.is_disjoint(other)` from std, but with earlier exit
-    // enumerating lists results in less allocation than converting Vec to HashSet every time
-    fn intersects(set: &FnvHashSet<Atom>, list: &[Atom]) -> bool {
-        if set.len() <= list.len() {
-            set.iter().any(|v| list.contains(v))
+    let intern = |id: &Atom,
+                  id_to_idx: &mut FnvHashMap<Atom, usize>,
+                  idx_to_id: &mut Vec<Atom>,
+                  parent: &mut Vec<usize>|
+     -> usize {
+        if let Some(&i) = id_to_idx.get(id) {
+            i
         } else {
-            list.iter().any(|v| set.contains(v))
+            let i = idx_to_id.len();
+            idx_to_id.push(id.clone());
+            parent.push(i);
+            id_to_idx.insert(id.clone(), i);
+            i
+        }
+    };
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
         }
     }
 
-    use std::mem;
-
-    // This gives us year allocations in the order they appear in the bibliography. This is how
-    // the spec wants, and conveniently it is also a deterministic ordering of
-    // disamb_participants that by default reflects the order they were cited and the uncited
-    // ones last.
     let sorted_refs = db.sorted_refs();
     let (refs, bib_numbers) = &*sorted_refs;
-    refs.iter()
-        .map(|id| {
-            let cite = db.ghost_cite(id.clone());
-            let cite_id = db.cite(CiteData::BibliographyGhost { cite });
-            (id.clone(), db.ir_gen2_matching_refs(cite_id))
-        })
-        .for_each(|(ref_id, ir2_matching_refs)| {
-            // if matching refs <= 1, then it's unambiguous
-            if ir2_matching_refs.len() <= 1 {
-                // no need to check if own id is in a group, it will receive a suffix already
-            } else {
-                // we make sure ref_id is included, even if there was a bug with RefIR and a
-                // cite didn't match its own reference
-                let mut coalesce: Option<(usize, FnvHashSet<Atom>)> = None;
-                for (n, group) in groups.iter_mut().enumerate() {
-                    if group.contains(&ref_id) || intersects(group, &ir2_matching_refs) {
-                        group.insert(ref_id.clone());
-                        for id in ir2_matching_refs.iter() {
-                            group.insert(id.clone());
-                        }
-                        if let Some((_n, ref mut already)) = coalesce {
-                            let g = mem::replace(group, FnvHashSet::default());
-                            already.extend(g);
-                        } else {
-                            // Move it cheaply out of the iterator to add to it later
-                            let g = mem::replace(group, FnvHashSet::default());
-                            coalesce = Some((n, g));
-                        }
-                    }
-                }
-                if let Some((n, group)) = coalesce {
-                    groups[n] = group;
-                }
-                groups.retain(|x| !x.is_empty());
+    let mut any_ambig = false;
+    for id in refs.iter() {
+        let cite = db.ghost_cite(id.clone());
+        let cite_id = db.cite(CiteData::BibliographyGhost { cite });
+        let matching = db.ir_gen2_matching_refs(cite_id);
+        if matching.len() > 1 {
+            any_ambig = true;
+            let root = intern(id, &mut id_to_idx, &mut idx_to_id, &mut parent);
+            for other in matching.iter() {
+                let o = intern(other, &mut id_to_idx, &mut idx_to_id, &mut parent);
+                union(&mut parent, root, o);
             }
-        });
+        }
+    }
+
+    if !any_ambig {
+        return Arc::new(FnvHashMap::default());
+    }
+
+    let mut groups: FnvHashMap<usize, Vec<Atom>> = FnvHashMap::default();
+    for i in 0..idx_to_id.len() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(idx_to_id[i].clone());
+    }
 
     let mut suffixes = FnvHashMap::default();
-    let mut vec = Vec::new();
-    for group in groups {
-        vec.clear();
-        if group.len() <= 1 {
+    for mut vec in groups.into_values() {
+        if vec.len() <= 1 {
             continue;
-        }
-        for atom in group {
-            vec.push(atom);
         }
         vec.sort_by_key(|ref_id| ref_bib_number(bib_numbers, ref_id));
         let mut i = 1; // "a" = 1
@@ -947,51 +933,74 @@ fn tree_to_edge_stream(tree: IrTreeRef<Markup>, fmt: &Markup) -> Vec<EdgeData> {
                     .map(|mine| formatting.override_with(mine))
                     .unwrap_or(formatting);
 
-                let mut body = Vec::new();
+                let start_len = edges.len();
                 let mut seen = false;
-                let mut sub = Vec::new();
                 for child in node.children(arena) {
-                    append_node_edges(child, arena, &mut sub, fmt, sub_formatting, delimiter);
-                    if !sub.is_empty() {
-                        if seen {
-                            if let Some(delim) = delimiter {
-                                body.push(EdgeData::Output(fmt.output_in_context(
-                                    fmt.plain(delim),
-                                    sub_formatting,
-                                    None,
-                                )));
-                            }
+                    let delim_pos = edges.len();
+                    let pushed_delim = if seen {
+                        if let Some(delim) = delimiter {
+                            edges.push(EdgeData::Output(fmt.output_in_context(
+                                fmt.plain(delim),
+                                sub_formatting,
+                                None,
+                            )));
+                            true
                         } else {
-                            seen = true;
+                            false
                         }
-                        body.extend(sub.drain(..));
+                    } else {
+                        false
+                    };
+                    let before_child = edges.len();
+                    append_node_edges(child, arena, edges, fmt, sub_formatting, delimiter);
+                    if edges.len() > before_child {
+                        seen = true;
+                    } else if pushed_delim {
+                        edges.truncate(delim_pos);
                     }
                 }
-                if body.is_empty() {
+                if edges.len() == start_len {
                     return;
                 }
 
-                let stack = fmt.tag_stack(seq.formatting.unwrap_or_default(), seq.display);
+                let has_prefix = seq
+                    .affixes
+                    .as_ref()
+                    .map_or(false, |a| !a.prefix.is_empty());
+                let has_suffix = seq
+                    .affixes
+                    .as_ref()
+                    .map_or(false, |a| !a.suffix.is_empty());
+                let has_tags = seq.formatting.is_some() || seq.display.is_some();
+
                 let mut open_tags = SmartString::new();
                 let mut close_tags = SmartString::new();
-                fmt.stack_preorder(&mut open_tags, &stack);
-                fmt.stack_postorder(&mut close_tags, &stack);
+                if has_tags {
+                    let stack = fmt.tag_stack(seq.formatting.unwrap_or_default(), seq.display);
+                    fmt.stack_preorder(&mut open_tags, &stack);
+                    fmt.stack_postorder(&mut close_tags, &stack);
+                }
 
-                if let Some(affixes) = seq.affixes.as_ref() {
-                    if !affixes.prefix.is_empty() {
-                        edges.push(EdgeData::Output(affixes.prefix.as_str().into()));
+                if has_prefix || !open_tags.is_empty() {
+                    let mut insert_at = start_len;
+                    if let Some(affixes) = seq.affixes.as_ref() {
+                        if !affixes.prefix.is_empty() {
+                            edges.insert(insert_at, EdgeData::Output(affixes.prefix.as_str().into()));
+                            insert_at += 1;
+                        }
+                    }
+                    if !open_tags.is_empty() {
+                        edges.insert(insert_at, EdgeData::Output(open_tags));
                     }
                 }
-                if !open_tags.is_empty() {
-                    edges.push(EdgeData::Output(open_tags));
-                }
-                edges.extend(body);
                 if !close_tags.is_empty() {
                     edges.push(EdgeData::Output(close_tags));
                 }
-                if let Some(affixes) = seq.affixes.as_ref() {
-                    if !affixes.suffix.is_empty() {
-                        edges.push(EdgeData::Output(affixes.suffix.as_str().into()));
+                if has_suffix {
+                    if let Some(affixes) = seq.affixes.as_ref() {
+                        if !affixes.suffix.is_empty() {
+                            edges.push(EdgeData::Output(affixes.suffix.as_str().into()));
+                        }
                     }
                 }
             }
@@ -1023,7 +1032,7 @@ fn is_unambiguous(
     let first_edges = db.ref_first_edges();
     let first = edges.first();
 
-    for k in participants.iter() {
+    for k in first_edges.candidates(first) {
         if k == self_id {
             continue;
         }
@@ -1031,9 +1040,6 @@ fn is_unambiguous(
             if !first_notes.get(k).map_or(false, |ns| ns.contains(&frnn)) {
                 continue;
             }
-        }
-        if !may_match(&first_edges, k, first) {
-            continue;
         }
         if ref_matches_cite_edges(db, k, &edges, cite_ctx) {
             return false;
@@ -1060,7 +1066,6 @@ fn refs_accepting_cite(
     cite_ctx: Option<&CiteContext<'_, Markup>>,
 ) -> Vec<Atom> {
     let edges = tree_to_edge_stream(tree, &db.get_formatter());
-    let participants = db.disamb_participants();
     let frnn_filter = if edges.contains(&EdgeData::Frnn) {
         cite_frnn_for_disamb(db, cite_id, cite_ctx).map(|n| (n, db.ref_first_note_numbers()))
     } else {
@@ -1069,8 +1074,9 @@ fn refs_accepting_cite(
     let first_edges = db.ref_first_edges();
     let first = edges.first();
 
-    let ret: Vec<Atom> = participants
-        .iter()
+    let ret: Vec<Atom> = first_edges
+        .candidates(first)
+        .into_iter()
         .filter_map(|k| {
             if k != ref_id {
                 if let Some((frnn, ref first_notes)) = frnn_filter {
@@ -1078,9 +1084,6 @@ fn refs_accepting_cite(
                         return None;
                     }
                 }
-            }
-            if !may_match(&first_edges, k, first) {
-                return None;
             }
             let acc = ref_matches_cite_edges(db, k, &edges, cite_ctx);
             if log_enabled!(log::Level::Trace) && k != ref_id && acc {
@@ -2598,7 +2601,7 @@ fn bib_item_gen0_acontextual(
                     delimiter: maybe_delim.map(Into::into),
                     ..Default::default()
                 };
-                let seq_node = arena.new_node((IR::Seq(seq), GroupVars::Important));
+                let seq_node = arena.new_node((IR::Seq(Box::new(seq)), GroupVars::Important));
                 seq_node.append(n, &mut arena);
                 seq_node.append(msg_node, &mut arena);
                 IrTree {
@@ -2648,55 +2651,75 @@ fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
     let fmt = db.get_formatter();
     let style = db.style();
     let sorted_refs = db.sorted_refs();
-    let mut m =
-        FnvHashMap::with_capacity_and_hasher(sorted_refs.0.len(), fnv::FnvBuildHasher::default());
-    let mut offsets = FnvHashMap::with_capacity_and_hasher(
-        sorted_refs.0.len(),
-        fnv::FnvBuildHasher::default(),
-    );
-    let mut trailing = FnvHashMap::with_capacity_and_hasher(
-        sorted_refs.0.len(),
-        fnv::FnvBuildHasher::default(),
-    );
+    let piq = get_piq(db);
+    let sas = style.bibliography.as_ref().and_then(|bib| {
+        bib.subsequent_author_substitute
+            .as_ref()
+            .map(|x| (x.as_ref(), bib.subsequent_author_substitute_rule))
+    });
+
+    // Collect prepared IR trees (applying subsequent-author-substitute sequentially when enabled).
+    let mut prepared: Vec<(Atom, Arc<IrGen>)> = Vec::with_capacity(sorted_refs.0.len());
     let mut prev: Option<(NodeId, Arc<IrGen>)> = None;
     for key in sorted_refs.0.iter() {
         // TODO: put Nones in there so they can be updated
         if let Some(mut gen0) = db.bib_item_gen0(key.clone()) {
-            // Preserve the unmutated IR for subsequent-author-substitute comparison so 3+
-            // consecutive substituted non-name entries all match the original text.
-            let unmutated_gen0 = Arc::clone(&gen0);
-            // in a bibliography, we do the affixes etc inside Layout, so they're not here
-            let current = gen0.tree_ref().first_names_or_substitute_block();
-            let sas = style.bibliography.as_ref().and_then(|bib| {
-                bib.subsequent_author_substitute
-                    .as_ref()
-                    .map(|x| (x.as_ref(), bib.subsequent_author_substitute_rule))
-            });
-            if let (Some((prev_block, prev_gen)), Some(current_name_block), Some((sas, sas_rule))) =
-                (prev.as_ref(), current, sas)
-            {
-                let mutated = Arc::make_mut(&mut gen0);
-                let did = transforms::subsequent_author_substitute_node(
-                    &fmt,
-                    prev_gen.tree_ref().with_node(*prev_block),
-                    current_name_block,
-                    &mut mutated.tree.arena,
-                    sas,
-                    sas_rule,
-                );
-                if did {
-                    mutated.tree_mut().recompute_group_vars();
+            if let Some((sas_str, sas_rule)) = sas {
+                // Preserve the unmutated IR for subsequent-author-substitute comparison so 3+
+                // consecutive substituted non-name entries all match the original text.
+                let unmutated_gen0 = Arc::clone(&gen0);
+                let current = gen0.tree_ref().first_names_or_substitute_block();
+                if let (Some((prev_block, prev_gen)), Some(current_name_block)) =
+                    (prev.as_ref(), current)
+                {
+                    let mutated = Arc::make_mut(&mut gen0);
+                    let did = transforms::subsequent_author_substitute_node(
+                        &fmt,
+                        prev_gen.tree_ref().with_node(*prev_block),
+                        current_name_block,
+                        &mut mutated.tree.arena,
+                        sas_str,
+                        sas_rule,
+                    );
+                    if did {
+                        mutated.tree_mut().recompute_group_vars();
+                    }
                 }
+                prev = current.map(|cur| (cur, unmutated_gen0));
             }
-            let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), style.bibliography.as_ref())
-                .unwrap_or_else(|| fmt.plain(""));
-            let (string, offset, spaces) = fmt.output_bib_entry(flat, get_piq(db));
-            if !string.is_empty() {
-                m.insert(key.clone(), Arc::new(string));
-                offsets.insert(key.clone(), offset);
-                trailing.insert(key.clone(), spaces);
-            }
-            prev = current.map(|cur| (cur, unmutated_gen0));
+            prepared.push((key.clone(), gen0));
+        }
+    }
+
+    let bib_ref = style.bibliography.as_ref();
+    let format_entry = |(key, gen0): (Atom, Arc<IrGen>)| {
+        let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), bib_ref)
+            .unwrap_or_else(|| fmt.plain(""));
+        let (string, offset, spaces) = fmt.output_bib_entry(flat, piq);
+        (key, string, offset, spaces)
+    };
+
+    #[cfg(feature = "rayon")]
+    let formatted: Vec<(Atom, MarkupOutput, usize, usize)> = if prepared.len() >= 32 {
+        use rayon::prelude::*;
+        prepared.into_par_iter().map(format_entry).collect()
+    } else {
+        prepared.into_iter().map(format_entry).collect()
+    };
+
+    #[cfg(not(feature = "rayon"))]
+    let formatted: Vec<(Atom, MarkupOutput, usize, usize)> =
+        prepared.into_iter().map(format_entry).collect();
+
+    let n = formatted.len();
+    let mut m = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+    let mut offsets = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+    let mut trailing = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+    for (key, string, offset, spaces) in formatted {
+        if !string.is_empty() {
+            m.insert(key.clone(), Arc::new(string));
+            offsets.insert(key.clone(), offset);
+            trailing.insert(key, spaces);
         }
     }
     RenderedBibliography {
