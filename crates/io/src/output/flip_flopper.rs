@@ -306,7 +306,53 @@ fn apostrophe_force(tag: &str, s: &str) -> Option<&'static str> {
 /// A tag becomes a node of its own kind whose decoration is not resolved yet: `Formatted` holds
 /// the tag's own command, `Quoted::is_inner` the value `outer` of `_nestingData` (after
 /// `_setOuterQuoteForm`) that the tag takes outside of any other quote.
+fn may_contain_tag_or_quote(blob: &str, quotes: &LocalizedQuotes) -> bool {
+    // Fast byte scan for `<`, `"`, `'`, or any non-ASCII byte (covers `\u{2019}` and non-ASCII
+    // localized quotes like “ ” ‘ ’ « » „). Only falls through to full `Registry::new` +
+    // tokenization when at least one trigger character or localized delimiter is actually present.
+    let mut has_non_ascii = false;
+    for &b in blob.as_bytes() {
+        if b == b'<' || b == b'"' || b == b'\'' {
+            return true;
+        }
+        if b >= 0x80 {
+            has_non_ascii = true;
+        }
+    }
+    if has_non_ascii {
+        if blob.contains('\u{2019}') {
+            return true;
+        }
+        for q in [
+            quotes.outer.0.as_ref(),
+            quotes.outer.1.as_ref(),
+            quotes.inner.0.as_ref(),
+            quotes.inner.1.as_ref(),
+        ] {
+            if !q.is_empty() && blob.contains(q) {
+                return true;
+            }
+        }
+    } else {
+        // Pure ASCII without `<`, `"`, `'`: only check ASCII localized quote delimiters if any.
+        for q in [
+            quotes.outer.0.as_ref(),
+            quotes.outer.1.as_ref(),
+            quotes.inner.0.as_ref(),
+            quotes.inner.1.as_ref(),
+        ] {
+            if !q.is_empty() && q.is_ascii() && blob.contains(q) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<MicroNode>> {
+    if !may_contain_tag_or_quote(blob, quotes) {
+        return None;
+    }
     let reg = Registry::new(quotes);
     // JS:21630-21633
     let leading_space = blob.starts_with(' ') && {

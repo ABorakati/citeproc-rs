@@ -75,10 +75,10 @@ mod ref_context;
 
 pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
-pub use ref_context::{RefContext, MAX_DISAMB_COUNT};
+pub use ref_context::{NameNfaCache, NameNfaCacheKey, RefContext, MAX_DISAMB_COUNT};
 
 pub use finite_automata::{
-    CachedNfa, Dfa, EdgeData, FirstEdgeIndex, FirstEdges, Nfa, NfaEdge, MAX_DFA_STATES,
+    CachedNfa, Dfa, EdgeData, FirstEdgeIndex, FirstEdges, Nfa, NfaEdge, SharedNfa, MAX_DFA_STATES,
     MAX_NFA_NODES,
 };
 
@@ -1207,7 +1207,9 @@ pub fn create_direct_ref_nfa(
     let ysh_plain_edge = EdgeData::YearSuffixPlain;
     let ysh_edge = EdgeData::YearSuffix;
 
-    let base_ctx = RefContext::from_parts_with_disamb_flag(
+    let name_nfa_cache = std::cell::RefCell::new(NameNfaCache::default());
+    let uses_explicit_ys = db.style_uses_explicit_year_suffix();
+    let mut base_ctx = RefContext::from_parts_with_disamb_flag(
         &fmt,
         &style,
         &locale,
@@ -1223,6 +1225,8 @@ pub fn create_direct_ref_nfa(
         CiteOrBib::Citation,
         has_disamb_cond,
     );
+    base_ctx.name_nfa_cache = Some(&name_nfa_cache);
+    base_ctx.uses_explicit_year_suffix = Some(uses_explicit_ys);
 
     let year_suffix_opts: &[bool] = if style.citation.disambiguate_add_year_suffix {
         &[false, true]
@@ -1313,8 +1317,10 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         names_delimiter: names_delimiter.clone(),
         name_el: name_el.clone(),
         disamb_count: 0,
-        names_cache: None,
         macro_cache: None,
+        name_nfa_cache: None,
+        skip_name_nfa: false,
+        uses_explicit_year_suffix: None,
     };
 
     // Stage 1: discover which citation positions are actually reachable for this reference.
@@ -1427,7 +1433,15 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                     };
                     for &loc_num in loc_num_opts {
                         for &loc_mult in loc_mult_opts {
-                            let spec = (pos, loc, loc_num, loc_mult, frnn, ys, vars.uses_disambiguate);
+                            let spec = (
+                                pos,
+                                loc,
+                                loc_num,
+                                loc_mult,
+                                frnn,
+                                ys,
+                                vars.uses_disambiguate,
+                            );
                             if loc == primary_loc
                                 && frnn == primary_frnn
                                 && !loc_num
@@ -1453,11 +1467,12 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     let mut runs_exceeded = false;
     let mut raw_evals = 0usize;
 
-    let names_cache: ref_context::RefNamesCache = std::cell::RefCell::new(FnvHashMap::default());
     let macro_cache = ref_context::RefMacroCache {
         pos_macro_fvs,
         entries: std::cell::RefCell::new(FnvHashMap::default()),
     };
+    let name_nfa_cache = std::cell::RefCell::new(NameNfaCache::default());
+    let uses_explicit_ys = db.style_uses_explicit_year_suffix();
 
     'specs: for (pos, loc, loc_num, loc_mult, has_frnn, ys, pos_uses_disamb) in
         tier1_specs.into_iter().chain(tier2_specs.into_iter())
@@ -1483,8 +1498,9 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             CiteOrBib::Citation,
             has_disamb_cond && pos_uses_disamb,
         );
-        ctx.names_cache = Some(&names_cache);
         ctx.macro_cache = Some(&macro_cache);
+        ctx.name_nfa_cache = Some(&name_nfa_cache);
+        ctx.uses_explicit_year_suffix = Some(uses_explicit_ys);
         let count = ctx.disamb_count;
         for c in 0..=count {
             if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {

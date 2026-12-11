@@ -121,13 +121,17 @@ impl<'a, O: OutputFormat, I: OutputFormat> GenericContext<'a, O, I> {
     }
 
     pub fn should_add_year_suffix_hook(&self) -> bool {
-        if crate::helpers::style_uses_explicit_year_suffix(self.style()) {
+        let (enabled, precomputed) = match self {
+            GenericContext::Cit(ctx) => (
+                ctx.style.citation.disambiguate_add_year_suffix,
+                ctx.uses_explicit_year_suffix,
+            ),
+            GenericContext::Ref(ctx) => (ctx.year_suffix, ctx.uses_explicit_year_suffix),
+        };
+        if !enabled {
             return false;
         }
-        match self {
-            GenericContext::Cit(ctx) => ctx.style.citation.disambiguate_add_year_suffix,
-            GenericContext::Ref(ctx) => ctx.year_suffix,
-        }
+        !precomputed.unwrap_or_else(|| crate::helpers::style_uses_explicit_year_suffix(self.style()))
     }
 }
 
@@ -442,9 +446,8 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         LocalizedQuotes::from_locale(self.ctx.locale())
     }
     pub fn quotes_if(&self, quo: bool) -> Option<LocalizedQuotes> {
-        let q = self.quotes();
         if quo {
-            Some(q)
+            Some(self.quotes())
         } else {
             None
         }

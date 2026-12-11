@@ -12,6 +12,7 @@ use petgraph::graph::{Graph, NodeIndex};
 use petgraph::visit::EdgeRef;
 use smallvec::SmallVec;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Maximum number of DFA states allowed during NFA->DFA powerset construction.
 pub const MAX_DFA_STATES: usize = 256;
@@ -132,12 +133,41 @@ impl std::cmp::PartialEq for Nfa {
     }
 }
 
+/// `Arc`-wrapped [`Nfa`] with an O(1) pointer-equality fast path for `RefIR` deduplication.
+#[derive(Debug, Clone)]
+pub struct SharedNfa(pub Arc<Nfa>);
+
+impl SharedNfa {
+    pub fn new(nfa: Nfa) -> Self {
+        Self(Arc::new(nfa))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::ops::Deref for SharedNfa {
+    type Target = Nfa;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedNfa {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for SharedNfa {}
+
 /// Pre-closed NFA wrapper suitable for Salsa memoization and fast repeated `accepts_data` checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedNfa {
-    nfa: Nfa,
-    initial_states: Vec<NodeIndex>,
-    initial_is_accepting: bool,
+    pub(crate) nfa: Nfa,
+    pub(crate) initial_states: Vec<NodeIndex>,
+    pub(crate) initial_is_accepting: bool,
 }
 
 impl CachedNfa {
@@ -150,6 +180,10 @@ impl CachedNfa {
             initial_states,
             initial_is_accepting,
         }
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nfa.graph.node_count()
     }
 
     pub fn accepts_data(&self, data: &[EdgeData]) -> bool {
@@ -167,9 +201,9 @@ pub struct Dfa {
     pub graph: DfaGraph,
     pub accepting: BTreeSet<NodeIndex>,
     pub start: NodeIndex,
-    /// When NFA->DFA subset construction exceeds `MAX_DFA_STATES`, we retain the bounded NFA and
-    /// simulate it directly on demand in `accepts_data` without exponential determinization.
-    pub fallback_nfa: Option<Box<Nfa>>,
+    /// When NFA->DFA subset construction exceeds `MAX_DFA_STATES`, we retain the pre-closed bounded
+    /// NFA and simulate it directly on demand in `accepts_data` without exponential determinization.
+    pub fallback_nfa: Option<Box<CachedNfa>>,
     /// True if branch runs or automaton construction exceeded the DFA budget, signaling callers
     /// to supplement or replace DFA matching with direct rendered-IR pairwise cite comparison.
     pub exceeded_budget: bool,
@@ -302,10 +336,37 @@ impl Dfa {
     /// See [`FirstEdges`].
     pub fn first_edges(&self) -> FirstEdges {
         let mut fe = FirstEdges::default();
-        if self.fallback_nfa.is_some()
-            || self.exceeded_budget
-            || self.accepting.contains(&self.start)
-        {
+        if self.exceeded_budget {
+            fe.always = true;
+            return fe;
+        }
+        if let Some(ref cnfa) = self.fallback_nfa {
+            if cnfa.initial_is_accepting {
+                fe.always = true;
+                return fe;
+            }
+            for &s in &cnfa.initial_states {
+                for edge in cnfa.nfa.graph.edges(s) {
+                    let NfaEdge::Token(weight) = edge.weight() else {
+                        continue;
+                    };
+                    match weight {
+                        EdgeData::Output(w) => {
+                            if !fe.outputs.iter().any(|o| o == w.as_str()) {
+                                fe.outputs.push(w.as_str().to_owned());
+                            }
+                        }
+                        other => {
+                            if !fe.tokens.contains(other) {
+                                fe.tokens.push(other.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            return fe;
+        }
+        if self.accepting.contains(&self.start) {
             fe.always = true;
             return fe;
         }
@@ -341,15 +402,14 @@ impl std::cmp::PartialEq for Dfa {
 }
 
 impl Dfa {
-    pub fn from_fallback_nfa(mut nfa: Nfa, exceeded_budget: bool) -> Self {
-        epsilon_closure(&nfa.graph, &mut nfa.start);
+    pub fn from_fallback_nfa(nfa: Nfa, exceeded_budget: bool) -> Self {
         let mut graph = DfaGraph::new();
         let start = graph.add_node(());
         Dfa {
             graph,
             accepting: BTreeSet::new(),
             start,
-            fallback_nfa: Some(Box::new(nfa)),
+            fallback_nfa: Some(Box::new(CachedNfa::from_nfa(nfa))),
             exceeded_budget,
         }
     }
@@ -515,9 +575,15 @@ impl Nfa {
         let dfa1 = match try_to_dfa(&self, max_states) {
             Some(d) => d,
             None => {
-                // Restore original NFA direction and simulate directly (100% exact unless runs were truncated)
+                // Reversed subset construction exploded (e.g. note styles with shared trailing
+                // locators). Restore the forward NFA and try forward determinization first
+                // (still a 100% exact DFA, just non-minimal) before falling back to NFA simulation.
                 self.graph.reverse();
                 mem::swap(&mut self.start, &mut self.accepting);
+                if let Some(mut fwd_dfa) = try_to_dfa(&self, max_states) {
+                    fwd_dfa.exceeded_budget = runs_exceeded;
+                    return fwd_dfa;
+                }
                 return Dfa::from_fallback_nfa(self, runs_exceeded);
             }
         };

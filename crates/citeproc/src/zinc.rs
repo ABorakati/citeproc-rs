@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use citeproc_io::output::markup::Markup;
 use citeproc_io::{Cite, Reference};
-use citeproc_proc::db::ImplementationDetails;
+use citeproc_proc::db::{ImplementationDetails, IrDatabase};
 use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Style, StyleClass};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -511,8 +511,11 @@ impl ZincCiteCache {
         engine.set_output_format(OutputFormatKind::Html);
         engine.update_items(refs_vec);
 
-        let rebuilt =
-            engine.rebuild_processor_state(prepared.clusters, Some(&uncited_filtered))?;
+        let rebuilt = engine.rebuild_processor_state_with_bib(
+            prepared.clusters,
+            Some(&uncited_filtered),
+            req.want_bibliography,
+        )?;
         let mut citations_out: BTreeMap<String, String> = BTreeMap::new();
         for (cid, _, html) in rebuilt {
             citations_out.insert(cid, html);
@@ -529,8 +532,11 @@ impl ZincCiteCache {
                 )?;
                 u_engine.set_output_format(OutputFormatKind::Html);
                 u_engine.update_items(u_refs);
-                let u_rebuilt =
-                    u_engine.rebuild_processor_state(u_clusters, Some(&uncited_filtered))?;
+                let u_rebuilt = u_engine.rebuild_processor_state_with_bib(
+                    u_clusters,
+                    Some(&uncited_filtered),
+                    false,
+                )?;
                 for (cid, _, html) in u_rebuilt {
                     if prepared.unsorted_cluster_ids.contains(&cid) {
                         citations_out.insert(cid, html);
@@ -1920,6 +1926,7 @@ fn make_unsorted_style(style: &Style) -> Arc<Style> {
 fn build_doc_bibliography(engine: &mut Engine) -> Option<ZincDocBibliographyOut> {
     match engine.make_bibliography(None) {
         Some(bib) if !bib.entries.is_empty() => {
+            let trailing_map = engine.processor().get_bibliography_trailing();
             let bib_entries: Vec<ZincDocBibEntryOut> = bib
                 .params
                 .entry_ids
@@ -1930,9 +1937,10 @@ fn build_doc_bibliography(engine: &mut Engine) -> Option<ZincDocBibliographyOut>
                     html: html.trim().to_owned(),
                     // One entry per id here; the entry's own id is `ids[0]`.
                     trailing: " ".repeat(ids.first().map_or(0, |id| {
-                        engine
-                            .processor()
-                            .bibliography_trailing_spaces(&Atom::from(id.as_str()))
+                        trailing_map
+                            .get(&Atom::from(id.as_str()))
+                            .copied()
+                            .unwrap_or(0)
                     })),
                 })
                 .collect();
@@ -2205,7 +2213,7 @@ fn csl_json_value_to_reference_with_id(val: &Value, id: &str) -> Reference {
     if let Some(obj) = val.as_object() {
         let id_matches = obj.get("id").and_then(Value::as_str) == Some(id);
         let direct = if id_matches {
-            serde_json::from_value::<Reference>(val.clone())
+            Reference::deserialize(val)
         } else {
             let mut with_id = obj.clone();
             with_id.insert("id".to_owned(), Value::String(id.to_owned()));
@@ -2217,7 +2225,7 @@ fn csl_json_value_to_reference_with_id(val: &Value, id: &str) -> Reference {
     }
 
     let normalized = normalize_csl_json_value(val, id);
-    if let Ok(refr) = serde_json::from_value::<Reference>(normalized.clone()) {
+    if let Ok(refr) = Reference::deserialize(&normalized) {
         return refr;
     }
 

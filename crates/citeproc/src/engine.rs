@@ -1019,13 +1019,27 @@ impl Engine {
         clusters: Vec<ClusterInput>,
         uncited: Option<&[String]>,
     ) -> Result<Vec<(String, u32, String)>, EngineError> {
+        self.rebuild_processor_state_with_bib(clusters, uncited, true)
+    }
+
+    /// Same as [`Engine::rebuild_processor_state`], allowing callers that will not emit a
+    /// bibliography (or will immediately build it explicitly) to skip eagerly refreshing the
+    /// bibliography diff baseline.
+    pub(crate) fn rebuild_processor_state_with_bib(
+        &mut self,
+        clusters: Vec<ClusterInput>,
+        uncited: Option<&[String]>,
+        refresh_bib: bool,
+    ) -> Result<Vec<(String, u32, String)>, EngineError> {
         let cids = self.load_clusters_batch(clusters, uncited)?;
 
-        // Single-shot compute of all clusters and refresh diff baselines for subsequent
+        // Single-shot compute of all clusters and optionally refresh diff baselines for subsequent
         // `process_citation_cluster` calls.
         self.processor.reset_last_clusters();
         let computed = self.processor.compute();
-        self.processor.refresh_bibliography_baseline();
+        if refresh_bib {
+            self.processor.refresh_bibliography_baseline();
+        }
         let computed_map: HashMap<citeproc_db::ClusterId, Arc<citeproc_io::SmartString>> =
             computed.into_iter().collect();
 

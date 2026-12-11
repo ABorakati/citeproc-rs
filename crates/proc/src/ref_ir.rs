@@ -5,11 +5,10 @@
 // Copyright © 2020 Corporation for Digital Scholarship
 
 use crate::disamb::names::RefNameIR;
-use crate::disamb::Nfa;
+use crate::disamb::SharedNfa;
 use crate::prelude::*;
 use citeproc_io::output::LocalizedQuotes;
 use csl::{Affixes, Formatting};
-use std::sync::Arc;
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -38,7 +37,7 @@ pub enum RefIR {
     ///
     /// The Nfa represents all the edge streams that a Names block can output for one of its
     /// variables.
-    Name(RefNameIR, Arc<Nfa>),
+    Name(RefNameIR, SharedNfa),
 
     /// A non-string EdgeData can be surrounded by a Seq with other strings to apply its
     /// formatting. This will use `OutputFormat::stack_preorder() / ::stack_postorder()`.
@@ -61,9 +60,7 @@ impl PartialEq for RefIR {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (RefIR::Edge(a), RefIR::Edge(b)) => a == b,
-            (RefIR::Name(na, a), RefIR::Name(nb, b)) => {
-                na == nb && (Arc::ptr_eq(a, b) || *a == *b)
-            }
+            (RefIR::Name(na, a), RefIR::Name(nb, b)) => na == nb && a == b,
             (RefIR::Seq(a), RefIR::Seq(b)) => a == b,
             _ => false,
         }

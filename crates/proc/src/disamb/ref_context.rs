@@ -7,14 +7,12 @@ use csl::{style::*, terms::*, variables::*, Features, Locale, Name as NameEl};
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::disamb::{FreeCond, RefFreeVars};
+use crate::disamb::names::RefNameIR;
+use crate::disamb::{FreeCond, RefFreeVars, SharedNfa};
 use crate::ref_ir::RefIR;
-use crate::{GroupVars, NamesInheritance};
+use crate::GroupVars;
 use fnv::{FnvHashMap, FnvHashSet};
 use smallvec::SmallVec;
-
-pub type RefNamesCache =
-    RefCell<FnvHashMap<(usize, Position, Formatting, bool), SmallVec<[(NamesInheritance, RefIR); 1]>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct MacroCacheKey {
@@ -55,6 +53,37 @@ impl RefMacroCache {
 /// Maximum number of `disambiguate="true"` increments explored per branch run.
 pub const MAX_DISAMB_COUNT: u32 = 8;
 
+/// Cache key for memoizing `Names::ref_ir` across the multiple `RunSpec` evaluations of a single
+/// reference (e.g. APA 7 evaluates 26 locator × year-suffix contexts where `author-short` is
+/// identical across all 26 runs).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NameNfaCacheKey {
+    pub names_ptr: usize,
+    pub position: Position,
+    pub stack: Formatting,
+    pub strip_periods: bool,
+    pub suppressed_vars: SmallVec<[NameVariable; 4]>,
+    pub names_inheritance: crate::NamesInheritance,
+}
+
+#[derive(Default)]
+pub struct NameNfaCache {
+    entries: Vec<(NameNfaCacheKey, Vec<(RefNameIR, SharedNfa)>)>,
+}
+
+impl NameNfaCache {
+    pub fn get(&self, key: &NameNfaCacheKey) -> Option<&[(RefNameIR, SharedNfa)]> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    pub fn insert(&mut self, key: NameNfaCacheKey, val: Vec<(RefNameIR, SharedNfa)>) {
+        self.entries.push((key, val));
+    }
+}
+
 #[derive(Clone)]
 pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub format: &'a O,
@@ -70,8 +99,14 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub names_delimiter: Option<SmartString>,
     pub name_el: Arc<NameEl>,
     pub disamb_count: u32,
-    pub names_cache: Option<&'a RefNamesCache>,
     pub(crate) macro_cache: Option<&'a RefMacroCache>,
+    /// Optional per-reference memo cache for `Names::ref_ir` across branch runs.
+    pub name_nfa_cache: Option<&'a RefCell<NameNfaCache>>,
+    /// When true (e.g. `make_identical_name_formatter`), skip building Name NFAs and emit a
+    /// minimal non-empty stub NFA while preserving `RefNameIR` metadata.
+    pub skip_name_nfa: bool,
+    /// Precomputed `style_uses_explicit_year_suffix(style)` from Salsa (`None` falls back to walk).
+    pub uses_explicit_year_suffix: Option<bool>,
 }
 
 impl From<FreeCond> for Position {
@@ -137,8 +172,10 @@ where
             names_delimiter: ctx.names_delimiter.clone(),
             name_el: ctx.name_citation.clone(),
             disamb_count: 0,
-            names_cache: None,
             macro_cache: None,
+            name_nfa_cache: None,
+            skip_name_nfa: false,
+            uses_explicit_year_suffix: ctx.uses_explicit_year_suffix,
         };
         ref_ctx.count_disambiguate_branches(CiteOrBib::Citation);
         ref_ctx
@@ -208,8 +245,10 @@ where
             names_delimiter,
             name_el,
             disamb_count: 0,
-            names_cache: None,
             macro_cache: None,
+            name_nfa_cache: None,
+            skip_name_nfa: false,
+            uses_explicit_year_suffix: None,
         };
         if count_disamb_branches {
             ctx.count_disambiguate_branches(location);

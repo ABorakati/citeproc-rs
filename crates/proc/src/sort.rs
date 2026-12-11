@@ -486,66 +486,68 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
         if let Some(ClusterMode::AuthorOnly) = db.cluster_mode(id) {
             number = ClusterNumber::OutsideFlow;
         }
-        // Order of operations: bib gets sorted first, so cites can be sorted by
-        // citation-number.
-        let sorted_refs_arc = db.sorted_refs();
-        let (_keys, citation_numbers_by_id) = &*sorted_refs_arc;
         let mut cites = db.cluster_cites(id);
         let style = db.style();
-        let max_cnum = citation_numbers_by_id.len() as u32;
-        if let Some(sort) = style.citation.sort.as_ref() {
-            let collator = make_collator(&sort_lang(db));
-            let getter = |cite_id: &CiteId| -> Option<BibNumber> {
-                let cite = cite_id.lookup(db);
-                let cnum = db.reference(cite.ref_id.clone()).map(|refr| {
-                    citation_numbers_by_id
-                        .get(&refr.id)
-                        .expect("every cited reference should appear in sorted_refs")
-                        .clone()
-                });
-                cnum
-            };
-            let mut keyed: Vec<(CiteId, Option<Demoting>)> = (*cites)
-                .iter()
-                .copied()
-                .map(|a| {
-                    let key = getter(&a).and_then(|a_cnum| {
-                        let demoting = with_cite_context(
-                            db,
-                            a,
-                            a_cnum.cited_only(),
-                            // not set because this is per-sort-key, which we will set in
-                            // ctx_sort_items
-                            None,
-                            true,
-                            // Year suffix not available in sorting routines. Is that right?
-                            None,
-                            |mut a_ctx| {
-                                ctx_sort_items(
-                                    db,
-                                    CiteOrBib::Citation,
-                                    &mut a_ctx,
-                                    a_cnum,
-                                    sort,
-                                    max_cnum,
-                                )
-                            },
-                        );
-                        log::debug!("sort items for {:?}: {:?}", a_cnum, demoting);
-                        demoting
+        if cites.len() > 1 {
+            if let Some(sort) = style.citation.sort.as_ref() {
+                // Order of operations: bib gets sorted first, so cites can be sorted by
+                // citation-number.
+                let sorted_refs_arc = db.sorted_refs();
+                let (_keys, citation_numbers_by_id) = &*sorted_refs_arc;
+                let max_cnum = citation_numbers_by_id.len() as u32;
+                let collator = make_collator(&sort_lang(db));
+                let getter = |cite_id: &CiteId| -> Option<BibNumber> {
+                    let cite = cite_id.lookup(db);
+                    let cnum = db.reference(cite.ref_id.clone()).map(|refr| {
+                        citation_numbers_by_id
+                            .get(&refr.id)
+                            .expect("every cited reference should appear in sorted_refs")
+                            .clone()
                     });
-                    (a, key)
-                })
-                .collect();
-            // Match citeproc-js `Comparifier.compareCompositeKeys` (registry.js:708-718):
-            // `compareCompositeKeys(a, b)` invokes `compareKeys(a[1], b[1])` where `a[1]` is the
-            // cite item object whose `.seq` is `undefined`. Equal citation sort keys therefore
-            // compare Equal, and stable sorting preserves citation input order.
-            keyed.sort_by(|(_, ka), (_, kb)| {
-                compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
-            });
-            let neu: Vec<CiteId> = keyed.into_iter().map(|(id, _)| id).collect();
-            cites = Arc::new(neu);
+                    cnum
+                };
+                let mut keyed: Vec<(CiteId, Option<Demoting>)> = (*cites)
+                    .iter()
+                    .copied()
+                    .map(|a| {
+                        let key = getter(&a).and_then(|a_cnum| {
+                            let demoting = with_cite_context(
+                                db,
+                                a,
+                                a_cnum.cited_only(),
+                                // not set because this is per-sort-key, which we will set in
+                                // ctx_sort_items
+                                None,
+                                true,
+                                // Year suffix not available in sorting routines. Is that right?
+                                None,
+                                |mut a_ctx| {
+                                    ctx_sort_items(
+                                        db,
+                                        CiteOrBib::Citation,
+                                        &mut a_ctx,
+                                        a_cnum,
+                                        sort,
+                                        max_cnum,
+                                    )
+                                },
+                            );
+                            log::debug!("sort items for {:?}: {:?}", a_cnum, demoting);
+                            demoting
+                        });
+                        (a, key)
+                    })
+                    .collect();
+                // Match citeproc-js `Comparifier.compareCompositeKeys` (registry.js:708-718):
+                // `compareCompositeKeys(a, b)` invokes `compareKeys(a[1], b[1])` where `a[1]` is the
+                // cite item object whose `.seq` is `undefined`. Equal citation sort keys therefore
+                // compare Equal, and stable sorting preserves citation input order.
+                keyed.sort_by(|(_, ka), (_, kb)| {
+                    compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
+                });
+                let neu: Vec<CiteId> = keyed.into_iter().map(|(id, _)| id).collect();
+                cites = Arc::new(neu);
+            }
         }
         ClusterData { id, number, cites }
     })
@@ -577,8 +579,8 @@ pub(crate) fn grouped_sort_cluster(
     let lang = sort_lang(db);
     let key_collator = make_collator(&lang);
     // citeproc-js `getSortCompare` (sort.js:9-13) uses `ignorePunctuation: true, numeric: true`
-    // for authorstring comparison (e.g. `disambiguate_ByCiteIncremental2`).
-    let author_collator = make_collator(&lang);
+    // for authorstring comparison (e.g. `disambiguate_ByCiteIncremental2`), identical to `key_collator`.
+    let author_collator = &key_collator;
     let plain_fmt = Markup::plain();
 
     let dir0 = sort.keys[0].direction;

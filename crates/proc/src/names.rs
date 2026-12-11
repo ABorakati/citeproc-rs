@@ -22,15 +22,17 @@ mod initials;
 mod tree;
 
 impl<B> DisambNameRatchet<B> {
+    #[allow(clippy::too_many_arguments)]
     fn for_person(
         db: &dyn IrDatabase,
+        style: &csl::Style,
+        advance_to_global: bool,
         var: NameVariable,
         value: PersonName,
         ref_id: &Atom,
         name_el: &NameEl,
         primary: bool,
         all_same_family_name: bool,
-        advance_to_global: bool,
     ) -> Self {
         let mut data = DisambNameData {
             var,
@@ -42,14 +44,13 @@ impl<B> DisambNameRatchet<B> {
         };
         let id = db.disamb_name(data.clone());
         // test disambiguate_AndreaEg2 decided that we shouldn't do this in RefIR mode.
-        //
         if advance_to_global {
             if let Some(global_pass) = db.disambiguated_person_name(id) {
                 data.apply_upto_pass(global_pass);
                 // optimise: should apply pass to the ratchet's iterator as well
             }
         }
-        let ratchet = PersonDisambNameRatchet::new(&db.style(), id, data);
+        let ratchet = PersonDisambNameRatchet::new(style, id, data);
         DisambNameRatchet::Person(ratchet)
     }
 }
@@ -80,13 +81,14 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
                 match value {
                     Name::Person(pn) => DisambNameRatchet::for_person(
                         db,
+                        style,
+                        advance_to_global,
                         var,
                         pn,
                         &refr.id,
                         &names_inheritance.name,
                         primary,
                         all_same_family_name,
-                        advance_to_global,
                     ),
                     Name::Literal {
                         literal,

@@ -107,9 +107,31 @@ fn is_nodecor_set(set: &DecorSet) -> bool {
     matches!(set.first(), Some(("@class", v)) if v == "nodecor")
 }
 
+fn has_pending_tags(blobs: &[Blob]) -> bool {
+    for blob in blobs {
+        if blob.decorations.iter().any(|d| {
+            matches!(
+                d,
+                Decor::Tag(_) | Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase
+            )
+        }) {
+            return true;
+        }
+        if let Content::Blobs(ref children) = blob.content {
+            if has_pending_tags(children) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Resolves the pending tags of every blob under `roots` against `layout`, the decorations
 /// around the whole render (`layout_decorations`). Pending `NoCase` levels are removed.
 pub fn resolve(roots: &mut Vec<Blob>, layout: &[Decor]) {
+    if !has_pending_tags(roots) {
+        return;
+    }
     let layout = pairs(layout);
     let mut out = Vec::with_capacity(roots.len());
     for mut root in roots.drain(..) {
