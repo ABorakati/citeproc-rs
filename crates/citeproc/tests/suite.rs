@@ -16,6 +16,9 @@ cfg_if! {
     } else if #[cfg(all(feature="test-allocator-dlmalloc", feature="dlmalloc"))] {
         #[global_allocator]
         static A: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+    } else if #[cfg(all(feature = "test-allocator-rusty-alloc", not(target_arch = "wasm32")))] {
+        #[global_allocator]
+        static A: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
     } else {
         use std::alloc::System;
         #[global_allocator]

@@ -22,6 +22,10 @@ use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Lang};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
 struct DirLocaleFetcher {
     locales_dir: PathBuf,
     cache: RwLock<HashMap<String, Option<String>>>,

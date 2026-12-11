@@ -10,6 +10,9 @@ cfg_if! {
         use jemallocator::Jemalloc;
         #[global_allocator]
         static A: Jemalloc = Jemalloc;
+    } else if #[cfg(not(target_arch = "wasm32"))] {
+        #[global_allocator]
+        static A: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
     } else {
         use std::alloc::System;
         #[global_allocator]

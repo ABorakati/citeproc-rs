@@ -14,9 +14,12 @@ name = "citeproc-parity"
 path = "src/main.rs"
 
 [dependencies]
-citeproc = { path = "../citeproc" }
+citeproc = { path = "../citeproc", features = ["parallel"] }
 citeproc-db = { path = "../db" }
 citeproc-io = { path = "../io" }
 csl = { path = "../csl", features = ["serde1"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusty_alloc-api = "2.7.1"
