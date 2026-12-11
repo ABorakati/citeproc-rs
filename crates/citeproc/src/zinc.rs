@@ -2428,7 +2428,7 @@ mod tests {
         let rtf = resp.rtf.unwrap();
         assert!(rtf.starts_with(ZINC_RTF_HEADER));
         assert!(rtf.contains("\\par\n"));
-        assert!(rtf.contains("{\\i New England Journal of Medicine}"));
+        assert!(rtf.contains("{\\i{}New England Journal of Medicine}"));
         assert!(rtf.ends_with('}'));
 
         // Citation mode
@@ -2442,7 +2442,7 @@ mod tests {
         let cite_raw = zinc_format_json(&cite_req.to_string()).unwrap();
         let cite_resp: ZincFormatResponse = serde_json::from_str(&cite_raw).unwrap();
         assert_eq!(cite_resp.text.as_deref(), Some("(Smith & Jones, 2020)"));
-        assert_eq!(cite_resp.html.as_deref(), Some("(Smith &amp; Jones, 2020)"));
+        assert_eq!(cite_resp.html.as_deref(), Some("(Smith &#38; Jones, 2020)"));
         assert!(cite_resp.rtf.is_some());
     }
 
@@ -2587,7 +2587,7 @@ mod tests {
         assert!(snap.error.is_none());
         assert_eq!(snap.citations_html.len(), 2);
         assert_eq!(snap.citations_plain.len(), 2);
-        assert_eq!(snap.citations_html[0], "(see Smith &amp; Jones, 2020 for details)");
+        assert_eq!(snap.citations_html[0], "(see Smith &#38; Jones, 2020 for details)");
         assert_eq!(snap.citations_plain[0], "(see Smith & Jones, 2020 for details)");
         assert_eq!(snap.citations_plain[1], "(2019)");
         assert!(snap.bibliography_html.contains("<i>New England Journal of Medicine</i>"));
