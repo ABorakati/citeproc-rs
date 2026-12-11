@@ -96,9 +96,15 @@ pub trait IrDatabase:
     /// [`disamb_group_flagged`], memoized so incremental edits and parallel pre-warming avoid
     /// recomputing unchanged references.
     fn ambiguity_key_for(&self, ref_id: Atom) -> Option<Arc<(SmartString, String)>>;
+    /// True when at least two references participate in disambiguation. Salsa backdating prevents
+    /// adding/removing a reference in an already-populated document from invalidating every cite.
+    fn has_multiple_disamb_participants(&self) -> bool;
     /// References that `citeproc-js` registers with `disambig.disambiguate` set, because a group
     /// of items sharing an ambiguity key reached `disExtraText`. See [`disamb_group_flagged`].
     fn disamb_group_flagged(&self) -> Arc<fnv::FnvHashSet<Atom>>;
+    /// Per-reference wrapper over [`disamb_group_flagged`] so adding/editing one colliding ref
+    /// does not invalidate `ir_fully_disambiguated` for unaffected references.
+    fn ref_is_disamb_group_flagged(&self, ref_id: Atom) -> bool;
     /// Map from each cited `ref_id` to its first `CiteId` in document order (single O(N) pass).
     fn first_cite_by_ref(&self) -> Arc<FnvHashMap<Atom, CiteId>>;
     /// Per-reference first `CiteId` wrapper so Salsa backdating isolates edits to other refs.
@@ -157,12 +163,26 @@ pub trait IrDatabase:
     /// For all refs, for all name configurations, for each name, produce one DisambNameData.
     fn all_person_names(&self) -> Arc<Vec<DisambNameData>>;
 
+    /// Per-`(NameEl, PersonName, primary)` rendered disambiguation variants, memoized so editing
+    /// one author or adding one reference reuses N-1 cached name renderings in O(1).
+    #[salsa::invoke(crate::disamb::names::rendered_name_variants)]
+    fn rendered_name_variants(
+        &self,
+        el: csl::Name,
+        person: citeproc_io::PersonName,
+        primary: bool,
+    ) -> Arc<SmallVec<[EdgeData; 3]>>;
+
+    /// Compact global name disambiguation table keyed by `(NameEl, PersonName, primary)`.
+    #[salsa::invoke(crate::disamb::names::global_name_disamb_passes)]
+    fn global_name_disamb_passes(&self) -> Arc<crate::disamb::names::GlobalNameDisamb>;
+
     /// The *Data indexed here are ratcheted as far as was required to do global name
     /// disambiguation.
     #[salsa::invoke(crate::disamb::names::disambiguated_person_names)]
     fn disambiguated_person_names(&self) -> Arc<FnvHashMap<DisambName, NameDisambPass>>;
 
-    /// Per-name lookup wrapper over [`disambiguated_person_names`] so editing one author only
+    /// Per-name lookup wrapper over [`global_name_disamb_passes`] so editing one author only
     /// invalidates cites/bib entries whose own global disambiguation pass actually changed.
     fn disambiguated_person_name(&self, id: DisambName) -> Option<NameDisambPass>;
 
@@ -446,7 +466,16 @@ fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
 }
 
 fn disambiguated_person_name(db: &dyn IrDatabase, id: DisambName) -> Option<NameDisambPass> {
-    db.disambiguated_person_names().get(&id).copied()
+    let data = id.lookup(db);
+    db.global_name_disamb_passes().get(&data)
+}
+
+fn has_multiple_disamb_participants(db: &dyn IrDatabase) -> bool {
+    db.disamb_participants().len() > 1
+}
+
+fn ref_is_disamb_group_flagged(db: &dyn IrDatabase, ref_id: Atom) -> bool {
+    db.disamb_group_flagged().contains(&ref_id)
 }
 
 use crate::disamb::{compute_style_direct_deps, create_dfa, create_direct_ref_nfa};
@@ -1092,8 +1121,7 @@ fn is_unambiguous(
     self_id: &Atom,
     cite_ctx: Option<&CiteContext<'_, Markup>>,
 ) -> bool {
-    let participants = db.disamb_participants();
-    if participants.len() <= 1 {
+    if !db.has_multiple_disamb_participants() {
         return true;
     }
     let fmt = db.get_formatter();
@@ -2064,7 +2092,7 @@ impl IrGenCow {
         {
             return;
         }
-        let group_flagged = db.disamb_group_flagged().contains(&ctx.reference.id);
+        let group_flagged = db.ref_is_disamb_group_flagged(ctx.reference.id.clone());
         if self.disambiguation_finished && !group_flagged {
             return;
         }

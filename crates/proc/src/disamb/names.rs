@@ -694,6 +694,11 @@ fn add_expanded_edges_to_graph(
 pub(crate) type MatchKey = (Atom, NameVariable, bool);
 
 impl DisambNameData {
+    /// Key for [`rendered_name_variants`].
+    pub fn variant_key(&self) -> (NameEl, PersonName, bool) {
+        (self.el.clone(), self.value.clone(), self.primary)
+    }
+
     /// fullstyles_APA.txt
     /// The bool means 'is_primary'
     pub(crate) fn family_match_key(&self) -> Option<MatchKey> {
@@ -760,38 +765,99 @@ impl NameVariantMatcher {
     }
 }
 
-/// Performs 'global name disambiguation'
-pub fn disambiguated_person_names(
+/// Compact global name disambiguation result indexed by `(NameEl, PersonName, primary)` (with
+/// an optional override map only when `all_same_family_name` applies). Avoids interning every
+/// `(ref_id, var, NameEl, PersonName)` occurrence through Salsa's global `disamb_name` lock.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GlobalNameDisamb {
+    pub by_name: FnvHashMap<(NameEl, PersonName, bool), NameDisambPass>,
+    pub same_family_overrides: FnvHashMap<(Atom, NameVariable, NameEl, PersonName), NameDisambPass>,
+}
+
+impl GlobalNameDisamb {
+    pub fn get(&self, data: &DisambNameData) -> Option<NameDisambPass> {
+        if data.primary && data.all_same_family_name {
+            self.same_family_overrides
+                .get(&(
+                    data.ref_id.clone(),
+                    data.var,
+                    data.el.clone(),
+                    data.value.clone(),
+                ))
+                .copied()
+        } else {
+            self.by_name
+                .get(&(data.el.clone(), data.value.clone(), data.primary))
+                .copied()
+        }
+    }
+}
+
+/// Memoized variant edges for one unique `(NameEl, PersonName, primary)` configuration under
+/// the current style's `givenname-disambiguation-rule`.
+pub fn rendered_name_variants(
     db: &dyn IrDatabase,
-) -> Arc<FnvHashMap<DisambName, NameDisambPass>> {
+    el: NameEl,
+    person: PersonName,
+    primary: bool,
+) -> Arc<SmallVec<[EdgeData; 3]>> {
+    let style = db.style();
+    let rule = style.citation.givenname_disambiguation_rule;
+    let fmt = db.get_formatter();
+    let name_part_space = crate::names::name_part_space(&db.default_lang());
+    let mut tmp = DisambNameData {
+        ref_id: Atom::from(""),
+        var: NameVariable::Author,
+        el,
+        value: person,
+        primary,
+        all_same_family_name: false,
+    };
+    let mut es = SmallVec::new();
+    es.push(tmp.single_name_edge_with(
+        &fmt,
+        &style,
+        name_part_space,
+        Formatting::default(),
+    ));
+    for pass in tmp.disamb_iter(rule) {
+        tmp.apply_upto_pass(pass);
+        es.push(tmp.single_name_edge_with(
+            &fmt,
+            &style,
+            name_part_space,
+            Formatting::default(),
+        ));
+    }
+    Arc::new(es)
+}
+
+/// Performs global name disambiguation without cloning all `DisambNameData` into one flat `Vec`
+/// and without interning every occurrence into Salsa's `disamb_name` table.
+pub fn global_name_disamb_passes(db: &dyn IrDatabase) -> Arc<GlobalNameDisamb> {
     let style = db.style();
     let rule = style.citation.givenname_disambiguation_rule;
     let dagn = style.citation.disambiguate_add_givenname;
 
     if !dagn || rule == GNDR::ByCite {
-        return Arc::new(Default::default());
+        return Arc::new(GlobalNameDisamb::default());
     }
 
-    let dns = db.all_person_names();
-    let fmt = db.get_formatter();
-    let name_part_space = crate::names::name_part_space(&db.default_lang());
-    let mut results = FnvHashMap::default();
+    let participants = db.disamb_participants();
+    let per_ref_lists: Vec<Arc<Vec<DisambNameData>>> = participants
+        .iter()
+        .map(|ref_id| db.ref_person_names(ref_id.clone()))
+        .collect();
 
-    // Group `DisambNameData` by rendering configuration (`NameEl`) so that a person
-    // appearing under multiple distinct `<name>` configurations in the style (e.g.
-    // `form="short" initialize="true"` vs `form="short" initialize="false"` in Chicago 18th)
-    // never collides with another configuration. Within each configuration, only distinct
-    // `PersonName` values can collide with each other (a person never collides with themself
-    // across references or positions).
     let mut groups: FnvHashMap<&NameEl, Vec<&DisambNameData>> = FnvHashMap::default();
-    for dn in dns.iter() {
-        groups.entry(&dn.el).or_default().push(dn);
+    for list in &per_ref_lists {
+        for dn in list.iter() {
+            groups.entry(&dn.el).or_default().push(dn);
+        }
     }
 
     let group_list: Vec<Vec<&DisambNameData>> = groups.into_values().collect();
 
-    // Precompute variant edges for every unique `(group_idx, PersonName, primary)` across all
-    // `NameEl` groups in one lock-free pass (parallelized via Rayon on native targets when large).
     let mut unique_work: Vec<&DisambNameData> = Vec::new();
     let mut group_key_maps: Vec<FnvHashMap<(&PersonName, bool), usize>> =
         Vec::with_capacity(group_list.len());
@@ -807,43 +873,14 @@ pub fn disambiguated_person_names(
         group_key_maps.push(map);
     }
 
-    let render_variants = |dn: &&DisambNameData| -> SmallVec<[EdgeData; 3]> {
-        let mut tmp = (*dn).clone();
-        let mut es = SmallVec::new();
-        es.push(tmp.single_name_edge_with(
-            &fmt,
-            &style,
-            name_part_space,
-            Formatting::default(),
-        ));
-        for pass in tmp.disamb_iter(rule) {
-            tmp.apply_upto_pass(pass);
-            es.push(tmp.single_name_edge_with(
-                &fmt,
-                &style,
-                name_part_space,
-                Formatting::default(),
-            ));
-        }
-        es
-    };
+    let all_rendered: Vec<Arc<SmallVec<[EdgeData; 3]>>> = unique_work
+        .iter()
+        .map(|dn| db.rendered_name_variants(dn.el.clone(), dn.value.clone(), dn.primary))
+        .collect();
 
-    #[cfg(feature = "rayon")]
-    let all_rendered: Vec<SmallVec<[EdgeData; 3]>> = if unique_work.len() >= 64 {
-        use rayon::prelude::*;
-        unique_work.par_iter().map(render_variants).collect()
-    } else {
-        unique_work.iter().map(render_variants).collect()
-    };
-
-    #[cfg(not(feature = "rayon"))]
-    let all_rendered: Vec<SmallVec<[EdgeData; 3]>> =
-        unique_work.iter().map(render_variants).collect();
+    let mut out = GlobalNameDisamb::default();
 
     for (group_dns, key_map) in group_list.into_iter().zip(group_key_maps.into_iter()) {
-        // Count total occurrences per `(EdgeData)` and per `(EdgeData, &PersonName)` directly from
-        // deduplicated `work_id` multiplicities: O(unique_persons) instead of O(N^2) bucket scans,
-        // with zero `NameVariantMatcher` or edge-vector clones.
         let mut work_counts: FnvHashMap<usize, (usize, &PersonName)> =
             FnvHashMap::with_capacity_and_hasher(key_map.len(), Default::default());
         for &dn in &group_dns {
@@ -868,8 +905,6 @@ pub fn disambiguated_person_names(
             }
         }
 
-        // Only build the secondary-name exclusion map if at least one item in this group has
-        // `primary && all_same_family_name` (rare: e.g. `fullstyles_APA.txt`).
         let has_same_family_primary = group_dns
             .iter()
             .any(|dn| dn.primary && dn.all_same_family_name);
@@ -887,9 +922,6 @@ pub fn disambiguated_person_names(
             }
         }
 
-        // Compute `best_pass` ONCE per unique `work_id` for the common case (`!all_same_family_name`).
-        let mut best_pass_for_work: FnvHashMap<usize, NameDisambPass> =
-            FnvHashMap::with_capacity_and_hasher(work_counts.len(), Default::default());
         for (&work_id, &(_, person)) in &work_counts {
             let orig = unique_work[work_id];
             let edges = &all_rendered[work_id];
@@ -913,13 +945,17 @@ pub fn disambiguated_person_names(
                 }
             }
             if best_pass > NameDisambPass::Initial {
-                best_pass_for_work.insert(work_id, best_pass);
+                out.by_name
+                    .insert((orig.el.clone(), orig.value.clone(), orig.primary), best_pass);
             }
         }
 
-        for &orig in &group_dns {
-            let work_id = key_map[&(&orig.value, orig.primary)];
-            let best_pass = if orig.primary && orig.all_same_family_name {
+        if has_same_family_primary {
+            for &orig in &group_dns {
+                if !(orig.primary && orig.all_same_family_name) {
+                    continue;
+                }
+                let work_id = key_map[&(&orig.value, orig.primary)];
                 let edges = &all_rendered[work_id];
                 let secondaries = secondary_by_ref_var.get(&(&orig.ref_id, orig.var));
                 let clash_count = |edge: &EdgeData| -> usize {
@@ -953,14 +989,38 @@ pub fn disambiguated_person_names(
                         }
                     }
                 }
-                best
-            } else {
-                best_pass_for_work
-                    .get(&work_id)
-                    .copied()
-                    .unwrap_or(NameDisambPass::Initial)
-            };
-            if best_pass > NameDisambPass::Initial {
+                if best > NameDisambPass::Initial {
+                    out.same_family_overrides.insert(
+                        (
+                            orig.ref_id.clone(),
+                            orig.var,
+                            orig.el.clone(),
+                            orig.value.clone(),
+                        ),
+                        best,
+                    );
+                }
+            }
+        }
+    }
+
+    Arc::new(out)
+}
+
+/// Performs 'global name disambiguation'
+pub fn disambiguated_person_names(
+    db: &dyn IrDatabase,
+) -> Arc<FnvHashMap<DisambName, NameDisambPass>> {
+    let global = db.global_name_disamb_passes();
+    if global.by_name.is_empty() && global.same_family_overrides.is_empty() {
+        return Arc::new(Default::default());
+    }
+    let participants = db.disamb_participants();
+    let mut results = FnvHashMap::default();
+    for ref_id in participants.iter() {
+        let per_ref = db.ref_person_names(ref_id.clone());
+        for orig in per_ref.iter() {
+            if let Some(best_pass) = global.get(orig) {
                 let dn_id = db.disamb_name(orig.clone());
                 results.insert(dn_id, best_pass);
             }

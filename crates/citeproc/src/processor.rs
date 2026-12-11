@@ -25,6 +25,7 @@ use indexmap::set::IndexSet;
 use salsa::{Database, Durability, SweepStrategy};
 #[cfg(feature = "rayon")]
 use salsa::{ParallelDatabase, Snapshot};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, RwLock};
 
@@ -73,6 +74,10 @@ pub struct Processor {
     last_clusters: Arc<Mutex<FnvHashMap<ClusterId, Arc<SmartString>>>>,
     interner: Arc<RwLock<Interner>>,
     preview_cluster_id: ClusterId,
+    /// Counts compute/batched_updates calls since the last Salsa GC sweep so single interactive
+    /// edits do not pay a full O(cache_size) sweep on every keystroke while keeping stale entries
+    /// strictly bounded.
+    edits_since_sweep: Arc<AtomicU32>,
 }
 
 impl Database for Processor {}
@@ -89,6 +94,7 @@ impl ParallelDatabase for Processor {
             last_clusters: self.last_clusters.clone(),
             interner: self.interner.clone(),
             preview_cluster_id: self.preview_cluster_id,
+            edits_since_sweep: self.edits_since_sweep.clone(),
         })
     }
 }
@@ -170,6 +176,7 @@ impl Processor {
             // This uses DefaultBackend, which is
             interner: Arc::new(RwLock::new(interner)),
             preview_cluster_id,
+            edits_since_sweep: Arc::new(AtomicU32::new(0)),
         };
         citeproc_db::safe_default(&mut db);
         citeproc_proc::safe_default(&mut db);
@@ -292,9 +299,37 @@ impl Processor {
         #[cfg(feature = "rayon")]
         let clusters = {
             use rayon::prelude::*;
-            // Pre-warm global name disambiguation (internally parallelized), per-reference
-            // bibliography sort keys, and per-cluster sort queries in parallel.
-            let _ = self.disambiguated_person_names();
+            // On cold builds, pre-warm unique person-name variants in parallel before global
+            // name disambiguation; on warm edits, 99.9% of variants are already Salsa-cached.
+            let is_cold = self.last_clusters.lock().unwrap().is_empty();
+            if is_cold {
+                let style = self.style();
+                let rule = style.citation.givenname_disambiguation_rule;
+                if style.citation.disambiguate_add_givenname
+                    && rule != csl::GivenNameDisambiguationRule::ByCite
+                {
+                    let participants = self.disamb_participants();
+                    if participants.len() >= 32 {
+                        let mut seen = FnvHashSet::default();
+                        let mut work = Vec::new();
+                        for ref_id in participants.iter() {
+                            let per_ref = self.ref_person_names(ref_id.clone());
+                            for dn in per_ref.iter() {
+                                let key = dn.variant_key();
+                                if seen.insert(key.clone()) {
+                                    work.push(key);
+                                }
+                            }
+                        }
+                        if work.len() >= 64 {
+                            work.par_iter().for_each_with(self.snap(), |snap, (el, person, primary)| {
+                                let _ = snap.0.rendered_name_variants(el.clone(), person.clone(), *primary);
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = self.global_name_disamb_passes();
             if !self.bibliography_no_sort() && !self.style_bib_sort_uses_citation_number() {
                 let participants = self.disamb_participants();
                 if participants.len() >= 32 {
@@ -419,19 +454,29 @@ impl Processor {
         result
     }
 
+    const SWEEP_INTERVAL: u32 = 16;
+
+    fn maybe_sweep(&self) {
+        let n = self.edits_since_sweep.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= Self::SWEEP_INTERVAL {
+            self.edits_since_sweep.store(0, Ordering::Relaxed);
+            self.sweep_all(SweepStrategy::discard_outdated());
+        }
+    }
+
     pub fn compute(&self) -> Vec<(ClusterId, Arc<SmartString>)> {
         let result = self.compute_inner();
-        // Run salsa GC.
-        self.sweep_all(SweepStrategy::discard_outdated());
+        self.maybe_sweep();
         result
     }
 
     pub fn batched_updates(&self) -> UpdateSummary {
         let delta = self.compute_inner();
         let bibliography = self.save_and_diff_bibliography();
-        // Run salsa GC *after* bibliography queries have been verified in this revision so
-        // incremental edits do not evict and rebuild all N bibliography entries before reading them.
-        self.sweep_all(SweepStrategy::discard_outdated());
+        // Run salsa GC periodically *after* bibliography queries have been verified in this
+        // revision so incremental edits do not evict and rebuild all N bibliography entries or
+        // walk the entire Salsa memo table on every single interactive edit.
+        self.maybe_sweep();
         UpdateSummary {
             clusters: delta,
             bibliography,
@@ -441,7 +486,7 @@ impl Processor {
     pub fn batched_updates_str(&self) -> string_id::UpdateSummary {
         let delta = self.compute_inner();
         let bibliography = self.save_and_diff_bibliography();
-        self.sweep_all(SweepStrategy::discard_outdated());
+        self.maybe_sweep();
         let mut delta_str = Vec::with_capacity(delta.len());
         let interner = self.interner.read().unwrap();
         for (cid, neu) in delta {
@@ -461,6 +506,7 @@ impl Processor {
 
     pub fn clear_references(&mut self) {
         self.set_all_keys_with_durability(Arc::new(IndexSet::new()), Durability::MEDIUM);
+        self.edits_since_sweep.store(Self::SWEEP_INTERVAL, Ordering::Relaxed);
     }
 
     /// Gives you an interned cluster id to work with. Use this to insert cites, call
@@ -511,6 +557,7 @@ impl Processor {
             self.set_reference_input_with_durability(r.id.clone(), Arc::new(r), Durability::MEDIUM);
         }
         self.set_all_keys_with_durability(Arc::new(keys), Durability::MEDIUM);
+        self.edits_since_sweep.store(Self::SWEEP_INTERVAL, Ordering::Relaxed);
     }
 
     pub fn extend_references(&mut self, refs: Vec<Reference>) {
