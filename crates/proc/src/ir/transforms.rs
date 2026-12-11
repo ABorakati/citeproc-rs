@@ -1078,6 +1078,54 @@ pub fn subsequent_author_substitute<O: OutputFormat>(
     false
 }
 
+/// Read-only check matching [`subsequent_author_substitute_node`] so callers can avoid
+/// cloning an `Arc<IrGen>` (and its entire `IrArena`) on the ~98% of entries where
+/// `subsequent-author-substitute` does not trigger.
+pub fn subsequent_author_substitute_matches<O: OutputFormat<Output = SmartString>>(
+    fmt: &O,
+    previous_tree: IrTreeRef<'_, O>,
+    current_tree: IrTreeRef<'_, O>,
+    sas_rule: SasRule,
+) -> bool {
+    let (Some(prev_node), Some(cur_node)) = (previous_tree.get_node(), current_tree.get_node())
+    else {
+        return false;
+    };
+    if let (IR::Name(prev_nir), IR::Name(cur_nir)) = (&prev_node.get().0, &cur_node.get().0) {
+        let include_et_al = matches!(sas_rule, SasRule::CompleteAll | SasRule::CompleteEach);
+        let pre_tokens = prev_nir.iter_bib_rendered_names(fmt);
+        let pre_reduced = pre_tokens
+            .iter()
+            .map(|tok| ReducedNameToken::from_token(tok, &prev_nir.disamb_names))
+            .filter(|x| x.relevant(include_et_al));
+        let cur_tokens = cur_nir.iter_bib_rendered_names(fmt);
+        let cur_reduced = cur_tokens
+            .iter()
+            .map(|tok| ReducedNameToken::from_token(tok, &cur_nir.disamb_names))
+            .filter(|x| x.relevant(include_et_al));
+        return match sas_rule {
+            SasRule::CompleteAll | SasRule::CompleteEach => Iterator::eq(pre_reduced, cur_reduced),
+            SasRule::PartialEach | SasRule::PartialFirst => pre_reduced
+                .zip(cur_reduced)
+                .next()
+                .map_or(false, |(p, c)| p == c),
+        };
+    }
+
+    let prev_str = previous_tree
+        .flatten(fmt, None)
+        .map(|b| fmt.output(b, false))
+        .unwrap_or_default();
+    if prev_str.is_empty() {
+        return false;
+    }
+    let cur_str = current_tree
+        .flatten(fmt, None)
+        .map(|b| fmt.output(b, false))
+        .unwrap_or_default();
+    prev_str == cur_str
+}
+
 /// Apply `subsequent-author-substitute` when either the previous or current leading
 /// author block may be an `IR::Substitute` (e.g. substituted `title` or `container-title`
 /// in `name_SubsequentAuthorSubstituteSingleField` and `name_SubstitutePartialEach`).

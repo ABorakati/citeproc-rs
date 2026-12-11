@@ -89,9 +89,20 @@ pub trait IrDatabase:
     fn ir_gen2_add_given_name(&self, key: CiteId) -> Arc<IrGen>;
     fn ir_gen2_matching_refs(&self, id: CiteId) -> Arc<Vec<Atom>>;
     fn year_suffixes(&self) -> Arc<FnvHashMap<Atom, u32>>;
+    /// Per-reference ambiguity key `(rendered_text, name_block_counts)` used by
+    /// [`disamb_group_flagged`], memoized so incremental edits and parallel pre-warming avoid
+    /// recomputing unchanged references.
+    fn ambiguity_key_for(&self, ref_id: Atom) -> Option<Arc<(SmartString, String)>>;
     /// References that `citeproc-js` registers with `disambig.disambiguate` set, because a group
     /// of items sharing an ambiguity key reached `disExtraText`. See [`disamb_group_flagged`].
     fn disamb_group_flagged(&self) -> Arc<fnv::FnvHashSet<Atom>>;
+    /// Map from each cited `ref_id` to its first `CiteId` in document order (single O(N) pass).
+    fn first_cite_by_ref(&self) -> Arc<FnvHashMap<Atom, CiteId>>;
+    /// Per-reference first `CiteId` wrapper so Salsa backdating isolates edits to other refs.
+    fn first_cite_for_ref(&self, ref_id: Atom) -> Option<CiteId>;
+    /// Whether the reference's first cite (or bibliography ghost cite) triggered
+    /// `disambiguate="true"`. Salsa backdating keeps `bib_item_gen0` cached when unchanged.
+    fn ref_used_disambiguate_true(&self, ref_id: Atom) -> bool;
     fn year_suffix_for(&self, ref_id: Atom) -> Option<u32>;
     fn ir_fully_disambiguated(&self, key: CiteId) -> Arc<IrGen>;
     fn built_cluster(&self, key: ClusterId) -> Arc<MarkupOutput>;
@@ -103,11 +114,21 @@ pub trait IrDatabase:
     /// Memoized per-reference formatted bibliography entry `(output, offset, trailing_spaces)`
     /// for styles without `subsequent-author-substitute`, enabling O(1) incremental updates.
     fn bib_item_rendered(&self, ref_id: Atom) -> Option<(Arc<MarkupOutput>, usize, usize)>;
+    /// Memoized per-reference formatted bibliography entry for styles with
+    /// `subsequent-author-substitute`, keyed by `(ref_id, prev_ref_id)`. Falls back to
+    /// `bib_item_rendered(ref_id)` without cloning `IrGen` when SAS does not match.
+    fn bib_item_rendered_sas(
+        &self,
+        ref_id: Atom,
+        prev_ref_id: Option<Atom>,
+    ) -> Option<(Arc<MarkupOutput>, usize, usize)>;
     /// Per-reference bibliography number (derived from `sorted_refs`) so adding/removing a
     /// reference only invalidates bibliography entries whose number actually changed.
     fn ref_bib_number_for(&self, ref_id: Atom) -> Option<u32>;
     /// True if `<bibliography>` layout (or any macro reachable from it) reads `citation-number`.
     fn style_bib_uses_citation_number(&self) -> bool;
+    /// True if `<citation>` layout (or any macro reachable from it) reads `citation-number`.
+    fn style_cite_uses_citation_number(&self) -> bool;
     fn bib_item(&self, ref_id: Atom) -> Arc<MarkupOutput>;
     fn get_bibliography_map(&self) -> Arc<FnvHashMap<Atom, Arc<MarkupOutput>>>;
     /// The offset (the length of the left margin, as `citeproc-js` counts it) of each entry in
@@ -569,12 +590,17 @@ fn year_suffixes(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, u32>> {
 /// adds it only for scan renders of by-cite styles), as a string. Also returns the number of
 /// names of every `<names>` block evaluated (`CSL.getMaxVals`, JS:12991-13007), which
 /// `CSL.Disambiguation.prototype.initVars` (JS:24345-24432) sorts a group by.
-fn ambiguity_key(db: &dyn IrDatabase, ref_id: &Atom) -> Option<(SmartString, String)> {
+fn ambiguity_key_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<(SmartString, String)>> {
     let style = db.style();
     let locale = db.default_locale();
     let refr = db.reference(ref_id.clone())?;
-    let cite = db.ghost_cite(ref_id.clone());
+    let cite = db.ghost_cite(ref_id);
     let ghost_id = db.cite(CiteData::BibliographyGhost { cite: cite.clone() });
+    let bib_number = if db.style_cite_uses_citation_number() {
+        db.bib_number(ghost_id).map(|x| x.get())
+    } else {
+        None
+    };
     let (names_delimiter, name_el) = db.name_info_citation();
     let ctx = CiteContext {
         reference: &refr,
@@ -585,7 +611,7 @@ fn ambiguity_key(db: &dyn IrDatabase, ref_id: &Atom) -> Option<(SmartString, Str
         disamb_pass: None,
         style: &style,
         locale: &locale,
-        bib_number: db.bib_number(ghost_id).map(|x| x.get()),
+        bib_number,
         in_bibliography: false,
         names_delimiter,
         name_citation: name_el,
@@ -611,7 +637,7 @@ fn ambiguity_key(db: &dyn IrDatabase, ref_id: &Atom) -> Option<(SmartString, Str
             _ => None,
         })
         .collect();
-    Some((text, counts.join(",")))
+    Some(Arc::new((text, counts.join(","))))
 }
 
 /// The references `citeproc-js` registers with `disambig.disambiguate` set, which makes
@@ -651,14 +677,19 @@ fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<fnv::FnvHashSet<Atom>> {
         || (style.citation.disambiguate_add_givenname
             && style.citation.givenname_disambiguation_rule == GNDR::ByCite);
 
-    let mut groups: Vec<(SmartString, Vec<(String, Atom)>)> = Vec::new();
+    let mut group_idx: FnvHashMap<SmartString, usize> = FnvHashMap::default();
+    let mut groups: Vec<Vec<(String, Atom)>> = Vec::new();
     for ref_id in db.disamb_participants().iter() {
-        let Some((key, names)) = ambiguity_key(db, ref_id) else {
+        let Some(ak) = db.ambiguity_key_for(ref_id.clone()) else {
             continue;
         };
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, members)) => members.push((names, ref_id.clone())),
-            None => groups.push((key, vec![(names, ref_id.clone())])),
+        let (ref key, ref names) = *ak;
+        if let Some(&idx) = group_idx.get(key) {
+            groups[idx].push((names.clone(), ref_id.clone()));
+        } else {
+            let idx = groups.len();
+            group_idx.insert(key.clone(), idx);
+            groups.push(vec![(names.clone(), ref_id.clone())]);
         }
     }
 
@@ -667,7 +698,7 @@ fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<fnv::FnvHashSet<Atom>> {
         let ghost_id = db.cite(CiteData::BibliographyGhost { cite });
         db.ir_gen2_matching_refs(ghost_id)
     };
-    for (_, mut members) in groups {
+    for mut members in groups {
         if members.len() < 2 {
             continue;
         }
@@ -1156,7 +1187,8 @@ fn make_identical_name_formatter<'a>(
     if cite_ctx.names_delimiter == names_delimiter
         && (Arc::ptr_eq(&cite_ctx.name_citation, &name_el) || *cite_ctx.name_citation == *name_el)
     {
-        let key = DirectNfaKey::from_cite_context(ref_id, cite_ctx);
+        let (deps, _) = db.style_direct_deps();
+        let key = deps.canonicalize_key(DirectNfaKey::from_cite_context(ref_id, cite_ctx));
         return db.identical_name_formatter(key, index).map(|nir| (*nir).clone());
     }
     let refr = db.reference(ref_id)?;
@@ -1176,6 +1208,7 @@ fn identical_name_formatter(
     let locale = db.default_locale();
     let fmt = db.get_formatter();
     let (names_delimiter, name_el) = db.name_info_citation();
+    let has_disamb_cond = db.style_has_disambiguate_cond();
     let ref_ctx = RefContext::from_parts_with_disamb_flag(
         &fmt,
         &style,
@@ -1190,7 +1223,7 @@ fn identical_name_formatter(
         names_delimiter,
         name_el,
         CiteOrBib::Citation,
-        true,
+        has_disamb_cond,
     );
     nth_name_block(db, &ref_ctx, index).map(Arc::new)
 }
@@ -2468,7 +2501,7 @@ fn ref_bib_number_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
     sorted_refs_arc.1.get(&ref_id).map(|bn| bn.get())
 }
 
-fn style_bib_uses_citation_number(db: &dyn IrDatabase) -> bool {
+fn elements_use_citation_number(style: &csl::Style, els: &[csl::Element]) -> bool {
     use csl::{
         AnyVariable, Choose, Cond, Conditions, Element, IfThen, NumberVariable, StandardVariable,
         Style, TextElement, TextSource,
@@ -2538,12 +2571,21 @@ fn style_bib_uses_citation_number(db: &dyn IrDatabase) -> bool {
         false
     }
 
+    let mut visited = FnvHashSet::default();
+    walk(style, els, &mut visited)
+}
+
+fn style_bib_uses_citation_number(db: &dyn IrDatabase) -> bool {
     let style = db.style();
     let Some(bib) = style.bibliography.as_ref() else {
         return false;
     };
-    let mut visited = FnvHashSet::default();
-    walk(&style, &bib.layout.elements, &mut visited)
+    elements_use_citation_number(&style, &bib.layout.elements)
+}
+
+fn style_cite_uses_citation_number(db: &dyn IrDatabase) -> bool {
+    let style = db.style();
+    elements_use_citation_number(&style, &style.citation.layout.elements)
 }
 
 fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
@@ -2564,6 +2606,67 @@ fn bib_item_rendered(db: &dyn IrDatabase, ref_id: Atom) -> Option<(Arc<MarkupOut
     let gen0 = db.bib_item_gen0(ref_id)?;
     let fmt = db.get_formatter();
     let style = db.style();
+    let piq = get_piq(db);
+    let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), style.bibliography.as_ref())
+        .unwrap_or_else(|| fmt.plain(""));
+    let (string, offset, spaces) = fmt.output_bib_entry(flat, piq);
+    if string.is_empty() {
+        None
+    } else {
+        Some((Arc::new(string), offset, spaces))
+    }
+}
+
+fn bib_item_rendered_sas(
+    db: &dyn IrDatabase,
+    ref_id: Atom,
+    prev_ref_id: Option<Atom>,
+) -> Option<(Arc<MarkupOutput>, usize, usize)> {
+    let style = db.style();
+    let sas = style.bibliography.as_ref().and_then(|bib| {
+        bib.subsequent_author_substitute
+            .as_ref()
+            .map(|x| (x.as_ref(), bib.subsequent_author_substitute_rule))
+    });
+    let Some((sas_str, sas_rule)) = sas else {
+        return db.bib_item_rendered(ref_id);
+    };
+    let Some(prev_id) = prev_ref_id else {
+        return db.bib_item_rendered(ref_id);
+    };
+    let mut gen0 = db.bib_item_gen0(ref_id.clone())?;
+    let Some(current_name_block) = gen0.tree_ref().first_names_or_substitute_block() else {
+        return db.bib_item_rendered(ref_id);
+    };
+    let Some(prev_gen0) = db.bib_item_gen0(prev_id) else {
+        return db.bib_item_rendered(ref_id);
+    };
+    let Some(prev_block) = prev_gen0.tree_ref().first_names_or_substitute_block() else {
+        return db.bib_item_rendered(ref_id);
+    };
+
+    let fmt = db.get_formatter();
+    if !transforms::subsequent_author_substitute_matches(
+        &fmt,
+        prev_gen0.tree_ref().with_node(prev_block),
+        gen0.tree_ref().with_node(current_name_block),
+        sas_rule,
+    ) {
+        return db.bib_item_rendered(ref_id);
+    }
+
+    let mutated = Arc::make_mut(&mut gen0);
+    let did = transforms::subsequent_author_substitute_node(
+        &fmt,
+        prev_gen0.tree_ref().with_node(prev_block),
+        current_name_block,
+        &mut mutated.tree.arena,
+        sas_str,
+        sas_rule,
+    );
+    if did {
+        mutated.tree_mut().recompute_group_vars();
+    }
     let piq = get_piq(db);
     let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), style.bibliography.as_ref())
         .unwrap_or_else(|| fmt.plain(""));
@@ -2639,7 +2742,7 @@ fn bib_item_gen0_acontextual(
         None,
         |bib, mut ctx| {
             if db.style_has_disambiguate_cond()
-                && first_cite_used_disambiguate_true(db, ref_id.clone())
+                && db.ref_used_disambiguate_true(ref_id.clone())
             {
                 ctx.disamb_pass = Some(DisambPass::Conditionals);
             }
@@ -2723,17 +2826,27 @@ fn bib_item_gen0_acontextual(
     )
 }
 
+fn first_cite_by_ref(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, CiteId>> {
+    let all_cites = db.all_cite_ids();
+    let mut map =
+        FnvHashMap::with_capacity_and_hasher(all_cites.len(), fnv::FnvBuildHasher::default());
+    for &cite_id in all_cites.iter() {
+        let cite = cite_id.lookup(db);
+        map.entry(cite.ref_id.clone()).or_insert(cite_id);
+    }
+    Arc::new(map)
+}
+
+fn first_cite_for_ref(db: &dyn IrDatabase, ref_id: Atom) -> Option<CiteId> {
+    db.first_cite_by_ref().get(&ref_id).copied()
+}
+
 /// citeproc-js (`@disambiguate="true"`, JS:15822-15825) reads the registry's per-item
 /// `disambig.disambiguate` in the bibliography, which exists for uncited items too:
 /// an item without a real cite uses its bibliography ghost cite.
-fn first_cite_used_disambiguate_true(db: &dyn IrDatabase, ref_id: Atom) -> bool {
-    let all_cites = db.all_cite_ids();
-    let first = all_cites.iter().find(|cite_id| {
-        let cite = cite_id.lookup(db);
-        cite.ref_id == ref_id
-    });
-    let id = match first {
-        Some(&id) => id,
+fn ref_used_disambiguate_true(db: &dyn IrDatabase, ref_id: Atom) -> bool {
+    let id = match db.first_cite_for_ref(ref_id.clone()) {
+        Some(id) => id,
         None => {
             let cite = db.ghost_cite(ref_id);
             db.cite(CiteData::BibliographyGhost { cite })
@@ -2757,20 +2870,18 @@ fn get_bibliography_trailing(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>
 fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
     let style = db.style();
     let sorted_refs = db.sorted_refs();
-    let sas = style.bibliography.as_ref().and_then(|bib| {
-        bib.subsequent_author_substitute
-            .as_ref()
-            .map(|x| (x.as_ref(), bib.subsequent_author_substitute_rule))
-    });
+    let has_sas = style
+        .bibliography
+        .as_ref()
+        .and_then(|bib| bib.subsequent_author_substitute.as_ref())
+        .is_some();
 
-    // When `subsequent-author-substitute` is not enabled (the common case: APA, Vancouver, Nature,
-    // etc.), read per-reference memoized `bib_item_rendered` so incremental edits only re-format
-    // entries whose inputs actually changed instead of all N entries.
-    if sas.is_none() {
-        let n = sorted_refs.0.len();
-        let mut m = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
-        let mut offsets = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
-        let mut trailing = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+    let n = sorted_refs.0.len();
+    let mut m = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+    let mut offsets = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+    let mut trailing = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+
+    if !has_sas {
         for key in sorted_refs.0.iter() {
             if let Some((string, offset, spaces)) = db.bib_item_rendered(key.clone()) {
                 m.insert(key.clone(), string);
@@ -2778,80 +2889,26 @@ fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
                 trailing.insert(key.clone(), spaces);
             }
         }
-        return RenderedBibliography {
-            entries: Arc::new(m),
-            offsets: Arc::new(offsets),
-            trailing: Arc::new(trailing),
-        };
-    }
-
-    let fmt = db.get_formatter();
-    let piq = get_piq(db);
-
-    // Collect prepared IR trees (applying subsequent-author-substitute sequentially).
-    let mut prepared: Vec<(Atom, Arc<IrGen>)> = Vec::with_capacity(sorted_refs.0.len());
-    let mut prev: Option<(NodeId, Arc<IrGen>)> = None;
-    for key in sorted_refs.0.iter() {
-        // TODO: put Nones in there so they can be updated
-        if let Some(mut gen0) = db.bib_item_gen0(key.clone()) {
-            if let Some((sas_str, sas_rule)) = sas {
-                // Preserve the unmutated IR for subsequent-author-substitute comparison so 3+
-                // consecutive substituted non-name entries all match the original text.
-                let unmutated_gen0 = Arc::clone(&gen0);
-                let current = gen0.tree_ref().first_names_or_substitute_block();
-                if let (Some((prev_block, prev_gen)), Some(current_name_block)) =
-                    (prev.as_ref(), current)
-                {
-                    let mutated = Arc::make_mut(&mut gen0);
-                    let did = transforms::subsequent_author_substitute_node(
-                        &fmt,
-                        prev_gen.tree_ref().with_node(*prev_block),
-                        current_name_block,
-                        &mut mutated.tree.arena,
-                        sas_str,
-                        sas_rule,
-                    );
-                    if did {
-                        mutated.tree_mut().recompute_group_vars();
-                    }
-                }
-                prev = current.map(|cur| (cur, unmutated_gen0));
-            }
-            prepared.push((key.clone(), gen0));
-        }
-    }
-
-    let bib_ref = style.bibliography.as_ref();
-    let format_entry = |(key, gen0): (Atom, Arc<IrGen>)| {
-        let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), bib_ref)
-            .unwrap_or_else(|| fmt.plain(""));
-        let (string, offset, spaces) = fmt.output_bib_entry(flat, piq);
-        (key, string, offset, spaces)
-    };
-
-    #[cfg(feature = "rayon")]
-    let formatted: Vec<(Atom, MarkupOutput, usize, usize)> = if prepared.len() >= 32 {
-        use rayon::prelude::*;
-        prepared.into_par_iter().map(format_entry).collect()
     } else {
-        prepared.into_iter().map(format_entry).collect()
-    };
-
-    #[cfg(not(feature = "rayon"))]
-    let formatted: Vec<(Atom, MarkupOutput, usize, usize)> =
-        prepared.into_iter().map(format_entry).collect();
-
-    let n = formatted.len();
-    let mut m = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
-    let mut offsets = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
-    let mut trailing = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
-    for (key, string, offset, spaces) in formatted {
-        if !string.is_empty() {
-            m.insert(key.clone(), Arc::new(string));
-            offsets.insert(key.clone(), offset);
-            trailing.insert(key, spaces);
+        // Track the immediately preceding reference whose `bib_item_gen0` exists (matching
+        // the sequential SAS pass, where missing/empty `bib_item_gen0` entries are skipped
+        // without resetting `prev`, while non-empty entries without a name block reset `prev`
+        // inside `bib_item_rendered_sas`).
+        let mut prev_key: Option<Atom> = None;
+        for key in sorted_refs.0.iter() {
+            if db.bib_item_gen0(key.clone()).is_some() {
+                if let Some((string, offset, spaces)) =
+                    db.bib_item_rendered_sas(key.clone(), prev_key.clone())
+                {
+                    m.insert(key.clone(), string);
+                    offsets.insert(key.clone(), offset);
+                    trailing.insert(key.clone(), spaces);
+                }
+                prev_key = Some(key.clone());
+            }
         }
     }
+
     RenderedBibliography {
         entries: Arc::new(m),
         offsets: Arc::new(offsets),

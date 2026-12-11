@@ -353,6 +353,60 @@ impl Disambiguation<Markup> for Element {
                     let child_stack = text
                         .formatting
                         .map_or(stack, |mine| stack.override_with(mine));
+
+                    let cache_key = ctx.macro_cache.and_then(|mc| {
+                        if !state.name_override.is_plain() || state.is_strip_periods() {
+                            return None;
+                        }
+                        let fv = mc.macro_free_vars(ctx.position, name)?;
+                        if fv.uses_disambiguate || fv.has_cycle {
+                            return None;
+                        }
+                        let loc_key = if fv.uses_locator || fv.tested_locators != 0 {
+                            Some((
+                                ctx.locator_type,
+                                fv.uses_locator_is_numeric && ctx.locator_is_numeric,
+                                fv.uses_locator_is_multiple && ctx.locator_is_multiple,
+                            ))
+                        } else {
+                            None
+                        };
+                        Some((
+                            mc,
+                            super::ref_context::MacroCacheKey {
+                                text_ptr: text as *const TextElement as usize,
+                                position: ctx.position,
+                                child_stack,
+                                names_seen: state.names_seen,
+                                loc_key,
+                                frnn_key: fv.uses_frnn && ctx.has_frnn,
+                                ys_key: fv.uses_year_suffix && ctx.year_suffix,
+                            },
+                        ))
+                    });
+
+                    if let Some((mc, key)) = cache_key {
+                        let entries = mc.entries.borrow();
+                        if let Some(bucket) = entries.get(&key) {
+                            if let Some(hit) = bucket
+                                .iter()
+                                .find(|e| e.suppressed_before == *state.suppressed_set())
+                            {
+                                if !hit.added_suppressed.is_empty() {
+                                    state.extend_suppressed(&hit.added_suppressed);
+                                }
+                                state.names_seen = hit.names_seen_after;
+                                return (hit.ir.clone(), hit.gv);
+                            }
+                        }
+                    }
+
+                    let suppressed_before = if cache_key.is_some() {
+                        Some(state.suppressed_set().clone())
+                    } else {
+                        None
+                    };
+
                     if !state.push_macro(name) {
                         return (RefIR::Edge(None), GroupVars::Plain);
                     }
@@ -372,6 +426,28 @@ impl Disambiguation<Markup> for Element {
                         }),
                     );
                     state.pop_macro(name);
+
+                    if let (Some((mc, key)), Some(sup_before)) = (cache_key, suppressed_before) {
+                        let added_suppressed = if state.suppressed_set().len() == sup_before.len() {
+                            smallvec::SmallVec::new()
+                        } else {
+                            state
+                                .suppressed_set()
+                                .difference(&sup_before)
+                                .copied()
+                                .collect()
+                        };
+                        mc.entries.borrow_mut().entry(key).or_default().push(
+                            super::ref_context::MacroCacheEntry {
+                                suppressed_before: sup_before,
+                                added_suppressed,
+                                names_seen_after: state.names_seen,
+                                ir: seq.clone(),
+                                gv: group_vars,
+                            },
+                        );
+                    }
+
                     (seq, group_vars)
                 }
             },

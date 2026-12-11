@@ -7,14 +7,50 @@ use csl::{style::*, terms::*, variables::*, Features, Locale, Name as NameEl};
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::disamb::FreeCond;
+use crate::disamb::{FreeCond, RefFreeVars};
 use crate::ref_ir::RefIR;
-use crate::NamesInheritance;
-use fnv::FnvHashMap;
+use crate::{GroupVars, NamesInheritance};
+use fnv::{FnvHashMap, FnvHashSet};
 use smallvec::SmallVec;
 
 pub type RefNamesCache =
     RefCell<FnvHashMap<(usize, Position, Formatting, bool), SmallVec<[(NamesInheritance, RefIR); 1]>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MacroCacheKey {
+    pub text_ptr: usize,
+    pub position: Position,
+    pub child_stack: Formatting,
+    pub names_seen: bool,
+    pub loc_key: Option<(Option<LocatorType>, bool, bool)>,
+    pub frnn_key: bool,
+    pub ys_key: bool,
+}
+
+pub(crate) struct MacroCacheEntry {
+    pub suppressed_before: FnvHashSet<AnyVariable>,
+    pub added_suppressed: SmallVec<[AnyVariable; 2]>,
+    pub names_seen_after: bool,
+    pub ir: RefIR,
+    pub gv: GroupVars,
+}
+
+/// Per-reference memoization table for `<text macro="..."/>` evaluations during
+/// `create_ref_ir_pruned`, masking out dynamic context dimensions that a macro's
+/// statically-pruned `RefFreeVars` proves it never observes.
+pub(crate) struct RefMacroCache {
+    pub pos_macro_fvs: Vec<(Position, FnvHashMap<SmartString, RefFreeVars>)>,
+    pub entries: RefCell<FnvHashMap<MacroCacheKey, SmallVec<[MacroCacheEntry; 1]>>>,
+}
+
+impl RefMacroCache {
+    pub(crate) fn macro_free_vars(&self, pos: Position, name: &SmartString) -> Option<RefFreeVars> {
+        self.pos_macro_fvs
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .and_then(|(_, map)| map.get(name).copied())
+    }
+}
 
 /// Maximum number of `disambiguate="true"` increments explored per branch run.
 pub const MAX_DISAMB_COUNT: u32 = 8;
@@ -35,6 +71,7 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub name_el: Arc<NameEl>,
     pub disamb_count: u32,
     pub names_cache: Option<&'a RefNamesCache>,
+    pub(crate) macro_cache: Option<&'a RefMacroCache>,
 }
 
 impl From<FreeCond> for Position {
@@ -101,6 +138,7 @@ where
             name_el: ctx.name_citation.clone(),
             disamb_count: 0,
             names_cache: None,
+            macro_cache: None,
         };
         ref_ctx.count_disambiguate_branches(CiteOrBib::Citation);
         ref_ctx
@@ -171,6 +209,7 @@ where
             name_el,
             disamb_count: 0,
             names_cache: None,
+            macro_cache: None,
         };
         if count_disamb_branches {
             ctx.count_disambiguate_branches(location);

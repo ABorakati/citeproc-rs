@@ -384,19 +384,21 @@ fn locator_bit(lt: LocatorType) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RefFreeVars {
-    pos_first: bool,
-    pos_subsequent: bool,
-    pos_ibid: bool,
-    pos_ibid_with_locator: bool,
-    pos_near_note: bool,
-    pos_far_note: bool,
-    uses_locator: bool,
-    uses_locator_is_numeric: bool,
-    uses_locator_is_multiple: bool,
-    tested_locators: u64,
-    uses_frnn: bool,
-    uses_year_suffix: bool,
+pub(crate) struct RefFreeVars {
+    pub(crate) pos_first: bool,
+    pub(crate) pos_subsequent: bool,
+    pub(crate) pos_ibid: bool,
+    pub(crate) pos_ibid_with_locator: bool,
+    pub(crate) pos_near_note: bool,
+    pub(crate) pos_far_note: bool,
+    pub(crate) uses_locator: bool,
+    pub(crate) uses_locator_is_numeric: bool,
+    pub(crate) uses_locator_is_multiple: bool,
+    pub(crate) tested_locators: u64,
+    pub(crate) uses_frnn: bool,
+    pub(crate) uses_year_suffix: bool,
+    pub(crate) uses_disambiguate: bool,
+    pub(crate) has_cycle: bool,
 }
 
 impl RefFreeVars {
@@ -413,6 +415,8 @@ impl RefFreeVars {
         self.tested_locators |= other.tested_locators;
         self.uses_frnn |= other.uses_frnn;
         self.uses_year_suffix |= other.uses_year_suffix;
+        self.uses_disambiguate |= other.uses_disambiguate;
+        self.has_cycle |= other.has_cycle;
     }
 
     fn record_position(&mut self, p: Position) {
@@ -481,7 +485,10 @@ impl<'a> RefFreeVarsWalker<'a> {
                 dyn_vars.tested_locators |= locator_bit(*lt);
                 Tri::Dynamic
             }
-            Cond::Disambiguate(_) => Tri::Dynamic,
+            Cond::Disambiguate(_) => {
+                dyn_vars.uses_disambiguate = true;
+                Tri::Dynamic
+            }
             Cond::Variable(AnyVariable::Number(NumberVariable::Locator)) => {
                 dyn_vars.uses_locator = true;
                 Tri::Dynamic
@@ -637,7 +644,16 @@ impl<'a> RefFreeVarsWalker<'a> {
         }
         let tri = Self::combine_tri(&cs.match_type, tris.into_iter());
         match tri {
-            Tri::Known(_) => (tri, RefFreeVars::default()),
+            // `eval_conditions` increments `disamb_count` whenever a `<if>`/`<else-if>`
+            // syntactically contains `disambiguate="..."`, even when another condition
+            // short-circuits the branch to `Known(false)`. Preserve `uses_disambiguate`.
+            Tri::Known(_) => (
+                tri,
+                RefFreeVars {
+                    uses_disambiguate: dyn_vars.uses_disambiguate,
+                    ..Default::default()
+                },
+            ),
             Tri::Dynamic => (Tri::Dynamic, dyn_vars),
         }
     }
@@ -645,9 +661,11 @@ impl<'a> RefFreeVarsWalker<'a> {
     fn eval_conditions_partial(&self, conds: &Conditions) -> (Tri, RefFreeVars) {
         let Conditions(match_type, cond_sets) = conds;
         let mut dyn_vars = RefFreeVars::default();
+        let mut any_disamb = false;
         let mut tris = Vec::with_capacity(cond_sets.len());
         for cs in cond_sets {
             let (t, dv) = self.eval_condset_partial(cs);
+            any_disamb |= dv.uses_disambiguate;
             if t == Tri::Dynamic {
                 dyn_vars.merge(dv);
             }
@@ -655,8 +673,17 @@ impl<'a> RefFreeVarsWalker<'a> {
         }
         let tri = Self::combine_tri(match_type, tris.into_iter());
         match tri {
-            Tri::Known(_) => (tri, RefFreeVars::default()),
-            Tri::Dynamic => (Tri::Dynamic, dyn_vars),
+            Tri::Known(_) => (
+                tri,
+                RefFreeVars {
+                    uses_disambiguate: any_disamb,
+                    ..Default::default()
+                },
+            ),
+            Tri::Dynamic => {
+                dyn_vars.uses_disambiguate |= any_disamb;
+                (Tri::Dynamic, dyn_vars)
+            }
         }
     }
 
@@ -678,11 +705,15 @@ impl<'a> RefFreeVarsWalker<'a> {
                     let (tri, dyn_vars) = self.eval_conditions_partial(conds);
                     match tri {
                         Tri::Known(false) => {
-                            // Statically unreachable for this reference (and fixed position)
+                            // Statically unreachable body, but `eval_ifthen_ref` still evaluates
+                            // this branch's conditions and bumps `disamb_count` if it tests
+                            // `disambiguate="..."`.
+                            acc.uses_disambiguate |= dyn_vars.uses_disambiguate;
                             continue;
                         }
                         Tri::Known(true) => {
                             // Statically always taken; remaining else-if/else are unreachable
+                            acc.uses_disambiguate |= dyn_vars.uses_disambiguate;
                             acc.merge(self.walk_elements(body));
                             return acc;
                         }
@@ -701,7 +732,10 @@ impl<'a> RefFreeVarsWalker<'a> {
                         return cached;
                     }
                     if self.active_macros.iter().any(|m| m == name) {
-                        return RefFreeVars::default();
+                        return RefFreeVars {
+                            has_cycle: true,
+                            ..Default::default()
+                        };
                     }
                     let Some(macro_elements) = self.checker.style.macros.get(name) else {
                         return RefFreeVars::default();
@@ -1280,6 +1314,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         name_el: name_el.clone(),
         disamb_count: 0,
         names_cache: None,
+        macro_cache: None,
     };
 
     // Stage 1: discover which citation positions are actually reachable for this reference.
@@ -1318,15 +1353,19 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     //           first locator for `IbidWithLocator*`) so no position (e.g. `Position::Subsequent`)
     //           is ever starved by locator permutations on `Position::First`.
     //   Tier 2: all remaining locator / numeric / multiple / frnn / year-suffix permutations.
-    type RunSpec = (Position, Option<LocatorType>, bool, bool, bool, bool);
+    type RunSpec = (Position, Option<LocatorType>, bool, bool, bool, bool, bool);
     let mut tier1_specs: Vec<RunSpec> = Vec::new();
     let mut tier2_specs: Vec<RunSpec> = Vec::new();
+    let mut pos_macro_fvs: Vec<(Position, FnvHashMap<SmartString, RefFreeVars>)> =
+        Vec::with_capacity(positions.len());
 
     for &pos in &positions {
-        let vars = {
+        let (vars, macro_fvs) = {
             let mut walker = RefFreeVarsWalker::new(&static_ctx, Some(pos));
-            walker.walk_elements(&style.citation.layout.elements)
+            let vars = walker.walk_elements(&style.citation.layout.elements);
+            (vars, walker.macro_cache)
         };
+        pos_macro_fvs.push((pos, macro_fvs));
 
         let mut locators: Vec<Option<LocatorType>> = Vec::new();
         if !matches!(
@@ -1388,7 +1427,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                     };
                     for &loc_num in loc_num_opts {
                         for &loc_mult in loc_mult_opts {
-                            let spec = (pos, loc, loc_num, loc_mult, frnn, ys);
+                            let spec = (pos, loc, loc_num, loc_mult, frnn, ys, vars.uses_disambiguate);
                             if loc == primary_loc
                                 && frnn == primary_frnn
                                 && !loc_num
@@ -1415,8 +1454,12 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     let mut raw_evals = 0usize;
 
     let names_cache: ref_context::RefNamesCache = std::cell::RefCell::new(FnvHashMap::default());
+    let macro_cache = ref_context::RefMacroCache {
+        pos_macro_fvs,
+        entries: std::cell::RefCell::new(FnvHashMap::default()),
+    };
 
-    'specs: for (pos, loc, loc_num, loc_mult, has_frnn, ys) in
+    'specs: for (pos, loc, loc_num, loc_mult, has_frnn, ys, pos_uses_disamb) in
         tier1_specs.into_iter().chain(tier2_specs.into_iter())
     {
         if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {
@@ -1438,9 +1481,10 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             names_delimiter.clone(),
             name_el.clone(),
             CiteOrBib::Citation,
-            has_disamb_cond,
+            has_disamb_cond && pos_uses_disamb,
         );
         ctx.names_cache = Some(&names_cache);
+        ctx.macro_cache = Some(&macro_cache);
         let count = ctx.disamb_count;
         for c in 0..=count {
             if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {

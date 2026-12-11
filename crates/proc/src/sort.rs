@@ -153,6 +153,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
     // first, compute refs in the order that they are cited.
     // stable sorting will cause this to be the final tiebreaker.
     let all = db.all_keys();
+    let cited_keys_ordered = db.cited_keys_ordered();
     let cited_keys = db.cited_keys();
     let disamb_participants = db.disamb_participants();
     let mut preordered = Vec::with_capacity(all.len());
@@ -219,7 +220,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
         }
         }
     }
-    for id in cited_keys.iter() {
+    for id in cited_keys_ordered.iter() {
         if !citation_numbers.contains_key(id) {
             preordered.push(id.clone());
             citation_numbers.insert(id.clone(), BibNumber::Cited(i as u32));

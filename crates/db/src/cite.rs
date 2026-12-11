@@ -55,6 +55,14 @@ pub trait CiteDatabase: LocaleDatabase + StyleDatabase {
     /// Filters out keys not in the library
     fn cited_keys(&self) -> Arc<IndexSet<Atom>>;
 
+    /// Cited reference IDs in first-appearance document order.
+    ///
+    /// Unlike `IndexSet<Atom>` (whose `PartialEq` is order-insensitive, causing Salsa to
+    /// backdate `cited_keys` when an existing reference is newly cited earlier in the document),
+    /// `Vec<Atom>` has order-sensitive equality so appearance-order numeric styles renumber
+    /// accurately on incremental edits.
+    fn cited_keys_ordered(&self) -> Arc<Vec<Atom>>;
+
     /// Equal to `all.intersection(cited U uncited)`
     /// Also represents "the refs that will be in the bibliography if we generate one"
     fn disamb_participants(&self) -> Arc<IndexSet<Atom>>;
@@ -144,14 +152,20 @@ impl Default for Uncited {
 }
 
 fn cited_keys(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
+    let ordered = db.cited_keys_ordered();
+    Arc::new(ordered.iter().cloned().collect())
+}
+
+fn cited_keys_ordered(db: &dyn CiteDatabase) -> Arc<Vec<Atom>> {
     let all = db.all_keys();
-    let mut keys = IndexSet::new();
     let all_cite_ids = db.all_cite_ids();
+    let mut seen = fnv::FnvHashSet::default();
+    let mut keys = Vec::new();
     for &id in all_cite_ids.iter() {
         let ref_id = &id.lookup(db).ref_id;
         // make sure there are no keys we wouldn't recognise
-        if all.contains(ref_id) {
-            keys.insert(ref_id.clone());
+        if all.contains(ref_id) && seen.insert(ref_id.clone()) {
+            keys.push(ref_id.clone());
         }
     }
     Arc::new(keys)

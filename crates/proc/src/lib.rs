@@ -436,6 +436,13 @@ impl NameOverrider {
     pub(crate) fn leave_sequence(&mut self, saved_guard: bool) {
         self.substitute_guard = saved_guard;
     }
+
+    pub(crate) fn is_plain(&self) -> bool {
+        !self.in_substitute
+            && self.name_override.is_none()
+            && !self.direct_in_substitute
+            && !self.substitute_guard
+    }
 }
 
 impl IrState {
@@ -513,6 +520,18 @@ impl IrState {
 
     pub fn is_suppressed_date(&self, var: DateVariable) -> bool {
         self.suppressed.contains(&AnyVariable::Date(var))
+    }
+
+    pub(crate) fn is_strip_periods(&self) -> bool {
+        self.strip_periods_depth > 0
+    }
+
+    pub(crate) fn suppressed_set(&self) -> &FnvHashSet<AnyVariable> {
+        &self.suppressed
+    }
+
+    pub(crate) fn extend_suppressed(&mut self, vars: &[AnyVariable]) {
+        self.suppressed.extend(vars.iter().copied());
     }
 }
 

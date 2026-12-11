@@ -359,6 +359,21 @@ impl Processor {
             }
             let _ = self.year_suffixes();
 
+            // Pre-warm per-reference ambiguity keys in parallel before `disamb_group_flagged()`
+            // for styles with `<if disambiguate="true">` and no year-suffix disambiguation
+            // (Chicago Note-Bib, OSCOLA, MLA, Bluebook, etc.).
+            if self.style_has_disambiguate_cond()
+                && !self.style().citation.disambiguate_add_year_suffix
+                && participants.len() >= 32
+            {
+                let keys: Vec<Atom> = participants.iter().cloned().collect();
+                keys.par_iter()
+                    .for_each_with(self.snap(), |snap, key| {
+                        let _ = snap.0.ambiguity_key_for(key.clone());
+                    });
+            }
+            let _ = self.disamb_group_flagged();
+
             // Render clusters in parallel without holding `last_clusters` inside the parallel loop.
             let built_all: Vec<(ClusterId, Arc<SmartString>)> = if clusters.len() >= 16 {
                 clusters
@@ -490,24 +505,31 @@ impl Processor {
 
     pub fn extend_references(&mut self, refs: Vec<Reference>) {
         let keys = self.all_keys();
-        let mut keys = IndexSet::clone(&keys);
+        let mut new_keys: Option<IndexSet<Atom>> = None;
         for r in refs {
-            keys.insert(r.id.clone());
-            self.set_reference_input_with_durability(r.id.clone(), Arc::new(r), Durability::MEDIUM);
+            let id = r.id.clone();
+            if !keys.contains(&id) {
+                new_keys
+                    .get_or_insert_with(|| IndexSet::clone(&keys))
+                    .insert(id.clone());
+            }
+            self.set_reference_input_with_durability(id, Arc::new(r), Durability::MEDIUM);
         }
-        self.set_all_keys_with_durability(Arc::new(keys), Durability::MEDIUM);
+        if let Some(updated) = new_keys {
+            self.set_all_keys_with_durability(Arc::new(updated), Durability::MEDIUM);
+        }
     }
 
     pub fn insert_reference(&mut self, refr: Reference) {
         let keys = self.all_keys();
-        let mut keys = IndexSet::clone(&keys);
-        keys.insert(refr.id.clone());
-        self.set_reference_input_with_durability(
-            refr.id.clone(),
-            Arc::new(refr),
-            Durability::MEDIUM,
-        );
-        self.set_all_keys_with_durability(Arc::new(keys), Durability::MEDIUM);
+        let id = refr.id.clone();
+        let needs_key = !keys.contains(&id);
+        self.set_reference_input_with_durability(id.clone(), Arc::new(refr), Durability::MEDIUM);
+        if needs_key {
+            let mut updated = IndexSet::clone(&keys);
+            updated.insert(id);
+            self.set_all_keys_with_durability(Arc::new(updated), Durability::MEDIUM);
+        }
     }
 
     pub fn remove_reference(&mut self, id: Atom) {
@@ -745,6 +767,19 @@ impl Processor {
                     .par_iter()
                     .for_each_with(self.snap(), |snap, key| {
                         let _ = snap.0.bib_item_gen0(key.clone());
+                    });
+                let mut pairs: Vec<(Atom, Option<Atom>)> = Vec::with_capacity(sorted_refs.0.len());
+                let mut prev_key: Option<Atom> = None;
+                for key in sorted_refs.0.iter() {
+                    if self.bib_item_gen0(key.clone()).is_some() {
+                        pairs.push((key.clone(), prev_key.clone()));
+                        prev_key = Some(key.clone());
+                    }
+                }
+                pairs
+                    .par_iter()
+                    .for_each_with(self.snap(), |snap, (key, prev)| {
+                        let _ = snap.0.bib_item_rendered_sas(key.clone(), prev.clone());
                     });
             } else {
                 sorted_refs
