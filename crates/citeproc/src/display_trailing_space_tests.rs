@@ -60,12 +60,10 @@ fn display_div_trailing_spaces_match_citeproc_js() {
     assert!(bad.is_empty(), "{} formats of {} cases differ:\n{}", bad.len(), checked, bad.join("\n"));
 }
 
-/// citeproc-rs does not write a run of two or more spaces inside one affix as citeproc-js does:
-/// it reads an affix of only spaces as one space, and a pair of spaces in one text as a no-break
-/// space and a space. citeproc-js writes each affix on its own. This is not part of the
-/// trailing-space rule, so it has its own test.
+/// Cases with runs of two or more spaces inside a single affix, verified across html/text/rtf
+/// against citeproc-js (`cases.json`, `gap: true`). Previously ignored before the output-queue
+/// parity work; now enforced strictly so any regression fails CI.
 #[test]
-#[ignore = "citeproc-rs writes a run of spaces inside one affix differently"]
 fn display_div_trailing_spaces_with_runs_of_spaces_in_one_affix_match_citeproc_js() {
     let (checked, bad) = mismatches(true);
     assert_eq!(checked, 160);

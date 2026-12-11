@@ -1444,17 +1444,78 @@ mod tests {
 
     #[test]
     fn bundled_locale_fetcher_resolves_and_never_panics() {
+        use csl::{DateForm, MiscTerm, SimpleTermSelector, TermFormExtended};
+
         let fetcher = BundledLocaleFetcher::new();
         let en = fetcher.fetch_string(&Lang::en_us()).unwrap();
         assert!(en.is_some());
-        assert!(Locale::parse(en.as_deref().unwrap()).is_ok());
+        let en_locale = Locale::parse(en.as_deref().unwrap()).expect("en-US locale must parse");
+        assert_eq!(en_locale.lang, Some(Lang::en_us()));
+        assert_eq!(
+            en_locale
+                .simple_terms
+                .get(&SimpleTermSelector::Misc(MiscTerm::And, TermFormExtended::Long))
+                .map(|t| t.singular()),
+            Some("and")
+        );
+        assert_eq!(
+            en_locale
+                .simple_terms
+                .get(&SimpleTermSelector::Misc(MiscTerm::EtAl, TermFormExtended::Long))
+                .map(|t| t.singular()),
+            Some("et al.")
+        );
+        assert!(
+            en_locale
+                .dates
+                .get(&DateForm::Text)
+                .map_or(false, |d| !d.date_parts.is_empty()),
+            "en-US locale must define a text date format"
+        );
+        assert!(
+            en_locale
+                .dates
+                .get(&DateForm::Numeric)
+                .map_or(false, |d| !d.date_parts.is_empty()),
+            "en-US locale must define a numeric date format"
+        );
 
         let de = Lang::from_str("de-DE").unwrap();
         let de_xml = fetcher.fetch_string(&de).unwrap();
         #[cfg(feature = "bundled-locales")]
         {
             assert!(de_xml.is_some());
-            assert!(Locale::parse(de_xml.as_deref().unwrap()).is_ok());
+            let de_locale =
+                Locale::parse(de_xml.as_deref().unwrap()).expect("de-DE locale must parse");
+            assert_eq!(de_locale.lang, Some(de.clone()));
+            assert_eq!(
+                de_locale
+                    .simple_terms
+                    .get(&SimpleTermSelector::Misc(MiscTerm::And, TermFormExtended::Long))
+                    .map(|t| t.singular()),
+                Some("und")
+            );
+            assert_eq!(
+                de_locale
+                    .simple_terms
+                    .get(&SimpleTermSelector::Misc(MiscTerm::Ibid, TermFormExtended::Long))
+                    .map(|t| t.singular()),
+                Some("ebd.")
+            );
+            assert!(
+                de_locale
+                    .dates
+                    .get(&DateForm::Text)
+                    .map_or(false, |d| !d.date_parts.is_empty()),
+                "de-DE locale must define a text date format"
+            );
+            assert!(
+                de_locale
+                    .dates
+                    .get(&DateForm::Numeric)
+                    .map_or(false, |d| !d.date_parts.is_empty()),
+                "de-DE locale must define a numeric date format"
+            );
         }
         #[cfg(not(feature = "bundled-locales"))]
         {

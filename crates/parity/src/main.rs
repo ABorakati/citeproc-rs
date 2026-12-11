@@ -863,8 +863,42 @@ mod tests {
             .fetch_string(&Lang::from_str("de-DE").unwrap())
             .unwrap()
             .unwrap();
-        assert!(csl::Locale::parse(&de).is_ok());
-        assert!(de.contains("und"));
+        let de_locale = csl::Locale::parse(&de).expect("bundled de-DE locale must parse");
+        assert_eq!(de_locale.lang, Some(Lang::from_str("de-DE").unwrap()));
+        assert_eq!(
+            de_locale
+                .simple_terms
+                .get(&csl::SimpleTermSelector::Misc(
+                    csl::MiscTerm::And,
+                    csl::TermFormExtended::Long
+                ))
+                .map(|t| t.singular()),
+            Some("und")
+        );
+        assert_eq!(
+            de_locale
+                .simple_terms
+                .get(&csl::SimpleTermSelector::Misc(
+                    csl::MiscTerm::Ibid,
+                    csl::TermFormExtended::Long
+                ))
+                .map(|t| t.singular()),
+            Some("ebd.")
+        );
+        assert!(
+            de_locale
+                .dates
+                .get(&csl::DateForm::Text)
+                .map_or(false, |d| !d.date_parts.is_empty()),
+            "bundled de-DE locale must define text date format"
+        );
+        assert!(
+            de_locale
+                .dates
+                .get(&csl::DateForm::Numeric)
+                .map_or(false, |d| !d.date_parts.is_empty()),
+            "bundled de-DE locale must define numeric date format"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
