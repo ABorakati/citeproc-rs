@@ -267,7 +267,7 @@ impl Processor {
     // TODO: This might not play extremely well with Salsa's garbage collector,
     // which will have a new revision number for each built_cluster call.
     // Probably better to have this as a real query.
-    pub fn compute(&self) -> Vec<(ClusterId, Arc<SmartString>)> {
+    fn compute_inner(&self) -> Vec<(ClusterId, Arc<SmartString>)> {
         fn upsert_diff(
             into_h: &mut FnvHashMap<ClusterId, Arc<SmartString>>,
             id: ClusterId,
@@ -391,21 +391,32 @@ impl Processor {
                 .collect()
         };
 
+        result
+    }
+
+    pub fn compute(&self) -> Vec<(ClusterId, Arc<SmartString>)> {
+        let result = self.compute_inner();
         // Run salsa GC.
         self.sweep_all(SweepStrategy::discard_outdated());
         result
     }
 
     pub fn batched_updates(&self) -> UpdateSummary {
-        let delta = self.compute();
+        let delta = self.compute_inner();
+        let bibliography = self.save_and_diff_bibliography();
+        // Run salsa GC *after* bibliography queries have been verified in this revision so
+        // incremental edits do not evict and rebuild all N bibliography entries before reading them.
+        self.sweep_all(SweepStrategy::discard_outdated());
         UpdateSummary {
             clusters: delta,
-            bibliography: self.save_and_diff_bibliography(),
+            bibliography,
         }
     }
 
     pub fn batched_updates_str(&self) -> string_id::UpdateSummary {
-        let delta = self.compute();
+        let delta = self.compute_inner();
+        let bibliography = self.save_and_diff_bibliography();
+        self.sweep_all(SweepStrategy::discard_outdated());
         let mut delta_str = Vec::with_capacity(delta.len());
         let interner = self.interner.read().unwrap();
         for (cid, neu) in delta {
@@ -415,7 +426,7 @@ impl Processor {
         }
         string_id::UpdateSummary {
             clusters: delta_str,
-            bibliography: self.save_and_diff_bibliography(),
+            bibliography,
         }
     }
 
@@ -722,12 +733,27 @@ impl Processor {
         use rayon::prelude::*;
         let sorted_refs = self.sorted_refs();
         if sorted_refs.0.len() >= 32 {
-            sorted_refs
-                .0
-                .par_iter()
-                .for_each_with(self.snap(), |snap, key| {
-                    let _ = snap.0.bib_item_gen0(key.clone());
-                });
+            let has_sas = self
+                .style()
+                .bibliography
+                .as_ref()
+                .and_then(|b| b.subsequent_author_substitute.as_ref())
+                .is_some();
+            if has_sas {
+                sorted_refs
+                    .0
+                    .par_iter()
+                    .for_each_with(self.snap(), |snap, key| {
+                        let _ = snap.0.bib_item_gen0(key.clone());
+                    });
+            } else {
+                sorted_refs
+                    .0
+                    .par_iter()
+                    .for_each_with(self.snap(), |snap, key| {
+                        let _ = snap.0.bib_item_rendered(key.clone());
+                    });
+            }
         }
     }
 

@@ -100,6 +100,14 @@ pub trait IrDatabase:
     fn intext(&self, key: CiteId) -> Option<Arc<IrGen>>;
 
     fn bib_item_gen0(&self, ref_id: Atom) -> Option<Arc<IrGen>>;
+    /// Memoized per-reference formatted bibliography entry `(output, offset, trailing_spaces)`
+    /// for styles without `subsequent-author-substitute`, enabling O(1) incremental updates.
+    fn bib_item_rendered(&self, ref_id: Atom) -> Option<(Arc<MarkupOutput>, usize, usize)>;
+    /// Per-reference bibliography number (derived from `sorted_refs`) so adding/removing a
+    /// reference only invalidates bibliography entries whose number actually changed.
+    fn ref_bib_number_for(&self, ref_id: Atom) -> Option<u32>;
+    /// True if `<bibliography>` layout (or any macro reachable from it) reads `citation-number`.
+    fn style_bib_uses_citation_number(&self) -> bool;
     fn bib_item(&self, ref_id: Atom) -> Arc<MarkupOutput>;
     fn get_bibliography_map(&self) -> Arc<FnvHashMap<Atom, Arc<MarkupOutput>>>;
     /// The offset (the length of the left margin, as `citeproc-js` counts it) of each entry in
@@ -2455,17 +2463,116 @@ pub fn with_bib_context<T>(
     }
 }
 
-fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
+fn ref_bib_number_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
     let sorted_refs_arc = db.sorted_refs();
-    let (_keys, citation_numbers_by_id) = &*sorted_refs_arc;
-    let bib_number = citation_numbers_by_id
-        .get(&ref_id)
-        .expect("sorted_refs should contain a bib_item key")
-        .get();
+    sorted_refs_arc.1.get(&ref_id).map(|bn| bn.get())
+}
+
+fn style_bib_uses_citation_number(db: &dyn IrDatabase) -> bool {
+    use csl::{
+        AnyVariable, Choose, Cond, Conditions, Element, IfThen, NumberVariable, StandardVariable,
+        Style, TextElement, TextSource,
+    };
+    use fnv::FnvHashSet;
+
+    fn conds_use_cnum(conds: &Conditions) -> bool {
+        conds.1.iter().any(|cs| {
+            cs.conds.iter().any(|c| {
+                matches!(
+                    c,
+                    Cond::Variable(AnyVariable::Number(NumberVariable::CitationNumber))
+                        | Cond::IsNumeric(AnyVariable::Number(NumberVariable::CitationNumber))
+                        | Cond::IsMultiple(AnyVariable::Number(NumberVariable::CitationNumber))
+                )
+            })
+        })
+    }
+
+    fn walk<'a>(style: &'a Style, els: &'a [Element], visited: &mut FnvHashSet<&'a SmartString>) -> bool {
+        for el in els {
+            match el {
+                Element::Text(TextElement {
+                    source: TextSource::Variable(StandardVariable::Number(NumberVariable::CitationNumber), _),
+                    ..
+                }) => return true,
+                Element::Number(n) if n.variable == NumberVariable::CitationNumber => return true,
+                Element::Label(l) if l.variable == NumberVariable::CitationNumber => return true,
+                Element::Text(TextElement {
+                    source: TextSource::Macro(m),
+                    ..
+                }) => {
+                    if visited.insert(m) {
+                        if let Some(mac) = style.macros.get(m) {
+                            if walk(style, mac, visited) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Element::Group(g) => {
+                    if walk(style, &g.elements, visited) {
+                        return true;
+                    }
+                }
+                Element::Choose(c) => {
+                    let Choose(head, rest, last) = &**c;
+                    for IfThen(conds, body) in std::iter::once(head).chain(rest.iter()) {
+                        if conds_use_cnum(conds) || walk(style, body, visited) {
+                            return true;
+                        }
+                    }
+                    if walk(style, &last.0, visited) {
+                        return true;
+                    }
+                }
+                Element::Names(n) => {
+                    if let Some(subst) = &n.substitute {
+                        if walk(style, &subst.0, visited) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    let style = db.style();
+    let Some(bib) = style.bibliography.as_ref() else {
+        return false;
+    };
+    let mut visited = FnvHashSet::default();
+    walk(&style, &bib.layout.elements, &mut visited)
+}
+
+fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
+    let bib_number = if db.style_bib_uses_citation_number() {
+        db.ref_bib_number_for(ref_id.clone())
+    } else {
+        // Style's `<bibliography>` never reads `citation-number`; avoid depending on `sorted_refs`
+        // so inserting/removing/reordering other references never invalidates this entry.
+        Some(1)
+    };
 
     let refr_arc = db.reference(ref_id.clone());
 
-    bib_item_gen0_acontextual(db, ref_id, refr_arc.as_deref(), Some(bib_number))
+    bib_item_gen0_acontextual(db, ref_id, refr_arc.as_deref(), bib_number)
+}
+
+fn bib_item_rendered(db: &dyn IrDatabase, ref_id: Atom) -> Option<(Arc<MarkupOutput>, usize, usize)> {
+    let gen0 = db.bib_item_gen0(ref_id)?;
+    let fmt = db.get_formatter();
+    let style = db.style();
+    let piq = get_piq(db);
+    let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), style.bibliography.as_ref())
+        .unwrap_or_else(|| fmt.plain(""));
+    let (string, offset, spaces) = fmt.output_bib_entry(flat, piq);
+    if string.is_empty() {
+        None
+    } else {
+        Some((Arc::new(string), offset, spaces))
+    }
 }
 
 fn format_single_bib_item(
@@ -2648,17 +2755,40 @@ fn get_bibliography_trailing(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>
 }
 
 fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
-    let fmt = db.get_formatter();
     let style = db.style();
     let sorted_refs = db.sorted_refs();
-    let piq = get_piq(db);
     let sas = style.bibliography.as_ref().and_then(|bib| {
         bib.subsequent_author_substitute
             .as_ref()
             .map(|x| (x.as_ref(), bib.subsequent_author_substitute_rule))
     });
 
-    // Collect prepared IR trees (applying subsequent-author-substitute sequentially when enabled).
+    // When `subsequent-author-substitute` is not enabled (the common case: APA, Vancouver, Nature,
+    // etc.), read per-reference memoized `bib_item_rendered` so incremental edits only re-format
+    // entries whose inputs actually changed instead of all N entries.
+    if sas.is_none() {
+        let n = sorted_refs.0.len();
+        let mut m = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+        let mut offsets = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+        let mut trailing = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+        for key in sorted_refs.0.iter() {
+            if let Some((string, offset, spaces)) = db.bib_item_rendered(key.clone()) {
+                m.insert(key.clone(), string);
+                offsets.insert(key.clone(), offset);
+                trailing.insert(key.clone(), spaces);
+            }
+        }
+        return RenderedBibliography {
+            entries: Arc::new(m),
+            offsets: Arc::new(offsets),
+            trailing: Arc::new(trailing),
+        };
+    }
+
+    let fmt = db.get_formatter();
+    let piq = get_piq(db);
+
+    // Collect prepared IR trees (applying subsequent-author-substitute sequentially).
     let mut prepared: Vec<(Atom, Arc<IrGen>)> = Vec::with_capacity(sorted_refs.0.len());
     let mut prev: Option<(NodeId, Arc<IrGen>)> = None;
     for key in sorted_refs.0.iter() {
