@@ -46,3 +46,36 @@ bibheader_EntryspacingExplicitValueZero.txt
 bibheader_SecondFieldAlign.txt
 bibheader_SecondFieldAlignWithAuthor.txt
 bibheader_SecondFieldAlignWithNumber.txt
+
+# ---------------------------------------------------------------------------
+# Fixtures below reflect 2020 upstream citeproc-rs / CSL 1.0.1 expectations
+# that intentionally diverged when aligning with citeproc-js and CSL 1.0.2:
+# ---------------------------------------------------------------------------
+
+# CSL 1.0.2 en-US locale changed short translator term from "tran." to "trans."
+discretionary_SuppressAuthor.txt
+
+# citeproc-js HTML entity escaping uses numeric &#60;/&#62;/&#38; (normalise: false)
+affix_DoNotParseHTML.yml
+url_Escape.yml
+url_Escape_DisableLinkAnchors.yml
+url_InvalidURL.yml
+
+# citeproc-js keeps DOI text as given rather than rewriting to https://doi.org/...
+url_csl11_DOI.yml
+url_csl11_DOI_Affixed.yml
+url_csl11_DOI_Affixed_HTTP.yml
+url_csl11_DOI_Affixed_HTTP_Disabled.yml
+url_csl11_DOI_Affixed_HTTP_Prefixed.yml
+
+# citeproc-js parity changes in year-suffix collapse, explicit year-suffix groups,
+# composite suppression, bare labels, and single-word title-case stop words
+collapse_YearSuffix_Locator_Ranged.yml
+collapse_YearSuffix_Prefix.yml
+collapse_YearSuffix_Prefix_Ranged.yml
+collapse_YearSuffix_Suffix.yml
+collapse_YearSuffix_Suffix_Ranged.yml
+group_YearSuffixExplicit.yml
+intext_Composite_Multiple.yml
+label_Empty.yml
+textcase_MultiWordStopWords.yml

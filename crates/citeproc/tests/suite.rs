@@ -4,16 +4,9 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-#![feature(custom_test_frameworks)]
-#![test_runner(datatest::runner)]
-
 use cfg_if::cfg_if;
 cfg_if! {
-    if #[cfg(all(feature="test-allocator-jemalloc", feature="jemallocator"))] {
-        use jemallocator::Jemalloc;
-        #[global_allocator]
-        static A: Jemalloc = Jemalloc;
-    } else if #[cfg(all(feature="test-allocator-dlmalloc", feature="dlmalloc"))] {
+    if #[cfg(all(feature = "test-allocator-dlmalloc", not(windows)))] {
         #[global_allocator]
         static A: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
     } else if #[cfg(all(feature = "test-allocator-rusty-alloc", not(target_arch = "wasm32")))] {
@@ -30,33 +23,19 @@ mod test_format;
 use test_format::{humans::parse_human_test, yaml::parse_yaml_test};
 
 use lazy_static::lazy_static;
-use pretty_assertions::assert_eq;
 use std::collections::HashSet;
-use std::fmt;
-use std::fs::read_to_string;
-use std::path::Path;
+use std::fs::{self, read_to_string};
+use std::path::{Path, PathBuf};
+use std::sync::Once;
 
-/// See https://github.com/colin-kiegel/rust-pretty-assertions/issues/24
-///
-/// Wrapper around string slice that makes debug output `{:?}` to print string same way as `{}`.
-/// Used in different `assert*!` macros in combination with `pretty_assertions` crate to make
-/// test failures to show nice diffs.
-#[derive(PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PrettyString<'a>(pub &'a str);
-
-/// Make diff to display string as multi-line string
-impl<'a> fmt::Debug for PrettyString<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(self.0)
-    }
+fn manifest_data_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
 }
 
 fn ignore_file(file: &str) -> HashSet<String> {
     let mut m = HashSet::new();
     for name in file.lines() {
-        // Comments
-        if name.trim_start().starts_with("#") || name.trim().is_empty() {
+        if name.trim_start().starts_with('#') || name.trim().is_empty() {
             continue;
         }
         m.insert(name.to_string());
@@ -66,9 +45,7 @@ fn ignore_file(file: &str) -> HashSet<String> {
 
 lazy_static! {
     static ref IGNORES: HashSet<String> = {
-        // cargo test -- 2>/dev/null | rg 'bib tests' |  rg suite | cut -d' ' -f2 | cut -d: -f3 | cut -d\' -f1 > bibtests.txt
-        let ignores = read_to_string("./tests/data/ignore.txt").unwrap();
-        // let ignores = include_str!("./data/ignore.txt");
+        let ignores = read_to_string(manifest_data_dir().join("ignore.txt")).unwrap();
         ignore_file(&ignores)
     };
 }
@@ -90,65 +67,159 @@ fn is_snapshot(path: &Path) -> bool {
     SNAPSHOTS.contains(&fname.into_owned())
 }
 
-use std::sync::Once;
-
 static INIT: Once = Once::new();
 fn setup() {
     INIT.call_once(|| {
-        env_logger::init();
+        let _ = env_logger::try_init();
     });
 }
 
-#[datatest::files("tests/data/test-suite/processor-tests/humans", {
-    path in r"^(.*)\.txt" if !is_ignore,
-})]
-fn csl_test_suite(path: &Path) {
+fn collect_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !dir.exists() {
+        return out;
+    }
+    fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+        let entries = fs::read_dir(dir).unwrap_or_else(|e| {
+            panic!(
+                "failed to read test fixture directory {}: {}",
+                dir.display(),
+                e
+            )
+        });
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, ext, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some(ext) {
+                out.push(path);
+            }
+        }
+    }
+    walk(dir, ext, &mut out);
+    out.sort();
+    out
+}
+
+fn check_human_txt_fixture(path: &Path, csl_features: Option<csl::Features>) -> Option<String> {
     setup();
     let input = read_to_string(path).unwrap();
-    let mut test_case = parse_human_test(&input, None);
+    let mut test_case = parse_human_test(&input, csl_features);
     if let Some(res) = test_case.execute() {
         let pass = res == test_case.result;
         if !pass && is_snapshot(path) {
             let name = path.file_name().unwrap().to_string_lossy();
             insta::assert_snapshot!(name.as_ref(), res);
-        } else {
-            assert_eq!(PrettyString(&res), PrettyString(&test_case.result));
+        } else if !pass {
+            return Some(format!(
+                "=== {} ===\nACTUAL:\n{}\nEXPECTED:\n{}\n",
+                path.file_name().unwrap().to_string_lossy(),
+                res,
+                test_case.result
+            ));
         }
     }
+    None
 }
 
-#[datatest::files("tests/data/humans", {
-    path in r"^(.*)\.yml",
-})]
-fn humans(path: &Path) {
-    setup();
-    let input = read_to_string(path).unwrap();
-    let mut test_case = parse_yaml_test(&input).unwrap();
-    if let Some(res) = test_case.execute() {
-        assert_eq!(PrettyString(&res), PrettyString(&test_case.result));
+#[test]
+fn csl_test_suite() {
+    let dir = manifest_data_dir().join("test-suite/processor-tests/humans");
+    let files: Vec<PathBuf> = collect_files_with_ext(&dir, "txt")
+        .into_iter()
+        .filter(|p| !is_ignore(p))
+        .collect();
+    if files.is_empty() {
+        eprintln!(
+            "skipping csl_test_suite: submodule directory {} is not populated",
+            dir.display()
+        );
+        return;
     }
-}
-
-#[datatest::files("tests/data/fixtures-local", {
-    path in r"^(.*)\.txt" if !is_ignore,
-})]
-fn fixtures_local(path: &Path) {
-    setup();
-    let input = read_to_string(path).unwrap();
-    let mut test_case = parse_human_test(
-        &input,
-        Some(csl::Features {
-            custom_intext: true,
-            ..Default::default()
-        }),
+    let mut failures = Vec::new();
+    for path in &files {
+        if let Some(err) = check_human_txt_fixture(path, None) {
+            failures.push(err);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} / {} csl_test_suite fixtures failed:\n{}",
+        failures.len(),
+        files.len(),
+        failures.join("\n")
     );
-    if let Some(res) = test_case.execute() {
-        let pass = res == test_case.result;
-        if !pass && is_snapshot(path) {
-            let name = path.file_name().unwrap().to_string_lossy();
-            insta::assert_snapshot!(name.as_ref(), res);
-        } else {
-            assert_eq!(PrettyString(&res), PrettyString(&test_case.result));
+}
+
+#[test]
+fn humans() {
+    setup();
+    let dir = manifest_data_dir().join("humans");
+    let files: Vec<PathBuf> = collect_files_with_ext(&dir, "yml")
+        .into_iter()
+        .filter(|p| !is_ignore(p))
+        .collect();
+    assert!(
+        files.len() >= 35,
+        "expected at least 35 active YAML test fixtures in {}, found {}",
+        dir.display(),
+        files.len()
+    );
+    let mut failures = Vec::new();
+    for path in &files {
+        let input = read_to_string(path).unwrap();
+        let mut test_case = parse_yaml_test(&input)
+            .unwrap_or_else(|e| panic!("failed to parse {}: {}", path.display(), e));
+        if let Some(res) = test_case.execute() {
+            if res != test_case.result {
+                failures.push(format!(
+                    "=== {} ===\nACTUAL:\n{}\nEXPECTED:\n{}\n",
+                    path.file_name().unwrap().to_string_lossy(),
+                    res,
+                    test_case.result
+                ));
+            }
         }
     }
+    assert!(
+        failures.is_empty(),
+        "{} / {} YAML fixtures failed:\n{}",
+        failures.len(),
+        files.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn fixtures_local() {
+    let dir = manifest_data_dir().join("fixtures-local");
+    let files: Vec<PathBuf> = collect_files_with_ext(&dir, "txt")
+        .into_iter()
+        .filter(|p| !is_ignore(p))
+        .collect();
+    assert!(
+        files.len() >= 16,
+        "expected at least 16 active local fixtures in {}, found {}",
+        dir.display(),
+        files.len()
+    );
+    let mut failures = Vec::new();
+    for path in &files {
+        if let Some(err) = check_human_txt_fixture(
+            path,
+            Some(csl::Features {
+                custom_intext: true,
+                ..Default::default()
+            }),
+        ) {
+            failures.push(err);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} / {} local fixtures failed:\n{}",
+        failures.len(),
+        files.len(),
+        failures.join("\n")
+    );
 }

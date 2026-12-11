@@ -91,6 +91,9 @@ dlmalloc = { version = "0.1.4", features = ["global"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rusty_alloc-api = "2.7.1"
 
+[[test]]
+name = "suite"
+
 [[bench]]
 name = "some"
 harness = false

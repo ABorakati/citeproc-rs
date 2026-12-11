@@ -131,6 +131,7 @@ impl FromStr for Results {
     }
 }
 
+#[allow(dead_code)]
 pub enum InstructionMode {
     Composite,
     AuthorOnly,

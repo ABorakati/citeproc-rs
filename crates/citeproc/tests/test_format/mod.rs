@@ -5,7 +5,6 @@
 // Copyright © 2019 Corporation for Digital Scholarship
 
 pub use citeproc;
-pub use citeproc_proc;
 
 use citeproc::prelude::string_id::Cluster as ClusterStr;
 use citeproc::prelude::*;
@@ -264,7 +263,7 @@ impl LocaleFetcher for Filesystem {
         match read {
             Ok(string) => Ok(Some(string)),
             Err(e) => match e.kind() {
-                io::ErrorKind::NotFound => Ok(None),
+                io::ErrorKind::NotFound => BundledLocaleFetcher::new().fetch_string(lang),
                 _ => Err(LocaleFetchError::Io(e)),
             },
         }
