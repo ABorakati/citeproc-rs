@@ -83,7 +83,8 @@ once_cell = "1.4.1"
 # the allocation-heavy code at the time of writing.
 # jemallocator = "0.3.2"
 
-# enables dlmalloc for test binaries. This is similar to the default allocator used in wasm builds.
+# enables dlmalloc for test binaries on non-Windows targets (dlmalloc 0.1.4 lacks Windows sys).
+[target.'cfg(not(windows))'.dev-dependencies]
 dlmalloc = { version = "0.1.4", features = ["global"] }
 
 [[bench]]

@@ -26,6 +26,9 @@ mod max_offset_tests;
 #[cfg(test)]
 mod et_al_wrap_tests;
 
+#[cfg(test)]
+mod style_archetypes_tests;
+
 pub use self::api::*;
 pub use self::engine::{
     BibFilterCondition, BibFilterValue, BibSectionFilter, BibliographyParams, BibliographyResult,
