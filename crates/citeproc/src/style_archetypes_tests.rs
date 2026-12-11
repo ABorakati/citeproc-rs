@@ -25,6 +25,8 @@ use crate::ClusterProperties;
 use citeproc_io::{DateOrRange, Name, PersonName};
 use csl::variables::*;
 use csl::{CslType, LocatorType};
+use fnv::FnvHashMap;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Representative inline CSL style definitions (one per major CSL archetype)
@@ -802,6 +804,97 @@ fn cite_with_page(ref_id: &str, page: &str) -> Cite<Markup> {
     c
 }
 
+/// Simulates a real editor/host client that maintains rendered clusters and bibliography entries
+/// strictly by applying incremental `UpdateSummary` deltas returned by `Processor::batched_updates`.
+#[derive(Default)]
+struct ClientRenderState {
+    rendered_clusters: FnvHashMap<ClusterId, Arc<SmartString>>,
+    rendered_bib: FnvHashMap<Atom, Arc<SmartString>>,
+    bib_order: Vec<Atom>,
+}
+
+impl ClientRenderState {
+    fn apply(&mut self, summary: UpdateSummary) {
+        for (cid, text) in summary.clusters {
+            self.rendered_clusters.insert(cid, text);
+        }
+        if let Some(bib) = summary.bibliography {
+            for (id, val) in bib.updated_entries {
+                let normalized = if val.is_empty() {
+                    Arc::new(SmartString::from(
+                        "[CSL STYLE ERROR: reference with no printed form.]",
+                    ))
+                } else {
+                    val
+                };
+                self.rendered_bib.insert(id, normalized);
+            }
+            if let Some(order) = bib.entry_ids {
+                self.bib_order = order;
+                let keep: std::collections::HashSet<&Atom> = self.bib_order.iter().collect();
+                self.rendered_bib.retain(|k, _| keep.contains(k));
+            }
+        }
+    }
+
+    fn remove_cluster(&mut self, cid: ClusterId) {
+        self.rendered_clusters.remove(&cid);
+    }
+
+    fn assert_matches_cold(&self, label: &str, inc: &Processor, cold: &Processor, clusters: &[DocClusterSpec]) {
+        let cold_clusters = cold.all_clusters_str();
+        assert_eq!(
+            self.rendered_clusters.len(),
+            cold_clusters.len(),
+            "{}: client delta cluster count mismatch",
+            label
+        );
+        for spec in clusters {
+            let cid = inc.cluster_id(&spec.id);
+            let client_val = self.rendered_clusters.get(&cid).unwrap_or_else(|| {
+                panic!(
+                    "{}: missing cluster {} ({:?}) in client delta state",
+                    label, spec.id, cid
+                )
+            });
+            let cold_val = cold_clusters.get(spec.id.as_str()).unwrap_or_else(|| {
+                panic!("{}: missing cluster {} in cold build", label, spec.id)
+            });
+            assert_eq!(
+                client_val, cold_val,
+                "{}: client delta cluster {} diverged from fresh cold build",
+                label, spec.id
+            );
+        }
+
+        let cold_bib = cold.get_bibliography();
+        assert_eq!(
+            self.bib_order.len(),
+            cold_bib.len(),
+            "{}: client delta bibliography length mismatch",
+            label
+        );
+        for (idx, (client_id, cold_entry)) in self.bib_order.iter().zip(cold_bib.iter()).enumerate() {
+            assert_eq!(
+                client_id, &cold_entry.id,
+                "{}: client delta bibliography entry {} id/order diverged",
+                label, idx
+            );
+            let client_val = self.rendered_bib.get(client_id).unwrap_or_else(|| {
+                panic!(
+                    "{}: missing bibliography entry {} in client delta map",
+                    label, client_id
+                )
+            });
+            assert_eq!(
+                client_val, &cold_entry.value,
+                "{}: client delta bibliography entry {} diverged from fresh cold build",
+                label, cold_entry.id
+            );
+        }
+    }
+}
+
 fn build_cold(
     style_xml: &str,
     format: SupportedFormat,
@@ -829,15 +922,46 @@ fn build_cold(
     p
 }
 
+fn build_with_client(
+    style_xml: &str,
+    format: SupportedFormat,
+    refs: &[Reference],
+    clusters: &[DocClusterSpec],
+) -> (Processor, ClientRenderState) {
+    let mut p = Processor::new(InitOptions {
+        style: style_xml,
+        format,
+        ..Default::default()
+    })
+    .unwrap();
+    p.reset_references(refs.to_vec());
+    let mut order = Vec::with_capacity(clusters.len());
+    for spec in clusters {
+        let cid = p.cluster_id(&spec.id);
+        p.insert_cluster(Cluster::new(cid, spec.cites.clone(), None));
+        match spec.note_num {
+            Some(n) => order.push(ClusterPosition::note(cid, n)),
+            None => order.push(ClusterPosition::in_text(cid)),
+        }
+    }
+    p.set_cluster_order(&order).unwrap();
+    let mut client = ClientRenderState::default();
+    client.apply(p.batched_updates());
+    (p, client)
+}
+
 fn assert_matches_cold(
     label: &str,
     style_xml: &str,
     format: SupportedFormat,
     inc: &Processor,
+    client: &ClientRenderState,
     refs: &[Reference],
     clusters: &[DocClusterSpec],
 ) {
     let cold = build_cold(style_xml, format, refs, clusters);
+
+    client.assert_matches_cold(label, inc, &cold, clusters);
 
     let inc_clusters = inc.all_clusters_str();
     let cold_clusters = cold.all_clusters_str();
@@ -965,24 +1089,13 @@ fn verify_incremental_lifecycle(
     let mut refs = corpus_refs();
     let mut clusters = initial_clusters(is_note);
 
-    let mut inc = Processor::new(InitOptions {
-        style: style_xml,
-        format,
-        ..Default::default()
-    })
-    .unwrap();
-    inc.reset_references(refs.clone());
-    for spec in &clusters {
-        let cid = inc.cluster_id(&spec.id);
-        inc.insert_cluster(Cluster::new(cid, spec.cites.clone(), None));
-    }
-    sync_order(&mut inc, &clusters);
-    let _ = inc.batched_updates();
+    let (mut inc, mut client) = build_with_client(style_xml, format, &refs, &clusters);
     assert_matches_cold(
         &format!("{archetype} [{format:?}] initial"),
         style_xml,
         format,
         &inc,
+        &client,
         &refs,
         &clusters,
     );
@@ -991,12 +1104,13 @@ fn verify_incremental_lifecycle(
     clusters[5].cites = vec![cite_with_page("smith-a-2020-2", "101-105")];
     let cid = inc.cluster_id(&clusters[5].id);
     inc.insert_cluster(Cluster::new(cid, clusters[5].cites.clone(), None));
-    let _ = inc.batched_updates();
+    client.apply(inc.batched_updates());
     assert_matches_cold(
         &format!("{archetype} [{format:?}] step1-locator"),
         style_xml,
         format,
         &inc,
+        &client,
         &refs,
         &clusters,
     );
@@ -1016,12 +1130,13 @@ fn verify_incremental_lifecycle(
     let cid_ins = inc.cluster_id(&inserted.id);
     inc.insert_cluster(Cluster::new(cid_ins, inserted.cites, None));
     sync_order(&mut inc, &clusters);
-    let _ = inc.batched_updates();
+    client.apply(inc.batched_updates());
     assert_matches_cold(
         &format!("{archetype} [{format:?}] step2-insert-cluster"),
         style_xml,
         format,
         &inc,
+        &client,
         &refs,
         &clusters,
     );
@@ -1050,12 +1165,13 @@ fn verify_incremental_lifecycle(
     let cid_new = inc.cluster_id(&c_new.id);
     inc.insert_cluster(Cluster::new(cid_new, c_new.cites, None));
     sync_order(&mut inc, &clusters);
-    let _ = inc.batched_updates();
+    client.apply(inc.batched_updates());
     assert_matches_cold(
         &format!("{archetype} [{format:?}] step3-add-colliding-ref"),
         style_xml,
         format,
         &inc,
+        &client,
         &refs,
         &clusters,
     );
@@ -1070,12 +1186,13 @@ fn verify_incremental_lifecycle(
         .insert(Variable::TitleShort, "Revised Beta".into());
     refs[1] = edited_title.clone();
     inc.insert_reference(edited_title);
-    let _ = inc.batched_updates();
+    client.apply(inc.batched_updates());
     assert_matches_cold(
         &format!("{archetype} [{format:?}] step4-edit-title"),
         style_xml,
         format,
         &inc,
+        &client,
         &refs,
         &clusters,
     );
@@ -1087,12 +1204,13 @@ fn verify_incremental_lifecycle(
         .insert(NameVariable::Author, vec![person("Patel", "Priya")]);
     refs[1] = edited_author.clone();
     inc.insert_reference(edited_author);
-    let _ = inc.batched_updates();
+    client.apply(inc.batched_updates());
     assert_matches_cold(
         &format!("{archetype} [{format:?}] step5-edit-author-break-sas"),
         style_xml,
         format,
         &inc,
+        &client,
         &refs,
         &clusters,
     );
@@ -1104,14 +1222,17 @@ fn verify_incremental_lifecycle(
             c.note_num = Some((idx + 1) as u32);
         }
     }
+    let removed_cid = inc.cluster_id(&removed.id);
     inc.remove_cluster_str(&removed.id);
+    client.remove_cluster(removed_cid);
     sync_order(&mut inc, &clusters);
-    let _ = inc.batched_updates();
+    client.apply(inc.batched_updates());
     assert_matches_cold(
         &format!("{archetype} [{format:?}] step6-remove-cluster"),
         style_xml,
         format,
         &inc,
+        &client,
         &refs,
         &clusters,
     );
@@ -1425,7 +1546,7 @@ fn archetype_sas_rules_matrix_and_incremental() {
         ("", "complete-all"),
     ] {
         let style = style_sas_with_rule(sas, rule);
-        let mut inc = build_cold(&style, SupportedFormat::Html, &refs, &clusters);
+        let (mut inc, mut client) = build_with_client(&style, SupportedFormat::Html, &refs, &clusters);
         let bib = inc.get_bibliography();
 
         // Check expected SAS semantics
@@ -1464,24 +1585,26 @@ fn archetype_sas_rules_matrix_and_incremental() {
             .insert(NameVariable::Author, vec![person("Middle", "Mina")]);
         refs[1] = mod_m2.clone();
         inc.insert_reference(mod_m2);
-        let _ = inc.batched_updates();
+        client.apply(inc.batched_updates());
         assert_matches_cold(
             &format!("sas-{rule}-({sas})-break"),
             &style,
             SupportedFormat::Html,
             &inc,
+            &client,
             &refs,
             &clusters,
         );
 
         refs[1] = orig_m2.clone();
         inc.insert_reference(orig_m2);
-        let _ = inc.batched_updates();
+        client.apply(inc.batched_updates());
         assert_matches_cold(
             &format!("sas-{rule}-({sas})-restore"),
             &style,
             SupportedFormat::Html,
             &inc,
+            &client,
             &refs,
             &clusters,
         );
@@ -1629,18 +1752,29 @@ fn scale_parallel_threshold_multi_archetype_incremental_parity() {
             });
         }
 
-        let mut inc = build_cold(style_xml, SupportedFormat::Html, &refs, &clusters);
+        let (mut inc, mut client) =
+            build_with_client(style_xml, SupportedFormat::Html, &refs, &clusters);
+        assert_matches_cold(
+            &format!("{name}-initial"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
 
         // Warm locator edit
         clusters[10].cites[0] = cite_with_page(&refs[20].id, "55-60");
         let cid10 = inc.cluster_id(&clusters[10].id);
         inc.insert_cluster(Cluster::new(cid10, clusters[10].cites.clone(), None));
-        let _ = inc.batched_updates();
+        client.apply(inc.batched_updates());
         assert_matches_cold(
             &format!("{name}-locator"),
             style_xml,
             SupportedFormat::Html,
             &inc,
+            &client,
             &refs,
             &clusters,
         );
@@ -1652,12 +1786,13 @@ fn scale_parallel_threshold_multi_archetype_incremental_parity() {
         modified.name.insert(NameVariable::Author, vec![person("Zeta", "Zoe")]);
         refs[20] = modified.clone();
         inc.insert_reference(modified);
-        let _ = inc.batched_updates();
+        client.apply(inc.batched_updates());
         assert_matches_cold(
             &format!("{name}-ref-edit"),
             style_xml,
             SupportedFormat::Html,
             &inc,
+            &client,
             &refs,
             &clusters,
         );
@@ -1665,4 +1800,286 @@ fn scale_parallel_threshold_multi_archetype_incremental_parity() {
         // Restore ref for next archetype
         refs[20] = saved;
     }
+}
+
+#[test]
+fn incremental_survives_salsa_sweep_interval() {
+    // Perform 24 sequential warm edits (> Processor::SWEEP_INTERVAL = 16) across both
+    // author-date+SAS and note+ibid+SAS styles to verify periodic `sweep_all` GC does not
+    // corrupt incremental `batched_updates()` deltas or cached bibliography/cluster state.
+    for &(name, style_xml, is_note) in &[
+        ("sweep-author-date-sas", STYLE_AUTHOR_DATE_SAS, false),
+        ("sweep-note-ibid-sas", STYLE_NOTE_IBID_SAS, true),
+    ] {
+        let mut refs = corpus_refs();
+        let mut clusters = initial_clusters(is_note);
+        let (mut inc, mut client) =
+            build_with_client(style_xml, SupportedFormat::Html, &refs, &clusters);
+        assert_matches_cold(
+            &format!("{name}-init"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        for step in 1..=24usize {
+            match step % 4 {
+                1 => {
+                    // Locator edit on an existing cluster
+                    let idx = step % clusters.len();
+                    let target_ref = clusters[idx].cites[0].ref_id.clone();
+                    clusters[idx].cites[0] = cite_with_page(&target_ref, &format!("{}", 10 + step));
+                    let cid = inc.cluster_id(&clusters[idx].id);
+                    inc.insert_cluster(Cluster::new(cid, clusters[idx].cites.clone(), None));
+                }
+                2 => {
+                    // Edit title of a reference
+                    let r_idx = (step / 2) % refs.len();
+                    refs[r_idx]
+                        .ordinary
+                        .insert(Variable::Title, format!("Sweep Title Iteration {step}").into());
+                    refs[r_idx]
+                        .ordinary
+                        .insert(Variable::TitleShort, format!("Sweep {step}").into());
+                    inc.insert_reference(refs[r_idx].clone());
+                }
+                3 => {
+                    // Toggle author on smith-a-2020-2 to repeatedly break & reform SAS chains
+                    let new_author = if (step / 4) % 2 == 0 {
+                        person("Patel", "Priya")
+                    } else {
+                        person("Smith", "Alice")
+                    };
+                    refs[1]
+                        .name
+                        .insert(NameVariable::Author, vec![new_author]);
+                    inc.insert_reference(refs[1].clone());
+                }
+                0 => {
+                    // Insert or remove a temporary cluster (reorders notes / ibid positions)
+                    if let Some(pos) = clusters.iter().position(|c| c.id == "c_sweep_tmp") {
+                        let removed = clusters.remove(pos);
+                        let cid = inc.cluster_id(&removed.id);
+                        inc.remove_cluster_str(&removed.id);
+                        client.remove_cluster(cid);
+                    } else {
+                        let tmp = DocClusterSpec {
+                            id: "c_sweep_tmp".into(),
+                            cites: vec![cite_with_page("smith-a-2020-1", &format!("s{step}"))],
+                            note_num: if is_note { Some(2) } else { None },
+                        };
+                        clusters.insert(1, tmp.clone());
+                        let cid = inc.cluster_id(&tmp.id);
+                        inc.insert_cluster(Cluster::new(cid, tmp.cites, None));
+                    }
+                    if is_note {
+                        for (i, c) in clusters.iter_mut().enumerate() {
+                            c.note_num = Some((i + 1) as u32);
+                        }
+                    }
+                    sync_order(&mut inc, &clusters);
+                }
+                _ => unreachable!(),
+            }
+
+            client.apply(inc.batched_updates());
+            assert_matches_cold(
+                &format!("{name}-step-{step}"),
+                style_xml,
+                SupportedFormat::Html,
+                &inc,
+                &client,
+                &refs,
+                &clusters,
+            );
+        }
+    }
+}
+
+#[test]
+fn warm_bulk_warm_style_format_and_extend_references_parity() {
+    // Exercises warm -> bulk -> warm cycles above the Rayon >= 32 parallel pre-warm threshold for:
+    // 1. `set_output_format` (Html -> Rtf -> Plain -> Html)
+    // 2. `set_style_text` (Author-Date -> Author-Date+SAS -> Numeric+SFA -> Author-Date)
+    // 3. `extend_references` (>= 32 new refs added in one batch)
+    let surnames = [
+        "Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia", "Miller", "Davis",
+        "Rodriguez", "Martinez", "Wilson", "Anderson",
+    ];
+    let givens = ["Alice", "Benjamin", "Claire", "Daniel", "Elena", "Frank"];
+
+    let make_batch = |start: usize, count: usize| -> Vec<Reference> {
+        (start..start + count)
+            .map(|i| {
+                let s = surnames[i % surnames.len()];
+                let g = givens[(i / 3) % givens.len()];
+                let yr = 2019 + (i as u32 % 4);
+                let mut authors = vec![person(s, g)];
+                if i % 4 == 0 {
+                    authors.push(person(surnames[(i + 3) % surnames.len()], givens[(i + 1) % givens.len()]));
+                    authors.push(person(surnames[(i + 7) % surnames.len()], givens[(i + 2) % givens.len()]));
+                }
+                make_ref(
+                    &format!("wbw-{i:03}"),
+                    authors,
+                    yr,
+                    &format!("Warm Bulk Warm Study {i}"),
+                    &format!("WBW {i}"),
+                    "Journal of Parallel Parity",
+                )
+            })
+            .collect()
+    };
+
+    let mut refs = make_batch(0, 40);
+    let mut clusters: Vec<DocClusterSpec> = (0..36)
+        .map(|c| DocClusterSpec {
+            id: format!("wbw-c-{c:02}"),
+            cites: vec![Cite::basic(&refs[c].id)],
+            note_num: None,
+        })
+        .collect();
+
+    let mut current_style = STYLE_AUTHOR_DATE;
+    let mut current_format = SupportedFormat::Html;
+    let (mut inc, mut client) = build_with_client(current_style, current_format, &refs, &clusters);
+    assert_matches_cold(
+        "wbw-initial",
+        current_style,
+        current_format,
+        &inc,
+        &client,
+        &refs,
+        &clusters,
+    );
+
+    // Warm edit before bulk operations
+    clusters[4].cites[0] = cite_with_page(&refs[4].id, "12-15");
+    let cid4 = inc.cluster_id(&clusters[4].id);
+    inc.insert_cluster(Cluster::new(cid4, clusters[4].cites.clone(), None));
+    client.apply(inc.batched_updates());
+    assert_matches_cold(
+        "wbw-warm-before-format",
+        current_style,
+        current_format,
+        &inc,
+        &client,
+        &refs,
+        &clusters,
+    );
+
+    // Bulk op 1: `set_output_format` across Html -> Rtf -> Plain -> Html (triggers mark_bulk_dirty)
+    for fmt in [SupportedFormat::Rtf, SupportedFormat::Plain, SupportedFormat::Html] {
+        current_format = fmt;
+        inc.set_output_format(fmt, FormatOptions::default());
+        client.apply(inc.batched_updates());
+        assert_matches_cold(
+            &format!("wbw-set-output-format-{fmt:?}"),
+            current_style,
+            current_format,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+    }
+
+    // Warm edit after `set_output_format`
+    refs[5]
+        .ordinary
+        .insert(Variable::Title, "Post-Format Edited Title".into());
+    inc.insert_reference(refs[5].clone());
+    client.apply(inc.batched_updates());
+    assert_matches_cold(
+        "wbw-warm-after-format",
+        current_style,
+        current_format,
+        &inc,
+        &client,
+        &refs,
+        &clusters,
+    );
+
+    // Bulk op 2: `set_style_text` across multiple archetypes (triggers mark_bulk_dirty)
+    for &(label, style_xml) in &[
+        ("author-date-sas", STYLE_AUTHOR_DATE_SAS),
+        ("numeric-sfa-alpha", STYLE_NUMERIC_SFA_ALPHA),
+        ("author-date", STYLE_AUTHOR_DATE),
+    ] {
+        current_style = style_xml;
+        inc.set_style_text(style_xml).unwrap();
+        client.apply(inc.batched_updates());
+        assert_matches_cold(
+            &format!("wbw-set-style-{label}"),
+            current_style,
+            current_format,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+    }
+
+    // Warm edit after `set_style_text`
+    clusters[8].cites[0] = cite_with_page(&refs[8].id, "77");
+    let cid8 = inc.cluster_id(&clusters[8].id);
+    inc.insert_cluster(Cluster::new(cid8, clusters[8].cites.clone(), None));
+    client.apply(inc.batched_updates());
+    assert_matches_cold(
+        "wbw-warm-after-style",
+        current_style,
+        current_format,
+        &inc,
+        &client,
+        &refs,
+        &clusters,
+    );
+
+    // Bulk op 3: `extend_references` with 36 new references (>= 32 threshold -> mark_bulk_dirty)
+    let extra_refs = make_batch(40, 36);
+    refs.extend(extra_refs.clone());
+    inc.extend_references(extra_refs.clone());
+    for (idx, r) in extra_refs.iter().enumerate() {
+        let spec = DocClusterSpec {
+            id: format!("wbw-ext-{idx:02}"),
+            cites: vec![Cite::basic(&r.id)],
+            note_num: None,
+        };
+        let cid = inc.cluster_id(&spec.id);
+        inc.insert_cluster(Cluster::new(cid, spec.cites.clone(), None));
+        clusters.push(spec);
+    }
+    sync_order(&mut inc, &clusters);
+    client.apply(inc.batched_updates());
+    assert_matches_cold(
+        "wbw-extend-references-36",
+        current_style,
+        current_format,
+        &inc,
+        &client,
+        &refs,
+        &clusters,
+    );
+
+    // Final warm edit after bulk `extend_references`
+    let mut edited = refs[42].clone();
+    edited
+        .name
+        .insert(NameVariable::Author, vec![person("Smith", "Alice")]);
+    edited.ordinary.insert(Variable::Title, "Aardvark Colliding Title".into());
+    refs[42] = edited.clone();
+    inc.insert_reference(edited);
+    client.apply(inc.batched_updates());
+    assert_matches_cold(
+        "wbw-warm-after-extend",
+        current_style,
+        current_format,
+        &inc,
+        &client,
+        &refs,
+        &clusters,
+    );
 }

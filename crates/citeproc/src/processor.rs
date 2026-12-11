@@ -264,6 +264,7 @@ impl Processor {
         }
         self.formatter = formatter.clone();
         self.set_formatter_with_durability(formatter, Durability::HIGH);
+        self.mark_bulk_dirty();
     }
 
     /// `citeproc-js` `setSuppressTrailingPunctuation`: build citation clusters without the
