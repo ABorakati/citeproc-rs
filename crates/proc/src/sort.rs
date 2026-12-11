@@ -278,6 +278,18 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
                 (a, demoting)
             })
             .collect();
+        #[cfg(feature = "rayon")]
+        if keyed.len() >= 128 {
+            use rayon::prelude::*;
+            keyed.par_sort_by(|(_, ka), (_, kb)| {
+                compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
+            });
+        } else {
+            keyed.sort_by(|(_, ka), (_, kb)| {
+                compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
+            });
+        }
+        #[cfg(not(feature = "rayon"))]
         keyed.sort_by(|(_, ka), (_, kb)| compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator));
         keyed.into_iter().map(|(a, _)| a).collect()
     } else {

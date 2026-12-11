@@ -521,6 +521,37 @@ impl OutputFormat for Markup {
     }
 }
 
+/// Conservative O(depth) check for whether rendering `roots` under `Markup::Plain` could end
+/// with an ASCII space (`' '`), allowing `render_tree(want_tail = true)` to skip the second plain
+/// render for the >99% of bibliography entries that end in punctuation, letters, or digits.
+fn roots_may_end_with_plain_space(blobs: &[Blob]) -> bool {
+    let Some(last) = blobs.iter().rev().find(|b| !b.is_empty()) else {
+        return false;
+    };
+    if last.num.is_some() {
+        return true;
+    }
+    if !last.suffix.is_empty() {
+        return last.suffix.ends_with(' ');
+    }
+    for d in &last.decorations {
+        match d {
+            // PlainWriter::stack_postorder appends `' '` after DisplayLeftMargin.
+            Decor::Display(DisplayMode::LeftMargin) => return true,
+            Decor::Quotes { inner, localized } => {
+                if localized.closing(!*inner).ends_with(' ') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    match &last.content {
+        Content::Text(t) => t.ends_with(' '),
+        Content::Blobs(kids) => roots_may_end_with_plain_space(kids),
+    }
+}
+
 /// Whether the text a `Build` ends with ends in a full stop, looking through levels.
 fn blobs_end_with_full_stop(blobs: &[Blob], top: bool) -> bool {
     use unic_segment::Words;
@@ -560,13 +591,19 @@ impl BlobRenderer for Markup {
         if s.is_empty() {
             return std::string::String::new();
         }
-        let mut dest = String::new();
         match *self {
-            Markup::Html(options) => HtmlWriter::new(&mut dest, options).write_escaped(s),
-            Markup::Rtf(options) => RtfWriter::new(&mut dest, options).write_escaped(s),
-            Markup::Plain(_) => return s.to_string(),
+            Markup::Plain(_) => s.to_string(),
+            Markup::Html(options) => {
+                let mut dest = String::new();
+                HtmlWriter::new(&mut dest, options).write_escaped(s);
+                dest.into()
+            }
+            Markup::Rtf(options) => {
+                let mut dest = String::new();
+                RtfWriter::new(&mut dest, options).write_escaped(s);
+                dest.into()
+            }
         }
-        dest.to_string()
     }
 
     fn decorate(&self, d: &Decor, s: std::string::String) -> std::string::String {
@@ -663,10 +700,35 @@ impl Markup {
         dest.to_string()
     }
 
+    fn escape_smart(&self, s: &str) -> String {
+        if s.is_empty() {
+            return String::new();
+        }
+        match *self {
+            Markup::Plain(_) => String::from(s),
+            Markup::Html(options) => {
+                let mut dest = String::new();
+                HtmlWriter::new(&mut dest, options).write_escaped(s);
+                dest
+            }
+            Markup::Rtf(options) => {
+                let mut dest = String::new();
+                RtfWriter::new(&mut dest, options).write_escaped(s);
+                dest
+            }
+        }
+    }
+
+    fn blob_dump_path() -> Option<&'static std::ffi::OsStr> {
+        static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| std::env::var_os("CITEPROC_BLOB_DUMP"))
+            .as_deref()
+    }
+
     /// Writes one JSON line when `CITEPROC_BLOB_DUMP` names a file (see `queue.rs`).
     fn dump(pre: &[Blob], post: &[Blob], out: &str) {
         use std::io::Write;
-        let Some(path) = std::env::var_os("CITEPROC_BLOB_DUMP") else {
+        let Some(path) = Self::blob_dump_path() else {
             return;
         };
         fn tree(roots: &[Blob], s: &mut std::string::String) {
@@ -706,33 +768,61 @@ impl Markup {
         in_citation: bool,
         want_tail: bool,
     ) -> (String, usize, usize) {
+        let dumping = Self::blob_dump_path().is_some();
+        // Fast path: a single plain leaf blob with no affixes, decorations, numeric state, or
+        // enclosing formatting passes through `settle_lead`, `flip_flop`, `purge_empty_blobs`,
+        // `snapshot_numeric`, `Adjust`, and `Queue::render` unchanged except for escaping.
+        if !dumping
+            && !want_tail
+            && roots.len() == 1
+            && context == Formatting::default()
+        {
+            let b = &roots[0];
+            if b.prefix.is_empty()
+                && b.suffix.is_empty()
+                && b.lead.is_empty()
+                && b.decorations.is_empty()
+                && b.num.is_none()
+                && !b.first_blob
+            {
+                if let Content::Text(ref text) = b.content {
+                    return (self.escape_smart(text), 0, 0);
+                }
+            }
+        }
+
         for root in roots.iter_mut() {
             root.settle_lead();
         }
-        flip_flop::resolve(&mut roots, &decorations_from_formatting(context));
+        let base = decorations_from_formatting(context);
+        flip_flop::resolve(&mut roots, &base);
         for root in roots.iter_mut() {
             purge_empty_blobs(root);
         }
         for root in roots.iter_mut() {
             snapshot_numeric(root);
         }
-        let dumping = std::env::var_os("CITEPROC_BLOB_DUMP").is_some();
         let pre = if dumping { roots.clone() } else { Vec::new() };
         let adjust = Adjust::new(punctuation_in_quote.unwrap_or(false));
         for root in roots.iter_mut() {
             adjust.run(root);
         }
-        let base = decorations_from_formatting(context);
         let mut queue = Queue::new(self, base.clone(), in_citation);
         let out = queue.render(&roots);
         if dumping {
             Self::dump(&pre, &roots, &out);
         }
         let spaces = if want_tail {
-            let plain = Markup::Plain(self.options());
-            let mut q = Queue::new(&plain, base, in_citation);
-            let text = q.render(&roots);
-            text.len() - text.trim_end_matches(' ').len()
+            if matches!(self, Markup::Plain(_)) {
+                out.len() - out.trim_end_matches(' ').len()
+            } else if roots_may_end_with_plain_space(&roots) {
+                let plain = Markup::Plain(self.options());
+                let mut q = Queue::new(&plain, base, in_citation);
+                let text = q.render(&roots);
+                text.len() - text.trim_end_matches(' ').len()
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -761,7 +851,7 @@ impl Markup {
     ) -> String {
         let layout = decorations_from_formatting(context);
         let adjust = Adjust::new(punctuation_in_quote);
-        let dumping = std::env::var_os("CITEPROC_BLOB_DUMP").is_some();
+        let dumping = Self::blob_dump_path().is_some();
         let mut prepared: Vec<(Vec<Blob>, std::string::String)> = Vec::with_capacity(cites.len());
         let mut dumps = Vec::new();
         for cite in cites {

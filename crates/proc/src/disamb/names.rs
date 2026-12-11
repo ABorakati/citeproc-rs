@@ -788,12 +788,59 @@ pub fn disambiguated_person_names(
         groups.entry(&dn.el).or_default().push(dn);
     }
 
-    for group_dns in groups.into_values() {
-        // Deduplicate variant edge rendering by `(&PersonName, primary)` within this `NameEl`
-        // group so repeated authors across references/positions are formatted only once, and reuse
-        // the computed `edges` directly in the pass-selection loop instead of re-rendering.
-        let mut rendered_variants: FnvHashMap<(&PersonName, bool), SmallVec<[EdgeData; 3]>> =
-            FnvHashMap::with_capacity_and_hasher(group_dns.len(), Default::default());
+    let group_list: Vec<Vec<&DisambNameData>> = groups.into_values().collect();
+
+    // Precompute variant edges for every unique `(group_idx, PersonName, primary)` across all
+    // `NameEl` groups in one lock-free pass (parallelized via Rayon on native targets when large).
+    let mut unique_work: Vec<&DisambNameData> = Vec::new();
+    let mut group_key_maps: Vec<FnvHashMap<(&PersonName, bool), usize>> =
+        Vec::with_capacity(group_list.len());
+    for group_dns in &group_list {
+        let mut map = FnvHashMap::with_capacity_and_hasher(group_dns.len(), Default::default());
+        for &dn in group_dns {
+            map.entry((&dn.value, dn.primary)).or_insert_with(|| {
+                let id = unique_work.len();
+                unique_work.push(dn);
+                id
+            });
+        }
+        group_key_maps.push(map);
+    }
+
+    let render_variants = |dn: &&DisambNameData| -> SmallVec<[EdgeData; 3]> {
+        let mut tmp = (*dn).clone();
+        let mut es = SmallVec::new();
+        es.push(tmp.single_name_edge_with(
+            &fmt,
+            &style,
+            name_part_space,
+            Formatting::default(),
+        ));
+        for pass in tmp.disamb_iter(rule) {
+            tmp.apply_upto_pass(pass);
+            es.push(tmp.single_name_edge_with(
+                &fmt,
+                &style,
+                name_part_space,
+                Formatting::default(),
+            ));
+        }
+        es
+    };
+
+    #[cfg(feature = "rayon")]
+    let all_rendered: Vec<SmallVec<[EdgeData; 3]>> = if unique_work.len() >= 64 {
+        use rayon::prelude::*;
+        unique_work.par_iter().map(render_variants).collect()
+    } else {
+        unique_work.iter().map(render_variants).collect()
+    };
+
+    #[cfg(not(feature = "rayon"))]
+    let all_rendered: Vec<SmallVec<[EdgeData; 3]>> =
+        unique_work.iter().map(render_variants).collect();
+
+    for (group_dns, key_map) in group_list.into_iter().zip(group_key_maps.into_iter()) {
         let mut matchers: Vec<(NameVariantMatcher, &PersonName)> =
             Vec::with_capacity(group_dns.len());
         let mut edge_index: FnvHashMap<EdgeData, SmallVec<[usize; 4]>> =
@@ -801,29 +848,8 @@ pub fn disambiguated_person_names(
 
         for &dn in &group_dns {
             let idx = matchers.len();
-            let edges = rendered_variants
-                .entry((&dn.value, dn.primary))
-                .or_insert_with(|| {
-                    let mut tmp = dn.clone();
-                    let mut es = SmallVec::new();
-                    es.push(tmp.single_name_edge_with(
-                        &fmt,
-                        &style,
-                        name_part_space,
-                        Formatting::default(),
-                    ));
-                    for pass in tmp.disamb_iter(rule) {
-                        tmp.apply_upto_pass(pass);
-                        es.push(tmp.single_name_edge_with(
-                            &fmt,
-                            &style,
-                            name_part_space,
-                            Formatting::default(),
-                        ));
-                    }
-                    es
-                })
-                .clone();
+            let work_id = key_map[&(&dn.value, dn.primary)];
+            let edges = all_rendered[work_id].clone();
             for (i, edge) in edges.iter().enumerate() {
                 if !edges[..i].contains(edge) {
                     edge_index.entry(edge.clone()).or_default().push(idx);

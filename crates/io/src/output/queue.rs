@@ -1222,12 +1222,16 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
                         // rendering, group wrappers need to produce no output if they are found
                         // to be empty.
                         if !b.is_empty() {
-                            b = format!(
-                                "{}{}{}",
-                                self.renderer.escape(&blobjr_i.prefix),
-                                b,
-                                self.renderer.escape(&blobjr_i.suffix)
-                            );
+                            if !blobjr_i.prefix.is_empty() || !blobjr_i.suffix.is_empty() {
+                                let pre = self.renderer.escape(&blobjr_i.prefix);
+                                let suf = self.renderer.escape(&blobjr_i.suffix);
+                                let mut joined =
+                                    std::string::String::with_capacity(pre.len() + b.len() + suf.len());
+                                joined.push_str(&pre);
+                                joined.push_str(&b);
+                                joined.push_str(&suf);
+                                b = joined;
+                            }
                             ret.push(Item::Str(b));
                             if self.count_offset {
                                 self.offset_characters +=

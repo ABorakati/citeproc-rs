@@ -289,6 +289,24 @@ impl Processor {
             diff
         }
 
+        #[cfg(feature = "rayon")]
+        let clusters = {
+            use rayon::prelude::*;
+            // Pre-warm global name disambiguation (internally parallelized) and per-cluster sort
+            // queries in parallel before `clusters_cites_sorted()` collects them.
+            let _ = self.disambiguated_person_names();
+            let _ = self.sorted_refs();
+            let ordered = self.clusters_ordered();
+            if ordered.len() >= 32 {
+                ordered
+                    .par_iter()
+                    .for_each_with(self.snap(), |snap, &cid| {
+                        let _ = snap.0.cluster_data_sorted(cid);
+                    });
+            }
+            self.clusters_cites_sorted()
+        };
+        #[cfg(not(feature = "rayon"))]
         let clusters = self.clusters_cites_sorted();
 
         #[cfg(feature = "rayon")]
