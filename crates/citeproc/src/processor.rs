@@ -25,6 +25,8 @@ use indexmap::set::IndexSet;
 use salsa::{Database, Durability, SweepStrategy};
 #[cfg(feature = "rayon")]
 use salsa::{ParallelDatabase, Snapshot};
+#[cfg(feature = "rayon")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, RwLock};
@@ -78,6 +80,13 @@ pub struct Processor {
     /// edits do not pay a full O(cache_size) sweep on every keystroke while keeping stale entries
     /// strictly bounded.
     edits_since_sweep: Arc<AtomicU32>,
+    /// Set on cold/bulk invalidations (style change, reset_references, bulk extend, locales) so
+    /// Rayon pre-warming accelerates full rebuilds without adding thread-pool + Salsa snapshot
+    /// lock overhead to warm single-citation interactive edits.
+    #[cfg(feature = "rayon")]
+    parallel_prewarm_clusters: Arc<AtomicBool>,
+    #[cfg(feature = "rayon")]
+    parallel_prewarm_bib: Arc<AtomicBool>,
 }
 
 impl Database for Processor {}
@@ -95,6 +104,8 @@ impl ParallelDatabase for Processor {
             interner: self.interner.clone(),
             preview_cluster_id: self.preview_cluster_id,
             edits_since_sweep: self.edits_since_sweep.clone(),
+            parallel_prewarm_clusters: self.parallel_prewarm_clusters.clone(),
+            parallel_prewarm_bib: self.parallel_prewarm_bib.clone(),
         })
     }
 }
@@ -177,6 +188,10 @@ impl Processor {
             interner: Arc::new(RwLock::new(interner)),
             preview_cluster_id,
             edits_since_sweep: Arc::new(AtomicU32::new(0)),
+            #[cfg(feature = "rayon")]
+            parallel_prewarm_clusters: Arc::new(AtomicBool::new(true)),
+            #[cfg(feature = "rayon")]
+            parallel_prewarm_bib: Arc::new(AtomicBool::new(true)),
         };
         citeproc_db::safe_default(&mut db);
         citeproc_proc::safe_default(&mut db);
@@ -259,10 +274,20 @@ impl Processor {
         }
     }
 
+    #[inline]
+    fn mark_bulk_dirty(&self) {
+        #[cfg(feature = "rayon")]
+        {
+            self.parallel_prewarm_clusters.store(true, Ordering::Release);
+            self.parallel_prewarm_bib.store(true, Ordering::Release);
+        }
+    }
+
     /// Sets the CSL style to be used. Will require nearly everything to be recomputed, so call sparingly.
     pub fn set_style_text(&mut self, style_text: &str) -> Result<(), StyleError> {
         let style = Style::parse(style_text)?;
         self.set_style_with_durability(Arc::new(style), Durability::HIGH);
+        self.mark_bulk_dirty();
         Ok(())
     }
 
@@ -297,35 +322,37 @@ impl Processor {
         }
 
         #[cfg(feature = "rayon")]
-        let clusters = {
+        let use_parallel = self.last_clusters.lock().unwrap().is_empty()
+            || self.parallel_prewarm_clusters.swap(false, Ordering::AcqRel);
+
+        #[cfg(feature = "rayon")]
+        let clusters = if use_parallel {
             use rayon::prelude::*;
-            // On cold builds, pre-warm unique person-name variants in parallel before global
-            // name disambiguation; on warm edits, 99.9% of variants are already Salsa-cached.
-            let is_cold = self.last_clusters.lock().unwrap().is_empty();
-            if is_cold {
-                let style = self.style();
-                let rule = style.citation.givenname_disambiguation_rule;
-                if style.citation.disambiguate_add_givenname
-                    && rule != csl::GivenNameDisambiguationRule::ByCite
-                {
-                    let participants = self.disamb_participants();
-                    if participants.len() >= 32 {
-                        let mut seen = FnvHashSet::default();
-                        let mut work = Vec::new();
-                        for ref_id in participants.iter() {
-                            let per_ref = self.ref_person_names(ref_id.clone());
-                            for dn in per_ref.iter() {
-                                let key = dn.variant_key();
-                                if seen.insert(key.clone()) {
-                                    work.push(key);
-                                }
+            // On cold/bulk builds, pre-warm unique person-name variants, bibliography sort keys,
+            // and per-cluster sort queries in parallel; on warm incremental edits, almost every
+            // memo is already Salsa-cached so waking Rayon workers adds pure lock/sync overhead.
+            let style = self.style();
+            let rule = style.citation.givenname_disambiguation_rule;
+            if style.citation.disambiguate_add_givenname
+                && rule != csl::GivenNameDisambiguationRule::ByCite
+            {
+                let participants = self.disamb_participants();
+                if participants.len() >= 32 {
+                    let mut seen = FnvHashSet::default();
+                    let mut work = Vec::new();
+                    for ref_id in participants.iter() {
+                        let per_ref = self.ref_person_names(ref_id.clone());
+                        for dn in per_ref.iter() {
+                            let key = dn.variant_key();
+                            if seen.insert(key.clone()) {
+                                work.push(key);
                             }
                         }
-                        if work.len() >= 64 {
-                            work.par_iter().for_each_with(self.snap(), |snap, (el, person, primary)| {
-                                let _ = snap.0.rendered_name_variants(el.clone(), person.clone(), *primary);
-                            });
-                        }
+                    }
+                    if work.len() >= 64 {
+                        work.par_iter().for_each_with(self.snap(), |snap, (el, person, primary)| {
+                            let _ = snap.0.rendered_name_variants(el.clone(), person.clone(), *primary);
+                        });
                     }
                 }
             }
@@ -350,12 +377,14 @@ impl Processor {
                     });
             }
             self.clusters_cites_sorted()
+        } else {
+            self.clusters_cites_sorted()
         };
         #[cfg(not(feature = "rayon"))]
         let clusters = self.clusters_cites_sorted();
 
         #[cfg(feature = "rayon")]
-        let result = {
+        let result = if use_parallel {
             use rayon::prelude::*;
 
             // Pre-warm per-reference DFAs in parallel so `ref_first_edges()` does not serialize
@@ -438,6 +467,15 @@ impl Processor {
                 .into_iter()
                 .filter_map(|(id, built)| upsert_diff(&mut into_hashmap, id, built))
                 .collect()
+        } else {
+            let mut into_hashmap = self.last_clusters.lock().unwrap();
+            clusters
+                .iter()
+                .filter_map(|cluster| {
+                    let built = self.built_cluster(cluster.id);
+                    upsert_diff(&mut into_hashmap, cluster.id, built)
+                })
+                .collect()
         };
         #[cfg(not(feature = "rayon"))]
         let result = {
@@ -507,6 +545,7 @@ impl Processor {
     pub fn clear_references(&mut self) {
         self.set_all_keys_with_durability(Arc::new(IndexSet::new()), Durability::MEDIUM);
         self.edits_since_sweep.store(Self::SWEEP_INTERVAL, Ordering::Relaxed);
+        self.mark_bulk_dirty();
     }
 
     /// Gives you an interned cluster id to work with. Use this to insert cites, call
@@ -558,9 +597,13 @@ impl Processor {
         }
         self.set_all_keys_with_durability(Arc::new(keys), Durability::MEDIUM);
         self.edits_since_sweep.store(Self::SWEEP_INTERVAL, Ordering::Relaxed);
+        self.mark_bulk_dirty();
     }
 
     pub fn extend_references(&mut self, refs: Vec<Reference>) {
+        if refs.len() >= 32 {
+            self.mark_bulk_dirty();
+        }
         let keys = self.all_keys();
         let mut new_keys: Option<IndexSet<Atom>> = None;
         for r in refs {
@@ -810,6 +853,11 @@ impl Processor {
     #[cfg(feature = "rayon")]
     fn prewarm_bibliography(&self) {
         use rayon::prelude::*;
+        let use_parallel = self.last_bibliography.lock().unwrap().bib_entries.is_empty()
+            || self.parallel_prewarm_bib.swap(false, Ordering::AcqRel);
+        if !use_parallel {
+            return;
+        }
         let sorted_refs = self.sorted_refs();
         if sorted_refs.0.len() >= 32 {
             let has_sas = self
@@ -952,6 +1000,7 @@ impl Processor {
             self.set_locale_input_xml_with_durability(lang, Arc::new(xml), Durability::HIGH);
         }
         self.set_locale_input_langs(Arc::new(langs));
+        self.mark_bulk_dirty();
     }
 
     pub fn get_langs_in_use(&self) -> Vec<Lang> {

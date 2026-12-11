@@ -530,12 +530,10 @@ pub(crate) mod slice_group_by {
     ///
     /// # Examples
     ///
-    /// ```
-    /// #![feature(slice_group_by)]
-    ///
+    /// ```ignore
     /// let slice = &[1, 1, 1, 3, 3, 2, 2, 2];
     ///
-    /// let mut iter = slice.group_by(|a, b| a == b);
+    /// let mut iter = group_by(slice, |a, b| a == b);
     ///
     /// assert_eq!(iter.next(), Some(&[1, 1, 1][..]));
     /// assert_eq!(iter.next(), Some(&[3, 3][..]));
@@ -545,12 +543,10 @@ pub(crate) mod slice_group_by {
     ///
     /// This method can be used to extract the sorted subslices:
     ///
-    /// ```
-    /// #![feature(slice_group_by)]
-    ///
+    /// ```ignore
     /// let slice = &[1, 1, 2, 3, 2, 3, 2, 3, 4];
     ///
-    /// let mut iter = slice.group_by(|a, b| a <= b);
+    /// let mut iter = group_by(slice, |a, b| a <= b);
     ///
     /// assert_eq!(iter.next(), Some(&[1, 1, 2, 3][..]));
     /// assert_eq!(iter.next(), Some(&[2, 3][..]));
@@ -575,12 +571,10 @@ pub(crate) mod slice_group_by {
     ///
     /// # Examples
     ///
-    /// ```
-    /// #![feature(slice_group_by)]
-    ///
+    /// ```ignore
     /// let slice = &mut [1, 1, 1, 3, 3, 2, 2, 2];
     ///
-    /// let mut iter = slice.group_by_mut(|a, b| a == b);
+    /// let mut iter = group_by_mut(slice, |a, b| a == b);
     ///
     /// assert_eq!(iter.next(), Some(&mut [1, 1, 1][..]));
     /// assert_eq!(iter.next(), Some(&mut [3, 3][..]));
@@ -590,12 +584,10 @@ pub(crate) mod slice_group_by {
     ///
     /// This method can be used to extract the sorted subslices:
     ///
-    /// ```
-    /// #![feature(slice_group_by)]
-    ///
+    /// ```ignore
     /// let slice = &mut [1, 1, 2, 3, 2, 3, 2, 3, 4];
     ///
-    /// let mut iter = slice.group_by_mut(|a, b| a <= b);
+    /// let mut iter = group_by_mut(slice, |a, b| a <= b);
     ///
     /// assert_eq!(iter.next(), Some(&mut [1, 1, 2, 3][..]));
     /// assert_eq!(iter.next(), Some(&mut [2, 3][..]));
