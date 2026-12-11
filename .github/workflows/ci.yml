@@ -40,8 +40,8 @@ jobs:
           restore-keys: |
             cargo-citeproc-linux-
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace --lib --locked
+      - name: Run workspace unit tests (libs and bins)
+        run: cargo test --workspace --lib --bins --locked
 
       - name: Run workspace doctests
         run: cargo test --workspace --doc --locked
@@ -49,8 +49,11 @@ jobs:
       - name: Run citeproc-io integration tests
         run: cargo test -p citeproc-io --test integration --locked
 
-      - name: Run citeproc tests with parallel feature
-        run: cargo test -p citeproc --features parallel --lib --locked
+      - name: Run citeproc fixture suite
+        run: cargo test -p citeproc --test suite --locked
+
+      - name: Run citeproc and citeproc-proc tests with parallel feature
+        run: cargo test -p citeproc -p citeproc-proc --features parallel --lib --locked
 
   wasm32:
     name: wasm32 check
@@ -75,5 +78,8 @@ jobs:
           restore-keys: |
             cargo-citeproc-wasm-
 
+      # Note: crates/wasm is excluded from the workspace due to legacy wasm-bindgen 0.2.70
+      # (`serde-serialize`) dependencies; we continuously verify core `citeproc` compiles
+      # cleanly on wasm32-unknown-unknown.
       - name: Check citeproc for wasm32-unknown-unknown
         run: cargo check -p citeproc --target wasm32-unknown-unknown --locked
