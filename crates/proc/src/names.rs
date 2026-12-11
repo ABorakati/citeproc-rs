@@ -44,8 +44,7 @@ impl<B> DisambNameRatchet<B> {
         // test disambiguate_AndreaEg2 decided that we shouldn't do this in RefIR mode.
         //
         if advance_to_global {
-            let globally_disambiguated = db.disambiguated_person_names();
-            if let Some(&global_pass) = globally_disambiguated.get(&id) {
+            if let Some(global_pass) = db.disambiguated_person_name(id) {
                 data.apply_upto_pass(global_pass);
                 // optimise: should apply pass to the ratchet's iterator as well
             }

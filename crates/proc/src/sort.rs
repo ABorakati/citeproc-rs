@@ -137,6 +137,50 @@ impl BibNumber {
     }
 }
 
+/// Per-reference bibliography sort key for styles whose `<bibliography><sort>` does not read
+/// `citation-number`. Memoizing per reference lets warm single-item title/author edits reuse
+/// N-1 cached keys in O(1) and lets cold builds compute all N keys in parallel via Rayon.
+pub fn bib_sort_key(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<Demoting>> {
+    let style = db.style();
+    let sort = style.bibliography.as_ref()?.sort.as_ref()?;
+    if sort.keys.is_empty() || sort_uses_citation_number(&style, sort) {
+        return None;
+    }
+    let refr_arc = db.reference(ref_id.clone());
+    let dummy_cnum = BibNumber::Cited(0);
+    with_bib_context(
+        db,
+        ref_id,
+        refr_arc.as_deref(),
+        None,
+        None,
+        None,
+        |_, mut a_ctx| {
+            Some(Arc::new(ctx_sort_items(
+                db,
+                CiteOrBib::Bibliography,
+                &mut a_ctx,
+                dummy_cnum,
+                sort,
+                0,
+            )))
+        },
+        |_, _, _| None,
+    )
+}
+
+pub fn style_bib_sort_uses_citation_number(db: &dyn IrDatabase) -> bool {
+    let style = db.style();
+    match style
+        .bibliography
+        .as_ref()
+        .and_then(|b| b.sort.as_ref())
+    {
+        Some(sort) if !sort.keys.is_empty() => sort_uses_citation_number(&style, sort),
+        _ => true,
+    }
+}
+
 pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)> {
     let style = db.style();
     let bib = match style.bibliography {
@@ -242,56 +286,68 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
         preordered
     } else if let Some(ref sort) = bib {
         let collator = make_collator(&sort_lang(db));
-        let mut keyed: Vec<(Atom, Option<Demoting>)> = preordered
-            .into_iter()
-            .map(|a| {
-                let a_cnum = citation_numbers
-                    .get(&a)
-                    .expect("must have an citation_number entry for every bibliography item")
-                    .clone();
-                let refr_arc = db.reference(a.clone());
-                let demoting = with_bib_context(
-                    db,
-                    a.clone(),
-                    refr_arc.as_deref(),
-                    a_cnum.cited_only(),
-                    None,
-                    None,
-                    |_, mut a_ctx| {
-                        Some(ctx_sort_items(
-                            db,
-                            CiteOrBib::Bibliography,
-                            &mut a_ctx,
-                            a_cnum,
-                            sort,
-                            max_cnum,
-                        ))
-                    },
-                    |_, _, _| None,
-                );
-                log::debug!("(Bibliography) sort items for {:?}: {:?}", a_cnum, demoting);
-                if let Some(Demoting {
-                    fake_cnum: Some(_), ..
-                }) = &demoting
-                {
-                    reverse = true;
-                }
-                (a, demoting)
-            })
-            .collect();
+        let uses_cnum = sort.keys.is_empty() || sort_uses_citation_number(&style, sort);
+        let mut keyed: Vec<(Atom, Option<Arc<Demoting>>)> = if !uses_cnum {
+            preordered
+                .into_iter()
+                .map(|a| {
+                    let demoting = db.bib_sort_key(a.clone());
+                    (a, demoting)
+                })
+                .collect()
+        } else {
+            preordered
+                .into_iter()
+                .map(|a| {
+                    let a_cnum = citation_numbers
+                        .get(&a)
+                        .expect("must have an citation_number entry for every bibliography item")
+                        .clone();
+                    let refr_arc = db.reference(a.clone());
+                    let demoting = with_bib_context(
+                        db,
+                        a.clone(),
+                        refr_arc.as_deref(),
+                        a_cnum.cited_only(),
+                        None,
+                        None,
+                        |_, mut a_ctx| {
+                            Some(Arc::new(ctx_sort_items(
+                                db,
+                                CiteOrBib::Bibliography,
+                                &mut a_ctx,
+                                a_cnum,
+                                sort,
+                                max_cnum,
+                            )))
+                        },
+                        |_, _, _| None,
+                    );
+                    log::debug!("(Bibliography) sort items for {:?}: {:?}", a_cnum, demoting);
+                    if let Some(d) = &demoting {
+                        if d.fake_cnum.is_some() {
+                            reverse = true;
+                        }
+                    }
+                    (a, demoting)
+                })
+                .collect()
+        };
         #[cfg(feature = "rayon")]
         if keyed.len() >= 128 {
             use rayon::prelude::*;
             keyed.par_sort_by(|(_, ka), (_, kb)| {
-                compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
+                compare_opt_demoting(ka.as_deref(), kb.as_deref(), &collator)
             });
         } else {
             keyed.sort_by(|(_, ka), (_, kb)| {
-                compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator)
+                compare_opt_demoting(ka.as_deref(), kb.as_deref(), &collator)
             });
         }
         #[cfg(not(feature = "rayon"))]
-        keyed.sort_by(|(_, ka), (_, kb)| compare_opt_demoting(ka.as_ref(), kb.as_ref(), &collator));
+        keyed.sort_by(|(_, ka), (_, kb)| {
+            compare_opt_demoting(ka.as_deref(), kb.as_deref(), &collator)
+        });
         keyed.into_iter().map(|(a, _)| a).collect()
     } else {
         // In the absence of cs:sort, cites and bibliographic entries appear in the order in which
@@ -358,6 +414,8 @@ fn sort_uses_citation_number(style: &Style, sort: &Sort) -> bool {
                                     Cond::Variable(AnyVariable::Number(
                                         NumberVariable::CitationNumber
                                     )) | Cond::IsNumeric(AnyVariable::Number(
+                                        NumberVariable::CitationNumber
+                                    )) | Cond::IsMultiple(AnyVariable::Number(
                                         NumberVariable::CitationNumber
                                     ))
                                 )
@@ -678,7 +736,7 @@ use natural_sort::NaturalCmp;
 
 /// This implements the part of the spec
 #[derive(Debug, Eq, PartialEq)]
-struct Demoting {
+pub struct Demoting {
     fake_cnum: Option<u32>,
     items: Vec<SortItem>,
 }

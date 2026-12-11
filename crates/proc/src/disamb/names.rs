@@ -841,52 +841,68 @@ pub fn disambiguated_person_names(
         unique_work.iter().map(render_variants).collect();
 
     for (group_dns, key_map) in group_list.into_iter().zip(group_key_maps.into_iter()) {
-        let mut matchers: Vec<(NameVariantMatcher, &PersonName)> =
-            Vec::with_capacity(group_dns.len());
-        let mut edge_index: FnvHashMap<EdgeData, SmallVec<[usize; 4]>> =
-            FnvHashMap::with_capacity_and_hasher(group_dns.len() * 2, Default::default());
-
+        // Count total occurrences per `(EdgeData)` and per `(EdgeData, &PersonName)` directly from
+        // deduplicated `work_id` multiplicities: O(unique_persons) instead of O(N^2) bucket scans,
+        // with zero `NameVariantMatcher` or edge-vector clones.
+        let mut work_counts: FnvHashMap<usize, (usize, &PersonName)> =
+            FnvHashMap::with_capacity_and_hasher(key_map.len(), Default::default());
         for &dn in &group_dns {
-            let idx = matchers.len();
             let work_id = key_map[&(&dn.value, dn.primary)];
-            let edges = all_rendered[work_id].clone();
-            for (i, edge) in edges.iter().enumerate() {
-                if !edges[..i].contains(edge) {
-                    edge_index.entry(edge.clone()).or_default().push(idx);
-                }
-            }
-            let matcher = NameVariantMatcher {
-                edges,
-                family_match_key: Some((dn.ref_id.clone(), dn.var, dn.primary)),
-            };
-            matchers.push((matcher, &dn.value));
+            work_counts
+                .entry(work_id)
+                .and_modify(|(c, _)| *c += 1)
+                .or_insert((1, &dn.value));
         }
 
-        let clash_count = |edge: &EdgeData,
-                           self_person: &PersonName,
-                           same: Option<&MatchKey>|
-         -> usize {
-            let Some(indices) = edge_index.get(edge) else {
-                return 0;
-            };
-            let mut count = 0;
-            for &idx in indices {
-                let (ref matcher, person) = matchers[idx];
-                if person != self_person && matcher.accepts(edge, same) {
-                    count += 1;
+        let mut edge_total: FnvHashMap<&EdgeData, usize> =
+            FnvHashMap::with_capacity_and_hasher(key_map.len() * 2, Default::default());
+        let mut edge_by_person: FnvHashMap<(&EdgeData, &PersonName), usize> =
+            FnvHashMap::with_capacity_and_hasher(key_map.len() * 2, Default::default());
+        for (&work_id, &(count, person)) in &work_counts {
+            let edges = &all_rendered[work_id];
+            for (i, edge) in edges.iter().enumerate() {
+                if !edges[..i].contains(edge) {
+                    *edge_total.entry(edge).or_insert(0) += count;
+                    *edge_by_person.entry((edge, person)).or_insert(0) += count;
                 }
             }
-            count
-        };
+        }
 
-        for (idx, &orig) in group_dns.iter().enumerate() {
-            let edges = &matchers[idx].0.edges;
-            let key = orig.family_match_key();
-            let mut min_clashes = clash_count(&edges[0], &orig.value, key.as_ref());
+        // Only build the secondary-name exclusion map if at least one item in this group has
+        // `primary && all_same_family_name` (rare: e.g. `fullstyles_APA.txt`).
+        let has_same_family_primary = group_dns
+            .iter()
+            .any(|dn| dn.primary && dn.all_same_family_name);
+        let mut secondary_by_ref_var: FnvHashMap<(&Atom, NameVariable), SmallVec<[usize; 2]>> =
+            FnvHashMap::default();
+        if has_same_family_primary {
+            for &dn in &group_dns {
+                if !dn.primary {
+                    let work_id = key_map[&(&dn.value, dn.primary)];
+                    secondary_by_ref_var
+                        .entry((&dn.ref_id, dn.var))
+                        .or_default()
+                        .push(work_id);
+                }
+            }
+        }
+
+        // Compute `best_pass` ONCE per unique `work_id` for the common case (`!all_same_family_name`).
+        let mut best_pass_for_work: FnvHashMap<usize, NameDisambPass> =
+            FnvHashMap::with_capacity_and_hasher(work_counts.len(), Default::default());
+        for (&work_id, &(_, person)) in &work_counts {
+            let orig = unique_work[work_id];
+            let edges = &all_rendered[work_id];
+            let clash_count_plain = |edge: &EdgeData| -> usize {
+                let total = edge_total.get(edge).copied().unwrap_or(0);
+                let own = edge_by_person.get(&(edge, person)).copied().unwrap_or(0);
+                total.saturating_sub(own)
+            };
+            let mut min_clashes = clash_count_plain(&edges[0]);
             let mut best_pass = NameDisambPass::Initial;
             if min_clashes > 0 {
                 for (step, pass) in orig.disamb_iter(rule).enumerate() {
-                    let new_clashes = clash_count(&edges[1 + step], &orig.value, key.as_ref());
+                    let new_clashes = clash_count_plain(&edges[1 + step]);
                     if new_clashes < min_clashes {
                         min_clashes = new_clashes;
                         best_pass = pass;
@@ -896,6 +912,54 @@ pub fn disambiguated_person_names(
                     }
                 }
             }
+            if best_pass > NameDisambPass::Initial {
+                best_pass_for_work.insert(work_id, best_pass);
+            }
+        }
+
+        for &orig in &group_dns {
+            let work_id = key_map[&(&orig.value, orig.primary)];
+            let best_pass = if orig.primary && orig.all_same_family_name {
+                let edges = &all_rendered[work_id];
+                let secondaries = secondary_by_ref_var.get(&(&orig.ref_id, orig.var));
+                let clash_count = |edge: &EdgeData| -> usize {
+                    let total = edge_total.get(edge).copied().unwrap_or(0);
+                    let own = edge_by_person
+                        .get(&(edge, &orig.value))
+                        .copied()
+                        .unwrap_or(0);
+                    let mut ignored = 0usize;
+                    if let Some(sec_ids) = secondaries {
+                        for &sec_wid in sec_ids {
+                            let sec_person = &unique_work[sec_wid].value;
+                            if sec_person != &orig.value && all_rendered[sec_wid].contains(edge) {
+                                ignored += 1;
+                            }
+                        }
+                    }
+                    total.saturating_sub(own + ignored)
+                };
+                let mut min_clashes = clash_count(&edges[0]);
+                let mut best = NameDisambPass::Initial;
+                if min_clashes > 0 {
+                    for (step, pass) in orig.disamb_iter(rule).enumerate() {
+                        let new_clashes = clash_count(&edges[1 + step]);
+                        if new_clashes < min_clashes {
+                            min_clashes = new_clashes;
+                            best = pass;
+                            if min_clashes == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                best
+            } else {
+                best_pass_for_work
+                    .get(&work_id)
+                    .copied()
+                    .unwrap_or(NameDisambPass::Initial)
+            };
             if best_pass > NameDisambPass::Initial {
                 let dn_id = db.disamb_name(orig.clone());
                 results.insert(dn_id, best_pass);

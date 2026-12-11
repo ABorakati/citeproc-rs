@@ -292,9 +292,19 @@ impl Processor {
         #[cfg(feature = "rayon")]
         let clusters = {
             use rayon::prelude::*;
-            // Pre-warm global name disambiguation (internally parallelized) and per-cluster sort
-            // queries in parallel before `clusters_cites_sorted()` collects them.
+            // Pre-warm global name disambiguation (internally parallelized), per-reference
+            // bibliography sort keys, and per-cluster sort queries in parallel.
             let _ = self.disambiguated_person_names();
+            if !self.bibliography_no_sort() && !self.style_bib_sort_uses_citation_number() {
+                let participants = self.disamb_participants();
+                if participants.len() >= 32 {
+                    let keys: Vec<Atom> = participants.iter().cloned().collect();
+                    keys.par_iter()
+                        .for_each_with(self.snap(), |snap, key| {
+                            let _ = snap.0.bib_sort_key(key.clone());
+                        });
+                }
+            }
             let _ = self.sorted_refs();
             let ordered = self.clusters_ordered();
             if ordered.len() >= 32 {

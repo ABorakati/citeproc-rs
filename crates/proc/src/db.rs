@@ -59,6 +59,9 @@ pub trait IrDatabase:
     /// `refs_accepting_cite`) skips the references that fail this test, which is most of them, so
     /// a document of N references no longer runs N full matches per cite.
     fn ref_first_edges(&self) -> Arc<FirstEdgeIndex>;
+    /// Per-first-edge candidate list wrapper over [`ref_first_edges`]. Salsa backdating isolates
+    /// author edits to only the affected surname buckets instead of invalidating all N cites.
+    fn ref_candidates_for_first_edge(&self, first: Option<EdgeData>) -> Arc<Vec<Atom>>;
     /// Whether any participant's DFA exceeded its budget (asked once per cite otherwise).
     fn any_ref_dfa_exceeded(&self) -> bool;
 
@@ -146,6 +149,11 @@ pub trait IrDatabase:
     /// computed with macro memoization so large styles with deep macro DAGs do not blow up.
     fn unique_name_configurations(&self) -> Arc<Vec<(csl::NameVariable, csl::Name)>>;
 
+    /// Per-reference extracted person names for global name disambiguation. Salsa backdating
+    /// ensures non-author edits (e.g. title/page/DOI) never invalidate `all_person_names` or
+    /// `disambiguated_person_names`.
+    fn ref_person_names(&self, ref_id: Atom) -> Arc<Vec<DisambNameData>>;
+
     /// For all refs, for all name configurations, for each name, produce one DisambNameData.
     fn all_person_names(&self) -> Arc<Vec<DisambNameData>>;
 
@@ -153,6 +161,10 @@ pub trait IrDatabase:
     /// disambiguation.
     #[salsa::invoke(crate::disamb::names::disambiguated_person_names)]
     fn disambiguated_person_names(&self) -> Arc<FnvHashMap<DisambName, NameDisambPass>>;
+
+    /// Per-name lookup wrapper over [`disambiguated_person_names`] so editing one author only
+    /// invalidates cites/bib entries whose own global disambiguation pass actually changed.
+    fn disambiguated_person_name(&self, id: DisambName) -> Option<NameDisambPass>;
 
     /// The DisambNameData here correspond to "global identity" -- so each DisambName points to
     /// exactly one Ref/NameEl/Variable/PersonName. Even if there are two identical NameEls
@@ -202,6 +214,11 @@ pub trait IrDatabase:
     /// `<bibliography>` enables `et-al` (matching `citeproc-js` `api_cite.js:1561-1567`,
     /// `util_names_constraints.js:55-76`).
     fn citation_add_names_counts(&self, ref_id: Atom) -> Arc<Vec<(csl::NameVariable, Option<usize>)>>;
+
+    #[salsa::invoke(crate::sort::bib_sort_key)]
+    fn bib_sort_key(&self, ref_id: Atom) -> Option<Arc<crate::sort::Demoting>>;
+    #[salsa::invoke(crate::sort::style_bib_sort_uses_citation_number)]
+    fn style_bib_sort_uses_citation_number(&self) -> bool;
 
     #[salsa::invoke(crate::sort::sorted_refs)]
     fn sorted_refs(&self) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)>;
@@ -380,49 +397,56 @@ fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable
     Arc::new(out)
 }
 
-fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
+fn ref_person_names(db: &dyn IrDatabase, ref_id: Atom) -> Arc<Vec<DisambNameData>> {
     let style = db.style();
     let rule = style.citation.givenname_disambiguation_rule;
     let name_configurations = db.unique_name_configurations();
-    let refs = db.disamb_participants();
-    let mut collector = Vec::new();
-    // -> for each ref
-    //    for each <names var="v" />
-    //    for each name in ref["v"]
-    //    .. push a DisambNameData
     let primary_only =
         rule == GNDR::PrimaryName || rule == GNDR::PrimaryNameWithInitials;
-    for ref_id in refs.iter() {
-        if let Some(refr) = db.reference(ref_id.clone()) {
-            for (var, el) in name_configurations.iter() {
-                if let Some(names) = refr.name.get(&var) {
-                    let mut seen_one = false;
-                    // fullstyles_APA.txt
-                    let all_same_family_name = primary_only
-                        && el.form == Some(csl::NameForm::Short)
-                        && crate::disamb::names::all_same_family_name(names);
-                    for name in names {
-                        let primary = !seen_one;
-                        if primary_only && !primary {
-                            break;
-                        }
-                        if let Name::Person(val) = name {
-                            collector.push(DisambNameData {
-                                ref_id: ref_id.clone(),
-                                var: *var,
-                                el: el.clone(),
-                                value: val.clone(),
-                                primary,
-                                all_same_family_name,
-                            })
-                        }
-                        seen_one = true;
+    let mut collector = Vec::new();
+    if let Some(refr) = db.reference(ref_id.clone()) {
+        for (var, el) in name_configurations.iter() {
+            if let Some(names) = refr.name.get(var) {
+                let mut seen_one = false;
+                // fullstyles_APA.txt
+                let all_same_family_name = primary_only
+                    && el.form == Some(csl::NameForm::Short)
+                    && crate::disamb::names::all_same_family_name(names);
+                for name in names {
+                    let primary = !seen_one;
+                    if primary_only && !primary {
+                        break;
                     }
+                    if let Name::Person(val) = name {
+                        collector.push(DisambNameData {
+                            ref_id: ref_id.clone(),
+                            var: *var,
+                            el: el.clone(),
+                            value: val.clone(),
+                            primary,
+                            all_same_family_name,
+                        });
+                    }
+                    seen_one = true;
                 }
             }
         }
     }
     Arc::new(collector)
+}
+
+fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
+    let refs = db.disamb_participants();
+    let mut collector = Vec::with_capacity(refs.len() * 2);
+    for ref_id in refs.iter() {
+        let per_ref = db.ref_person_names(ref_id.clone());
+        collector.extend(per_ref.iter().cloned());
+    }
+    Arc::new(collector)
+}
+
+fn disambiguated_person_name(db: &dyn IrDatabase, id: DisambName) -> Option<NameDisambPass> {
+    db.disambiguated_person_names().get(&id).copied()
 }
 
 use crate::disamb::{compute_style_direct_deps, create_dfa, create_direct_ref_nfa};
@@ -455,6 +479,17 @@ fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FirstEdgeIndex> {
         .filter_map(|key| db.ref_dfa(key.clone()).map(|d| (key.clone(), d.first_edges())))
         .collect::<Vec<_>>();
     Arc::new(FirstEdgeIndex::build(entries))
+}
+
+fn ref_candidates_for_first_edge(db: &dyn IrDatabase, first: Option<EdgeData>) -> Arc<Vec<Atom>> {
+    let first_edges = db.ref_first_edges();
+    Arc::new(
+        first_edges
+            .candidates(first.as_ref())
+            .into_iter()
+            .cloned()
+            .collect(),
+    )
 }
 
 fn any_ref_dfa_exceeded(db: &dyn IrDatabase) -> bool {
@@ -1068,10 +1103,9 @@ fn is_unambiguous(
     } else {
         None
     };
-    let first_edges = db.ref_first_edges();
-    let first = edges.first();
+    let candidates = db.ref_candidates_for_first_edge(edges.first().cloned());
 
-    for k in first_edges.candidates(first) {
+    for k in candidates.iter() {
         if k == self_id {
             continue;
         }
@@ -1110,12 +1144,10 @@ fn refs_accepting_cite(
     } else {
         None
     };
-    let first_edges = db.ref_first_edges();
-    let first = edges.first();
+    let candidates = db.ref_candidates_for_first_edge(edges.first().cloned());
 
-    let ret: Vec<Atom> = first_edges
-        .candidates(first)
-        .into_iter()
+    let ret: Vec<Atom> = candidates
+        .iter()
         .filter_map(|k| {
             if k != ref_id {
                 if let Some((frnn, ref first_notes)) = frnn_filter {
