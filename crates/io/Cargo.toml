@@ -14,7 +14,7 @@ markup = ["html5ever"]
 pandoc = ["pandoc_types"]
 
 [dependencies]
-html5ever = { version = "0.25.1", optional = true }
+html5ever = { version = "0.27", optional = true }
 pandoc_types = { path = "../pandoc-types", optional = true }
 fnv = "1.0.7"
 # don't need lexical as it is only used to parse floats
@@ -28,14 +28,13 @@ itertools = "0.9.0"
 stringreader = "0.1.1"
 log = "0.4.11"
 unic-segment = "0.9.0"
-phf = { version = "0.8.0", features = ["macros"] }
 # stores short (<=23 byte) strings inline
 # a lot of our strings are tiny (", ")
 smartstring = { version = "1.0.1", features = ["serde" ] }
 # smallstr = { version = "0.1.0", path = "../../smallstr", features = ["serde", "union"] }
 # a Cow that can hold a smartstring
 cervine = { version = "0.0.6", features = ["serde" ] }
-markup5ever_rcdom = "0.1.0"
+markup5ever_rcdom = "0.3"
 ucd-trie = "0.1.3"
 url = "2.2.2"
 percent-encoding = "2.1.0"

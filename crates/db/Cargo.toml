@@ -10,7 +10,7 @@ edition = "2018"
 parallel = []
 
 [dependencies]
-salsa = "0.15.2"
+salsa = "0.16.1"
 fnv = "1.0.7"
 csl = { path = "../csl" }
 citeproc-io = { path = "../io" }

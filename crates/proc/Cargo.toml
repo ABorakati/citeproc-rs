@@ -19,7 +19,7 @@ serde_derive = "1.0.116"
 fnv = "1.0.7"
 petgraph = "0.5.1"
 cfg-if = "0.1.10"
-salsa = "0.15.2"
+salsa = "0.16.1"
 citeproc-db = { path = "../db" }
 strum = "0.19.2"
 log = "0.4.11"
