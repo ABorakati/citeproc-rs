@@ -86,6 +86,9 @@ rusty_alloc-api = "2.7.1"
 [[test]]
 name = "suite"
 
+[[test]]
+name = "metamorphic_verification"
+
 [[bench]]
 name = "some"
 harness = false
