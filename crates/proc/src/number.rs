@@ -981,7 +981,11 @@ impl NumBefore {
 #[derive(Debug, Copy, Clone)]
 enum State<'a> {
     Normal,
-    Hyphenating { prefix: &'a str, last: NumBefore },
+    Hyphenating {
+        prefix: &'a str,
+        has_suffix: bool,
+        last: NumBefore,
+    },
 }
 #[derive(Debug, Copy, Clone)]
 enum HyphenInsert {
@@ -1000,57 +1004,82 @@ impl<'a> State<'a> {
     ) -> (&'a str, SmartString, HyphenInsert, Self) {
         use crate::page_range::format_range_second;
         let num_str = || smart_format!("{}", num);
+        let valid_sfx =
+            sfx.bytes().all(|b| b.is_ascii_lowercase()) && (!is_roman || sfx.is_empty());
         match *self {
-            State::Normal if sfx.is_empty() => (
+            State::Normal if valid_sfx => (
                 pfx,
                 num_str(),
                 HyphenInsert::None,
                 State::Hyphenating {
                     prefix: pfx,
+                    has_suffix: !sfx.is_empty(),
                     last: NumBefore::see_num(num, is_roman),
                 },
             ),
             State::Normal => (pfx, num_str(), HyphenInsert::None, State::Normal),
-            State::Hyphenating { prefix, last } if pfx == prefix => {
+            State::Hyphenating {
+                prefix,
+                has_suffix,
+                last,
+            } if pfx == prefix && valid_sfx => {
                 // Prefixes match, we're going to crop it
                 if let Some(last_num) = last.matching_for_crop(is_roman) {
-                    if let Some(prf) = prf {
-                        let cropped = format_range_second(prf, last_num, num);
-                        let crop_prefix = match prf {
-                            PageRangeFormat::Expanded => pfx,
-                            _ => "",
-                        };
-                        (crop_prefix, cropped, HyphenInsert::Locale, State::Normal)
+                    if !has_suffix && sfx.is_empty() {
+                        if let Some(prf) = prf {
+                            let cropped = format_range_second(prf, last_num, num);
+                            let crop_prefix = match prf {
+                                PageRangeFormat::Expanded => pfx,
+                                _ => "",
+                            };
+                            (crop_prefix, cropped, HyphenInsert::Locale, State::Normal)
+                        } else {
+                            // The spec says this should be HyphenInsert::Simple, but it breaks
+                            // ~ a hundred CSL tests, so the spec is to be ignored...
+                            (pfx, num_str(), HyphenInsert::Locale, State::Normal)
+                        }
                     } else {
-                        // The spec says this should be HyphenInsert::Simple, but it breaks
-                        // ~ a hundred CSL tests, so the spec is to be ignored...
                         (pfx, num_str(), HyphenInsert::Locale, State::Normal)
                     }
                 } else {
                     (pfx, num_str(), HyphenInsert::Simple, State::Normal)
                 }
             }
-            State::Hyphenating { prefix: _, last: _ } => {
-                (pfx, num_str(), HyphenInsert::Simple, State::Normal)
-            }
+            State::Hyphenating {
+                prefix: _,
+                has_suffix: _,
+                last: _,
+            } => (pfx, num_str(), HyphenInsert::Simple, State::Normal),
         }
     }
     fn see_hyphen(&self) -> Self {
-        match self {
+        match *self {
             State::Normal => State::Normal,
-            State::Hyphenating { last, prefix } => {
-                let neu = match *last {
+            State::Hyphenating {
+                last,
+                prefix,
+                has_suffix,
+            } => {
+                let neu = match last {
                     NumBefore::SeenNum(n) => NumBefore::SeenNumHyphen(n),
                     NumBefore::SeenRoman(n) => NumBefore::SeenRomanHyphen(n),
                     a => a,
                 };
-                State::Hyphenating { last: neu, prefix }
+                State::Hyphenating {
+                    last: neu,
+                    prefix,
+                    has_suffix,
+                }
             }
         }
     }
     fn non_num_should_push_hyphen(&self) -> HyphenInsert {
         match self {
-            State::Hyphenating { last, .. } => match last {
+            State::Hyphenating {
+                last,
+                prefix: _,
+                has_suffix: _,
+            } => match last {
                 NumBefore::SeenNumHyphen(_) | NumBefore::SeenRomanHyphen(_) => HyphenInsert::Simple,
                 _ => HyphenInsert::None,
             },
@@ -1823,3 +1852,94 @@ mod js_fix_ranges_tests {
         assert_eq!(js_fix_ranges("12", &en, NumberVariable::Volume, false), None);
     }
 }
+
+#[cfg(test)]
+mod alphanumeric_suffix_range_tests {
+    use super::*;
+
+    fn locale_with_page_range_delimiter(delimiter: &str) -> Locale {
+        let mut loc = Locale::default();
+        loc.simple_terms.insert(
+            SimpleTermSelector::Misc(MiscTerm::PageRangeDelimiter, TermFormExtended::Long),
+            csl::TermPlurality::Invariant(delimiter.into()),
+        );
+        loc
+    }
+
+    #[test]
+    fn lowercase_alphanumeric_suffix_ranges_use_locale_delimiter_without_cropping() {
+        let en = Locale::default();
+        let raw = NumberLike::Str("1a-1d".into());
+        let val = NumericValue::from_localized("and")(&raw);
+        assert_eq!(
+            arabic_number(&val, &en, NumberVariable::Locator, None),
+            "1a\u{2013}1d"
+        );
+
+        let fr = locale_with_page_range_delimiter("\u{2011}");
+        assert_eq!(
+            arabic_number(&val, &fr, NumberVariable::Locator, None),
+            "1a\u{2011}1d"
+        );
+
+        let raw_mixed = NumberLike::Str("1a-2".into());
+        let mixed = NumericValue::from_localized("and")(&raw_mixed);
+        assert_eq!(
+            arabic_number(
+                &mixed,
+                &en,
+                NumberVariable::Locator,
+                Some(PageRangeFormat::Minimal)
+            ),
+            "1a\u{2013}2"
+        );
+
+        let raw_long = NumberLike::Str("101a-105d".into());
+        let long_range = NumericValue::from_localized("and")(&raw_long);
+        assert_eq!(
+            arabic_number(
+                &long_range,
+                &en,
+                NumberVariable::Locator,
+                Some(PageRangeFormat::Minimal)
+            ),
+            "101a\u{2013}105d"
+        );
+
+        if let NumericValue::Tokens(_, ref ts, _) = val {
+            assert_eq!(
+                tokens_to_string_wrapped(
+                    ts,
+                    &en,
+                    NumberVariable::Locator,
+                    Some(PageRangeFormat::Minimal),
+                    ("[", "]"),
+                ),
+                "[1a]\u{2013}[1d]"
+            );
+        } else {
+            panic!("expected tokenized 1a-1d");
+        }
+    }
+
+    #[test]
+    fn uppercase_alphanumeric_suffix_ranges_keep_hyphen() {
+        let en = Locale::default();
+        let raw = NumberLike::Str("1A-1D".into());
+        let val = NumericValue::from_localized("and")(&raw);
+        assert_eq!(
+            arabic_number(&val, &en, NumberVariable::Locator, None),
+            "1A-1D"
+        );
+        assert_eq!(
+            arabic_number(
+                &val,
+                &en,
+                NumberVariable::Locator,
+                Some(PageRangeFormat::Minimal)
+            ),
+            "1A-1D"
+        );
+    }
+}
+

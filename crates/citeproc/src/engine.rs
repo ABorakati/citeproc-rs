@@ -12,11 +12,13 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use citeproc_db::{LocaleFetchError, LocaleFetcher};
+use citeproc_db::{CiteDatabase, LocaleDatabase, LocaleFetchError, LocaleFetcher};
 use citeproc_io::output::markup::{FormatOptions, Markup};
 use citeproc_io::{Cite, CiteMode, ClusterMode, Locator, Locators, NumberLike, Reference};
 use csl::{
-    AnyVariable, Atom, Features, GetAttribute, Lang, LocatorType, Style, StyleClass, StyleError,
+    AnyVariable, Atom, CslType, Features, GenderedTermSelector, GetAttribute, Lang, Locale,
+    LocatorType, MiscTerm, NumberVariable, SimpleTermSelector, Style, StyleClass, StyleError,
+    TermForm, TermFormExtended, TextTermSelector,
 };
 use serde::{Deserialize, Serialize};
 
@@ -486,6 +488,130 @@ pub(crate) fn map_locator_label(label: Option<&str>) -> (LocatorType, Option<&st
     }
 }
 
+/// Parses a leading locator label matching `citeproc-js`'s `CSL.LOCATOR_LABELS_REGEXP`
+/// and `CSL.LOCATOR_LABELS_MAP` (`citeproc_commonjs.js:99, 203-249`).
+///
+/// Matches a leading lowercase ASCII abbreviation followed immediately by `'.'`, one or
+/// more whitespace characters, and a non-empty remainder.
+fn parse_js_leading_locator_label(loc_val: &str) -> Option<(&'static str, LocatorType, &str)> {
+    let dot_pos = loc_val.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+    if dot_pos == 0 {
+        return None;
+    }
+    let after_dot = loc_val[dot_pos..].strip_prefix('.')?;
+    let rem = after_dot.trim_start_matches(char::is_whitespace);
+    if rem.len() == after_dot.len() || rem.is_empty() {
+        return None;
+    }
+    let (term_name, loc_type) = match &loc_val[..dot_pos] {
+        "vrs" => ("verse", LocatorType::Verse),
+        "sv" => ("sub-verbo", LocatorType::SubVerbo),
+        "subpara" => ("subparagraph", LocatorType::Subparagraph),
+        "op" => ("opus", LocatorType::Opus),
+        "app" => ("appendix", LocatorType::Appendix),
+        "art" => ("article-locator", LocatorType::ArticleLocator),
+        "bk" => ("book", LocatorType::Book),
+        "ch" => ("chapter", LocatorType::Chapter),
+        "col" => ("column", LocatorType::Column),
+        "fig" => ("figure", LocatorType::Figure),
+        "fol" => ("folio", LocatorType::Folio),
+        "n" => ("note", LocatorType::Note),
+        "l" => ("line", LocatorType::Line),
+        "no" => ("issue", LocatorType::Issue),
+        "p" | "pp" => ("page", LocatorType::Page),
+        "para" => ("paragraph", LocatorType::Paragraph),
+        "pt" => ("part", LocatorType::Part),
+        "r" => ("rule", LocatorType::Rule),
+        "sched" => ("schedule", LocatorType::Schedule),
+        "sec" => ("section", LocatorType::Section),
+        "subsec" => ("subsection", LocatorType::Subsection),
+        "supp" => ("supplement", LocatorType::Supplement),
+        "tbl" => ("table", LocatorType::Table),
+        "tit" => ("title-locator", LocatorType::TitleLocator),
+        "vol" => ("volume", LocatorType::Volume),
+        _ => return None,
+    };
+    Some((term_name, loc_type, rem))
+}
+
+/// Mirrors `citeproc_proc::number::lookup_locator_term` for verifying that the active
+/// default locale defines the parsed locator term (`this.getTerm(tryLabel)`).
+fn lookup_locator_term<'a>(
+    locale: &'a Locale,
+    canonical_name: &str,
+    form: TermForm,
+    plural: bool,
+) -> Option<&'a str> {
+    let form_ext = match form {
+        TermForm::Long => TermFormExtended::Long,
+        TermForm::Short => TermFormExtended::Short,
+        TermForm::Symbol => TermFormExtended::Symbol,
+        TermForm::Verb => TermFormExtended::Verb,
+        TermForm::VerbShort => TermFormExtended::VerbShort,
+        TermForm::Static => TermFormExtended::Short,
+    };
+
+    let lookup_lt = |lt: LocatorType| {
+        locale
+            .get_text_term(
+                TextTermSelector::Gendered(GenderedTermSelector::Locator(lt, form)),
+                plural,
+            )
+            .filter(|s| !s.is_empty())
+    };
+    let lookup_misc = |mt: MiscTerm| {
+        locale
+            .get_text_term(
+                TextTermSelector::Simple(SimpleTermSelector::Misc(mt, form_ext)),
+                plural,
+            )
+            .filter(|s| !s.is_empty())
+    };
+
+    if let Ok(lt) = LocatorType::from_str(canonical_name) {
+        if let Some(term) = lookup_lt(lt) {
+            return Some(term);
+        }
+        match lt {
+            LocatorType::ArticleLocator => {
+                if let Some(term) =
+                    lookup_lt(LocatorType::Article).or_else(|| lookup_misc(MiscTerm::Article))
+                {
+                    return Some(term);
+                }
+            }
+            LocatorType::TitleLocator => {
+                if let Some(term) = lookup_lt(LocatorType::Title) {
+                    return Some(term);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(nv) = NumberVariable::from_str(canonical_name) {
+        if let Some(term) = locale
+            .get_text_term(
+                TextTermSelector::Gendered(GenderedTermSelector::Number(nv, form)),
+                plural,
+            )
+            .filter(|s| !s.is_empty())
+        {
+            return Some(term);
+        }
+    }
+
+    if let Ok(mt) = MiscTerm::from_str(canonical_name) {
+        if let Some(term) = lookup_misc(mt) {
+            return Some(term);
+        }
+    }
+
+    locale
+        .get_custom_term(&Atom::from(canonical_name), form_ext, plural)
+        .filter(|s| !s.is_empty())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClusterModeInput {
@@ -810,7 +936,7 @@ impl Engine {
         let cites: Vec<Cite<Markup>> = cluster
             .citation_items
             .iter()
-            .map(CiteInput::to_cite)
+            .map(|item| self.cite_input_to_cite(item))
             .collect();
 
         let target_cid = self.processor.cluster_id(&citation_id);
@@ -910,7 +1036,7 @@ impl Engine {
         let cites: Vec<Cite<Markup>> = cluster
             .citation_items
             .iter()
-            .map(CiteInput::to_cite)
+            .map(|item| self.cite_input_to_cite(item))
             .collect();
         let preview = PreviewCluster::new(cites, mode);
 
@@ -985,8 +1111,11 @@ impl Engine {
                 .unwrap_or_else(|| self.processor.random_cluster_id_str().to_string());
             let note_index = c.properties.note_index;
             let mode = c.to_cluster_mode();
-            let cites: Vec<Cite<Markup>> =
-                c.citation_items.iter().map(CiteInput::to_cite).collect();
+            let cites: Vec<Cite<Markup>> = c
+                .citation_items
+                .iter()
+                .map(|item| self.cite_input_to_cite(item))
+                .collect();
             let cid = self.processor.cluster_id(&citation_id);
 
             if let Some(prev_idx) = seen_pos.insert(cid, resolved.len()) {
@@ -1209,6 +1338,58 @@ impl Engine {
             }
             other => EngineError::Reordering(other),
         }
+    }
+
+    fn cite_input_to_cite(&self, input: &CiteInput) -> Cite<Markup> {
+        let label_allows_parse = match input.label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            None => true,
+            Some("page") => true,
+            Some(_) => false,
+        };
+        let is_legal_skip = self
+            .processor
+            .reference(Atom::from(input.id.as_str()))
+            .map_or(false, |r| {
+                matches!(
+                    r.csl_type,
+                    CslType::Bill
+                        | CslType::Gazette
+                        | CslType::Legislation
+                        | CslType::Regulation
+                        | CslType::Treaty
+                )
+            });
+
+        if label_allows_parse && !is_legal_skip {
+            if let Some(trimmed_loc) = input
+                .locator
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((term_name, parsed_lt, rest)) =
+                    parse_js_leading_locator_label(trimmed_loc)
+                {
+                    if lookup_locator_term(
+                        &self.processor.default_locale(),
+                        term_name,
+                        TermForm::Long,
+                        false,
+                    )
+                    .is_some()
+                    {
+                        let mut cite = input.to_cite();
+                        cite.locators = Some(Locators::Single(Locator {
+                            locator: NumberLike::Str(rest.trim_end().to_owned()),
+                            loc_type: parsed_lt,
+                        }));
+                        return cite;
+                    }
+                }
+            }
+        }
+        input.to_cite()
     }
 }
 
@@ -2147,5 +2328,108 @@ mod tests {
             )
             .unwrap();
         assert_eq!(preview, "(Roe 2019");
+    }
+
+    #[test]
+    fn leading_locator_label_parsing_matches_citeproc_js() {
+        let style_no_label = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info><title>t</title><id>http://example.com/t1</id><updated>2026-01-01T00:00:00Z</updated></info>
+  <citation><layout><text variable="locator"/></layout></citation>
+</style>"#;
+        let style_strip_periods = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info><title>t</title><id>http://example.com/t2</id><updated>2026-01-01T00:00:00Z</updated></info>
+  <citation><layout><label variable="locator" form="short" strip-periods="true"/><text variable="locator"/></layout></citation>
+</style>"#;
+        let style_minimal = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" page-range-format="minimal">
+  <info><title>t</title><id>http://example.com/t3</id><updated>2026-01-01T00:00:00Z</updated></info>
+  <citation><layout><group delimiter=" "><label variable="locator" form="short"/><text variable="locator"/></group></layout></citation>
+</style>"#;
+
+        let refs = vec![
+            make_ref("book1", CslType::Book, "Smith", "Alpha", 2020),
+            make_ref("leg1", CslType::Legislation, "Parliament", "Act", 2021),
+        ];
+
+        // 1. "p. 5" without <label> renders "5", whereas CslType::Legislation skips stripping.
+        let mut eng1 = Engine::new(style_no_label, Some("en-US"), false, None).unwrap();
+        eng1.update_items(refs.clone());
+        let cite_p5 = CiteInput {
+            locator: Some("p. 5".into()),
+            ..CiteInput::new("book1")
+        };
+        let cite_leg = CiteInput {
+            locator: Some("p. 5".into()),
+            ..CiteInput::new("leg1")
+        };
+        assert_eq!(eng1.make_citation_cluster(vec![cite_p5.clone()]).unwrap(), "5");
+        assert_eq!(eng1.make_citation_cluster(vec![cite_leg.clone()]).unwrap(), "p. 5");
+
+        // Also check explicit label="page" still allows stripping, while label="section" does not.
+        let cite_page_lbl = CiteInput {
+            locator: Some("p. 5".into()),
+            label: Some("page".into()),
+            ..CiteInput::new("book1")
+        };
+        assert_eq!(eng1.make_citation_cluster(vec![cite_page_lbl]).unwrap(), "5");
+        let cite_sec_lbl = CiteInput {
+            locator: Some("p. 5".into()),
+            label: Some("section".into()),
+            ..CiteInput::new("book1")
+        };
+        assert_eq!(eng1.make_citation_cluster(vec![cite_sec_lbl]).unwrap(), "p. 5");
+
+        // 2. "p. 5" and "ch. 2, pp. 10-12" with <label form="short" strip-periods="true"/>
+        let mut eng2 = Engine::new(style_strip_periods, Some("en-US"), false, None).unwrap();
+        eng2.update_items(refs.clone());
+        let cite_ch_pp = CiteInput {
+            locator: Some("ch. 2, pp. 10-12".into()),
+            ..CiteInput::new("book1")
+        };
+        assert_eq!(eng2.make_citation_cluster(vec![cite_p5.clone()]).unwrap(), "p5");
+        assert_eq!(
+            eng2.make_citation_cluster(vec![cite_ch_pp.clone()]).unwrap(),
+            "chap2, pp. 10\u{2013}12"
+        );
+        // Legislation skips stripping, keeping the literal embedded period.
+        assert_eq!(eng2.make_citation_cluster(vec![cite_leg]).unwrap(), "p. 5");
+
+        // Check process_citation_cluster and rebuild_processor_state entry points too.
+        let res = eng2
+            .process_citation_cluster(
+                ClusterInput::in_text("c1", vec![cite_p5.clone()]),
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res.updates, vec![(0, "p5".to_owned(), "c1".to_owned())]);
+        let rebuilt = eng2
+            .rebuild_processor_state(
+                vec![ClusterInput::in_text("c2", vec![cite_ch_pp.clone()])],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            rebuilt,
+            vec![("c2".to_owned(), 0, "chap2, pp. 10\u{2013}12".to_owned())]
+        );
+
+        // 3. "ch. 2, pp. 10-12" under page-range-format="minimal" renders "chap. 2, pp. 10–12" (NOT 10–2).
+        let mut eng3 = Engine::new(style_minimal, Some("en-US"), false, None).unwrap();
+        eng3.update_items(refs);
+        assert_eq!(
+            eng3.make_citation_cluster(vec![cite_ch_pp]).unwrap(),
+            "chap. 2, pp. 10\u{2013}12"
+        );
+        let cite_pp = CiteInput {
+            locator: Some("pp. 10-12".into()),
+            ..CiteInput::new("book1")
+        };
+        assert_eq!(
+            eng3.make_citation_cluster(vec![cite_pp]).unwrap(),
+            "pp. 10\u{2013}2"
+        );
     }
 }
