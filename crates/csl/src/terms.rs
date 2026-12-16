@@ -11,7 +11,7 @@ use crate::version::Features;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-use super::attr::{EnumGetAttribute, GetAttribute};
+use super::attr::{EnumGetAttribute, EnumParseError, EnumProperty, GetAttribute};
 use super::variables::{NameVariable, NumberVariable};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -329,8 +329,7 @@ impl RoleTermSelector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenderedTerm(pub TermPlurality, pub Gender);
 
-#[derive(AsRefStr, EnumString, EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum TermForm {
     Long,
     Short,
@@ -340,6 +339,42 @@ pub enum TermForm {
     /// CSL-M static form (e.g. `<label variable="locator" form="static"/>`)
     Static,
 }
+
+impl TermForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            TermForm::Long => "long",
+            TermForm::Short => "short",
+            TermForm::Symbol => "symbol",
+            TermForm::Verb => "verb",
+            TermForm::VerbShort => "verb-short",
+            TermForm::Static => "static",
+        }
+    }
+}
+
+impl AsRef<str> for TermForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for TermForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(TermForm::Long),
+            "short" => Ok(TermForm::Short),
+            "symbol" => Ok(TermForm::Symbol),
+            "verb" => Ok(TermForm::Verb),
+            "verb-short" => Ok(TermForm::VerbShort),
+            "static" => Ok(TermForm::Static),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for TermForm {}
 
 impl Default for TermForm {
     fn default() -> Self {
@@ -371,8 +406,7 @@ impl Iterator for TermFallbackIter {
     }
 }
 /// Includes the extra Verb and VerbShort variants
-#[derive(AsRefStr, EnumString, EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum TermFormExtended {
     Long,
     Short,
@@ -382,6 +416,42 @@ pub enum TermFormExtended {
     /// CSL-M static form
     Static,
 }
+
+impl TermFormExtended {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            TermFormExtended::Long => "long",
+            TermFormExtended::Short => "short",
+            TermFormExtended::Symbol => "symbol",
+            TermFormExtended::Verb => "verb",
+            TermFormExtended::VerbShort => "verb-short",
+            TermFormExtended::Static => "static",
+        }
+    }
+}
+
+impl AsRef<str> for TermFormExtended {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for TermFormExtended {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(TermFormExtended::Long),
+            "short" => Ok(TermFormExtended::Short),
+            "symbol" => Ok(TermFormExtended::Symbol),
+            "verb" => Ok(TermFormExtended::Verb),
+            "verb-short" => Ok(TermFormExtended::VerbShort),
+            "static" => Ok(TermFormExtended::Static),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for TermFormExtended {}
 
 impl Default for TermFormExtended {
     fn default() -> Self {
@@ -415,12 +485,39 @@ impl Iterator for TermFallbackExtendedIter {
     }
 }
 
-#[derive(AsRefStr, EnumString, EnumProperty, Debug, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TermPlurality {
     Pluralized { single: String, multiple: String },
     Invariant(String),
 }
+
+impl TermPlurality {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            TermPlurality::Pluralized { .. } => "pluralized",
+            TermPlurality::Invariant(..) => "invariant",
+        }
+    }
+}
+
+impl AsRef<str> for TermPlurality {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for TermPlurality {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pluralized" => Ok(TermPlurality::Pluralized { single: Default::default(), multiple: Default::default() }),
+            "invariant" => Ok(TermPlurality::Invariant(Default::default())),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for TermPlurality {}
 
 impl TermPlurality {
     pub fn get(&self, plural: bool) -> &str {
@@ -485,14 +582,43 @@ impl TermPlurality {
 ///       `FFF`.
 ///    2. Would also look up OridnalMatch::LastTwoDigits Neuter
 ///
-#[derive(AsStaticStr, EnumString, EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Gender {
     Masculine,
     Feminine,
     /// (Neuter is the default if left unspecified)
     Neuter,
 }
+
+impl Gender {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Gender::Masculine => "masculine",
+            Gender::Feminine => "feminine",
+            Gender::Neuter => "neuter",
+        }
+    }
+}
+
+impl AsRef<str> for Gender {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Gender {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "masculine" => Ok(Gender::Masculine),
+            "feminine" => Ok(Gender::Feminine),
+            "neuter" => Ok(Gender::Neuter),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Gender {}
 
 impl Default for Gender {
     fn default() -> Self {
@@ -502,8 +628,7 @@ impl Default for Gender {
 
 /// [Spec](https://docs.citationstyles.org/en/stable/specification.html#ordinal-suffixes)
 /// LastTwoDigits is the default
-#[derive(AsStaticStr, EnumString, EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum OrdinalMatch {
     /// Default for `Mod100(n) if n < 10`. Matches 9, 29, 109, 129.
     LastDigit,
@@ -513,6 +638,36 @@ pub enum OrdinalMatch {
     WholeNumber,
 }
 
+impl OrdinalMatch {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            OrdinalMatch::LastDigit => "last-digit",
+            OrdinalMatch::LastTwoDigits => "last-two-digits",
+            OrdinalMatch::WholeNumber => "whole-number",
+        }
+    }
+}
+
+impl AsRef<str> for OrdinalMatch {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for OrdinalMatch {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "last-digit" => Ok(OrdinalMatch::LastDigit),
+            "last-two-digits" => Ok(OrdinalMatch::LastTwoDigits),
+            "whole-number" => Ok(OrdinalMatch::WholeNumber),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for OrdinalMatch {}
+
 impl Default for OrdinalMatch {
     fn default() -> Self {
         OrdinalMatch::LastDigit
@@ -520,9 +675,8 @@ impl Default for OrdinalMatch {
 }
 
 /// [Spec](https://docs.citationstyles.org/en/stable/specification.html#locators)
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Deserialize))]
-#[strum(serialize_all = "kebab_case")]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 #[non_exhaustive]
 #[repr(u32)]
@@ -541,7 +695,6 @@ pub enum LocatorType {
     Part,
     Section,
     // hyphenated is when it's a variable matcher, spaced is as a term name
-    #[strum(serialize = "sub-verbo", serialize = "sub verbo")]
     #[cfg_attr(feature = "serde", serde(rename = "sub-verbo", alias = "sub verbo"))]
     SubVerbo,
     Verse,
@@ -585,13 +738,146 @@ pub enum LocatorType {
     Principle,
     Publication,
     Randnummer,
-    #[strum(serialize = "series", serialize = "series,")]
     #[cfg_attr(feature = "serde", serde(rename = "series", alias = "series,"))]
     Series,
     Subchapter,
     Subdivision,
     Version,
 }
+
+impl LocatorType {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            LocatorType::Book => "book",
+            LocatorType::Chapter => "chapter",
+            LocatorType::Column => "column",
+            LocatorType::Figure => "figure",
+            LocatorType::Folio => "folio",
+            LocatorType::Issue => "issue",
+            LocatorType::Line => "line",
+            LocatorType::Note => "note",
+            LocatorType::Opus => "opus",
+            LocatorType::Page => "page",
+            LocatorType::Paragraph => "paragraph",
+            LocatorType::Part => "part",
+            LocatorType::Section => "section",
+            LocatorType::SubVerbo => "sub verbo",
+            LocatorType::Verse => "verse",
+            LocatorType::Volume => "volume",
+            LocatorType::Act => "act",
+            LocatorType::Appendix => "appendix",
+            LocatorType::ArticleLocator => "article-locator",
+            LocatorType::Canon => "canon",
+            LocatorType::Elocation => "elocation",
+            LocatorType::Equation => "equation",
+            LocatorType::Rule => "rule",
+            LocatorType::Scene => "scene",
+            LocatorType::Supplement => "supplement",
+            LocatorType::Table => "table",
+            LocatorType::Timestamp => "timestamp",
+            LocatorType::TitleLocator => "title-locator",
+            LocatorType::Article => "article",
+            LocatorType::Subparagraph => "subparagraph",
+            LocatorType::Subsection => "subsection",
+            LocatorType::Schedule => "schedule",
+            LocatorType::Title => "title",
+            LocatorType::Unpublished => "unpublished",
+            LocatorType::Addendum => "addendum",
+            LocatorType::Amendment => "amendment",
+            LocatorType::Annotation => "annotation",
+            LocatorType::Bibliography => "bibliography",
+            LocatorType::Clause => "clause",
+            LocatorType::Comment => "comment",
+            LocatorType::Decision => "decision",
+            LocatorType::Department => "department",
+            LocatorType::Example => "example",
+            LocatorType::Field => "field",
+            LocatorType::Hypothetical => "hypothetical",
+            LocatorType::Illustration => "illustration",
+            LocatorType::Introduction => "introduction",
+            LocatorType::Preamble => "preamble",
+            LocatorType::Principle => "principle",
+            LocatorType::Publication => "publication",
+            LocatorType::Randnummer => "randnummer",
+            LocatorType::Series => "series,",
+            LocatorType::Subchapter => "subchapter",
+            LocatorType::Subdivision => "subdivision",
+            LocatorType::Version => "version",
+        }
+    }
+}
+
+impl AsRef<str> for LocatorType {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for LocatorType {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "book" => Ok(LocatorType::Book),
+            "chapter" => Ok(LocatorType::Chapter),
+            "column" => Ok(LocatorType::Column),
+            "figure" => Ok(LocatorType::Figure),
+            "folio" => Ok(LocatorType::Folio),
+            "issue" => Ok(LocatorType::Issue),
+            "line" => Ok(LocatorType::Line),
+            "note" => Ok(LocatorType::Note),
+            "opus" => Ok(LocatorType::Opus),
+            "page" => Ok(LocatorType::Page),
+            "paragraph" => Ok(LocatorType::Paragraph),
+            "part" => Ok(LocatorType::Part),
+            "section" => Ok(LocatorType::Section),
+            "sub-verbo" | "sub verbo" => Ok(LocatorType::SubVerbo),
+            "verse" => Ok(LocatorType::Verse),
+            "volume" => Ok(LocatorType::Volume),
+            "act" => Ok(LocatorType::Act),
+            "appendix" => Ok(LocatorType::Appendix),
+            "article-locator" => Ok(LocatorType::ArticleLocator),
+            "canon" => Ok(LocatorType::Canon),
+            "elocation" => Ok(LocatorType::Elocation),
+            "equation" => Ok(LocatorType::Equation),
+            "rule" => Ok(LocatorType::Rule),
+            "scene" => Ok(LocatorType::Scene),
+            "supplement" => Ok(LocatorType::Supplement),
+            "table" => Ok(LocatorType::Table),
+            "timestamp" => Ok(LocatorType::Timestamp),
+            "title-locator" => Ok(LocatorType::TitleLocator),
+            "article" => Ok(LocatorType::Article),
+            "subparagraph" => Ok(LocatorType::Subparagraph),
+            "subsection" => Ok(LocatorType::Subsection),
+            "schedule" => Ok(LocatorType::Schedule),
+            "title" => Ok(LocatorType::Title),
+            "unpublished" => Ok(LocatorType::Unpublished),
+            "addendum" => Ok(LocatorType::Addendum),
+            "amendment" => Ok(LocatorType::Amendment),
+            "annotation" => Ok(LocatorType::Annotation),
+            "bibliography" => Ok(LocatorType::Bibliography),
+            "clause" => Ok(LocatorType::Clause),
+            "comment" => Ok(LocatorType::Comment),
+            "decision" => Ok(LocatorType::Decision),
+            "department" => Ok(LocatorType::Department),
+            "example" => Ok(LocatorType::Example),
+            "field" => Ok(LocatorType::Field),
+            "hypothetical" => Ok(LocatorType::Hypothetical),
+            "illustration" => Ok(LocatorType::Illustration),
+            "introduction" => Ok(LocatorType::Introduction),
+            "preamble" => Ok(LocatorType::Preamble),
+            "principle" => Ok(LocatorType::Principle),
+            "publication" => Ok(LocatorType::Publication),
+            "randnummer" => Ok(LocatorType::Randnummer),
+            "series" | "series," => Ok(LocatorType::Series),
+            "subchapter" => Ok(LocatorType::Subchapter),
+            "subdivision" => Ok(LocatorType::Subdivision),
+            "version" => Ok(LocatorType::Version),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for LocatorType {}
 
 impl Default for LocatorType {
     fn default() -> Self {
@@ -600,8 +886,7 @@ impl Default for LocatorType {
 }
 
 /// [Spec](https://docs.citationstyles.org/en/stable/specification.html#quotes)
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum QuoteTerm {
     OpenQuote,
     CloseQuote,
@@ -609,23 +894,82 @@ pub enum QuoteTerm {
     CloseInnerQuote,
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+impl QuoteTerm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            QuoteTerm::OpenQuote => "open-quote",
+            QuoteTerm::CloseQuote => "close-quote",
+            QuoteTerm::OpenInnerQuote => "open-inner-quote",
+            QuoteTerm::CloseInnerQuote => "close-inner-quote",
+        }
+    }
+}
+
+impl AsRef<str> for QuoteTerm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for QuoteTerm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "open-quote" => Ok(QuoteTerm::OpenQuote),
+            "close-quote" => Ok(QuoteTerm::CloseQuote),
+            "open-inner-quote" => Ok(QuoteTerm::OpenInnerQuote),
+            "close-inner-quote" => Ok(QuoteTerm::CloseInnerQuote),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for QuoteTerm {}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 // Strum's auto kebab_case doesn't hyphenate to "season-01", so manual it is
 pub enum SeasonTerm {
-    #[strum(serialize = "season-01")]
     Season01,
-    #[strum(serialize = "season-02")]
     Season02,
-    #[strum(serialize = "season-03")]
     Season03,
-    #[strum(serialize = "season-04")]
     Season04,
 }
 
+impl SeasonTerm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            SeasonTerm::Season01 => "season-01",
+            SeasonTerm::Season02 => "season-02",
+            SeasonTerm::Season03 => "season-03",
+            SeasonTerm::Season04 => "season-04",
+        }
+    }
+}
+
+impl AsRef<str> for SeasonTerm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for SeasonTerm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "season-01" => Ok(SeasonTerm::Season01),
+            "season-02" => Ok(SeasonTerm::Season02),
+            "season-03" => Ok(SeasonTerm::Season03),
+            "season-04" => Ok(SeasonTerm::Season04),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for SeasonTerm {}
+
 /// Yes, this differs slightly from NameVariable.
 /// It includes "editortranslator" for the names special case.
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RoleTerm {
     Author,
@@ -635,7 +979,6 @@ pub enum RoleTerm {
     Director,
     Editor,
     EditorialDirector,
-    #[strum(serialize = "editortranslator", serialize = "editor-translator")]
     EditorTranslator,
     Illustrator,
     Interviewer,
@@ -661,6 +1004,88 @@ pub enum RoleTerm {
     Commenter,
     AltTranslator,
 }
+
+impl RoleTerm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            RoleTerm::Author => "author",
+            RoleTerm::CollectionEditor => "collection-editor",
+            RoleTerm::Composer => "composer",
+            RoleTerm::ContainerAuthor => "container-author",
+            RoleTerm::Director => "director",
+            RoleTerm::Editor => "editor",
+            RoleTerm::EditorialDirector => "editorial-director",
+            RoleTerm::EditorTranslator => "editor-translator",
+            RoleTerm::Illustrator => "illustrator",
+            RoleTerm::Interviewer => "interviewer",
+            RoleTerm::OriginalAuthor => "original-author",
+            RoleTerm::Recipient => "recipient",
+            RoleTerm::ReviewedAuthor => "reviewed-author",
+            RoleTerm::Translator => "translator",
+            RoleTerm::Curator => "curator",
+            RoleTerm::ScriptWriter => "script-writer",
+            RoleTerm::Performer => "performer",
+            RoleTerm::Producer => "producer",
+            RoleTerm::ExecutiveProducer => "executive-producer",
+            RoleTerm::Guest => "guest",
+            RoleTerm::Narrator => "narrator",
+            RoleTerm::Chair => "chair",
+            RoleTerm::Compiler => "compiler",
+            RoleTerm::Contributor => "contributor",
+            RoleTerm::SeriesCreator => "series-creator",
+            RoleTerm::Organizer => "organizer",
+            RoleTerm::Host => "host",
+            RoleTerm::Commenter => "commenter",
+            RoleTerm::AltTranslator => "alt-translator",
+        }
+    }
+}
+
+impl AsRef<str> for RoleTerm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for RoleTerm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "author" => Ok(RoleTerm::Author),
+            "collection-editor" => Ok(RoleTerm::CollectionEditor),
+            "composer" => Ok(RoleTerm::Composer),
+            "container-author" => Ok(RoleTerm::ContainerAuthor),
+            "director" => Ok(RoleTerm::Director),
+            "editor" => Ok(RoleTerm::Editor),
+            "editorial-director" => Ok(RoleTerm::EditorialDirector),
+            "editortranslator" | "editor-translator" => Ok(RoleTerm::EditorTranslator),
+            "illustrator" => Ok(RoleTerm::Illustrator),
+            "interviewer" => Ok(RoleTerm::Interviewer),
+            "original-author" => Ok(RoleTerm::OriginalAuthor),
+            "recipient" => Ok(RoleTerm::Recipient),
+            "reviewed-author" => Ok(RoleTerm::ReviewedAuthor),
+            "translator" => Ok(RoleTerm::Translator),
+            "curator" => Ok(RoleTerm::Curator),
+            "script-writer" => Ok(RoleTerm::ScriptWriter),
+            "performer" => Ok(RoleTerm::Performer),
+            "producer" => Ok(RoleTerm::Producer),
+            "executive-producer" => Ok(RoleTerm::ExecutiveProducer),
+            "guest" => Ok(RoleTerm::Guest),
+            "narrator" => Ok(RoleTerm::Narrator),
+            "chair" => Ok(RoleTerm::Chair),
+            "compiler" => Ok(RoleTerm::Compiler),
+            "contributor" => Ok(RoleTerm::Contributor),
+            "series-creator" => Ok(RoleTerm::SeriesCreator),
+            "organizer" => Ok(RoleTerm::Organizer),
+            "host" => Ok(RoleTerm::Host),
+            "commenter" => Ok(RoleTerm::Commenter),
+            "alt-translator" => Ok(RoleTerm::AltTranslator),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for RoleTerm {}
 
 impl RoleTerm {
     pub fn from_name_var(var: NameVariable) -> Option<Self> {
@@ -710,9 +1135,8 @@ impl RoleTerm {
 /// that matches "terms accompanying the number variables" in [option (a)
 /// here](https://docs.citationstyles.org/en/stable/specification.html#gender-specific-ordinals)
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-#[strum(serialize_all = "kebab_case")]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 #[non_exhaustive]
 pub enum Category {
@@ -737,20 +1161,93 @@ pub enum Category {
     Philosophy,
     Physics,
     /// Accepts both kebab-case and snake_case as the snake_case is anomalous
-    #[strum(serialize = "political-science", serialize = "political_science")]
     PoliticalScience,
     Psychology,
     Science,
     /// Accepts both kebab-case and snake_case as the snake_case is anomalous
-    #[strum(serialize = "social-science", serialize = "social_science")]
     SocialScience,
     Sociology,
     Theology,
     Zoology,
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+impl Category {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Category::Anthropology => "anthropology",
+            Category::Astronomy => "astronomy",
+            Category::Biology => "biology",
+            Category::Botany => "botany",
+            Category::Chemistry => "chemistry",
+            Category::Communications => "communications",
+            Category::Engineering => "engineering",
+            Category::GenericBase => "generic-base",
+            Category::Geography => "geography",
+            Category::Geology => "geology",
+            Category::History => "history",
+            Category::Humanities => "humanities",
+            Category::Law => "law",
+            Category::Linguistics => "linguistics",
+            Category::Literature => "literature",
+            Category::Math => "math",
+            Category::Medicine => "medicine",
+            Category::Philosophy => "philosophy",
+            Category::Physics => "physics",
+            Category::PoliticalScience => "political_science",
+            Category::Psychology => "psychology",
+            Category::Science => "science",
+            Category::SocialScience => "social_science",
+            Category::Sociology => "sociology",
+            Category::Theology => "theology",
+            Category::Zoology => "zoology",
+        }
+    }
+}
+
+impl AsRef<str> for Category {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Category {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "anthropology" => Ok(Category::Anthropology),
+            "astronomy" => Ok(Category::Astronomy),
+            "biology" => Ok(Category::Biology),
+            "botany" => Ok(Category::Botany),
+            "chemistry" => Ok(Category::Chemistry),
+            "communications" => Ok(Category::Communications),
+            "engineering" => Ok(Category::Engineering),
+            "generic-base" => Ok(Category::GenericBase),
+            "geography" => Ok(Category::Geography),
+            "geology" => Ok(Category::Geology),
+            "history" => Ok(Category::History),
+            "humanities" => Ok(Category::Humanities),
+            "law" => Ok(Category::Law),
+            "linguistics" => Ok(Category::Linguistics),
+            "literature" => Ok(Category::Literature),
+            "math" => Ok(Category::Math),
+            "medicine" => Ok(Category::Medicine),
+            "philosophy" => Ok(Category::Philosophy),
+            "physics" => Ok(Category::Physics),
+            "political-science" | "political_science" => Ok(Category::PoliticalScience),
+            "psychology" => Ok(Category::Psychology),
+            "science" => Ok(Category::Science),
+            "social-science" | "social_science" => Ok(Category::SocialScience),
+            "sociology" => Ok(Category::Sociology),
+            "theology" => Ok(Category::Theology),
+            "zoology" => Ok(Category::Zoology),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Category {}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MiscTerm {
     Accessed,
@@ -758,12 +1255,10 @@ pub enum MiscTerm {
     AdvanceOnlinePublication,
     Album,
     And,
-    #[strum(serialize = "and others")]
     AndOthers,
     Anonymous,
     At,
     AudioRecording,
-    #[strum(serialize = "available at")]
     AvailableAt,
     Bc,
     Bce,
@@ -781,13 +1276,11 @@ pub enum MiscTerm {
     Henceforth,
     Ibid,
     In,
-    #[strum(serialize = "in press")]
     InPress,
     Internet,
     Interview,
     Letter,
     LocCit,
-    #[strum(serialize = "no date")]
     NoDate,
     NoPlace,
     NoPublisher,
@@ -795,12 +1288,10 @@ pub enum MiscTerm {
     Online,
     OpCit,
     OriginalWorkPublished,
-    #[strum(serialize = "personal-communication", serialize = "personal_communication")]
     PersonalCommunication,
     Podcast,
     PodcastEpisode,
     Preprint,
-    #[strum(serialize = "presented at")]
     PresentedAt,
     RadioBroadcast,
     RadioSeries,
@@ -835,14 +1326,11 @@ pub enum MiscTerm {
     Event,
     Graphic,
     Hearing,
-    #[strum(serialize = "legal_case")]
     LegalCase,
     Legislation,
     Manuscript,
     Map,
-    #[strum(serialize = "motion_picture")]
     MotionPicture,
-    #[strum(serialize = "musical_score")]
     MusicalScore,
     Pamphlet,
     PaperConference,
@@ -871,35 +1359,293 @@ pub enum MiscTerm {
     YearRangeDelimiter,
 }
 
+impl MiscTerm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            MiscTerm::Accessed => "accessed",
+            MiscTerm::Ad => "ad",
+            MiscTerm::AdvanceOnlinePublication => "advance-online-publication",
+            MiscTerm::Album => "album",
+            MiscTerm::And => "and",
+            MiscTerm::AndOthers => "and others",
+            MiscTerm::Anonymous => "anonymous",
+            MiscTerm::At => "at",
+            MiscTerm::AudioRecording => "audio-recording",
+            MiscTerm::AvailableAt => "available at",
+            MiscTerm::Bc => "bc",
+            MiscTerm::Bce => "bce",
+            MiscTerm::By => "by",
+            MiscTerm::Ce => "ce",
+            MiscTerm::Circa => "circa",
+            MiscTerm::Cited => "cited",
+            MiscTerm::Colon => "colon",
+            MiscTerm::Comma => "comma",
+            MiscTerm::EtAl => "et-al",
+            MiscTerm::Film => "film",
+            MiscTerm::Forthcoming => "forthcoming",
+            MiscTerm::From => "from",
+            MiscTerm::Henceforth => "henceforth",
+            MiscTerm::Ibid => "ibid",
+            MiscTerm::In => "in",
+            MiscTerm::InPress => "in press",
+            MiscTerm::Internet => "internet",
+            MiscTerm::Interview => "interview",
+            MiscTerm::Letter => "letter",
+            MiscTerm::LocCit => "loc-cit",
+            MiscTerm::NoDate => "no date",
+            MiscTerm::NoPlace => "no-place",
+            MiscTerm::NoPublisher => "no-publisher",
+            MiscTerm::On => "on",
+            MiscTerm::Online => "online",
+            MiscTerm::OpCit => "op-cit",
+            MiscTerm::OriginalWorkPublished => "original-work-published",
+            MiscTerm::PersonalCommunication => "personal_communication",
+            MiscTerm::Podcast => "podcast",
+            MiscTerm::PodcastEpisode => "podcast-episode",
+            MiscTerm::Preprint => "preprint",
+            MiscTerm::PresentedAt => "presented at",
+            MiscTerm::RadioBroadcast => "radio-broadcast",
+            MiscTerm::RadioSeries => "radio-series",
+            MiscTerm::RadioSeriesEpisode => "radio-series-episode",
+            MiscTerm::Reference => "reference",
+            MiscTerm::Retrieved => "retrieved",
+            MiscTerm::ReviewOf => "review-of",
+            MiscTerm::Scale => "scale",
+            MiscTerm::Semicolon => "semicolon",
+            MiscTerm::SpecialIssue => "special-issue",
+            MiscTerm::SpecialSection => "special-section",
+            MiscTerm::TelevisionBroadcast => "television-broadcast",
+            MiscTerm::TelevisionSeries => "television-series",
+            MiscTerm::TelevisionSeriesEpisode => "television-series-episode",
+            MiscTerm::Video => "video",
+            MiscTerm::WorkingPaper => "working-paper",
+            MiscTerm::Article => "article",
+            MiscTerm::ArticleJournal => "article-journal",
+            MiscTerm::ArticleMagazine => "article-magazine",
+            MiscTerm::ArticleNewspaper => "article-newspaper",
+            MiscTerm::Bill => "bill",
+            MiscTerm::Broadcast => "broadcast",
+            MiscTerm::Classic => "classic",
+            MiscTerm::Collection => "collection",
+            MiscTerm::Dataset => "dataset",
+            MiscTerm::Document => "document",
+            MiscTerm::Entry => "entry",
+            MiscTerm::EntryDictionary => "entry-dictionary",
+            MiscTerm::EntryEncyclopedia => "entry-encyclopedia",
+            MiscTerm::Event => "event",
+            MiscTerm::Graphic => "graphic",
+            MiscTerm::Hearing => "hearing",
+            MiscTerm::LegalCase => "legal_case",
+            MiscTerm::Legislation => "legislation",
+            MiscTerm::Manuscript => "manuscript",
+            MiscTerm::Map => "map",
+            MiscTerm::MotionPicture => "motion_picture",
+            MiscTerm::MusicalScore => "musical_score",
+            MiscTerm::Pamphlet => "pamphlet",
+            MiscTerm::PaperConference => "paper-conference",
+            MiscTerm::Patent => "patent",
+            MiscTerm::Performance => "performance",
+            MiscTerm::Periodical => "periodical",
+            MiscTerm::Post => "post",
+            MiscTerm::PostWeblog => "post-weblog",
+            MiscTerm::Regulation => "regulation",
+            MiscTerm::Report => "report",
+            MiscTerm::Review => "review",
+            MiscTerm::ReviewBook => "review-book",
+            MiscTerm::Software => "software",
+            MiscTerm::Song => "song",
+            MiscTerm::Speech => "speech",
+            MiscTerm::Standard => "standard",
+            MiscTerm::Thesis => "thesis",
+            MiscTerm::Treaty => "treaty",
+            MiscTerm::Webpage => "webpage",
+            MiscTerm::PageRangeDelimiter => "page-range-delimiter",
+            MiscTerm::YearRangeDelimiter => "year-range-delimiter",
+        }
+    }
+}
+
+impl AsRef<str> for MiscTerm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for MiscTerm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "accessed" => Ok(MiscTerm::Accessed),
+            "ad" => Ok(MiscTerm::Ad),
+            "advance-online-publication" => Ok(MiscTerm::AdvanceOnlinePublication),
+            "album" => Ok(MiscTerm::Album),
+            "and" => Ok(MiscTerm::And),
+            "and others" => Ok(MiscTerm::AndOthers),
+            "anonymous" => Ok(MiscTerm::Anonymous),
+            "at" => Ok(MiscTerm::At),
+            "audio-recording" => Ok(MiscTerm::AudioRecording),
+            "available at" => Ok(MiscTerm::AvailableAt),
+            "bc" => Ok(MiscTerm::Bc),
+            "bce" => Ok(MiscTerm::Bce),
+            "by" => Ok(MiscTerm::By),
+            "ce" => Ok(MiscTerm::Ce),
+            "circa" => Ok(MiscTerm::Circa),
+            "cited" => Ok(MiscTerm::Cited),
+            "colon" => Ok(MiscTerm::Colon),
+            "comma" => Ok(MiscTerm::Comma),
+            "et-al" => Ok(MiscTerm::EtAl),
+            "film" => Ok(MiscTerm::Film),
+            "forthcoming" => Ok(MiscTerm::Forthcoming),
+            "from" => Ok(MiscTerm::From),
+            "henceforth" => Ok(MiscTerm::Henceforth),
+            "ibid" => Ok(MiscTerm::Ibid),
+            "in" => Ok(MiscTerm::In),
+            "in press" => Ok(MiscTerm::InPress),
+            "internet" => Ok(MiscTerm::Internet),
+            "interview" => Ok(MiscTerm::Interview),
+            "letter" => Ok(MiscTerm::Letter),
+            "loc-cit" => Ok(MiscTerm::LocCit),
+            "no date" => Ok(MiscTerm::NoDate),
+            "no-place" => Ok(MiscTerm::NoPlace),
+            "no-publisher" => Ok(MiscTerm::NoPublisher),
+            "on" => Ok(MiscTerm::On),
+            "online" => Ok(MiscTerm::Online),
+            "op-cit" => Ok(MiscTerm::OpCit),
+            "original-work-published" => Ok(MiscTerm::OriginalWorkPublished),
+            "personal-communication" | "personal_communication" => Ok(MiscTerm::PersonalCommunication),
+            "podcast" => Ok(MiscTerm::Podcast),
+            "podcast-episode" => Ok(MiscTerm::PodcastEpisode),
+            "preprint" => Ok(MiscTerm::Preprint),
+            "presented at" => Ok(MiscTerm::PresentedAt),
+            "radio-broadcast" => Ok(MiscTerm::RadioBroadcast),
+            "radio-series" => Ok(MiscTerm::RadioSeries),
+            "radio-series-episode" => Ok(MiscTerm::RadioSeriesEpisode),
+            "reference" => Ok(MiscTerm::Reference),
+            "retrieved" => Ok(MiscTerm::Retrieved),
+            "review-of" => Ok(MiscTerm::ReviewOf),
+            "scale" => Ok(MiscTerm::Scale),
+            "semicolon" => Ok(MiscTerm::Semicolon),
+            "special-issue" => Ok(MiscTerm::SpecialIssue),
+            "special-section" => Ok(MiscTerm::SpecialSection),
+            "television-broadcast" => Ok(MiscTerm::TelevisionBroadcast),
+            "television-series" => Ok(MiscTerm::TelevisionSeries),
+            "television-series-episode" => Ok(MiscTerm::TelevisionSeriesEpisode),
+            "video" => Ok(MiscTerm::Video),
+            "working-paper" => Ok(MiscTerm::WorkingPaper),
+            "article" => Ok(MiscTerm::Article),
+            "article-journal" => Ok(MiscTerm::ArticleJournal),
+            "article-magazine" => Ok(MiscTerm::ArticleMagazine),
+            "article-newspaper" => Ok(MiscTerm::ArticleNewspaper),
+            "bill" => Ok(MiscTerm::Bill),
+            "broadcast" => Ok(MiscTerm::Broadcast),
+            "classic" => Ok(MiscTerm::Classic),
+            "collection" => Ok(MiscTerm::Collection),
+            "dataset" => Ok(MiscTerm::Dataset),
+            "document" => Ok(MiscTerm::Document),
+            "entry" => Ok(MiscTerm::Entry),
+            "entry-dictionary" => Ok(MiscTerm::EntryDictionary),
+            "entry-encyclopedia" => Ok(MiscTerm::EntryEncyclopedia),
+            "event" => Ok(MiscTerm::Event),
+            "graphic" => Ok(MiscTerm::Graphic),
+            "hearing" => Ok(MiscTerm::Hearing),
+            "legal_case" => Ok(MiscTerm::LegalCase),
+            "legislation" => Ok(MiscTerm::Legislation),
+            "manuscript" => Ok(MiscTerm::Manuscript),
+            "map" => Ok(MiscTerm::Map),
+            "motion_picture" => Ok(MiscTerm::MotionPicture),
+            "musical_score" => Ok(MiscTerm::MusicalScore),
+            "pamphlet" => Ok(MiscTerm::Pamphlet),
+            "paper-conference" => Ok(MiscTerm::PaperConference),
+            "patent" => Ok(MiscTerm::Patent),
+            "performance" => Ok(MiscTerm::Performance),
+            "periodical" => Ok(MiscTerm::Periodical),
+            "post" => Ok(MiscTerm::Post),
+            "post-weblog" => Ok(MiscTerm::PostWeblog),
+            "regulation" => Ok(MiscTerm::Regulation),
+            "report" => Ok(MiscTerm::Report),
+            "review" => Ok(MiscTerm::Review),
+            "review-book" => Ok(MiscTerm::ReviewBook),
+            "software" => Ok(MiscTerm::Software),
+            "song" => Ok(MiscTerm::Song),
+            "speech" => Ok(MiscTerm::Speech),
+            "standard" => Ok(MiscTerm::Standard),
+            "thesis" => Ok(MiscTerm::Thesis),
+            "treaty" => Ok(MiscTerm::Treaty),
+            "webpage" => Ok(MiscTerm::Webpage),
+            "page-range-delimiter" => Ok(MiscTerm::PageRangeDelimiter),
+            "year-range-delimiter" => Ok(MiscTerm::YearRangeDelimiter),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for MiscTerm {}
+
 /// [Spec](https://docs.citationstyles.org/en/stable/specification.html#months)
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MonthTerm {
-    #[strum(serialize = "month-01")]
     Month01,
-    #[strum(serialize = "month-02")]
     Month02,
-    #[strum(serialize = "month-03")]
     Month03,
-    #[strum(serialize = "month-04")]
     Month04,
-    #[strum(serialize = "month-05")]
     Month05,
-    #[strum(serialize = "month-06")]
     Month06,
-    #[strum(serialize = "month-07")]
     Month07,
-    #[strum(serialize = "month-08")]
     Month08,
-    #[strum(serialize = "month-09")]
     Month09,
-    #[strum(serialize = "month-10")]
     Month10,
-    #[strum(serialize = "month-11")]
     Month11,
-    #[strum(serialize = "month-12")]
     Month12,
 }
+
+impl MonthTerm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            MonthTerm::Month01 => "month-01",
+            MonthTerm::Month02 => "month-02",
+            MonthTerm::Month03 => "month-03",
+            MonthTerm::Month04 => "month-04",
+            MonthTerm::Month05 => "month-05",
+            MonthTerm::Month06 => "month-06",
+            MonthTerm::Month07 => "month-07",
+            MonthTerm::Month08 => "month-08",
+            MonthTerm::Month09 => "month-09",
+            MonthTerm::Month10 => "month-10",
+            MonthTerm::Month11 => "month-11",
+            MonthTerm::Month12 => "month-12",
+        }
+    }
+}
+
+impl AsRef<str> for MonthTerm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for MonthTerm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "month-01" => Ok(MonthTerm::Month01),
+            "month-02" => Ok(MonthTerm::Month02),
+            "month-03" => Ok(MonthTerm::Month03),
+            "month-04" => Ok(MonthTerm::Month04),
+            "month-05" => Ok(MonthTerm::Month05),
+            "month-06" => Ok(MonthTerm::Month06),
+            "month-07" => Ok(MonthTerm::Month07),
+            "month-08" => Ok(MonthTerm::Month08),
+            "month-09" => Ok(MonthTerm::Month09),
+            "month-10" => Ok(MonthTerm::Month10),
+            "month-11" => Ok(MonthTerm::Month11),
+            "month-12" => Ok(MonthTerm::Month12),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for MonthTerm {}
 
 impl MonthTerm {
     pub fn from_u32(m: u32) -> Option<Self> {
@@ -923,7 +1669,7 @@ impl MonthTerm {
 }
 
 /// [Spec](https://docs.citationstyles.org/en/stable/specification.html#quotes)
-#[derive(EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum OrdinalTerm {
     Ordinal,
     Mod100(u32, OrdinalMatch),
@@ -938,6 +1684,8 @@ pub enum OrdinalTerm {
     LongOrdinal09,
     LongOrdinal10,
 }
+
+impl EnumProperty for OrdinalTerm {}
 
 impl OrdinalTerm {
     /// Returns 0 for OrdinalTerm::Ordinal, and clipped by the match property for Mod100. Useful for fallback to ordinal terms.
@@ -1026,7 +1774,7 @@ impl FromStr for OrdinalTerm {
             "long-ordinal-09" => Ok(LongOrdinal09),
             "long-ordinal-10" => Ok(LongOrdinal10),
             _ => {
-                if let Ok(("", n)) = zero_through_99(s) {
+                if let Some(n) = parse_two_digit_ordinal(s) {
                     Ok(OrdinalTerm::Mod100(n, OrdinalMatch::default_for(n)))
                 } else {
                     Err(UnknownAttributeValue::new(s))
@@ -1036,23 +1784,14 @@ impl FromStr for OrdinalTerm {
     }
 }
 
-use nom::{
-    bytes::complete::{tag, take_while_m_n},
-    combinator::map_res,
-    sequence::preceded,
-    IResult,
-};
-
-fn is_digit(chr: char) -> bool {
-    chr as u8 >= 0x30 && (chr as u8) <= 0x39
-}
-
-fn two_digit_num(inp: &str) -> IResult<&str, u32> {
-    map_res(take_while_m_n(2, 2, is_digit), |s: &str| s.parse())(inp)
-}
-
-fn zero_through_99(inp: &str) -> IResult<&str, u32> {
-    preceded(tag("ordinal-"), two_digit_num)(inp)
+fn parse_two_digit_ordinal(inp: &str) -> Option<u32> {
+    let rest = inp.strip_prefix("ordinal-")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit() {
+        Some(u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0'))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

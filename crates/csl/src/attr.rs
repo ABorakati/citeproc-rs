@@ -7,8 +7,36 @@
 use crate::error::{ExpName, InvalidCsl, NeedVarType, UnknownAttributeValue};
 use crate::{Features, ParseInfo, SmartString};
 use roxmltree::Node;
+use std::fmt;
 use std::str::FromStr;
-use strum::EnumProperty;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumParseError {
+    VariantNotFound,
+}
+
+impl fmt::Display for EnumParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EnumParseError::VariantNotFound => f.write_str("Matching variant not found"),
+        }
+    }
+}
+
+impl std::error::Error for EnumParseError {}
+
+pub trait EnumProperty {
+    fn get_str(&self, prop: &str) -> Option<&'static str> {
+        let _ = prop;
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub trait IntoEnumIterator: Sized {
+    type Iterator: Iterator<Item = Self>;
+    fn iter() -> Self::Iterator;
+}
 
 pub trait GetAttribute
 where
@@ -87,9 +115,16 @@ pub trait EnumGetAttribute: FromStr + EnumProperty {}
 impl<T: EnumGetAttribute> GetAttribute for T {
     fn get_attr(s: &str, features: &Features) -> Result<Self, UnknownAttributeValue> {
         match T::from_str(s) {
-            Ok(a) => features
-                .filter_arg(a)
-                .ok_or_else(|| UnknownAttributeValue::new(s)),
+            Ok(a) => {
+                if let Some(csv) = a.get_str("feature") {
+                    for feat in csv.split(',') {
+                        if !features.str_enabled(feat) {
+                            return Err(UnknownAttributeValue::new(s));
+                        }
+                    }
+                }
+                Ok(a)
+            }
             Err(_) => Err(UnknownAttributeValue::new(s)),
         }
     }
@@ -271,3 +306,8 @@ pub(crate) fn attribute_array<T: GetAttribute>(
         None => Ok(vec![]),
     }
 }
+
+// Temporary bridge impls for enums owned by Subagent 1 so `csl` compiles standalone.
+impl EnumProperty for crate::version::CslVariant {}
+impl EnumProperty for crate::style::info::CitationFormat {}
+impl EnumProperty for crate::style::info::Rel {}

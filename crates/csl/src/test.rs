@@ -595,12 +595,12 @@ fn deeply_nested_locale_is_rejected() {
 
 #[test]
 fn compiled_cond_set_and_bit_indices() {
+    use crate::attr::IntoEnumIterator;
     use crate::FnvHashSet;
-    use strum::IntoEnumIterator;
 
     // Every CslType has a unique single-bit mask.
     let mut seen_types = 0u64;
-    for ty in CslType::iter() {
+    for ty in <CslType as IntoEnumIterator>::iter() {
         let m = ty.bit_mask();
         assert_eq!(m.count_ones(), 1);
         assert_eq!(seen_types & m, 0, "duplicate CslType bit for {:?}", ty);
