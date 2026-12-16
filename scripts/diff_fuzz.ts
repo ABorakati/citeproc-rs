@@ -7,16 +7,16 @@
  * Differential Fuzzer + Official CSL Styles Repository Parity Suite
  *
  * Compares `citeproc-rs` (`target/release/citeproc-parity`) directly against
- * live `citeproc-js` 2.4.63 across:
+ * live `citeproc-js` across HTML, Plain Text, and RTF output formats:
  *   1. Seeded adversarial differential fuzzing (`--mode fuzz --count 150 --seed 42`)
  *   2. Diverse independent styles sampled from `citation-style-language/styles`
- *      (`--mode styles-repo --count 100`)
+ *      or local `.csl` caches (`--mode styles-repo --count 100`)
  *   3. Combined execution (`--mode all`, default)
  *
  * Usage:
- *   bun scripts/diff_fuzz.ts --mode fuzz --count 150 --seed 42
- *   bun scripts/diff_fuzz.ts --mode styles-repo --count 100
- *   bun scripts/diff_fuzz.ts --mode all --timeout-ms 3000
+ *   bun scripts/diff_fuzz.ts --mode fuzz --count 200 --formats html,text,rtf
+ *   bun scripts/diff_fuzz.ts --mode styles-repo --count 100 --no-fetch
+ *   bun scripts/diff_fuzz.ts --mode all --formats all --timeout-ms 3000
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -26,6 +26,8 @@ import type { Subprocess } from "bun";
 // ---------------------------------------------------------------------------
 // Types (Zinc JSONL Parity Contract)
 // ---------------------------------------------------------------------------
+
+export type OutputFormat = "html" | "text" | "rtf";
 
 export type CslItem = { id: string; type: string; [variable: string]: unknown };
 
@@ -54,7 +56,7 @@ export interface Job {
 	mode: "citation" | "bibliography";
 	clusters?: Cluster[];
 	uncited?: string[];
-	format?: "html" | "text";
+	format?: OutputFormat;
 	tags?: string[];
 }
 
@@ -79,7 +81,88 @@ interface StyleMeta {
 	citationFormat: string;
 	fields: string[];
 	title: string;
+	isSynthetic?: boolean;
 }
+
+export type KnownBugKind =
+	| "shared_dateput_range_affix"
+	| "missing_locator_page_fallback"
+	| "redefined_ordinal_locale_fallback"
+	| "first_cite_ambiguity_name_leak"
+	| "shared_disambig_base_leak"
+	| "numeric_date_sort_key"
+	| "rtf_numeric_blob_uppercase"
+	| "rtf_escaped_sort_order"
+	| "flip_flop_outermost_decor"
+	| "normal_decor_orphan"
+	| "orphan_check_blobjr"
+	| "substitute_name_part_leak"
+	| "substitute_shorthand_formatting"
+	| "double_entity_decoding"
+	| "missing_lang_base_id";
+
+const KNOWN_BUG_INFO: Record<KnownBugKind, { docRef: string; description: string }> = {
+	shared_dateput_range_affix: {
+		docRef: "docs/citeproc-js-differences.md (HTML/RTF #1)",
+		description: "citeproc-js shares one dateput queue, wrapping the first collapsing date range's end in the date's prefix/suffix.",
+	},
+	missing_locator_page_fallback: {
+		docRef: "docs/citeproc-js-differences.md (HTML/RTF #2, :15976-15980)",
+		description: "citeproc-js falls back to item.label / 'page' for locator tests when no locator label is present.",
+	},
+	redefined_ordinal_locale_fallback: {
+		docRef: "docs/citeproc-js-differences.md (HTML/RTF #3, :9470-9476)",
+		description: "citeproc-js keeps the locale's fallback 'ordinal' term even when the style redefines ordinal terms.",
+	},
+	first_cite_ambiguity_name_leak: {
+		docRef: "docs/citeproc-js-differences.md (HTML/RTF #4, :13032-13039)",
+		description: "citeproc-js leaks name counts from the ambiguity pass into first cites.",
+	},
+	shared_disambig_base_leak: {
+		docRef: "docs/citeproc-js-differences.md (HTML/RTF #6, bugreports_EnvAndUrb)",
+		description: "citeproc-js carries shared disambiguation name/given-name levels into later cites.",
+	},
+	numeric_date_sort_key: {
+		docRef: "docs/citeproc-js-differences.md (HTML/RTF #5, :2725-2739)",
+		description: "citeproc-js compares concatenated date sort keys with numeric: true collation.",
+	},
+	rtf_numeric_blob_uppercase: {
+		docRef: "docs/citeproc-js-differences.md (RTF #1, renderBlobs :5703-5707)",
+		description: "citeproc-js uppercases numeric blobs after RTF escaping, producing raw non-ASCII or uppercased RTF controls.",
+	},
+	rtf_escaped_sort_order: {
+		docRef: "docs/citeproc-js-differences.md (RTF #2)",
+		description: "citeproc-js sorts already-escaped RTF text instead of format-independent text.",
+	},
+	flip_flop_outermost_decor: {
+		docRef: "docs/citeproc-js-differences.md (TagReg.set :21468-21496)",
+		description: "citeproc-js flip-flops against the outermost decoration.",
+	},
+	normal_decor_orphan: {
+		docRef: "docs/citeproc-js-differences.md (normalDecorIsOrphan :4769-4796)",
+		description: "citeproc-js drops a 'normal' override on a name inside a decorated cs:names.",
+	},
+	orphan_check_blobjr: {
+		docRef: "docs/citeproc-js-differences.md (:5549)",
+		description: "citeproc-js orphan check reads blobjr instead of blob.",
+	},
+	substitute_name_part_leak: {
+		docRef: "docs/citeproc-js-differences.md (:14952-14958)",
+		description: "citeproc-js leaks name-part formatting into names built inside cs:substitute.",
+	},
+	substitute_shorthand_formatting: {
+		docRef: "docs/citeproc-js-differences.md (reinit :11871-11912)",
+		description: "citeproc-js ignores formatting on shorthand <names/> in cs:substitute.",
+	},
+	double_entity_decoding: {
+		docRef: "docs/citeproc-js-differences.md (_decodeHtmlEntities :2117-2121)",
+		description: "citeproc-js double-decodes HTML entities.",
+	},
+	missing_lang_base_id: {
+		docRef: "docs/citeproc-js-differences.md (LANG_BASES :1155)",
+		description: "citeproc-js lacks an 'id' (Indonesian) entry in LANG_BASES.",
+	},
+};
 
 type DiffCategory =
 	| "timeout"
@@ -88,6 +171,7 @@ type DiffCategory =
 	| "engine_error_rs"
 	| "engine_error_js"
 	| "html_markup_only"
+	| "rtf_markup_only"
 	| "case_only"
 	| "punctuation_spacing_only"
 	| "sort_order_only"
@@ -98,11 +182,16 @@ type DiffCategory =
 	| "collapse_or_position"
 	| "other_content";
 
+type DiffClassification = "known_exception" | "unclassified_diff" | "failure";
+
 interface DiffRecord {
 	jobId: string;
 	styleTag: string;
 	mode: string;
+	format: OutputFormat;
 	tags: string[];
+	classification: DiffClassification;
+	knownBug?: KnownBugKind;
 	category: DiffCategory;
 	jsOk: boolean;
 	rsOk: boolean;
@@ -118,28 +207,61 @@ interface DiffRecord {
 	rsMs: number;
 }
 
+interface FormatSummary {
+	format: OutputFormat;
+	jobs: number;
+	bothOk: number;
+	agree: number;
+	knownIntentionalExceptions: number;
+	unclassifiedDiffs: number;
+	errors: number;
+	panics: number;
+	crashes: number;
+	timeouts: number;
+	agreementPct: number;
+	effectiveParityPct: number;
+}
+
+interface TagBucket {
+	jobs: number;
+	agree: number;
+	knownIntentionalExceptions: number;
+	unclassifiedDiffs: number;
+	timeouts: number;
+	errors: number;
+	panics: number;
+	crashes: number;
+}
+
 interface SuiteRunSummary {
 	name: string;
 	corpusPath: string;
+	formats: OutputFormat[];
 	totalJobs: number;
 	bothOk: number;
+	agree: number;
 	agreeHtml: number;
 	agreeText: number;
-	differHtml: number;
+	agreeRtf: number;
+	knownIntentionalExceptions: number;
+	unclassifiedDiffs: number;
+	differ: number;
 	rsPanics: number;
 	rsCrashes: number;
 	rsTimeouts: number;
 	rsErrors: number;
 	jsErrors: number;
-	agreementHtmlPct: number;
-	agreementTextPct: number;
+	agreementPct: number;
+	effectiveParityPct: number;
 	jsTotalMs: number;
 	rsTotalMs: number;
 	jsMedianMs: number;
 	rsMedianMs: number;
 	rsP95Ms: number;
+	byFormat: Map<OutputFormat, FormatSummary>;
+	knownBugCounts: Record<string, number>;
 	categoryCounts: Record<string, number>;
-	byTag: Map<string, { jobs: number; agree: number; differ: number; timeouts: number; errors: number; panics: number }>;
+	byTag: Map<string, TagBucket>;
 	diffs: DiffRecord[];
 }
 
@@ -149,6 +271,7 @@ interface SuiteRunSummary {
 
 interface CliOptions {
 	mode: "fuzz" | "styles-repo" | "all";
+	formats: OutputFormat[];
 	fuzzCount: number;
 	stylesCount: number;
 	seed: number;
@@ -158,6 +281,7 @@ interface CliOptions {
 	localesDir: string;
 	citeprocJsPath: string;
 	zincItemsPath: string;
+	stylesDir?: string;
 	reportPath: string;
 	generateOnly: boolean;
 	noFetch: boolean;
@@ -167,6 +291,40 @@ interface CliOptions {
 const SCRIPT_DIR = dirname(Bun.main);
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 
+function parseFormatsCsv(raw: string): OutputFormat[] {
+	const tokens = raw
+		.split(",")
+		.map((s) => s.trim().toLowerCase())
+		.filter((s) => s.length > 0);
+	if (tokens.length === 0) {
+		throw new Error("--formats must specify at least one format (html, text, rtf, or all)");
+	}
+	const out: OutputFormat[] = [];
+	const pushUnique = (fmt: OutputFormat): void => {
+		if (!out.includes(fmt)) out.push(fmt);
+	};
+	for (const tok of tokens) {
+		if (tok === "all") {
+			pushUnique("html");
+			pushUnique("text");
+			pushUnique("rtf");
+		} else if (tok === "html") {
+			pushUnique("html");
+		} else if (tok === "text" || tok === "plain") {
+			pushUnique("text");
+		} else if (tok === "rtf") {
+			pushUnique("rtf");
+		} else {
+			throw new Error(`Invalid format "${tok}" in --formats. Expected html, text, rtf, or all.`);
+		}
+	}
+	return out;
+}
+
+function defaultIfExists(primary: string, fallback: string): string {
+	return existsSync(primary) ? primary : fallback;
+}
+
 function printHelp(): void {
 	console.log(`Differential Fuzzer & Official CSL Styles Repository Parity Suite
 
@@ -175,36 +333,51 @@ Usage:
 
 Options:
   --mode <fuzz|styles-repo|all>  Execution mode (default: all)
+  --formats <csv>                Output formats: html, text, rtf, or all (default: html)
   --count <N>                    Job count for fuzz (default: 150) or style count for styles-repo (default: 100)
   --fuzz-count <N>               Explicit fuzz job count (default: 150)
   --styles-count <N>             Explicit styles-repo style count (default: 100)
   --seed <N>                     Deterministic PRNG seed (default: 42)
   --timeout-ms <N>               Per-job timeout in ms for citeproc-parity (default: 3000)
   --binary <path>                Path to citeproc-parity binary (default: <repo>/target/release/citeproc-parity)
-  --cache-dir <path>             Cache directory for corpora/styles/reports (default: /home/antigravity/refs/parity-cache)
-  --locales-dir <path>           CSL locales directory (default: /home/antigravity/refs/csl-locales)
-  --citeproc-js <path>           Path to citeproc_commonjs.js (default: /home/antigravity/refs/citeproc-js/citeproc_commonjs.js)
+  --cache-dir <path>             Cache directory for corpora/styles/reports
+  --locales-dir <path>           CSL locales directory (falls back to crates/locales/data)
+  --citeproc-js <path>           Path to citeproc_commonjs.js
+  --zinc-items <path>            Path to reference items JSON for styles-repo
+  --styles-dir <path>            Optional local directory containing .csl files
   --report <path>                Output markdown report path (default: <cache-dir>/reports/fuzz-and-styles-report.md)
   --generate-only                Only emit JSONL corpora without running engines
-  --no-fetch                     Do not fetch from GitHub; use cached styles only
+  --no-fetch                     Do not fetch from GitHub; use cached/local styles only
   --limit <N>                    Limit jobs executed per suite (debugging)
   --help                         Show this message
 `);
 }
 
 function parseArgs(argv: string[]): CliOptions {
-	const cacheDir = process.env.ZN_PARITY_CACHE ?? "/home/antigravity/refs/parity-cache";
+	const cacheDir =
+		process.env.ZN_PARITY_CACHE ??
+		defaultIfExists("/home/antigravity/refs/parity-cache", "/tmp/citeproc-parity-cache");
 	const opts: CliOptions = {
 		mode: "all",
+		formats: ["html"],
 		fuzzCount: 150,
 		stylesCount: 100,
 		seed: 42,
 		timeoutMs: 3000,
 		binary: join(REPO_ROOT, "target", "release", "citeproc-parity"),
 		cacheDir,
-		localesDir: "/home/antigravity/refs/csl-locales",
-		citeprocJsPath: "/home/antigravity/refs/citeproc-js/citeproc_commonjs.js",
-		zincItemsPath: "/home/antigravity/refs/zinc/tools/csl-parity/corpus/zinc-items.json",
+		localesDir: defaultIfExists(
+			"/home/antigravity/refs/csl-locales",
+			join(REPO_ROOT, "crates", "locales", "data"),
+		),
+		citeprocJsPath: defaultIfExists(
+			"/home/antigravity/refs/citeproc-js/citeproc_commonjs.js",
+			"/tmp/citeproc-js/citeproc_commonjs.js",
+		),
+		zincItemsPath: defaultIfExists(
+			"/home/antigravity/refs/zinc/tools/csl-parity/corpus/zinc-items.json",
+			join(REPO_ROOT, "crates", "citeproc", "tests", "data", "zinc-whitespace", "items.json"),
+		),
 		reportPath: join(cacheDir, "reports", "fuzz-and-styles-report.md"),
 		generateOnly: false,
 		noFetch: false,
@@ -214,8 +387,12 @@ function parseArgs(argv: string[]): CliOptions {
 	let customReport = false;
 
 	for (let i = 0; i < argv.length; i++) {
-		const flag = argv[i];
+		const arg = argv[i]!;
+		const eqIdx = arg.indexOf("=");
+		const flag = eqIdx > 0 && arg.startsWith("--") ? arg.slice(0, eqIdx) : arg;
+		const inlineVal = eqIdx > 0 && arg.startsWith("--") ? arg.slice(eqIdx + 1) : undefined;
 		const next = (): string => {
+			if (inlineVal !== undefined) return inlineVal;
 			const v = argv[++i];
 			if (v === undefined) throw new Error(`${flag} requires a value`);
 			return v;
@@ -231,6 +408,10 @@ function parseArgs(argv: string[]): CliOptions {
 					throw new Error(`Invalid --mode "${v}". Expected fuzz, styles-repo, or all.`);
 				}
 				opts.mode = v;
+				break;
+			}
+			case "--formats": {
+				opts.formats = parseFormatsCsv(next());
 				break;
 			}
 			case "--count": {
@@ -275,6 +456,12 @@ function parseArgs(argv: string[]): CliOptions {
 				break;
 			case "--citeproc-js":
 				opts.citeprocJsPath = resolve(next());
+				break;
+			case "--zinc-items":
+				opts.zincItemsPath = resolve(next());
+				break;
+			case "--styles-dir":
+				opts.stylesDir = resolve(next());
 				break;
 			case "--report":
 				opts.reportPath = resolve(next());
@@ -435,11 +622,68 @@ function normalizeLines(s: string): string[] {
 		.filter((line) => line.length > 0);
 }
 
+function decodeRtfUnicodeEscapes(s: string): string {
+	return (s ?? "").replace(/\\uc0\\u(\d+)\{\}/gi, (_, digits: string) => {
+		const code = Number.parseInt(digits, 10);
+		return Number.isFinite(code) && code >= 0 && code <= 0xffff ? String.fromCharCode(code) : _;
+	});
+}
+
+function rtfToPlainText(s: string): string {
+	let t = decodeRtfUnicodeEscapes(s ?? "");
+	t = t
+		.replace(/\\tab(?:\{\}| )/g, " ")
+		.replace(/\\line(?:\{\}| )?/g, " ")
+		.replace(/\\super\s*/g, "")
+		.replace(/\\sub\s*/g, "")
+		.replace(/\\nosupersub\{\}/g, "")
+		.replace(/\{\\(?:i|i0|b|b0|scaps|scaps0|ul)(?:\{\}| )/g, "")
+		.replace(/\\\\/g, "\u0000BS\u0000")
+		.replace(/\\\{/g, "\u0000LB\u0000")
+		.replace(/\\\}/g, "\u0000RB\u0000")
+		.replace(/[{}]/g, "")
+		.replace(/\u0000BS\u0000/g, "\\")
+		.replace(/\u0000LB\u0000/g, "{")
+		.replace(/\u0000RB\u0000/g, "}");
+	return t.replace(/\r\n?/g, "\n").replace(/\s+/g, " ").trim();
+}
+
+function normalizeForFormat(format: OutputFormat, s: string): string {
+	if (format === "html") return normalizeHtml(s);
+	return (s ?? "").replace(/\r\n?/g, "\n").trim();
+}
+
+function normalizeLinesForFormat(format: OutputFormat, s: string): string[] {
+	if (format === "html") return normalizeLines(s);
+	return (s ?? "")
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+}
+
+function rawPlainText(format: OutputFormat, s: string): string {
+	if (format === "html") {
+		let t = canonicalizeHtmlEntities((s ?? "").replace(/\r\n?/g, "\n"));
+		t = t
+			.replace(/<div class="csl-bib-body"[^>]*>/g, "\n")
+			.replace(/<div class="csl-entry"[^>]*>/g, "\n")
+			.replace(/<\/div>/g, "\n");
+		return decodeEntities(t.replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+	}
+	if (format === "rtf") return rtfToPlainText(s);
+	return (s ?? "").replace(/\r\n?/g, "\n").replace(/\s+/g, " ").trim();
+}
+
+function diagnosticPlainText(format: OutputFormat, s: string): string {
+	return rawPlainText(format, s);
+}
+
 // ---------------------------------------------------------------------------
 // Style XML Metadata Helpers
 // ---------------------------------------------------------------------------
 
-function parseStyleMeta(slug: string, filename: string, xml: string): StyleMeta {
+function parseStyleMeta(slug: string, filename: string, xml: string, isSynthetic = false): StyleMeta {
 	const styleTag = xml.match(/<style\b[^>]*>/)?.[0] ?? "";
 	const classMatch = styleTag.match(/\bclass="([^"]+)"/)?.[1];
 	const styleClass: "in-text" | "note" = classMatch === "note" ? "note" : "in-text";
@@ -453,7 +697,7 @@ function parseStyleMeta(slug: string, filename: string, xml: string): StyleMeta 
 		if (m[1]) fields.push(m[1]);
 	}
 	const title = xml.match(/<title>([\s\S]*?)<\/title>/)?.[1]?.trim() ?? slug;
-	return { slug, filename, xml, defaultLocale, lang, styleClass, citationFormat, fields, title };
+	return { slug, filename, xml, defaultLocale, lang, styleClass, citationFormat, fields, title, isSynthetic };
 }
 
 function isIndependentStyleXml(xml: string): boolean {
@@ -629,11 +873,11 @@ const EDGE_CONTAINERS = [
 ];
 
 const EDGE_NOTE_HACKS = [
-	"DOI: 10.1000/fuzz.1859\nOriginal Date: 1859",
-	"PMID: 12345678\nPMCID: PMC987654\nOriginal Title: Urtext der Methode",
-	"Status: in press\nArchive: arXiv\nArchive Location: 2401.00001",
-	"Original Publisher: Clarendon Press\nOriginal Publisher Place: Oxford\nOriginal Date: 1890",
-	"tex.ids: smith2020fuzz\nISBN: 978-0-123-45678-9",
+	"DOI: 10.1000/fuzz.1859\noriginal-date: 1859",
+	"PMID: 12345678\nPMCID: PMC987654\noriginal-title: Urtext der Methode",
+	"status: in press\narchive: arXiv\narchive_location: 2401.00001",
+	"original-publisher: Clarendon Press\noriginal-publisher-place: Oxford\noriginal-date: 1890",
+	"citation-key: smith2020fuzz\nISBN: 978-0-123-45678-9",
 	"Plain ordinary note without cheater fields.",
 ];
 
@@ -1110,21 +1354,26 @@ function makeClustersForJob(
 	const clusterCount = rng.int(4, 10);
 	const clusters: Cluster[] = [];
 
-	// Generate noteIndex sequence (including occasional out-of-order and duplicate noteIndex for note styles)
+	// Generate monotonically non-decreasing noteIndex sequence (including duplicate footnote numbers and gaps)
 	const noteIndices: number[] = [];
+	let curNote = 1;
 	for (let i = 0; i < clusterCount; i++) {
-		noteIndices.push(isNote ? i + 1 : 0);
-	}
-	if (isNote && (theme === "edge-locators-affixes" || theme === "kitchen-sink" || rng.bool(0.3))) {
-		if (noteIndices.length >= 3) {
-			// Swap two adjacent note indices to test out-of-order noteIndex
-			const k = rng.int(0, noteIndices.length - 2);
-			[noteIndices[k], noteIndices[k + 1]] = [noteIndices[k + 1]!, noteIndices[k]!];
+		if (!isNote) {
+			noteIndices.push(0);
+			continue;
 		}
-		if (noteIndices.length >= 4 && rng.bool(0.5)) {
-			// Duplicate a noteIndex (multiple citations in same footnote)
-			noteIndices[noteIndices.length - 1] = noteIndices[noteIndices.length - 2]!;
+		if (i > 0) {
+			const edgeNotes = theme === "edge-locators-affixes" || theme === "kitchen-sink";
+			if (rng.bool(edgeNotes ? 0.25 : 0.15)) {
+				// Same noteIndex as previous cluster (multiple citations in same footnote)
+			} else if (rng.bool(0.2)) {
+				// Non-contiguous footnote gap (e.g., footnote containing prose without citations)
+				curNote += 2;
+			} else {
+				curNote += 1;
+			}
 		}
+		noteIndices.push(curNote);
 	}
 
 	let prevFirstId: string | undefined;
@@ -1162,7 +1411,13 @@ function makeClustersForJob(
 			if (chosenIds.length === 1 && idx === 0) {
 				const r = rng.next();
 				if (r < (heavyLoc ? 0.18 : 0.1)) ci["suppress-author"] = true;
-				else if (r < (heavyLoc ? 0.32 : 0.16)) ci["author-only"] = true;
+				else if (r < (heavyLoc ? 0.32 : 0.16)) {
+					ci["author-only"] = true;
+					delete ci.prefix;
+					delete ci.suffix;
+					delete ci.locator;
+					delete ci.label;
+				}
 			}
 			return ci;
 		});
@@ -1186,18 +1441,48 @@ function makeClustersForJob(
 	return clusters;
 }
 
-function loadFuzzStyles(cacheDir: string): StyleMeta[] {
-	const stylesDir = join(cacheDir, "styles");
+function collectLocalCslStyles(dirs: string[]): Map<string, StyleMeta> {
 	const loaded = new Map<string, StyleMeta>();
-	if (existsSync(stylesDir)) {
-		for (const file of readdirSync(stylesDir).sort()) {
+	for (const dir of dirs) {
+		if (!dir || !existsSync(dir)) continue;
+		let entries: string[];
+		try {
+			entries = readdirSync(dir).sort();
+		} catch {
+			continue;
+		}
+		for (const file of entries) {
 			if (!file.endsWith(".csl")) continue;
 			const slug = file.slice(0, -4);
-			const xml = readFileSync(join(stylesDir, file), "utf8");
-			if (!isIndependentStyleXml(xml)) continue;
-			loaded.set(slug, parseStyleMeta(slug, file, xml));
+			if (loaded.has(slug)) continue;
+			try {
+				const xml = readFileSync(join(dir, file), "utf8");
+				if (!isIndependentStyleXml(xml)) continue;
+				loaded.set(slug, parseStyleMeta(slug, file, xml));
+			} catch {
+				// ignore unreadable entries
+			}
 		}
 	}
+	return loaded;
+}
+
+function getLocalStyleSearchDirs(cacheDir: string, extraStylesDir?: string): string[] {
+	return [
+		...(extraStylesDir ? [extraStylesDir] : []),
+		join(cacheDir, "styles"),
+		join(cacheDir, "csl-styles-sample"),
+		"/tmp/bench-styles",
+		"/tmp/citeproc-js/demo",
+		join(REPO_ROOT, "crates", "citeproc", "tests", "data", "zinc-whitespace", "styles"),
+		join(REPO_ROOT, "crates", "citeproc", "tests", "data", "styles"),
+		join(REPO_ROOT, "crates", "citeproc", "benches", "data"),
+		join(REPO_ROOT, "crates", "proc", "tests", "data"),
+	];
+}
+
+function loadFuzzStyles(cacheDir: string, extraStylesDir?: string): StyleMeta[] {
+	const loaded = collectLocalCslStyles(getLocalStyleSearchDirs(cacheDir, extraStylesDir));
 
 	// Supplement with standalone vancouver.csl and bibtex.csl when available locally
 	const extraStylePaths: Array<[string, string]> = [
@@ -1213,7 +1498,7 @@ function loadFuzzStyles(cacheDir: string): StyleMeta[] {
 		}
 	}
 
-	// Order preferred realistic styles first, then any remaining cached styles
+	// Order preferred realistic styles first, then any remaining local styles
 	const ordered: StyleMeta[] = [];
 	const seen = new Set<string>();
 	for (const slug of FUZZ_PREFERRED_STYLES) {
@@ -1226,16 +1511,515 @@ function loadFuzzStyles(cacheDir: string): StyleMeta[] {
 	for (const [slug, meta] of loaded) {
 		if (!seen.has(slug)) ordered.push(meta);
 	}
-	if (ordered.length === 0) {
-		throw new Error(`No cached .csl styles found in ${stylesDir}`);
-	}
 	return ordered;
 }
 
-function generateFuzzJobs(count: number, seed: number, cacheDir: string): Job[] {
+const SYNTHETIC_STYLE_ARCHETYPES = [
+	"author-date-collapse",
+	"numeric-collapse",
+	"note-position",
+	"choose-logic",
+	"flipflop-sort",
+	"names-substitute",
+] as const;
+
+type SyntheticArchetype = (typeof SYNTHETIC_STYLE_ARCHETYPES)[number];
+
+/**
+ * Generates a valid, feature-rich CSL 1.0.2 style covering:
+ * - Multi-level acyclic macro DAGs (Layer 0 -> Layer 1 -> Layer 2)
+ * - `<choose>` with `match="all|any|none"`, `is-numeric`, `position`, `disambiguate="true"`, `locator`
+ * - `<names>` with `<substitute>`, `<name-part>`, `<et-al>`, `<label>`, `et-al-*`
+ * - `collapse` (`citation-number`, `year`, `year-suffix`, `year-suffix-ranged`)
+ * - `page-range-format` (`expanded`, `minimal`, `minimal-two`, `chicago`, `chicago-15`, `chicago-16`)
+ * - `<date>` ranges with `<date-part>` and `range-delimiter`
+ * - `<group>` delimiters & implicit suppression
+ * - Flip-flop formatting (`font-style`, `font-variant`, `font-weight`, `quotes`, `text-decoration`)
+ * - `<sort>` keys (`macro`, `variable`, `ascending|descending`, `names-min`, `names-use-first`)
+ */
+function generateSyntheticCslStyle(
+	rng: Rng,
+	index: number,
+	forcedArchetype?: SyntheticArchetype,
+): StyleMeta {
+	const archetype = forcedArchetype ?? SYNTHETIC_STYLE_ARCHETYPES[index % SYNTHETIC_STYLE_ARCHETYPES.length]!;
+	const slug = `synth-${archetype}-${String(index + 1).padStart(3, "0")}`;
+
+	const isNote = archetype === "note-position" || (archetype === "choose-logic" && rng.bool(0.4));
+	const isNumeric = archetype === "numeric-collapse";
+	const styleClass: "in-text" | "note" = isNote ? "note" : "in-text";
+	const citationFormat = isNumeric ? "numeric" : isNote ? "note" : "author-date";
+
+	const pageRangeFormat = rng.pick([
+		"expanded",
+		"minimal",
+		"minimal-two",
+		"chicago",
+		"chicago-15",
+		"chicago-16",
+	] as const);
+	const demoteParticle = rng.pick(["never", "sort-only", "display-and-sort"] as const);
+	const initializeHyphen = rng.bool(0.5) ? "true" : "false";
+
+	const andForm = rng.pick(["text", "symbol"] as const);
+	const initWith = rng.pick([". ", ".", " "] as const);
+	const nameAsSort = rng.pick(["first", "all", ""] as const);
+	const delimLast = rng.pick(["contextual", "always", "never", "after-inverted-name"] as const);
+	const delimEtAl = rng.pick(["contextual", "always", "never"] as const);
+	const etAlMin = rng.pick([3, 4, 6]);
+	const etAlUseFirst = Math.min(etAlMin - 1, rng.pick([1, 2, 3]));
+	const etAlSubMin = rng.pick([2, 3, 4]);
+	const etAlSubFirst = 1;
+	const etAlUseLast = rng.bool(0.25);
+	const useNameParts = archetype === "names-substitute" || archetype === "flipflop-sort" || rng.bool(0.4);
+	const namePartXml = useNameParts
+		? `<name-part name="family" text-case="${rng.pick(["capitalize-first", "uppercase"])}"${rng.bool(0.5) ? ' font-variant="small-caps"' : ""}/>`
+		: "";
+
+	const nameAttrs = [
+		`and="${andForm}"`,
+		`delimiter-precedes-last="${delimLast}"`,
+		`delimiter-precedes-et-al="${delimEtAl}"`,
+		`et-al-min="${etAlMin}"`,
+		`et-al-use-first="${etAlUseFirst}"`,
+		`et-al-subsequent-min="${etAlSubMin}"`,
+		`et-al-subsequent-use-first="${etAlSubFirst}"`,
+		...(etAlUseLast ? ['et-al-use-last="true"'] : []),
+		...(nameAsSort ? [`name-as-sort-order="${nameAsSort}"`, 'sort-separator=", "'] : []),
+		`initialize-with="${initWith}"`,
+	].join(" ");
+
+	const shortNameAttrs = [
+		'form="short"',
+		`and="${andForm}"`,
+		`et-al-min="${etAlMin}"`,
+		`et-al-use-first="${etAlUseFirst}"`,
+		`et-al-subsequent-min="${etAlSubMin}"`,
+		`et-al-subsequent-use-first="${etAlSubFirst}"`,
+		`delimiter-precedes-last="${delimLast}"`,
+	].join(" ");
+
+	const titleDecorAttr =
+		archetype === "flipflop-sort" || rng.bool(0.5)
+			? rng.pick([
+					'font-style="italic"',
+					'quotes="true"',
+					'font-variant="small-caps"',
+					'font-weight="bold"',
+					'text-decoration="underline"',
+				])
+			: "";
+	const titleCaseAttr = rng.bool(0.5)
+		? ` text-case="${rng.pick(["title", "sentence", "capitalize-first"])}"`
+		: "";
+
+	const dateRangeDelim = rng.pick(["–", "-"] as const);
+	const useExplicitDateParts = rng.bool(0.6);
+	const dateYearXml = useExplicitDateParts
+		? `<date variable="issued" delimiter=" ">
+        <date-part name="month" form="${rng.pick(["short", "long", "numeric"])}" strip-periods="true"/>
+        <date-part name="day" form="${rng.pick(["numeric", "numeric-leading-zeros"])}" range-delimiter="${dateRangeDelim}"/>
+        <date-part name="year" range-delimiter="${dateRangeDelim}"/>
+      </date>`
+		: `<date variable="issued" form="${rng.pick(["text", "numeric"])}" date-parts="${rng.pick(["year-month-day", "year-month", "year"])}"/>`;
+
+	const collapseAttr = isNumeric
+		? 'collapse="citation-number"'
+		: !isNote && rng.bool(0.75)
+			? `collapse="${rng.pick(["year", "year-suffix", "year-suffix-ranged"])}"`
+			: "";
+
+	const disambigRule = rng.pick([
+		"by-cite",
+		"all-names",
+		"all-names-with-initials",
+		"primary-name",
+		"primary-name-with-initials",
+	] as const);
+	const useYearSuffix = !isNumeric && !isNote;
+	const disambigAttrs = isNumeric
+		? ""
+		: [
+				...(useYearSuffix ? ['disambiguate-add-year-suffix="true"'] : []),
+				...(rng.bool(0.45) ? ['disambiguate-add-names="true"'] : []),
+				...(rng.bool(0.55) ? ['disambiguate-add-givenname="true"', `givenname-disambiguation-rule="${disambigRule}"`] : []),
+			].join(" ");
+
+	const collapseDelimAttrs =
+		collapseAttr.includes("year")
+			? ' year-suffix-delimiter=", " after-collapse-delimiter="; "'
+			: "";
+
+	const outerCiteDecor =
+		archetype === "flipflop-sort" && !isNumeric && rng.bool(0.4)
+			? ' font-style="italic"'
+			: "";
+	const outerBibDecor =
+		archetype === "flipflop-sort" && rng.bool(0.35)
+			? rng.pick([' font-style="italic"', ' font-weight="bold"'])
+			: "";
+	const bibDisplay =
+		archetype === "flipflop-sort" && rng.bool(0.35)
+			? ' display="block"'
+			: "";
+
+	const sortDir = rng.bool(0.8) ? "ascending" : "descending";
+	const sortBlock = isNumeric
+		? `<sort>
+      <key variable="citation-number"/>
+    </sort>`
+		: `<sort>
+      <key macro="m-sort-author" names-min="3" names-use-first="1" names-use-last="true"/>
+      <key macro="m-sort-date" sort="${sortDir}"/>
+      <key variable="title"/>
+    </sort>`;
+
+	const citeSortBlock = isNumeric
+		? `<sort>
+      <key variable="citation-number"/>
+    </sort>`
+		: rng.bool(0.6)
+			? `<sort>
+      <key macro="m-sort-author"/>
+      <key macro="m-sort-date"/>
+    </sort>`
+			: "";
+
+	const secondFieldAlign = isNumeric ? ' second-field-align="flush"' : "";
+
+	const citeBodyXml = isNote
+		? `<choose>
+      <if position="ibid-with-locator">
+        <group delimiter=", ">
+          <text term="ibid" text-case="capitalize-first" font-style="italic"/>
+          <text macro="m-locator-node"/>
+        </group>
+      </if>
+      <else-if position="ibid">
+        <text term="ibid" text-case="capitalize-first" font-style="italic"/>
+      </else-if>
+      <else-if position="subsequent">
+        <group delimiter=", ">
+          <text macro="m-author-short"/>
+          <choose>
+            <if disambiguate="true">
+              <text macro="m-title-node"/>
+            </if>
+            <else-if position="near-note">
+              <text variable="title" form="short"/>
+            </else-if>
+          </choose>
+          <text macro="m-date-year"/>
+          <text macro="m-locator-node"/>
+        </group>
+      </else-if>
+      <else>
+        <group delimiter=", ">
+          <text macro="m-author-short"/>
+          <choose>
+            <if disambiguate="true">
+              <text macro="m-title-node"/>
+            </if>
+          </choose>
+          <choose>
+            <if is-uncertain-date="issued">
+              <group prefix="[" suffix="]">
+                <text macro="m-date-year"/>
+              </group>
+            </if>
+            <else>
+              <text macro="m-date-year"/>
+            </else>
+          </choose>
+          <text macro="m-locator-node"/>
+        </group>
+      </else>
+    </choose>`
+		: `<group delimiter=", ">
+      <text macro="m-author-short"/>
+      <choose>
+        <if is-uncertain-date="issued">
+          <group prefix="[" suffix="]">
+            <text macro="m-date-year"/>
+          </group>
+        </if>
+        <else>
+          <text macro="m-date-year"/>
+        </else>
+      </choose>
+      <text macro="m-locator-node"/>
+    </group>`;
+
+	// Layer 0 (leaf macros) -> Layer 1 (composite macros) -> Layer 2 (citation/bibliography/sort macros)
+	const xml = `<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="${styleClass}" version="1.0" page-range-format="${pageRangeFormat}" demote-non-dropping-particle="${demoteParticle}" initialize-with-hyphen="${initializeHyphen}">
+  <info>
+    <title>Synthetic Fuzz Style ${slug}</title>
+    <id>http://www.zotero.org/styles/${slug}</id>
+    <category citation-format="${citationFormat}"/>
+    <updated>2026-01-01T00:00:00+00:00</updated>
+  </info>
+  <!-- Layer 0: leaf macros -->
+  <macro name="m-author-long">
+    <names variable="author" delimiter="; ">
+      <name ${nameAttrs}>
+        ${namePartXml}
+      </name>
+      <et-al font-style="italic"/>
+      <label form="short" prefix=" (" suffix=")" text-case="lowercase"/>
+      <substitute>
+        <names variable="editor"/>
+        <names variable="translator"/>
+        <text macro="m-title-node"/>
+      </substitute>
+    </names>
+  </macro>
+  <macro name="m-author-short">
+    <names variable="author" delimiter=", ">
+      <name ${shortNameAttrs}/>
+      <label form="short" prefix=" (" suffix=")"/>
+      <substitute>
+        <names variable="editor"/>
+        <text macro="m-title-node"/>
+      </substitute>
+    </names>
+  </macro>
+  <macro name="m-editor-sub">
+    <names variable="editor translator" delimiter="; ">
+      <name ${nameAttrs}/>
+      <label form="short" prefix=", "/>
+    </names>
+  </macro>
+  <macro name="m-date-issued">
+    <choose>
+      <if variable="issued">
+        ${dateYearXml}
+      </if>
+      <else>
+        <text term="no date" form="short"/>
+      </else>
+    </choose>
+  </macro>
+  <macro name="m-date-year">
+    <choose>
+      <if variable="issued">
+        <group>
+          <date variable="issued">
+            <date-part name="year" range-delimiter="${dateRangeDelim}"/>
+          </date>
+          <text variable="year-suffix"/>
+        </group>
+      </if>
+      <else>
+        <group>
+          <text term="no date" form="short"/>
+          <text variable="year-suffix"/>
+        </group>
+      </else>
+    </choose>
+  </macro>
+  <macro name="m-title-node">
+    <choose>
+      <if type="book report thesis" match="any">
+        <text variable="title" font-style="italic"${titleCaseAttr}/>
+      </if>
+      <else-if type="article-journal chapter paper-conference" match="any">
+        <text variable="title" ${titleDecorAttr}${titleCaseAttr}/>
+      </else-if>
+      <else>
+        <text variable="title"${titleCaseAttr}/>
+      </else>
+    </choose>
+  </macro>
+  <macro name="m-container-node">
+    <choose>
+      <if variable="container-title volume" match="all">
+        <group delimiter=", ">
+          <text variable="container-title" font-style="italic"/>
+          <group delimiter=" ">
+            <label variable="volume" form="short"/>
+            <text variable="volume"/>
+          </group>
+        </group>
+      </if>
+      <else-if variable="container-title">
+        <text variable="container-title" font-style="italic"/>
+      </else-if>
+    </choose>
+  </macro>
+  <macro name="m-edition-num">
+    <choose>
+      <if is-numeric="edition">
+        <group delimiter=" ">
+          <number variable="edition" form="${rng.pick(["ordinal", "numeric", "long-ordinal"])}"/>
+          <text term="edition" form="short"/>
+        </group>
+      </if>
+      <else-if variable="edition">
+        <text variable="edition"/>
+      </else-if>
+    </choose>
+  </macro>
+  <macro name="m-locator-node">
+    <choose>
+      <if variable="locator">
+        <choose>
+          <if locator="section paragraph chapter" match="any">
+            <group delimiter=" ">
+              <label variable="locator" form="short"/>
+              <text variable="locator"/>
+            </group>
+          </if>
+          <else-if is-numeric="locator">
+            <group delimiter=" ">
+              <label variable="locator" form="short"/>
+              <text variable="locator"/>
+            </group>
+          </else-if>
+          <else>
+            <text variable="locator"/>
+          </else>
+        </choose>
+      </if>
+    </choose>
+  </macro>
+  <macro name="m-access-info">
+    <choose>
+      <if variable="DOI URL" match="any">
+        <group delimiter="; ">
+          <text variable="DOI" prefix="doi:"/>
+          <group delimiter=" ">
+            <text variable="URL"/>
+            <choose>
+              <if variable="accessed">
+                <group prefix="(" suffix=")">
+                  <date variable="accessed" form="text" date-parts="year-month-day"/>
+                </group>
+              </if>
+            </choose>
+          </group>
+        </group>
+      </if>
+    </choose>
+  </macro>
+  <!-- Layer 1: composite macros (DAG edges into Layer 0) -->
+  <macro name="m-contributors">
+    <choose>
+      <if variable="author editor" match="any">
+        <text macro="m-author-long"/>
+      </if>
+      <else>
+        <text macro="m-editor-sub"/>
+      </else>
+    </choose>
+  </macro>
+  <macro name="m-title-block">
+    <group delimiter=", ">
+      <text macro="m-title-node"/>
+      <text macro="m-edition-num"/>
+      <choose>
+        <if type="article-journal article-newspaper" match="none">
+          <text variable="genre"/>
+        </if>
+      </choose>
+    </group>
+  </macro>
+  <macro name="m-pub-block">
+    <group delimiter=", ">
+      <group delimiter=": ">
+        <text variable="publisher-place"/>
+        <text variable="publisher"/>
+      </group>
+      <text macro="m-date-issued"/>
+    </group>
+  </macro>
+  <macro name="m-loc-or-pages">
+    <choose>
+      <if variable="page volume" match="all">
+        <group delimiter=": ">
+          <choose>
+            <if is-numeric="volume">
+              <number variable="volume" form="${rng.pick(["numeric", "roman"])}"/>
+            </if>
+            <else>
+              <text variable="volume"/>
+            </else>
+          </choose>
+          <group delimiter=" ">
+            <label variable="page" form="short"/>
+            <text variable="page"/>
+          </group>
+        </group>
+      </if>
+      <else-if variable="page">
+        <group delimiter=" ">
+          <label variable="page" form="short"/>
+          <text variable="page"/>
+        </group>
+      </else-if>
+    </choose>
+  </macro>
+  <!-- Layer 2: layout & sort macros (DAG edges into Layer 0 & Layer 1) -->
+  <macro name="m-sort-author">
+    <names variable="author">
+      <name name-as-sort-order="all" sort-separator=", " initialize-with=". "/>
+      <substitute>
+        <names variable="editor"/>
+        <text variable="title"/>
+      </substitute>
+    </names>
+  </macro>
+  <macro name="m-sort-date">
+    <date variable="issued">
+      <date-part name="year"/>
+      <date-part name="month" form="numeric-leading-zeros"/>
+      <date-part name="day" form="numeric-leading-zeros"/>
+    </date>
+  </macro>
+  <macro name="m-cite-body">
+    ${citeBodyXml}
+  </macro>
+  <macro name="m-bib-body">
+    <group delimiter=". "${bibDisplay}>
+      <text macro="m-contributors"/>
+      <group prefix="(" suffix=")">
+        <text macro="m-date-year"/>
+      </group>
+      <text macro="m-title-block"/>
+      <group delimiter=", ">
+        <text macro="m-container-node"/>
+        <text macro="m-loc-or-pages"/>
+      </group>
+      <text macro="m-pub-block"/>
+      <text macro="m-access-info"/>
+    </group>
+  </macro>
+  <citation ${collapseAttr} ${disambigAttrs}${collapseDelimAttrs}${isNote ? ' near-note-distance="3"' : ""}>
+    ${citeSortBlock}
+    ${isNumeric ? `<layout prefix="[" suffix="]" delimiter=", "><text variable="citation-number"/></layout>` : `<layout${isNote ? ' suffix="."' : ' prefix="(" suffix=")"'} delimiter="; "${outerCiteDecor}><text macro="m-cite-body"/></layout>`}
+  </citation>
+  <bibliography et-al-min="8" et-al-use-first="3"${secondFieldAlign}>
+    ${sortBlock}
+    <layout suffix="."${outerBibDecor}>
+      ${isNumeric ? '<text variable="citation-number" suffix=". "/>' : ""}
+      <text macro="m-bib-body"/>
+    </layout>
+  </bibliography>
+</style>`;
+
+	return parseStyleMeta(slug, `${slug}.csl`, xml, true);
+}
+
+function generateFuzzJobs(
+	count: number,
+	seed: number,
+	cacheDir: string,
+	formats: OutputFormat[],
+	extraStylesDir?: string,
+): Job[] {
 	const rng = new Rng(seed);
-	const styles = loadFuzzStyles(cacheDir);
-	const numericStyles = styles.filter((s) => s.citationFormat === "numeric");
+	const realStyles = loadFuzzStyles(cacheDir, extraStylesDir);
+	const realNumericStyles = realStyles.filter((s) => s.citationFormat === "numeric");
 	const themes = [
 		"edge-dates",
 		"edge-names",
@@ -1255,16 +2039,32 @@ function generateFuzzJobs(count: number, seed: number, cacheDir: string): Job[] 
 	const multiscriptLocales = ["ar", "he-IL", "th-TH", "hi-IN", "ja-JP", "zh-CN", "ko-KR", "en-US"];
 	const jobs: Job[] = [];
 
+	let realCursor = 0;
 	for (let i = 0; i < count; i++) {
 		const theme = themes[i % themes.length]!;
-		// Round-robin through preferred styles first so every key style gets covered, then seeded random;
-		// for numeric-collapse after the first pass, bias toward numeric styles (vancouver, ieee, nature, etc.).
-		const style =
-			i < styles.length
-				? styles[i]!
-				: theme === "numeric-collapse" && numericStyles.length > 0
-					? rng.pick(numericStyles)
-					: rng.pick(styles);
+		// Mix real local styles (~1/3 when available) with rich procedural CSL 1.0.2 styles (~2/3, or 100% if no real styles exist)
+		const useReal = realStyles.length > 0 && i % 3 === 0;
+		let style: StyleMeta;
+		if (useReal) {
+			if (realCursor < realStyles.length) {
+				style = realStyles[realCursor++]!;
+			} else if (theme === "numeric-collapse" && realNumericStyles.length > 0) {
+				style = rng.pick(realNumericStyles);
+			} else {
+				style = rng.pick(realStyles);
+			}
+		} else {
+			const forcedArchetype: SyntheticArchetype | undefined =
+				theme === "numeric-collapse"
+					? "numeric-collapse"
+					: theme === "disambiguation"
+						? "author-date-collapse"
+						: theme === "edge-locators-affixes"
+							? rng.pick(["note-position", "choose-logic"] as const)
+							: undefined;
+			style = generateSyntheticCslStyle(rng, i, forcedArchetype);
+		}
+
 		const mode: "citation" | "bibliography" =
 			theme === "numeric-collapse" ? "citation" : rng.bool(0.6) ? "citation" : "bibliography";
 		const isNote = style.styleClass === "note";
@@ -1308,33 +2108,48 @@ function generateFuzzJobs(count: number, seed: number, cacheDir: string): Job[] 
 			}
 		}
 
-		const jobId = `fuzz/${String(i + 1).padStart(3, "0")}/${style.slug}/${mode}`;
-		const job: Job = {
-			id: jobId,
-			corpus: "fuzz",
-			style: style.xml,
-			locale,
-			items,
-			mode,
-			format: "html",
-			tags: [theme, style.slug, mode, style.citationFormat, `locale:${locale}`],
-		};
-
+		let jobClusters: Cluster[] | undefined;
+		let jobUncited: string[] | undefined;
 		if (mode === "citation") {
-			job.clusters = clusters;
+			jobClusters = clusters;
 		} else {
-			// Bibliography: mix cited + uncited, or all uncited
 			if (rng.bool(0.65)) {
-				job.clusters = clusters;
+				jobClusters = clusters;
 				const citedSet = new Set(clusters.flatMap((c) => c.items.map((it) => it.id)));
 				const uncited = items.map((it) => it.id).filter((id) => !citedSet.has(id));
-				if (uncited.length > 0) job.uncited = uncited;
+				if (uncited.length > 0) jobUncited = uncited;
 			} else {
-				job.uncited = items.map((it) => it.id);
+				jobUncited = items.map((it) => it.id);
 			}
 		}
 
-		jobs.push(job);
+		const singleDefaultHtml = formats.length === 1 && formats[0] === "html";
+		for (const fmt of formats) {
+			const jobId = singleDefaultHtml
+				? `fuzz/${String(i + 1).padStart(3, "0")}/${style.slug}/${mode}`
+				: `fuzz/${String(i + 1).padStart(3, "0")}/${style.slug}/${mode}/${fmt}`;
+			const job: Job = {
+				id: jobId,
+				corpus: "fuzz",
+				style: style.xml,
+				locale,
+				items,
+				mode,
+				format: fmt,
+				tags: [
+					theme,
+					style.slug,
+					mode,
+					style.citationFormat,
+					`format:${fmt}`,
+					`locale:${locale}`,
+					style.isSynthetic ? "synthetic-style" : "real-style",
+				],
+			};
+			if (jobClusters !== undefined) job.clusters = jobClusters;
+			if (jobUncited !== undefined) job.uncited = jobUncited;
+			jobs.push(job);
+		}
 	}
 
 	return jobs;
@@ -1548,13 +2363,13 @@ const REPO_BUCKET_PATTERNS: Array<{ bucket: string; quota: number; regex: RegExp
 	{ bucket: "author-date-en", quota: 13, regex: /author-date|harvard|apa|asa|apsa|aaa|mla|modern-language|elsevier-harvard|springer-basic|cambridge-university-press|ecology|evolution|geology|linguistics|archaeology/i },
 ];
 
-async function fetchRepoTree(sampleDir: string, noFetch: boolean): Promise<string[]> {
+async function fetchRepoTree(sampleDir: string, noFetch: boolean): Promise<string[] | null> {
 	const treeCache = join(sampleDir, "tree.json");
 	if (existsSync(treeCache)) {
 		return JSON.parse(readFileSync(treeCache, "utf8")) as string[];
 	}
 	if (noFetch) {
-		throw new Error(`No cached styles tree at ${treeCache} and --no-fetch was specified`);
+		return null;
 	}
 	process.stderr.write("Fetching independent style list from citation-style-language/styles via gh api...\n");
 	const proc = Bun.spawn(
@@ -1592,11 +2407,59 @@ async function downloadWithConcurrency<T, R>(
 	return results;
 }
 
+function selectStratifiedStyles(valid: StyleMeta[], count: number): StyleMeta[] {
+	const targetLangs = ["en", "de", "fr", "es", "it", "nl", "pt", "ja", "zh", "ru", "pl", "sv", "da"];
+	const targetFormats = ["label", "note", "numeric", "author-date"];
+
+	const selected: StyleMeta[] = [];
+	const used = new Set<string>();
+	const pickMeta = (m: StyleMeta): void => {
+		if (used.has(m.filename) || selected.length >= count) return;
+		used.add(m.filename);
+		selected.push(m);
+	};
+
+	// Pass 1: ensure all 4 citation formats (especially label!) are represented
+	for (const fmt of targetFormats) {
+		const matches = valid.filter((m) => m.citationFormat === fmt && !used.has(m.filename));
+		const take = fmt === "label" ? Math.min(4, matches.length) : Math.min(5, matches.length);
+		for (const m of matches.slice(0, take)) pickMeta(m);
+	}
+
+	// Pass 2: ensure every target language has representation
+	for (const lang of targetLangs) {
+		const matches = valid.filter((m) => m.lang === lang && !used.has(m.filename));
+		const quota = lang === "en" ? 15 : 3;
+		for (const m of matches.slice(0, quota)) pickMeta(m);
+	}
+
+	// Pass 3: cover distinct discipline fields
+	const seenFields = new Set<string>(selected.flatMap((m) => m.fields));
+	for (const m of valid) {
+		if (selected.length >= count) break;
+		if (used.has(m.filename)) continue;
+		if (m.fields.some((f) => !seenFields.has(f))) {
+			pickMeta(m);
+			for (const f of m.fields) seenFields.add(f);
+		}
+	}
+
+	// Pass 4: fill remainder cleanly
+	for (const m of valid) {
+		if (selected.length >= count) break;
+		pickMeta(m);
+	}
+
+	selected.sort((a, b) => a.slug.localeCompare(b.slug));
+	return selected;
+}
+
 async function loadOrFetchStylesRepoSample(
 	count: number,
 	seed: number,
 	cacheDir: string,
 	noFetch: boolean,
+	extraStylesDir?: string,
 ): Promise<StyleMeta[]> {
 	const sampleDir = join(cacheDir, "csl-styles-sample");
 	mkdirSync(sampleDir, { recursive: true });
@@ -1627,6 +2490,23 @@ async function loadOrFetchStylesRepoSample(
 	}
 
 	const allFiles = await fetchRepoTree(sampleDir, noFetch);
+	if (allFiles === null) {
+		// --no-fetch with no tree.json: gather whatever local .csl files exist without crashing
+		const localMap = collectLocalCslStyles(getLocalStyleSearchDirs(cacheDir, extraStylesDir));
+		const localValid = [...localMap.values()];
+		if (localValid.length === 0) {
+			process.stderr.write(
+				`styles-repo: no cached tree at ${join(sampleDir, "tree.json")} and no local .csl files found under --no-fetch; running 0 styles.\n`,
+			);
+			return [];
+		}
+		const selectedLocal = selectStratifiedStyles(localValid, Math.min(count, localValid.length));
+		process.stderr.write(
+			`styles-repo (--no-fetch local fallback): using ${selectedLocal.length} local independent styles (${localValid.length} available locally)\n`,
+		);
+		return selectedLocal;
+	}
+
 	const rng = new Rng(seed ^ 0x9e3779b9);
 
 	// Build stratified candidate pool (~1.35x count so we can verify metadata and pick exact count)
@@ -1685,82 +2565,99 @@ async function loadOrFetchStylesRepoSample(
 		return parseStyleMeta(file.slice(0, -4), file, xml);
 	});
 
-	const valid = metas.filter((m): m is StyleMeta => m !== null);
-	process.stderr.write(
-		`styles-repo pool: ${valid.length} valid independent styles (${downloaded} downloaded, ${cached} cached, ${failed} failed)\n`,
-	);
-
-	// Deterministically select `count` styles maximizing coverage across target languages & citation formats
-	const targetLangs = ["en", "de", "fr", "es", "it", "nl", "pt", "ja", "zh", "ru", "pl", "sv", "da"];
-	const targetFormats = ["label", "note", "numeric", "author-date"];
-
-	const selected: StyleMeta[] = [];
-	const used = new Set<string>();
-	const pickMeta = (m: StyleMeta): void => {
-		if (used.has(m.filename) || selected.length >= count) return;
-		used.add(m.filename);
-		selected.push(m);
-	};
-
-	// Pass 1: ensure all 4 citation formats (especially label!) are represented
-	for (const fmt of targetFormats) {
-		const matches = valid.filter((m) => m.citationFormat === fmt && !used.has(m.filename));
-		const take = fmt === "label" ? Math.min(4, matches.length) : Math.min(5, matches.length);
-		for (const m of matches.slice(0, take)) pickMeta(m);
+	let valid = metas.filter((m): m is StyleMeta => m !== null);
+	if (valid.length === 0 && noFetch) {
+		const localMap = collectLocalCslStyles(getLocalStyleSearchDirs(cacheDir, extraStylesDir));
+		valid = [...localMap.values()];
+		process.stderr.write(
+			`styles-repo (--no-fetch): 0 cached repo styles found; fell back to ${valid.length} local .csl styles.\n`,
+		);
+	} else {
+		process.stderr.write(
+			`styles-repo pool: ${valid.length} valid independent styles (${downloaded} downloaded, ${cached} cached, ${failed} failed)\n`,
+		);
 	}
 
-	// Pass 2: ensure every target language has representation
-	for (const lang of targetLangs) {
-		const matches = valid.filter((m) => m.lang === lang && !used.has(m.filename));
-		const quota = lang === "en" ? 15 : 3;
-		for (const m of matches.slice(0, quota)) pickMeta(m);
-	}
+	if (valid.length === 0) return [];
 
-	// Pass 3: cover distinct discipline fields
-	const seenFields = new Set<string>(selected.flatMap((m) => m.fields));
-	for (const m of valid) {
-		if (selected.length >= count) break;
-		if (used.has(m.filename)) continue;
-		if (m.fields.some((f) => !seenFields.has(f))) {
-			pickMeta(m);
-			for (const f of m.fields) seenFields.add(f);
-		}
-	}
-
-	// Pass 4: fill remainder cleanly
-	for (const m of valid) {
-		if (selected.length >= count) break;
-		pickMeta(m);
-	}
-
-	selected.sort((a, b) => a.slug.localeCompare(b.slug));
-	writeFileSync(
-		manifestPath,
-		JSON.stringify(
-			{
-				generatedAt: new Date().toISOString(),
-				count: selected.length,
-				seed,
-				files: selected.map((m) => m.filename),
-				summary: {
-					byLang: countBy(selected, (m) => m.lang),
-					byFormat: countBy(selected, (m) => m.citationFormat),
-					byClass: countBy(selected, (m) => m.styleClass),
+	const selected = selectStratifiedStyles(valid, count);
+	if (selected.length === count && !noFetch) {
+		writeFileSync(
+			manifestPath,
+			JSON.stringify(
+				{
+					generatedAt: new Date().toISOString(),
+					count: selected.length,
+					seed,
+					files: selected.map((m) => m.filename),
+					summary: {
+						byLang: countBy(selected, (m) => m.lang),
+						byFormat: countBy(selected, (m) => m.citationFormat),
+						byClass: countBy(selected, (m) => m.styleClass),
+					},
 				},
-			},
-			null,
-			2,
-		),
-	);
+				null,
+				2,
+			),
+		);
+	}
 
 	return selected;
 }
 
-function generateStylesRepoJobs(styles: StyleMeta[], zincItemsPath: string): Job[] {
-	const zincItems = JSON.parse(readFileSync(zincItemsPath, "utf8")) as CslItem[];
-	const items: CslItem[] = [...zincItems, ...MULTILINGUAL_ITEMS];
-	const allIds = items.map((it) => it.id);
+function loadFallbackRepoItems(zincItemsPath: string): { items: CslItem[]; hasZincIds: boolean } {
+	if (existsSync(zincItemsPath)) {
+		const loaded = JSON.parse(readFileSync(zincItemsPath, "utf8")) as CslItem[];
+		const hasZincIds = loaded.some((it) => String(it.id).startsWith("zinc-"));
+		return { items: [...loaded, ...MULTILINGUAL_ITEMS], hasZincIds };
+	}
+	const localItemsPath = join(REPO_ROOT, "crates", "citeproc", "tests", "data", "zinc-whitespace", "items.json");
+	if (existsSync(localItemsPath)) {
+		const loaded = JSON.parse(readFileSync(localItemsPath, "utf8")) as CslItem[];
+		return { items: [...loaded, ...MULTILINGUAL_ITEMS], hasZincIds: false };
+	}
+	const rng = new Rng(1337);
+	const synth: CslItem[] = [];
+	for (let i = 0; i < 8; i++) {
+		synth.push(makeEdgeItem(rng, `repo-i${i + 1}`, "kitchen-sink"));
+	}
+	return { items: [...synth, ...MULTILINGUAL_ITEMS], hasZincIds: false };
+}
 
+function generateStylesRepoJobs(
+	styles: StyleMeta[],
+	zincItemsPath: string,
+	formats: OutputFormat[],
+): Job[] {
+	if (styles.length === 0) return [];
+
+	const { items, hasZincIds } = loadFallbackRepoItems(zincItemsPath);
+	const allIds = items.map((it) => it.id);
+	const idSet = new Set(allIds);
+
+	let clusterTemplates: ClusterItem[][];
+	if (hasZincIds) {
+		clusterTemplates = STYLES_REPO_CLUSTERS.map((c) => c.filter((ci) => idSet.has(ci.id))).filter(
+			(c) => c.length > 0,
+		);
+	} else {
+		const nonMlIds = items.filter((it) => !String(it.id).startsWith("ml-")).map((it) => it.id);
+		const dynamicClusters: ClusterItem[][] = [];
+		for (let i = 0; i < nonMlIds.length; i++) {
+			const id = nonMlIds[i]!;
+			if (i === 0) dynamicClusters.push([{ id }]);
+			else if (i === 1) dynamicClusters.push([{ id, locator: "45", label: "page" }]);
+			else if (i === 2) dynamicClusters.push([{ id, prefix: "see also ", suffix: ", passim" }]);
+			else if (i === 3) dynamicClusters.push([{ id, "suppress-author": true }]);
+			else dynamicClusters.push([{ id }, { id: nonMlIds[0]!, locator: "12", label: "section" }]);
+		}
+		const mlClusters = STYLES_REPO_CLUSTERS
+			.filter((c) => c.every((ci) => idSet.has(ci.id)))
+			.map((c) => c);
+		clusterTemplates = [...dynamicClusters, ...mlClusters];
+	}
+
+	const singleDefaultHtml = formats.length === 1 && formats[0] === "html";
 	const jobs: Job[] = [];
 	for (const meta of styles) {
 		const isNote = meta.styleClass === "note";
@@ -1771,42 +2668,48 @@ function generateStylesRepoJobs(styles: StyleMeta[], zincItemsPath: string): Job
 			...(meta.fields.slice(0, 1).map((f) => `field:${f}`)),
 		];
 
-		jobs.push({
-			id: `styles-repo/${meta.slug}/bibliography`,
-			corpus: "styles-repo",
-			style: meta.xml,
-			locale: meta.defaultLocale || "en-US",
-			items,
-			mode: "bibliography",
-			uncited: allIds,
-			format: "html",
-			tags: ["bibliography", ...baseTags],
-		});
-
-		const clusters: Cluster[] = STYLES_REPO_CLUSTERS.map((cited, idx) => ({
+		const clusters: Cluster[] = clusterTemplates.map((cited, idx) => ({
 			id: `c${idx + 1}`,
 			noteIndex: isNote ? idx + 1 : 0,
 			items: cited,
 		}));
 
-		jobs.push({
-			id: `styles-repo/${meta.slug}/citation`,
-			corpus: "styles-repo",
-			style: meta.xml,
-			locale: meta.defaultLocale || "en-US",
-			items,
-			mode: "citation",
-			clusters,
-			format: "html",
-			tags: ["citation", ...baseTags],
-		});
+		for (const fmt of formats) {
+			jobs.push({
+				id: singleDefaultHtml
+					? `styles-repo/${meta.slug}/bibliography`
+					: `styles-repo/${meta.slug}/bibliography/${fmt}`,
+				corpus: "styles-repo",
+				style: meta.xml,
+				locale: meta.defaultLocale || "en-US",
+				items,
+				mode: "bibliography",
+				uncited: allIds,
+				format: fmt,
+				tags: ["bibliography", `format:${fmt}`, ...baseTags],
+			});
+
+			jobs.push({
+				id: singleDefaultHtml
+					? `styles-repo/${meta.slug}/citation`
+					: `styles-repo/${meta.slug}/citation/${fmt}`,
+				corpus: "styles-repo",
+				style: meta.xml,
+				locale: meta.defaultLocale || "en-US",
+				items,
+				mode: "citation",
+				clusters,
+				format: fmt,
+				tags: ["citation", `format:${fmt}`, ...baseTags],
+			});
+		}
 	}
 
 	return jobs;
 }
 
 // ---------------------------------------------------------------------------
-// Engine 1: Live citeproc-js 2.4.63 (In-Process)
+// Engine 1: Live citeproc-js (In-Process)
 // ---------------------------------------------------------------------------
 
 const CLUSTER_ITEM_KEYS = ["locator", "label", "prefix", "suffix", "suppress-author", "author-only"] as const;
@@ -1836,7 +2739,7 @@ class CiteprocJsRunner {
 		for (const dir of this.localeDirs) {
 			candidates.push(join(dir, `locales-${lang}.xml`));
 		}
-		// Primary language fallback (e.g. "de" -> "de-DE")
+		// Primary language fallback (e.g. "de" -> "de-DE"); intentionally mirrors citeproc-js LANG_BASES
 		const primaryFallback: Record<string, string> = {
 			en: "en-US", de: "de-DE", fr: "fr-FR", es: "es-ES", it: "it-IT",
 			nl: "nl-NL", pt: "pt-PT", ja: "ja-JP", zh: "zh-CN", ru: "ru-RU",
@@ -1922,7 +2825,7 @@ class CiteprocJsRunner {
 					output = "";
 				} else {
 					const [, entries] = bib;
-					output = (entries as unknown[]).map(oneLine).join("\n");
+					output = Array.isArray(entries) ? (entries as unknown[]).map(oneLine).join("\n") : "";
 				}
 			}
 			return { id: job.id, ok: true, output, ms: Math.round(performance.now() - t0) };
@@ -2127,33 +3030,290 @@ class CiteprocRsRunner {
 }
 
 // ---------------------------------------------------------------------------
-// Diff Categorization & Statistics
+// Diff Categorization, Known Exceptions & Statistics
 // ---------------------------------------------------------------------------
 
 function stripPunctSpace(s: string): string {
 	return s.replace(/[\p{P}\p{S}\s]+/gu, "").toLowerCase();
 }
 
-function findFirstDiffLines(jsOut: string, rsOut: string): [string, string] {
-	const a = normalizeLines(jsOut);
-	const b = normalizeLines(rsOut);
+function findFirstDiffLines(format: OutputFormat, jsOut: string, rsOut: string): [string, string] {
+	const a = normalizeLinesForFormat(format, jsOut);
+	const b = normalizeLinesForFormat(format, rsOut);
 	const max = Math.max(a.length, b.length);
 	for (let i = 0; i < max; i++) {
 		const la = a[i] ?? "<missing>";
 		const lb = b[i] ?? "<missing>";
 		if (la !== lb) return [la, lb];
 	}
-	return [normalizeHtml(jsOut), normalizeHtml(rsOut)];
+	return [normalizeForFormat(format, jsOut), normalizeForFormat(format, rsOut)];
+}
+
+function itemHasDateRange(item: CslItem): boolean {
+	for (const key of ["issued", "accessed", "original-date", "event-date", "submitted"]) {
+		const v = item[key] as Record<string, unknown> | undefined;
+		if (!v || typeof v !== "object") continue;
+		if (Array.isArray(v["date-parts"]) && v["date-parts"].length >= 2) return true;
+		if (typeof v.raw === "string" && v.raw.includes("/")) return true;
+	}
+	return false;
+}
+
+function itemDateSignatures(item: CslItem): string[] {
+	const sigs: string[] = [];
+	for (const key of ["issued", "accessed", "original-date"]) {
+		const v = item[key] as Record<string, unknown> | undefined;
+		if (!v || typeof v !== "object") continue;
+		if (Array.isArray(v["date-parts"]) && Array.isArray(v["date-parts"][0])) {
+			const parts = v["date-parts"][0] as unknown[];
+			const y = Number(parts[0] ?? 0);
+			sigs.push(`${y < 0 ? "neg" : "pos"}:${parts.length}:${String(Math.abs(y)).length}`);
+		} else if (typeof v.raw === "string") {
+			sigs.push(`raw:${v.raw.length}`);
+		}
+	}
+	return sigs;
+}
+
+function styleHasDateSortKey(xml: string): boolean {
+	if (!/<sort\b/.test(xml)) return false;
+	const sortMatches = [...xml.matchAll(/<sort\b[\s\S]*?<\/sort>/g)].map((m) => m[0]);
+	for (const sortBlock of sortMatches) {
+		if (/<key\b[^>]*\bvariable="(?:issued|accessed|original-date|event-date|submitted|available-date)"/.test(sortBlock)) {
+			return true;
+		}
+		for (const m of sortBlock.matchAll(/<key\b[^>]*\bmacro="([^"]+)"/g)) {
+			const macroName = m[1];
+			if (!macroName) continue;
+			const escaped = macroName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const macroMatch = xml.match(new RegExp(`<macro\\b[^>]*\\bname="${escaped}"[^>]*>[\\s\\S]*?<\\/macro>`));
+			if (macroMatch && /<date\b/.test(macroMatch[0])) return true;
+		}
+	}
+	return false;
+}
+
+function classifyKnownBug(
+	job: Job,
+	jsOut: string,
+	rsOut: string,
+	firstJs: string,
+	firstRs: string,
+	jsLines: string[],
+	rsLines: string[],
+): KnownBugKind | undefined {
+	const format: OutputFormat = job.format ?? "html";
+	const style = job.style;
+	const isPermutation =
+		jsLines.length === rsLines.length &&
+		jsLines.length > 1 &&
+		[...jsLines].sort().join("\n") === [...rsLines].sort().join("\n");
+
+	// 1. RTF #1: numeric blob uppercased after RTF escaping (`renderBlobs`, :5703-5707)
+	if (format === "rtf") {
+		const hasNumericCase =
+			/<number\b[^>]*\btext-case=/.test(style) ||
+			/\btext-case="(?:uppercase|capitalize-all|capitalize-first|title)"[^>]*>|\bvariable="(?:edition|volume|issue|page|number|locator)"/.test(
+				style,
+			);
+		if (hasNumericCase) {
+			const hasUpperRtfCtrl =
+				/\\(?:UC0\\U\d+|SUPER\b|NOSUPERSUB\{\}|SCAPS\b)/.test(jsOut) &&
+				!/\\(?:UC0\\U\d+|SUPER\b|NOSUPERSUB\{\}|SCAPS\b)/.test(rsOut);
+			const hasRawNonAsciiVsEscaped =
+				/[^\x00-\x7f]/.test(jsOut) &&
+				!/[^\x00-\x7f]/.test(rsOut) &&
+				decodeRtfUnicodeEscapes(rsOut).toLowerCase() === jsOut.toLowerCase();
+			if (hasUpperRtfCtrl || hasRawNonAsciiVsEscaped) {
+				return "rtf_numeric_blob_uppercase";
+			}
+		}
+	}
+
+	// 2. RTF #2: sorting compares already-escaped RTF text (`sort_order_only` in RTF)
+	if (format === "rtf" && isPermutation && /<sort\b/.test(style)) {
+		const differingLines = jsLines.filter((l, idx) => l !== rsLines[idx]);
+		if (differingLines.some((l) => /\\uc0\\u|\{\\[a-z]|\\super\b|\\\\|\\\{/.test(l))) {
+			return "rtf_escaped_sort_order";
+		}
+	}
+
+	// 3. HTML/RTF #5: numeric:true collation on concatenated date sort keys (:2725-2739)
+	if (isPermutation && styleHasDateSortKey(style)) {
+		const sigs = new Set(job.items.flatMap(itemDateSignatures));
+		if (sigs.size > 1) {
+			return "numeric_date_sort_key";
+		}
+	}
+
+	// 4. HTML/RTF #1: shared `dateput` queue wraps/mutates date range end in date/group affixes
+	if (job.items.some(itemHasDateRange)) {
+		const jsPlain = diagnosticPlainText(format, firstJs);
+		const rsPlain = diagnosticPlainText(format, firstRs);
+		if (
+			((/(?:\d{4}|n\.d\.)\]/.test(jsPlain) && /(?:\d{4}|n\.d\.)\)/.test(rsPlain)) ||
+				(/(?:\d{4}|n\.d\.)\)/.test(jsPlain) && /(?:\d{4}|n\.d\.)\]/.test(rsPlain))) &&
+			jsPlain.replace(/\]/g, ")") === rsPlain.replace(/\]/g, ")")
+		) {
+			return "shared_dateput_range_affix";
+		}
+		const dateAffixes: string[] = [];
+		for (const m of style.matchAll(/<date(?:-part)?\b[^>]*>/g)) {
+			const tag = m[0];
+			const pre = tag.match(/\bprefix="([^"]+)"/)?.[1];
+			const suf = tag.match(/\bsuffix="([^"]+)"/)?.[1];
+			if (pre && pre.trim().length > 0) dateAffixes.push(pre);
+			if (suf && suf.trim().length > 0) dateAffixes.push(suf);
+		}
+		for (const affix of dateAffixes) {
+			const trimmed = affix.trim();
+			const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const rangeAffixPattern = new RegExp(
+				`(?:\\b\\d{1,4}|[A-Za-z]{3,}\\.?)\\s*(?:-|\u2013|\u2014)\\s*${escaped}|${escaped}\\s*(?:-|\u2013|\u2014)\\s*(?:\\b\\d{1,4}|[A-Za-z]{3,})`,
+			);
+			if (rangeAffixPattern.test(jsPlain) && !rangeAffixPattern.test(rsPlain)) {
+				return "shared_dateput_range_affix";
+			}
+		}
+	}
+
+	// 5. HTML/RTF #2: Juris-M 7beade58 missing locator fallback to item.label / "page" (:15976-15980)
+	if (/\blocator="[^"]*\bpage\b[^"]*"/.test(style)) {
+		const jsPlain = diagnosticPlainText(format, firstJs);
+		const rsPlain = diagnosticPlainText(format, firstRs);
+		const pageTok = (s: string): string =>
+			(s.match(/\b(?:pp?\.|ss?\.|vol\.|pages?)\s*[\d\w.\-–]+|p\.\s*\./gi) ?? []).join("|");
+		const hasPageOrLabelDiff =
+			stripPunctSpace(jsPlain) !== stripPunctSpace(rsPlain) &&
+			(pageTok(jsPlain) !== pageTok(rsPlain) ||
+				job.items.some(
+					(it) =>
+						typeof it.page === "string" &&
+						it.page.length > 0 &&
+						jsPlain.includes(it.page) !== rsPlain.includes(it.page),
+				));
+		if (hasPageOrLabelDiff) {
+			const hasItemLabel = job.items.some((it) => typeof it.label === "string" && it.label.length > 0);
+			if (job.mode === "bibliography") {
+				if (hasItemLabel) return "missing_locator_page_fallback";
+			} else {
+				const clusters = job.clusters ?? [];
+				const a = normalizeLinesForFormat(format, jsOut);
+				const b = normalizeLinesForFormat(format, rsOut);
+				for (let idx = 0; idx < Math.max(a.length, b.length); idx++) {
+					if (a[idx] === b[idx]) continue;
+					const cl = clusters[idx];
+					if (cl && cl.items.some((ci) => !ci.label)) {
+						return "missing_locator_page_fallback";
+					}
+				}
+				if (hasItemLabel) {
+					return "missing_locator_page_fallback";
+				}
+			}
+		}
+	}
+
+	// 6. HTML/RTF #3: style redefines some ordinal terms, citeproc-js still uses locale's `ordinal` (:9470-9476)
+	if (/<locale\b[\s\S]*?<term\b[^>]*\bname="ordinal/.test(style) && /\bform="(?:long-)?ordinal"/.test(style)) {
+		const jsPlain = diagnosticPlainText(format, firstJs);
+		const rsPlain = diagnosticPlainText(format, firstRs);
+		if (/\b\d+(?:st|nd|rd|th|e|er|re|ère|ème|º|ª|\.)\b/i.test(jsPlain) && stripPunctSpace(jsPlain) !== stripPunctSpace(rsPlain)) {
+			return "redefined_ordinal_locale_fallback";
+		}
+	}
+
+	// 7. HTML/RTF #4 & #6: ambiguity name/given-name leak into first cites (:13032-13039) or later cites (EnvAndUrb)
+	if (job.mode === "citation" && /\bet-al-min=/.test(style)) {
+		const jsPlain = diagnosticPlainText(format, firstJs);
+		const rsPlain = diagnosticPlainText(format, firstRs);
+		const etAlRegex = /(?:\bet\s+al\.?|and\s+others|\bvd\.?|\bu\.?\s*a\.?|и\s+др\.?|他|等|기타)/i;
+		const hasEtAlDiff = etAlRegex.test(jsPlain) !== etAlRegex.test(rsPlain);
+		if (
+			hasEtAlDiff &&
+			(/\bdisambiguate-add-names="true"/.test(style) || /\bet-al-subsequent-(?:min|use-first)=/.test(style))
+		) {
+			return "first_cite_ambiguity_name_leak";
+		}
+		if (
+			/\bdisambiguate-add-givenname="true"/.test(style) &&
+			(job.tags?.includes("environment-and-urbanization") || /\bgivenname-disambiguation-rule=/.test(style)) &&
+			stripPunctSpace(jsPlain.replace(/\d+/g, "")) !== stripPunctSpace(rsPlain.replace(/\d+/g, ""))
+		) {
+			const ysJs = (jsPlain.match(/\b\d{4}[a-z]\b/g) ?? []).join(",");
+			const ysRs = (rsPlain.match(/\b\d{4}[a-z]\b/g) ?? []).join(",");
+			const yearsJs = (jsPlain.match(/\b\d{4}\b/g) ?? []).join(",");
+			const yearsRs = (rsPlain.match(/\b\d{4}\b/g) ?? []).join(",");
+			if (ysJs === ysRs && yearsJs === yearsRs && yearsJs.length > 0) {
+				// Ensure the difference isn't a disambiguate="true" title insertion
+				const hasTitleDiff = job.items.some(
+					(it) =>
+						typeof it.title === "string" &&
+						it.title.length >= 8 &&
+						jsPlain.includes(it.title.slice(0, 12)) !== rsPlain.includes(it.title.slice(0, 12)),
+				);
+				if (!hasTitleDiff) {
+					return "shared_disambig_base_leak";
+				}
+			}
+		}
+	}
+
+	// 8. Additional documented citeproc-js quirks from docs/citeproc-js-differences.md
+	if (job.locale === "id" || /\bdefault-locale="id"/.test(style)) {
+		return "missing_lang_base_id";
+	}
+
+	const jsPlainAll = diagnosticPlainText(format, jsOut);
+	const rsPlainAll = diagnosticPlainText(format, rsOut);
+
+	if (
+		/<substitute>[\s\S]*?<names\b[^>]*\b(?:font-style|font-variant|font-weight|text-decoration)="[^"]*"[^>]*\/>[\s\S]*?<\/substitute>/.test(
+			style,
+		) &&
+		jsPlainAll === rsPlainAll
+	) {
+		return "substitute_shorthand_formatting";
+	}
+
+	if (
+		/<names\b[^>]*\b(?:font-style|font-variant|font-weight)="(?:italic|bold|small-caps)"[\s\S]*?<name(?:-part)?\b[^>]*="(?:normal)"/.test(
+			style,
+		) &&
+		jsPlainAll === rsPlainAll
+	) {
+		return "normal_decor_orphan";
+	}
+
+	if (format === "html" && job.items.some((it) => typeof it.title === "string" && /&(?:#\d+|amp|lt|gt);/.test(it.title))) {
+		if (decodeEntities(jsOut) === decodeEntities(rsOut) && jsOut !== rsOut) {
+			return "double_entity_decoding";
+		}
+	}
+
+	if (
+		format !== "text" &&
+		jsPlainAll === rsPlainAll &&
+		/<(?:layout|citation|bibliography)\b[^>]*\b(?:font-style|font-variant|font-weight|quotes|text-decoration)=/.test(style)
+	) {
+		const hasMarkupDiff =
+			format === "html" ? /<(?:i|b|span)\b/i.test(`${jsOut}${rsOut}`) : /\\(?:i|b|scaps|ul)\b/.test(`${jsOut}${rsOut}`);
+		if (hasMarkupDiff) {
+			return "flip_flop_outermost_decor";
+		}
+	}
+
+	return undefined;
 }
 
 function categorizeDiff(
 	job: Job,
 	jsRes: EngineResult,
 	rsRes: EngineResult,
-	jsNorm: string,
-	rsNorm: string,
 	firstJsLine: string,
 	firstRsLine: string,
+	jsLines: string[],
+	rsLines: string[],
 ): DiffCategory {
 	if (rsRes.timedOut) return "timeout";
 	if (rsRes.panicked) return "panic";
@@ -2161,16 +3321,18 @@ function categorizeDiff(
 	if (!rsRes.ok) return "engine_error_rs";
 	if (!jsRes.ok) return "engine_error_js";
 
-	const jsText = normalizeText(jsRes.output ?? "");
-	const rsText = normalizeText(rsRes.output ?? "");
+	const format: OutputFormat = job.format ?? "html";
+	const jsText = diagnosticPlainText(format, jsRes.output ?? "");
+	const rsText = diagnosticPlainText(format, rsRes.output ?? "");
 
-	if (jsText === rsText) return "html_markup_only";
+	if (jsText === rsText) {
+		return format === "rtf" ? "rtf_markup_only" : format === "html" ? "html_markup_only" : "punctuation_spacing_only";
+	}
+	if (unifyChars(jsText) === unifyChars(rsText)) return "punctuation_spacing_only";
 	if (jsText.toLowerCase() === rsText.toLowerCase()) return "case_only";
 	if (stripPunctSpace(jsText) === stripPunctSpace(rsText)) return "punctuation_spacing_only";
 
 	// Check if same lines in different sort order
-	const jsLines = normalizeLines(jsRes.output ?? "");
-	const rsLines = normalizeLines(rsRes.output ?? "");
 	if (jsLines.length === rsLines.length && jsLines.length > 1) {
 		const sortedJs = [...jsLines].sort().join("\n");
 		const sortedRs = [...rsLines].sort().join("\n");
@@ -2222,6 +3384,10 @@ function countBy<T>(arr: T[], keyFn: (item: T) => string): Record<string, number
 	return Object.fromEntries(Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])));
 }
 
+function pct1(num: number, denom: number): number {
+	return denom > 0 ? Math.round((1000 * num) / denom) / 10 : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Suite Execution
 // ---------------------------------------------------------------------------
@@ -2230,16 +3396,21 @@ async function runSuite(
 	name: string,
 	corpusPath: string,
 	jobs: Job[],
+	formats: OutputFormat[],
 	jsRunner: CiteprocJsRunner,
 	rsRunner: CiteprocRsRunner,
 	primaryTagSelector: (job: Job) => string,
 ): Promise<SuiteRunSummary> {
-	process.stderr.write(`\n[${name}] Running ${jobs.length} jobs (citeproc-js 2.4.63 vs citeproc-rs)...\n`);
+	process.stderr.write(`\n[${name}] Running ${jobs.length} jobs across [${formats.join(", ")}] (citeproc-js vs citeproc-rs)...\n`);
 
 	let bothOk = 0;
+	let agree = 0;
 	let agreeHtml = 0;
 	let agreeText = 0;
-	let differHtml = 0;
+	let agreeRtf = 0;
+	let knownIntentionalExceptions = 0;
+	let unclassifiedDiffs = 0;
+	let differ = 0;
 	let rsPanics = 0;
 	let rsCrashes = 0;
 	let rsTimeouts = 0;
@@ -2248,12 +3419,31 @@ async function runSuite(
 
 	const jsTimes: number[] = [];
 	const rsTimes: number[] = [];
+	const knownBugCounts: Record<string, number> = {};
 	const categoryCounts: Record<string, number> = {};
-	const byTag = new Map<string, { jobs: number; agree: number; differ: number; timeouts: number; errors: number; panics: number }>();
+	const byTag = new Map<string, TagBucket>();
+	const byFormat = new Map<OutputFormat, FormatSummary>();
+	for (const fmt of formats) {
+		byFormat.set(fmt, {
+			format: fmt,
+			jobs: 0,
+			bothOk: 0,
+			agree: 0,
+			knownIntentionalExceptions: 0,
+			unclassifiedDiffs: 0,
+			errors: 0,
+			panics: 0,
+			crashes: 0,
+			timeouts: 0,
+			agreementPct: 0,
+			effectiveParityPct: 0,
+		});
+	}
 	const diffs: DiffRecord[] = [];
 
 	for (let i = 0; i < jobs.length; i++) {
 		const job = jobs[i]!;
+		const fmt: OutputFormat = job.format ?? "html";
 		const jsRes = jsRunner.runJob(job);
 		const rsRes = await rsRunner.runJob(job);
 
@@ -2261,54 +3451,117 @@ async function runSuite(
 		rsTimes.push(rsRes.ms);
 
 		const tag = primaryTagSelector(job);
-		const bucket = byTag.get(tag) ?? { jobs: 0, agree: 0, differ: 0, timeouts: 0, errors: 0, panics: 0 };
+		const bucket = byTag.get(tag) ?? {
+			jobs: 0,
+			agree: 0,
+			knownIntentionalExceptions: 0,
+			unclassifiedDiffs: 0,
+			timeouts: 0,
+			errors: 0,
+			panics: 0,
+			crashes: 0,
+		};
 		bucket.jobs++;
 
+		let fmtSummary = byFormat.get(fmt);
+		if (!fmtSummary) {
+			fmtSummary = {
+				format: fmt,
+				jobs: 0,
+				bothOk: 0,
+				agree: 0,
+				knownIntentionalExceptions: 0,
+				unclassifiedDiffs: 0,
+				errors: 0,
+				panics: 0,
+				crashes: 0,
+				timeouts: 0,
+				agreementPct: 0,
+				effectiveParityPct: 0,
+			};
+			byFormat.set(fmt, fmtSummary);
+		}
+		fmtSummary.jobs++;
+
 		if (!jsRes.ok) jsErrors++;
-		if (rsRes.panicked) {
-			rsPanics++;
-			bucket.panics++;
-		}
-		if (rsRes.crashed) {
-			rsCrashes++;
-			bucket.errors++;
-		}
 		if (rsRes.timedOut) {
 			rsTimeouts++;
 			bucket.timeouts++;
+			fmtSummary.timeouts++;
+		} else if (rsRes.panicked) {
+			rsPanics++;
+			bucket.panics++;
+			fmtSummary.panics++;
+		} else if (rsRes.crashed) {
+			rsCrashes++;
+			bucket.crashes++;
+			fmtSummary.crashes++;
 		} else if (!rsRes.ok) {
 			rsErrors++;
 			bucket.errors++;
+			fmtSummary.errors++;
+		} else if (!jsRes.ok) {
+			fmtSummary.errors++;
+			bucket.errors++;
 		}
 
-		const jsNorm = normalizeHtml(jsRes.output ?? "");
-		const rsNorm = normalizeHtml(rsRes.output ?? "");
-		const jsText = normalizeText(jsRes.output ?? "");
-		const rsText = normalizeText(rsRes.output ?? "");
+		const jsOut = jsRes.output ?? "";
+		const rsOut = rsRes.output ?? "";
+		const jsNorm = normalizeForFormat(fmt, jsOut);
+		const rsNorm = normalizeForFormat(fmt, rsOut);
+		const styleTag =
+			job.tags?.find(
+				(t) =>
+					!t.includes(":") &&
+					t !== "citation" &&
+					t !== "bibliography" &&
+					t !== "synthetic-style" &&
+					t !== "real-style",
+			) ?? "";
 
 		if (jsRes.ok && rsRes.ok) {
 			bothOk++;
+			fmtSummary.bothOk++;
 			if (jsNorm === rsNorm) {
-				agreeHtml++;
-				agreeText++;
+				agree++;
+				fmtSummary.agree++;
 				bucket.agree++;
+				if (fmt === "html") agreeHtml++;
+				else if (fmt === "text") agreeText++;
+				else if (fmt === "rtf") agreeRtf++;
 			} else {
-				differHtml++;
-				bucket.differ++;
-				if (jsText === rsText) agreeText++;
-				const [firstJs, firstRs] = findFirstDiffLines(jsRes.output ?? "", rsRes.output ?? "");
-				const category = categorizeDiff(job, jsRes, rsRes, jsNorm, rsNorm, firstJs, firstRs);
-				categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
+				differ++;
+				const [firstJs, firstRs] = findFirstDiffLines(fmt, jsOut, rsOut);
+				const jsLines = normalizeLinesForFormat(fmt, jsOut);
+				const rsLines = normalizeLinesForFormat(fmt, rsOut);
+				const knownBug = classifyKnownBug(job, jsOut, rsOut, firstJs, firstRs, jsLines, rsLines);
+				const category = categorizeDiff(job, jsRes, rsRes, firstJs, firstRs, jsLines, rsLines);
+
+				if (knownBug !== undefined) {
+					knownIntentionalExceptions++;
+					fmtSummary.knownIntentionalExceptions++;
+					bucket.knownIntentionalExceptions++;
+					knownBugCounts[knownBug] = (knownBugCounts[knownBug] ?? 0) + 1;
+				} else {
+					unclassifiedDiffs++;
+					fmtSummary.unclassifiedDiffs++;
+					bucket.unclassifiedDiffs++;
+					categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
+				}
+
 				diffs.push({
 					jobId: job.id,
-					styleTag: job.tags?.find((t) => !t.includes(":") && t !== "citation" && t !== "bibliography") ?? "",
+					styleTag,
 					mode: job.mode,
+					format: fmt,
 					tags: job.tags ?? [],
+					classification: knownBug !== undefined ? "known_exception" : "unclassified_diff",
+					knownBug,
 					category,
 					jsOk: jsRes.ok,
 					rsOk: rsRes.ok,
-					jsOutput: jsRes.output ?? "",
-					rsOutput: rsRes.output ?? "",
+					jsOutput: jsOut,
+					rsOutput: rsOut,
 					jsNorm,
 					rsNorm,
 					firstDiffJsLine: firstJs,
@@ -2318,21 +3571,25 @@ async function runSuite(
 				});
 			}
 		} else {
-			const [firstJs, firstRs] = findFirstDiffLines(jsRes.output ?? "", rsRes.output ?? "");
-			const category = categorizeDiff(job, jsRes, rsRes, jsNorm, rsNorm, firstJs, firstRs);
+			const [firstJs, firstRs] = findFirstDiffLines(fmt, jsOut, rsOut);
+			const jsLines = normalizeLinesForFormat(fmt, jsOut);
+			const rsLines = normalizeLinesForFormat(fmt, rsOut);
+			const category = categorizeDiff(job, jsRes, rsRes, firstJs, firstRs, jsLines, rsLines);
 			categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
 			diffs.push({
 				jobId: job.id,
-				styleTag: job.tags?.[1] ?? "",
+				styleTag: job.tags?.[1] ?? styleTag,
 				mode: job.mode,
+				format: fmt,
 				tags: job.tags ?? [],
+				classification: "failure",
 				category,
 				jsOk: jsRes.ok,
 				rsOk: rsRes.ok,
 				jsError: jsRes.error,
 				rsError: rsRes.error,
-				jsOutput: jsRes.output ?? "",
-				rsOutput: rsRes.output ?? "",
+				jsOutput: jsOut,
+				rsOutput: rsOut,
 				jsNorm,
 				rsNorm,
 				firstDiffJsLine: firstJs,
@@ -2346,34 +3603,46 @@ async function runSuite(
 
 		if ((i + 1) % 25 === 0 || i + 1 === jobs.length) {
 			process.stderr.write(
-				`  [${name}] ${i + 1}/${jobs.length} done — agree: ${agreeHtml}/${bothOk}, timeouts: ${rsTimeouts}, panics: ${rsPanics}, crashes: ${rsCrashes}\n`,
+				`  [${name}] ${i + 1}/${jobs.length} done — agree: ${agree}/${bothOk}, knownEx: ${knownIntentionalExceptions}, unclassified: ${unclassifiedDiffs}, timeouts: ${rsTimeouts}, panics: ${rsPanics}, crashes: ${rsCrashes}\n`,
 			);
 		}
 	}
 
-	const agreementHtmlPct = bothOk > 0 ? Math.round((1000 * agreeHtml) / bothOk) / 10 : 0;
-	const agreementTextPct = bothOk > 0 ? Math.round((1000 * agreeText) / bothOk) / 10 : 0;
+	for (const fs of byFormat.values()) {
+		fs.agreementPct = pct1(fs.agree, fs.bothOk);
+		fs.effectiveParityPct = pct1(fs.agree + fs.knownIntentionalExceptions, fs.bothOk);
+	}
+
+	const agreementPct = pct1(agree, bothOk);
+	const effectiveParityPct = pct1(agree + knownIntentionalExceptions, bothOk);
 
 	return {
 		name,
 		corpusPath,
+		formats,
 		totalJobs: jobs.length,
 		bothOk,
+		agree,
 		agreeHtml,
 		agreeText,
-		differHtml,
+		agreeRtf,
+		knownIntentionalExceptions,
+		unclassifiedDiffs,
+		differ,
 		rsPanics,
 		rsCrashes,
 		rsTimeouts,
 		rsErrors,
 		jsErrors,
-		agreementHtmlPct,
-		agreementTextPct,
+		agreementPct,
+		effectiveParityPct,
 		jsTotalMs: jsTimes.reduce((a, b) => a + b, 0),
 		rsTotalMs: rsTimes.reduce((a, b) => a + b, 0),
 		jsMedianMs: percentile(jsTimes, 50),
 		rsMedianMs: percentile(rsTimes, 50),
 		rsP95Ms: percentile(rsTimes, 95),
+		byFormat,
+		knownBugCounts,
 		categoryCounts,
 		byTag,
 		diffs,
@@ -2399,37 +3668,80 @@ function renderSuiteSection(s: SuiteRunSummary, extraHeader?: string): string[] 
 	md.push("|---|---:|");
 	md.push(`| Total jobs | ${s.totalJobs} |`);
 	md.push(`| Both engines OK | ${s.bothOk} |`);
-	md.push(`| **Panics (citeproc-rs)** | **${s.rsPanics}** |`);
-	md.push(`| **Crashes (citeproc-rs)** | **${s.rsCrashes}** |`);
-	md.push(`| Timeouts (citeproc-rs) | ${s.rsTimeouts} |`);
-	md.push(`| Non-panic errors (citeproc-rs) | ${s.rsErrors} |`);
-	md.push(`| Errors (citeproc-js) | ${s.jsErrors} |`);
-	md.push(`| **Exact HTML Agreement (of both-OK)** | **${s.agreeHtml}/${s.bothOk} (${s.agreementHtmlPct}%)** |`);
-	md.push(`| Plain-Text Agreement (tags stripped) | ${s.agreeText}/${s.bothOk} (${s.agreementTextPct}%) |`);
-	md.push(`| Diffs (HTML) | ${s.differHtml} |`);
+	md.push(`| **Agree** | **${s.agree}/${s.bothOk} (${s.agreementPct}%)** |`);
+	md.push(`| **KnownIntentionalExceptions** | **${s.knownIntentionalExceptions}** |`);
+	md.push(`| Parity excl. KnownIntentionalExceptions | ${s.agree + s.knownIntentionalExceptions}/${s.bothOk} (${s.effectiveParityPct}%) |`);
+	md.push(`| **UnclassifiedDiffs** | **${s.unclassifiedDiffs}** |`);
+	md.push(`| **Errors** (citeproc-rs / citeproc-js) | ${s.rsErrors} / ${s.jsErrors} |`);
+	md.push(`| **Panics** (citeproc-rs) | **${s.rsPanics}** |`);
+	md.push(`| **Crashes** (citeproc-rs) | **${s.rsCrashes}** |`);
+	md.push(`| **Timeouts** (citeproc-rs) | **${s.rsTimeouts}** |`);
 	md.push(`| citeproc-js total / median ms | ${s.jsTotalMs} ms / ${s.jsMedianMs} ms |`);
 	md.push(`| citeproc-rs total / median / p95 ms | ${s.rsTotalMs} ms / ${s.rsMedianMs} ms / ${s.rsP95Ms} ms |`);
 	md.push("");
 
-	// Breakdown by primary tag
-	md.push("### Breakdown by Group", "");
-	md.push("| Group | Jobs | Agree | Differ | Timeouts | Errors | Panics | Agreement |");
-	md.push("|---|---:|---:|---:|---:|---:|---:|---:|");
-	for (const [tag, b] of [...s.byTag.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-		const ok = b.agree + b.differ;
-		const pct = ok > 0 ? `${(Math.round((1000 * b.agree) / ok) / 10).toFixed(1)}%` : "-";
-		md.push(`| \`${tag}\` | ${b.jobs} | ${b.agree} | ${b.differ} | ${b.timeouts} | ${b.errors} | ${b.panics} | ${pct} |`);
+	// Breakdown by Output Format
+	md.push("### Breakdown by Output Format", "");
+	md.push("| Format | Jobs | Both OK | Agree | KnownIntentionalExceptions | UnclassifiedDiffs | Errors | Panics | Crashes | Timeouts | Agreement | Parity (excl. known) |");
+	md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+	for (const fmt of s.formats) {
+		const fs = s.byFormat.get(fmt);
+		if (!fs) continue;
+		md.push(
+			`| \`${fs.format}\` | ${fs.jobs} | ${fs.bothOk} | ${fs.agree} | ${fs.knownIntentionalExceptions} | ${fs.unclassifiedDiffs} | ${fs.errors} | ${fs.panics} | ${fs.crashes} | ${fs.timeouts} | ${fs.agreementPct.toFixed(1)}% | ${fs.effectiveParityPct.toFixed(1)}% |`,
+		);
 	}
 	md.push("");
 
-	// Categorized diff counts
+	// Breakdown by primary tag
+	if (s.byTag.size > 0) {
+		md.push("### Breakdown by Group", "");
+		md.push("| Group | Jobs | Agree | KnownIntentionalExceptions | UnclassifiedDiffs | Errors | Panics | Crashes | Timeouts | Agreement |");
+		md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+		for (const [tag, b] of [...s.byTag.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+			const ok = b.agree + b.knownIntentionalExceptions + b.unclassifiedDiffs;
+			const pct = ok > 0 ? `${pct1(b.agree, ok).toFixed(1)}%` : "-";
+			md.push(
+				`| \`${tag}\` | ${b.jobs} | ${b.agree} | ${b.knownIntentionalExceptions} | ${b.unclassifiedDiffs} | ${b.errors} | ${b.panics} | ${b.crashes} | ${b.timeouts} | ${pct} |`,
+			);
+		}
+		md.push("");
+	}
+
+	// Known Intentional Exceptions (docs/citeproc-js-differences.md)
+	const knownEntries = Object.entries(s.knownBugCounts).sort((a, b) => b[1] - a[1]);
+	if (knownEntries.length > 0) {
+		md.push("### Known Intentional Exceptions (`docs/citeproc-js-differences.md`)", "");
+		md.push("| KnownBugKind | Count | Reference | Example Job |");
+		md.push("|---|---:|---|---|");
+		for (const [kind, cnt] of knownEntries) {
+			const ex = s.diffs.find((d) => d.knownBug === kind);
+			const info = KNOWN_BUG_INFO[kind as KnownBugKind];
+			md.push(`| \`${kind}\` | ${cnt} | ${info?.docRef ?? "-"} | \`${ex?.jobId ?? "-"}\` |`);
+		}
+		md.push("");
+
+		md.push("#### Known Intentional Exception Samples", "");
+		for (const [kind, cnt] of knownEntries) {
+			const inKind = s.diffs.filter((d) => d.knownBug === kind);
+			md.push(`- **\`${kind}\`** (${cnt} jobs): ${KNOWN_BUG_INFO[kind as KnownBugKind]?.description ?? ""}`);
+			for (const d of inKind.slice(0, 2)) {
+				md.push(`  - \`${d.jobId}\` [${d.format}]:`);
+				md.push(`    - **citeproc-js**: \`${trunc(d.firstDiffJsLine)}\``);
+				md.push(`    - **citeproc-rs**: \`${trunc(d.firstDiffRsLine)}\``);
+			}
+		}
+		md.push("");
+	}
+
+	// Unclassified Diffs & Failures
 	const sortedCats = Object.entries(s.categoryCounts).sort((a, b) => b[1] - a[1]);
 	if (sortedCats.length > 0) {
-		md.push("### Categorized Diffs & Failures", "");
+		md.push("### Unclassified Diffs & Failures", "");
 		md.push("| Category | Count | Example Job |");
 		md.push("|---|---:|---|");
 		for (const [cat, cnt] of sortedCats) {
-			const ex = s.diffs.find((d) => d.category === cat);
+			const ex = s.diffs.find((d) => d.classification !== "known_exception" && d.category === cat);
 			md.push(`| \`${cat}\` | ${cnt} | \`${ex?.jobId ?? "-"}\` |`);
 		}
 		md.push("");
@@ -2438,27 +3750,27 @@ function renderSuiteSection(s: SuiteRunSummary, extraHeader?: string): string[] 
 	// Highlight any timeouts, panics, crashes, or errors first
 	const failures = s.diffs.filter((d) => !d.rsOk || !d.jsOk);
 	if (failures.length > 0) {
-		md.push(`### Timeouts, Panics & Errors (${failures.length})`, "");
+		md.push(`### Timeouts, Panics, Crashes & Errors (${failures.length})`, "");
 		for (const f of failures.slice(0, 25)) {
 			const detail = !f.rsOk ? `citeproc-rs: ${f.rsError}` : `citeproc-js: ${f.jsError}`;
-			md.push(`- \`${f.jobId}\` [${f.category}] (${f.rsMs}ms): ${trunc(detail, 200)}`);
+			md.push(`- \`${f.jobId}\` [${f.format} / ${f.category}] (${f.rsMs}ms): ${trunc(detail, 200)}`);
 		}
 		md.push("");
 	}
 
-	// Top representative diffs per category (up to 3 per category, max 30 total)
-	const contentDiffs = s.diffs.filter((d) => d.rsOk && d.jsOk);
-	if (contentDiffs.length > 0) {
-		md.push("### Top Categorized Diff Samples", "");
+	// Top representative unclassified diffs per category (up to 3 per category, max 30 total)
+	const unclassified = s.diffs.filter((d) => d.classification === "unclassified_diff");
+	if (unclassified.length > 0) {
+		md.push("### Top Unclassified Diff Samples", "");
 		let shown = 0;
 		for (const [cat] of sortedCats) {
-			const inCat = contentDiffs.filter((d) => d.category === cat);
+			const inCat = unclassified.filter((d) => d.category === cat);
 			if (inCat.length === 0) continue;
 			md.push(`#### \`${cat}\` (${inCat.length} jobs)`, "");
 			for (const d of inCat.slice(0, 3)) {
 				if (shown >= 30) break;
 				shown++;
-				md.push(`- **\`${d.jobId}\`** (${d.tags.join(", ")})`);
+				md.push(`- **\`${d.jobId}\`** [${d.format}] (${d.tags.join(", ")})`);
 				md.push(`  - **citeproc-js**: \`${trunc(d.firstDiffJsLine)}\``);
 				md.push(`  - **citeproc-rs**: \`${trunc(d.firstDiffRsLine)}\``);
 			}
@@ -2487,20 +3799,28 @@ async function main(): Promise<void> {
 	let fuzzJobs: Job[] = [];
 	const fuzzCorpusPath = join(corpusDir, "fuzz.jsonl");
 	if (runFuzz) {
-		fuzzJobs = generateFuzzJobs(opts.fuzzCount, opts.seed, opts.cacheDir);
+		fuzzJobs = generateFuzzJobs(opts.fuzzCount, opts.seed, opts.cacheDir, opts.formats, opts.stylesDir);
 		writeFileSync(fuzzCorpusPath, `${fuzzJobs.map((j) => JSON.stringify(j)).join("\n")}\n`);
-		process.stderr.write(`Generated ${fuzzJobs.length} adversarial fuzz jobs (seed=${opts.seed}) -> ${fuzzCorpusPath}\n`);
+		process.stderr.write(
+			`Generated ${fuzzJobs.length} adversarial fuzz jobs (${opts.fuzzCount} scenarios x ${opts.formats.length} formats [${opts.formats.join(",")}], seed=${opts.seed}) -> ${fuzzCorpusPath}\n`,
+		);
 	}
 
 	let stylesJobs: Job[] = [];
 	let sampledStyles: StyleMeta[] = [];
 	const stylesCorpusPath = join(corpusDir, "styles-repo.jsonl");
 	if (runStyles) {
-		sampledStyles = await loadOrFetchStylesRepoSample(opts.stylesCount, opts.seed, opts.cacheDir, opts.noFetch);
-		stylesJobs = generateStylesRepoJobs(sampledStyles, opts.zincItemsPath);
-		writeFileSync(stylesCorpusPath, `${stylesJobs.map((j) => JSON.stringify(j)).join("\n")}\n`);
+		sampledStyles = await loadOrFetchStylesRepoSample(
+			opts.stylesCount,
+			opts.seed,
+			opts.cacheDir,
+			opts.noFetch,
+			opts.stylesDir,
+		);
+		stylesJobs = generateStylesRepoJobs(sampledStyles, opts.zincItemsPath, opts.formats);
+		writeFileSync(stylesCorpusPath, stylesJobs.length > 0 ? `${stylesJobs.map((j) => JSON.stringify(j)).join("\n")}\n` : "");
 		process.stderr.write(
-			`Generated ${stylesJobs.length} styles-repo jobs (${sampledStyles.length} styles x 2 modes) -> ${stylesCorpusPath}\n`,
+			`Generated ${stylesJobs.length} styles-repo jobs (${sampledStyles.length} styles x 2 modes x ${opts.formats.length} formats [${opts.formats.join(",")}]) -> ${stylesCorpusPath}\n`,
 		);
 	}
 
@@ -2513,7 +3833,12 @@ async function main(): Promise<void> {
 		throw new Error(`citeproc-parity binary not found at ${opts.binary}`);
 	}
 
-	const localeDirs = [opts.localesDir, join(opts.cacheDir, "locales")].filter((d) => existsSync(d));
+	const localeDirs = [
+		opts.localesDir,
+		join(opts.cacheDir, "locales"),
+		join(REPO_ROOT, "crates", "locales", "data"),
+		join(REPO_ROOT, "crates", "csl", "src"),
+	].filter((d, idx, arr) => arr.indexOf(d) === idx && existsSync(d));
 	const jsRunner = new CiteprocJsRunner(opts.citeprocJsPath, localeDirs);
 	const rsRunner = new CiteprocRsRunner(opts.binary, opts.localesDir, opts.timeoutMs);
 
@@ -2522,8 +3847,9 @@ async function main(): Promise<void> {
 		"# Differential Fuzzing & Official CSL Styles Parity Report",
 		"",
 		`- Generated: \`${new Date().toISOString()}\``,
-		`- Reference Oracle: \`citeproc-js 2.4.63\` (\`${opts.citeprocJsPath}\`)`,
+		`- Reference Oracle: \`citeproc-js\` (\`${opts.citeprocJsPath}\`)`,
 		`- Target Engine: \`citeproc-rs\` (\`${opts.binary}\`)`,
+		`- Formats: \`${opts.formats.join(", ")}\``,
 		`- Per-job Timeout Guard: \`${opts.timeoutMs} ms\``,
 		`- Seed: \`${opts.seed}\``,
 		"",
@@ -2536,26 +3862,33 @@ async function main(): Promise<void> {
 				"Adversarial Differential Fuzzer",
 				fuzzCorpusPath,
 				toRun,
+				opts.formats,
 				jsRunner,
 				rsRunner,
 				(job) => job.tags?.[0] ?? "(untagged)",
 			);
 			summaries.push(fuzzSummary);
-			md.push(...renderSuiteSection(fuzzSummary, `Seeded deterministic PRNG (\`mulberry32\`, seed=${opts.seed}) across realistic CSL styles & nasty edge-case inputs.`));
+			md.push(
+				...renderSuiteSection(
+					fuzzSummary,
+					`Seeded deterministic PRNG (\`mulberry32\`, seed=${opts.seed}) across procedural CSL 1.0.2 & real styles in [${opts.formats.join(", ")}].`,
+				),
+			);
 		}
 
 		if (runStyles) {
 			const toRun = opts.limit ? stylesJobs.slice(0, opts.limit) : stylesJobs;
 			const langSummary = Object.entries(countBy(sampledStyles, (m) => m.lang))
 				.map(([k, v]) => `${k}:${v}`)
-				.join(", ");
+				.join(", ") || "none";
 			const fmtSummary = Object.entries(countBy(sampledStyles, (m) => m.citationFormat))
 				.map(([k, v]) => `${k}:${v}`)
-				.join(", ");
+				.join(", ") || "none";
 			const stylesSummary = await runSuite(
 				"Official citation-style-language/styles Broad Parity Sampler",
 				stylesCorpusPath,
 				toRun,
+				opts.formats,
 				jsRunner,
 				rsRunner,
 				(job) => job.tags?.find((t) => t.startsWith("lang:")) ?? "lang:en",
@@ -2564,7 +3897,7 @@ async function main(): Promise<void> {
 			md.push(
 				...renderSuiteSection(
 					stylesSummary,
-					`Sampled **${sampledStyles.length} independent styles** across languages (${langSummary}) and citation formats (${fmtSummary}).`,
+					`Sampled **${sampledStyles.length} independent styles** across languages (${langSummary}) and citation formats (${fmtSummary}) in [${opts.formats.join(", ")}].`,
 				),
 			);
 		}
@@ -2582,10 +3915,12 @@ async function main(): Promise<void> {
 			{
 				generatedAt: new Date().toISOString(),
 				seed: opts.seed,
+				formats: opts.formats,
 				timeoutMs: opts.timeoutMs,
 				binary: opts.binary,
 				suites: summaries.map((s) => ({
 					...s,
+					byFormat: Object.fromEntries(s.byFormat.entries()),
 					byTag: Object.fromEntries(s.byTag.entries()),
 				})),
 			},
@@ -2597,10 +3932,16 @@ async function main(): Promise<void> {
 	// Concise stdout summary
 	console.log("\n=== Differential Parity Summary ===");
 	for (const s of summaries) {
+		const fmtParts = s.formats
+			.map((f) => {
+				const fs = s.byFormat.get(f);
+				return fs ? `${f}=${fs.agree}/${fs.bothOk}(${fs.agreementPct}%)` : `${f}=0/0`;
+			})
+			.join(" ");
 		console.log(
-			`${s.name}: ${s.agreeHtml}/${s.bothOk} HTML exact (${s.agreementHtmlPct}%), ` +
-				`${s.agreeText}/${s.bothOk} text (${s.agreementTextPct}%) | ` +
-				`panics=${s.rsPanics} crashes=${s.rsCrashes} timeouts=${s.rsTimeouts} rsErr=${s.rsErrors} jsErr=${s.jsErrors} | ` +
+			`${s.name}: Agree=${s.agree}/${s.bothOk} (${s.agreementPct}%), ` +
+				`KnownExceptions=${s.knownIntentionalExceptions}, UnclassifiedDiffs=${s.unclassifiedDiffs} [${fmtParts}] | ` +
+				`errors=${s.rsErrors} (js=${s.jsErrors}) panics=${s.rsPanics} crashes=${s.rsCrashes} timeouts=${s.rsTimeouts} | ` +
 				`rs=${s.rsTotalMs}ms (med ${s.rsMedianMs}ms) js=${s.jsTotalMs}ms (med ${s.jsMedianMs}ms)`,
 		);
 	}
