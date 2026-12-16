@@ -76,9 +76,7 @@ mod ref_context;
 pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
 pub use ref_context::{NameNfaCache, NameNfaCacheKey, RefContext, MAX_DISAMB_COUNT};
-pub(crate) use ref_context::{
-    OBS_DISAMB, OBS_FRNN, OBS_LOCATOR, OBS_POSITION, OBS_YEAR_SUFFIX,
-};
+pub(crate) use ref_context::{OBS_FRNN, OBS_LOCATOR, OBS_POSITION, OBS_YEAR_SUFFIX};
 
 pub use finite_automata::{
     CachedNfa, Dfa, EdgeData, FirstEdgeIndex, FirstEdges, Nfa, NfaEdge, SharedNfa, MAX_DFA_STATES,

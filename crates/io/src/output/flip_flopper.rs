@@ -550,7 +550,7 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
     // one `leadingSpace` gave back. The first string runs up to the first tag citeproc-js sees,
     // so it goes on across the `nocase` tags that are kept here.
     let strip_budget = std::cell::Cell::new(2u8);
-    let mut add_styling = |stack: &mut SmallVec<[Frame; 8]>, text: &str, decor: Option<Kind>| {
+    let add_styling = |stack: &mut SmallVec<[Frame; 8]>, text: &str, decor: Option<Kind>| {
         let mut text = text;
         while strip_budget.get() > 0 {
             match text.strip_prefix(' ') {

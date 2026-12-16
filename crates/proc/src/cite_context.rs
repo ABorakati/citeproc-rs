@@ -64,18 +64,6 @@ pub struct CiteContext<
     pub ref_var_masks: ([u64; 4], u64),
 }
 
-pub(crate) fn compute_effective_locale(
-    style: &Style,
-    locale: &Locale,
-    refr: &Reference,
-) -> Option<csl::Atom> {
-    refr.language
-        .as_ref()
-        .or_else(|| style.default_locale.as_ref())
-        .or_else(|| locale.lang.as_ref())
-        .map(|l| csl::Atom::from(l.to_string()))
-}
-
 pub(crate) fn compute_is_english(style: &Style, refr: &Reference) -> bool {
     let default_is_english = style
         .default_locale

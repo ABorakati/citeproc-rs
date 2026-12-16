@@ -97,21 +97,6 @@ impl From<EdgeData> for NfaEdge {
 pub type NfaGraph = Graph<(), NfaEdge>;
 pub type DfaGraph = Graph<(), EdgeData>;
 
-fn epsilon_closure(nfa: &NfaGraph, closure: &mut BTreeSet<NodeIndex>) {
-    let mut work: Vec<_> = closure.iter().cloned().collect();
-    while !work.is_empty() {
-        let s = work.pop().unwrap();
-        for edge in nfa.edges(s) {
-            let is_epsilon = *edge.weight() == NfaEdge::Epsilon;
-            let target = edge.target();
-            if is_epsilon && !closure.contains(&target) {
-                work.push(target);
-                closure.insert(target);
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Nfa {
     pub graph: NfaGraph,
@@ -1042,6 +1027,7 @@ fn precompute_epsilon_closures(nfa: &NfaGraph, num_words: usize) -> Vec<NodeBitS
     closures
 }
 
+#[allow(dead_code)]
 pub fn to_dfa(nfa: &Nfa) -> Dfa {
     try_to_dfa(nfa, usize::MAX).expect("unbounded to_dfa should not fail")
 }

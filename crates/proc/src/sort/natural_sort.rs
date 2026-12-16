@@ -363,6 +363,7 @@ enum Token<'a> {
 }
 
 impl<'a> Token<'a> {
+    #[cfg(test)]
     fn cmp_with(&self, other: &Self, collator: &LocaleCollator) -> Option<Ordering> {
         match (self, other) {
             (Token::Str(a), Token::Str(b)) => Some(collator.compare(a, b)),
@@ -460,6 +461,7 @@ impl NaturalCmp {
     }
 }
 
+#[cfg(test)]
 pub fn natural_cmp_with(a: &str, b: &str, collator: &LocaleCollator) -> Ordering {
     let mut a_i = TokenIterator { remain: a };
     let mut b_i = TokenIterator { remain: b };

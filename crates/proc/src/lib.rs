@@ -681,8 +681,8 @@ mod macro_stack_tests {
         let mut set = FnvHashSet::default();
         for (idx, &v) in vars.iter().enumerate() {
             let (word, mask) = v.bit_index();
-            assert!(word < 4, "bit_index word out of range for {v:?}");
-            assert_eq!(mask.count_ones(), 1, "bit_index mask must be single bit for {v:?}");
+            assert!(word < 4, "bit_index word out of range for {:?}", v);
+            assert_eq!(mask.count_ones(), 1, "bit_index mask must be single bit for {:?}", v);
             assert!(!bits.contains(v));
             if idx % 2 == 0 {
                 bits.insert(v);
