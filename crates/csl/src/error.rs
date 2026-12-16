@@ -35,24 +35,54 @@ where
     s.serialize_str(&ToString::to_string(x))
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "tag", content = "content"))]
 #[non_exhaustive]
 pub enum StyleError {
-    #[error("invalid style: {0}")]
-    Invalid(#[from] CslError),
-    #[error("could not parse style: {0}")]
+    Invalid(CslError),
     ParseError(
-        #[from]
         #[cfg_attr(feature = "serde", serde(serialize_with = "rox_error_serialize"))]
         roxmltree::Error,
     ),
-    #[error(
-        "incorrectly supplied a dependent style, which refers to a parent {required_parent:?}"
-    )]
     #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
     DependentStyle { required_parent: String },
+}
+
+impl fmt::Display for StyleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StyleError::Invalid(e) => write!(f, "invalid style: {}", e),
+            StyleError::ParseError(e) => write!(f, "could not parse style: {}", e),
+            StyleError::DependentStyle { required_parent } => write!(
+                f,
+                "incorrectly supplied a dependent style, which refers to a parent {:?}",
+                required_parent
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StyleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StyleError::Invalid(e) => Some(e),
+            StyleError::ParseError(e) => Some(e),
+            StyleError::DependentStyle { .. } => None,
+        }
+    }
+}
+
+impl From<CslError> for StyleError {
+    fn from(err: CslError) -> Self {
+        StyleError::Invalid(err)
+    }
+}
+
+impl From<roxmltree::Error> for StyleError {
+    fn from(err: roxmltree::Error) -> Self {
+        StyleError::ParseError(err)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,9 +122,8 @@ pub enum Severity {
     Warning,
 }
 
-#[derive(thiserror::Error, Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-#[error("[{severity:?}] {message} ({hint})")]
 pub struct InvalidCsl {
     pub severity: Severity,
     // TODO: serialize_with or otherwise get this into the output
@@ -103,6 +132,14 @@ pub struct InvalidCsl {
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "String::is_empty"))]
     pub hint: String,
 }
+
+impl fmt::Display for InvalidCsl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{:?}] {} ({})", self.severity, self.message, self.hint)
+    }
+}
+
+impl std::error::Error for InvalidCsl {}
 
 #[derive(Debug, AsRefStr)]
 pub enum NeedVarType {
@@ -335,3 +372,44 @@ where
 }
 
 impl<O, E, I: Iterator<Item = Result<O, E>>> PartitionResults<O, E> for I {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn test_error_display_and_source() {
+        let inv = InvalidCsl {
+            severity: Severity::Error,
+            range: 0..5,
+            message: "bad attr".into(),
+            hint: "fix it".into(),
+        };
+        assert_eq!(inv.to_string(), "[Error] bad attr (fix it)");
+        assert!(inv.source().is_none());
+
+        let csl_err = CslError::from(inv.clone());
+        let style_invalid: StyleError = csl_err.into();
+        assert_eq!(
+            style_invalid.to_string(),
+            "invalid style: bytes 0..5 [Error] bad attr (fix it)\n"
+        );
+        assert!(style_invalid.source().is_some());
+
+        let xml_err = roxmltree::Document::parse("<unclosed").unwrap_err();
+        let expected_xml_msg = format!("could not parse style: {}", xml_err);
+        let style_parse: StyleError = xml_err.into();
+        assert_eq!(style_parse.to_string(), expected_xml_msg);
+        assert!(style_parse.source().is_some());
+
+        let dep = StyleError::DependentStyle {
+            required_parent: "http://example.com/parent".into(),
+        };
+        assert_eq!(
+            dep.to_string(),
+            "incorrectly supplied a dependent style, which refers to a parent \"http://example.com/parent\""
+        );
+        assert!(dep.source().is_none());
+    }
+}

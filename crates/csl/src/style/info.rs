@@ -27,12 +27,254 @@
 
 use crate::terms::Category;
 use crate::Lang;
-use chrono::{DateTime, FixedOffset};
 #[cfg(feature = "serde")]
 use serde::Serialize;
 use std::fmt;
 use std::marker::PhantomData;
+use std::str::FromStr;
 use url::Url;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub nanos: u32,
+    pub offset_minutes: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimestampParseError;
+
+impl fmt::Display for TimestampParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid ISO-8601 / RFC-3339 timestamp")
+    }
+}
+
+impl std::error::Error for TimestampParseError {}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as u32;
+    }
+    Some(val)
+}
+
+impl Timestamp {
+    pub fn parse(s: &str) -> Result<Self, TimestampParseError> {
+        let b = s.as_bytes();
+        if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+            return Err(TimestampParseError);
+        }
+        let year = parse_ascii_digits_u32(&b[0..4]).ok_or(TimestampParseError)? as i32;
+        let month = parse_ascii_digits_u32(&b[5..7]).ok_or(TimestampParseError)? as u8;
+        let day = parse_ascii_digits_u32(&b[8..10]).ok_or(TimestampParseError)? as u8;
+        if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+            return Err(TimestampParseError);
+        }
+        if b.len() == 10 {
+            return Ok(Timestamp {
+                year,
+                month,
+                day,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanos: 0,
+                offset_minutes: 0,
+            });
+        }
+        if b.len() < 19
+            || !matches!(b[10], b'T' | b't' | b' ')
+            || b[13] != b':'
+            || b[16] != b':'
+        {
+            return Err(TimestampParseError);
+        }
+        let hour = parse_ascii_digits_u32(&b[11..13]).ok_or(TimestampParseError)? as u8;
+        let minute = parse_ascii_digits_u32(&b[14..16]).ok_or(TimestampParseError)? as u8;
+        let second = parse_ascii_digits_u32(&b[17..19]).ok_or(TimestampParseError)? as u8;
+        if hour > 23 || minute > 59 || second > 60 {
+            return Err(TimestampParseError);
+        }
+
+        let mut pos = 19;
+        let mut nanos: u32 = 0;
+        if b.get(pos) == Some(&b'.') {
+            pos += 1;
+            if pos >= b.len() || !b[pos].is_ascii_digit() {
+                return Err(TimestampParseError);
+            }
+            let mut frac_digits = 0u32;
+            while pos < b.len() && b[pos].is_ascii_digit() {
+                if frac_digits < 9 {
+                    nanos = nanos * 10 + (b[pos] - b'0') as u32;
+                }
+                frac_digits += 1;
+                pos += 1;
+            }
+            while frac_digits < 9 {
+                nanos *= 10;
+                frac_digits += 1;
+            }
+        }
+
+        let offset_minutes = if pos == b.len() {
+            0
+        } else if pos + 1 == b.len() && matches!(b[pos], b'Z' | b'z') {
+            0
+        } else if matches!(b[pos], b'+' | b'-') {
+            let sign: i16 = if b[pos] == b'-' { -1 } else { 1 };
+            let rest = &b[pos + 1..];
+            let (off_h, off_m) = if rest.len() == 5 && rest[2] == b':' {
+                (
+                    parse_ascii_digits_u32(&rest[0..2]).ok_or(TimestampParseError)?,
+                    parse_ascii_digits_u32(&rest[3..5]).ok_or(TimestampParseError)?,
+                )
+            } else if rest.len() == 4 {
+                (
+                    parse_ascii_digits_u32(&rest[0..2]).ok_or(TimestampParseError)?,
+                    parse_ascii_digits_u32(&rest[2..4]).ok_or(TimestampParseError)?,
+                )
+            } else {
+                return Err(TimestampParseError);
+            };
+            if off_h > 23 || off_m > 59 {
+                return Err(TimestampParseError);
+            }
+            sign * (off_h as i16 * 60 + off_m as i16)
+        } else {
+            return Err(TimestampParseError);
+        };
+
+        Ok(Timestamp {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            nanos,
+            offset_minutes,
+        })
+    }
+}
+
+impl FromStr for Timestamp {
+    type Err = TimestampParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Timestamp::parse(s)
+    }
+}
+
+impl Default for Timestamp {
+    fn default() -> Self {
+        Timestamp {
+            year: 2000,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            nanos: 0,
+            offset_minutes: 0,
+        }
+    }
+}
+
+fn write_nanos(f: &mut fmt::Formatter<'_>, nanos: u32) -> fmt::Result {
+    if nanos == 0 {
+        return Ok(());
+    }
+    let mut buf = [0u8; 9];
+    let mut n = nanos;
+    for i in (0..9).rev() {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let mut end = 9;
+    while end > 0 && buf[end - 1] == b'0' {
+        end -= 1;
+    }
+    let frac = std::str::from_utf8(&buf[..end]).unwrap();
+    write!(f, ".{}", frac)
+}
+
+impl fmt::Debug for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.offset_minutes < 0 { '-' } else { '+' };
+        let abs_off = self.offset_minutes.unsigned_abs();
+        let off_h = abs_off / 60;
+        let off_m = abs_off % 60;
+        write!(
+            f,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )?;
+        write_nanos(f, self.nanos)?;
+        write!(f, "{}{:02}:{:02}", sign, off_h, off_m)
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )?;
+        write_nanos(f, self.nanos)?;
+        if self.offset_minutes == 0 {
+            f.write_str("Z")
+        } else {
+            let sign = if self.offset_minutes < 0 { '-' } else { '+' };
+            let abs_off = self.offset_minutes.unsigned_abs();
+            let off_h = abs_off / 60;
+            let off_m = abs_off % 60;
+            write!(f, "{}{:02}:{:02}", sign, off_h, off_m)
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for Timestamp {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
 
 /// The spec says URI in a great many places, but suggests that these be actual URLs. We attempt to parse them as URLs so we can emit warnings when they're not.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
@@ -201,7 +443,7 @@ pub struct Info {
     /// Mandatory
     pub id: Uri,
     /// Mandatory
-    pub updated: DateTime<FixedOffset>,
+    pub updated: Timestamp,
     /// Mandatory
     pub title: LocalizedString,
 
@@ -274,7 +516,7 @@ use crate::error::{CslError, InvalidCsl};
 
 const DATETIME_HINT: &str = "e.g. \"2019-11-26T19:32:52Z\"";
 
-struct UpdatedNode(DateTime<FixedOffset>);
+struct UpdatedNode(Timestamp);
 impl FromNode for UpdatedNode {
     fn from_node(node: &Node, _info: &ParseInfo) -> FromNodeResult<Self> {
         let txt = node
@@ -288,29 +530,15 @@ impl FromNode for UpdatedNode {
                     Some(DATETIME_HINT),
                 )
             })?;
-        let dt = DateTime::parse_from_rfc3339(txt)
-            .or_else(|e| {
-                let utc = FixedOffset::east_opt(0).unwrap();
-                chrono::NaiveDateTime::parse_from_str(txt, "%Y-%m-%dT%H:%M:%S%.f")
-                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(txt, "%Y-%m-%dT%H:%M:%S"))
-                    .or_else(|_| {
-                        chrono::NaiveDate::parse_from_str(txt, "%Y-%m-%d")
-                            .ok()
-                            .and_then(|d| d.and_hms_opt(0, 0, 0))
-                            .ok_or(e)
-                    })
-                    .map(|ndt| DateTime::from_naive_utc_and_offset(ndt, utc))
-                    .map_err(|_| e)
-            })
-            .map_err(|e| {
-                InvalidCsl::new(
-                    node,
-                    format!(
-                        "Could not parse DateTime, expected {} ({})",
-                        DATETIME_HINT, e
-                    ),
-                )
-            })?;
+        let dt = Timestamp::parse(txt).map_err(|e| {
+            InvalidCsl::new(
+                node,
+                format!(
+                    "Could not parse DateTime, expected {} ({})",
+                    DATETIME_HINT, e
+                ),
+            )
+        })?;
         Ok(UpdatedNode(dt))
     }
     fn select_child(node: &Node) -> bool {
@@ -466,7 +694,7 @@ impl Default for Info {
     fn default() -> Self {
         Info {
             id: Uri::parse("default"),
-            updated: DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z").unwrap(),
+            updated: Timestamp::default(),
             title: "".into(),
             title_short: None,
             summary: None,
@@ -621,5 +849,59 @@ mod test {
     #[test]
     fn info_empty_is_error() {
         assert_snapshot_err!(Info, r#"<info></info>"#);
+    }
+
+    #[test]
+    fn timestamp_parsing_and_formatting() {
+        let z = Timestamp::parse("2020-01-01T00:00:00Z").unwrap();
+        assert_eq!(format!("{:?}", z), "2020-01-01T00:00:00+00:00");
+        assert_eq!(format!("{}", z), "2020-01-01T00:00:00Z");
+
+        let lower = Timestamp::parse("2020-02-29t12:34:56.5z").unwrap();
+        assert_eq!(lower.nanos, 500_000_000);
+        assert_eq!(format!("{:?}", lower), "2020-02-29T12:34:56.5+00:00");
+        assert_eq!(format!("{}", lower), "2020-02-29T12:34:56.5Z");
+
+        let off_colon = Timestamp::parse("2020-03-15 08:09:10+05:30").unwrap();
+        assert_eq!(off_colon.offset_minutes, 330);
+        assert_eq!(format!("{:?}", off_colon), "2020-03-15T08:09:10+05:30");
+        assert_eq!(format!("{}", off_colon), "2020-03-15T08:09:10+05:30");
+
+        let off_compact = Timestamp::parse("2020-03-15T08:09:10-0530").unwrap();
+        assert_eq!(off_compact.offset_minutes, -330);
+        assert_eq!(format!("{:?}", off_compact), "2020-03-15T08:09:10-05:30");
+        assert_eq!(format!("{}", off_compact), "2020-03-15T08:09:10-05:30");
+
+        let naive_dt = Timestamp::parse("2024-01-01T00:00:00").unwrap();
+        assert_eq!(format!("{}", naive_dt), "2024-01-01T00:00:00Z");
+
+        let naive_d = Timestamp::parse("2000-02-29").unwrap();
+        assert_eq!(format!("{:?}", naive_d), "2000-02-29T00:00:00+00:00");
+
+        let leap_sec = Timestamp::parse("2016-12-31T23:59:60Z").unwrap();
+        assert_eq!(leap_sec.second, 60);
+
+        for invalid in [
+            "",
+            "2019-02-29",
+            "1900-02-29",
+            "2020-00-01",
+            "2020-13-01",
+            "2020-01-00",
+            "2020-04-31",
+            "2020-01-01T24:00:00Z",
+            "2020-01-01T00:60:00Z",
+            "2020-01-01T00:00:61Z",
+            "2020-01-01T00:00:00.Z",
+            "2020-01-01T00:00:00+24:00",
+            "2020-01-01T00:00:00+00:60",
+            "2020-01-01garbage",
+        ] {
+            assert!(
+                Timestamp::parse(invalid).is_err(),
+                "expected {:?} to fail",
+                invalid
+            );
+        }
     }
 }

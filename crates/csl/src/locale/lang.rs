@@ -165,33 +165,41 @@ fn test_french() {
 /// Language codes for `Lang::Iso`.
 ///
 /// The 3-character codes are ISO 639-3.
-#[derive(Debug, Clone, Eq, PartialEq, Hash, EnumString, PartialOrd, Ord)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum IsoLang {
-    #[strum(serialize = "en", serialize = "eng")]
     English,
-    #[strum(serialize = "de", serialize = "deu")]
     Deutsch,
-    #[strum(serialize = "pt", serialize = "por")]
     Portuguese,
-    #[strum(serialize = "zh", serialize = "zho")]
     Chinese,
-    #[strum(serialize = "fr", serialize = "fra")]
     French,
-    #[strum(serialize = "es", serialize = "spa")]
     Spanish,
-    #[strum(serialize = "ja", serialize = "jpn")]
     Japanese,
-    #[strum(serialize = "ar", serialize = "ara")]
     Arabic,
 
     // For non-English garbage parses, see locale_TitleCaseGarbageLangEmptyLocale
-    #[strum(serialize = "tlh")]
     Klingon,
     /// The rest are not part of the fallback relation, so just treat them as strings.
     ///
     /// Also we save allocations for some popular languages!
-    #[strum(default)]
     Other(SmartString),
+}
+
+impl FromStr for IsoLang {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "en" | "eng" => IsoLang::English,
+            "de" | "deu" => IsoLang::Deutsch,
+            "pt" | "por" => IsoLang::Portuguese,
+            "zh" | "zho" => IsoLang::Chinese,
+            "fr" | "fra" => IsoLang::French,
+            "es" | "spa" => IsoLang::Spanish,
+            "ja" | "jpn" => IsoLang::Japanese,
+            "ar" | "ara" => IsoLang::Arabic,
+            "tlh" => IsoLang::Klingon,
+            _ => IsoLang::Other(SmartString::from(s)),
+        })
+    }
 }
 
 impl IsoLang {
@@ -223,7 +231,7 @@ impl fmt::Display for IsoLang {
 /// These countries are used to do dialect fallback. Countries not used in that can be represented
 /// as `IsoCountry::Other`. If a country is in the list, you don't need to allocate to refer to it,
 /// so there are some non-participating countries in the list simply because it's faster.
-#[derive(Debug, Clone, Eq, PartialEq, Hash, EnumString, PartialOrd, Ord)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum IsoCountry {
     /// United States
     US,
@@ -253,8 +261,30 @@ pub enum IsoCountry {
     FR,
     /// Canada
     CA,
-    #[strum(default)]
     Other(SmartString),
+}
+
+impl FromStr for IsoCountry {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "US" => IsoCountry::US,
+            "GB" => IsoCountry::GB,
+            "AU" => IsoCountry::AU,
+            "DE" => IsoCountry::DE,
+            "AT" => IsoCountry::AT,
+            "CH" => IsoCountry::CH,
+            "CN" => IsoCountry::CN,
+            "TW" => IsoCountry::TW,
+            "PT" => IsoCountry::PT,
+            "BR" => IsoCountry::BR,
+            "JP" => IsoCountry::JP,
+            "ES" => IsoCountry::ES,
+            "FR" => IsoCountry::FR,
+            "CA" => IsoCountry::CA,
+            _ => IsoCountry::Other(SmartString::from(s)),
+        })
+    }
 }
 
 impl fmt::Display for IsoCountry {
@@ -389,7 +419,7 @@ impl Iterator for InlineIter {
 impl FromStr for Lang {
     type Err = String;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        if let Ok((remainder, parsed)) = parse_lang(&input) {
+        if let Some((remainder, parsed)) = parse_lang(input) {
             if remainder.is_empty() {
                 Ok(parsed)
             } else {
@@ -404,7 +434,7 @@ impl FromStr for Lang {
 impl Lang {
     // Error contains a half-parsed version and any trailing garbage
     pub fn parse(input: &str) -> Result<Self, (&str, Option<Self>)> {
-        if let Ok((remainder, parsed)) = parse_lang_garbage(&input) {
+        if let Some((remainder, parsed)) = parse_lang_garbage(input) {
             if remainder.is_empty() {
                 Ok(parsed)
             } else {
@@ -416,115 +446,132 @@ impl Lang {
     }
 }
 
-use nom::{
-    branch::alt,
-    bytes::complete::{tag, take_while, take_while_m_n},
-    combinator::{map, opt, peek, verify},
-    multi::many0,
-    sequence::{pair, preceded},
-    IResult,
-};
-
-fn is_ascii_alpha(c: char) -> bool {
-    c.is_ascii_alphabetic()
-}
-
-fn is_ascii_alnum(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-}
-
-fn is_ascii_digit(c: char) -> bool {
-    c.is_ascii_digit()
-}
-
-fn subtag_boundary(inp: &str) -> IResult<&str, ()> {
-    if inp.is_empty() || inp.starts_with('-') {
-        Ok((inp, ()))
+fn take_ascii_m_n(
+    inp: &str,
+    min: usize,
+    max: usize,
+    pred: impl Fn(u8) -> bool,
+) -> Option<(&str, &str)> {
+    let bytes = inp.as_bytes();
+    let mut len = 0;
+    while len < bytes.len() && len < max && pred(bytes[len]) {
+        len += 1;
+    }
+    if len >= min {
+        Some((&inp[len..], &inp[..len]))
     } else {
-        Err(nom::Err::Error(nom::error::Error::new(
-            inp,
-            nom::error::ErrorKind::Tag,
-        )))
+        None
     }
 }
 
-fn iso_lang(inp: &str) -> IResult<&str, IsoLang> {
-    let (rest, lang) = take_while_m_n(2, 3, is_ascii_alpha)(inp)?;
-    let (rest, _) = peek(subtag_boundary)(rest)?;
+fn subtag_boundary(inp: &str) -> bool {
+    inp.is_empty() || inp.starts_with('-')
+}
+
+fn iso_lang(inp: &str) -> Option<(&str, IsoLang)> {
+    let (rest, lang) = take_ascii_m_n(inp, 2, 3, |b| b.is_ascii_alphabetic())?;
+    if !subtag_boundary(rest) {
+        return None;
+    }
     let lower = lang.to_ascii_lowercase();
-    // IsoLang::from_str has a #[strum(default)] catch-all so unwrap is infallible
-    Ok((rest, IsoLang::from_str(&lower).unwrap()))
+    Some((rest, IsoLang::from_str(&lower).unwrap()))
 }
 
-fn iso_script(inp: &str) -> IResult<&str, &str> {
-    let (rest, script) = preceded(tag("-"), take_while_m_n(4, 4, is_ascii_alpha))(inp)?;
-    let (rest, _) = peek(subtag_boundary)(rest)?;
-    Ok((rest, script))
+fn iso_script(inp: &str) -> Option<(&str, &str)> {
+    let after_dash = inp.strip_prefix('-')?;
+    let (rest, script) = take_ascii_m_n(after_dash, 4, 4, |b| b.is_ascii_alphabetic())?;
+    if !subtag_boundary(rest) {
+        return None;
+    }
+    Some((rest, script))
 }
 
-fn iso_region(inp: &str) -> IResult<&str, &str> {
-    let (rest, region) = preceded(
-        tag("-"),
-        alt((
-            take_while_m_n(2, 2, is_ascii_alpha),
-            take_while_m_n(3, 3, is_ascii_digit),
-        )),
-    )(inp)?;
-    let (rest, _) = peek(subtag_boundary)(rest)?;
-    Ok((rest, region))
+fn iso_region(inp: &str) -> Option<(&str, &str)> {
+    let after_dash = inp.strip_prefix('-')?;
+    if let Some((rest, region)) = take_ascii_m_n(after_dash, 2, 2, |b| b.is_ascii_alphabetic()) {
+        if subtag_boundary(rest) {
+            return Some((rest, region));
+        }
+    }
+    let (rest, region) = take_ascii_m_n(after_dash, 3, 3, |b| b.is_ascii_digit())?;
+    if !subtag_boundary(rest) {
+        return None;
+    }
+    Some((rest, region))
 }
 
 /// Matches a BCP-47 variant, extension (`-u-...`, `-t-...`, etc.), or private-use (`-x-...`) subtag chain.
-fn bcp47_tail_subtag(inp: &str) -> IResult<&str, ()> {
-    alt((
-        // Singleton extension or private-use: `-[0-9A-Za-z]` followed by one or more `-[0-9A-Za-z]{1,8}`
-        map(
-            pair(
-                preceded(tag("-"), take_while_m_n(1, 1, is_ascii_alnum)),
-                nom::multi::many1(preceded(tag("-"), take_while_m_n(1, 8, is_ascii_alnum))),
-            ),
-            |_| (),
-        ),
+fn bcp47_tail_subtag(inp: &str) -> Option<&str> {
+    // Singleton extension or private-use: `-[0-9A-Za-z]` followed by one or more `-[0-9A-Za-z]{1,8}`
+    if let Some(after_dash) = inp.strip_prefix('-') {
+        if let Some((mut rest, _)) =
+            take_ascii_m_n(after_dash, 1, 1, |b| b.is_ascii_alphanumeric())
+        {
+            if let Some(after_seg_dash) = rest.strip_prefix('-') {
+                if let Some((r, _)) =
+                    take_ascii_m_n(after_seg_dash, 1, 8, |b| b.is_ascii_alphanumeric())
+                {
+                    rest = r;
+                    while let Some(next_dash) = rest.strip_prefix('-') {
+                        if let Some((r2, _)) =
+                            take_ascii_m_n(next_dash, 1, 8, |b| b.is_ascii_alphanumeric())
+                        {
+                            rest = r2;
+                        } else {
+                            break;
+                        }
+                    }
+                    return Some(rest);
+                }
+            }
+        }
         // Variant subtag: 5..=8 alnum or digit followed by 3 alnum
-        map(
-            verify(
-                preceded(tag("-"), take_while_m_n(4, 8, is_ascii_alnum)),
-                |s: &str| {
-                    s.len() >= 5
-                        || (s.len() == 4 && s.as_bytes()[0].is_ascii_digit())
-                },
-            ),
-            |_| (),
-        ),
-    ))(inp)
+        if let Some((rest, seg)) =
+            take_ascii_m_n(after_dash, 4, 8, |b| b.is_ascii_alphanumeric())
+        {
+            if seg.len() >= 5 || (seg.len() == 4 && seg.as_bytes()[0].is_ascii_digit()) {
+                return Some(rest);
+            }
+        }
+    }
+    None
 }
 
-fn parse_iana(inp: &str) -> IResult<&str, Lang> {
-    map(preceded(tag("i-"), take_while(|_| true)), |lang| {
-        Lang::Iana(SmartString::from(lang))
-    })(inp)
+fn parse_iana(inp: &str) -> Option<(&str, Lang)> {
+    let lang = inp.strip_prefix("i-")?;
+    Some(("", Lang::Iana(SmartString::from(lang))))
 }
 
-fn parse_unofficial(inp: &str) -> IResult<&str, Lang> {
-    let (rest, first) = preceded(tag("x-"), take_while_m_n(1, 8, is_ascii_alnum))(inp)?;
-    let (rest, more) = many0(preceded(tag("-"), take_while_m_n(1, 8, is_ascii_alnum)))(rest)?;
-    if more.is_empty() {
-        Ok((rest, Lang::Unofficial(SmartString::from(first))))
-    } else {
-        let mut s = SmartString::from(first);
-        for seg in more {
+fn parse_unofficial(inp: &str) -> Option<(&str, Lang)> {
+    let after_prefix = inp.strip_prefix("x-")?;
+    let (mut rest, first) =
+        take_ascii_m_n(after_prefix, 1, 8, |b| b.is_ascii_alphanumeric())?;
+    let mut s = SmartString::from(first);
+    while let Some(after_dash) = rest.strip_prefix('-') {
+        if let Some((r, seg)) = take_ascii_m_n(after_dash, 1, 8, |b| b.is_ascii_alphanumeric()) {
             s.push('-');
             s.push_str(seg);
+            rest = r;
+        } else {
+            break;
         }
-        Ok((rest, Lang::Unofficial(s)))
     }
+    Some((rest, Lang::Unofficial(s)))
 }
 
-fn parse_iso(inp: &str) -> IResult<&str, Lang> {
+fn parse_iso(inp: &str) -> Option<(&str, Lang)> {
     let (rest, lang) = iso_lang(inp)?;
-    let (rest, script) = opt(iso_script)(rest)?;
-    let (rest, region) = opt(iso_region)(rest)?;
-    let (rest, _) = many0(bcp47_tail_subtag)(rest)?;
+    let (rest, script) = match iso_script(rest) {
+        Some((r, s)) => (r, Some(s)),
+        None => (rest, None),
+    };
+    let (mut rest, region) = match iso_region(rest) {
+        Some((r, rg)) => (r, Some(rg)),
+        None => (rest, None),
+    };
+    while let Some(r) = bcp47_tail_subtag(rest) {
+        rest = r;
+    }
 
     let country = match (script, region) {
         (Some(sc), Some(rg)) => {
@@ -544,21 +591,26 @@ fn parse_iso(inp: &str) -> IResult<&str, Lang> {
         }
         (None, None) => None,
     };
-    Ok((rest, Lang::Iso(lang, country)))
+    Some((rest, Lang::Iso(lang, country)))
 }
 
-fn parse_iso_garbage(inp: &str) -> IResult<&str, Lang> {
-    let (inp, iso) = iso_lang(inp)?;
-    let (inp, _) = tag("-")(inp)?;
-    Ok((inp, Lang::Iso(iso, None)))
+fn parse_iso_garbage(inp: &str) -> Option<(&str, Lang)> {
+    let (rest, iso) = iso_lang(inp)?;
+    let rest = rest.strip_prefix('-')?;
+    Some((rest, Lang::Iso(iso, None)))
 }
 
-fn parse_lang(inp: &str) -> IResult<&str, Lang> {
-    alt((parse_unofficial, parse_iana, parse_iso))(inp)
+fn parse_lang(inp: &str) -> Option<(&str, Lang)> {
+    parse_unofficial(inp)
+        .or_else(|| parse_iana(inp))
+        .or_else(|| parse_iso(inp))
 }
 
-fn parse_lang_garbage(inp: &str) -> IResult<&str, Lang> {
-    alt((parse_unofficial, parse_iana, parse_iso, parse_iso_garbage))(inp)
+fn parse_lang_garbage(inp: &str) -> Option<(&str, Lang)> {
+    parse_unofficial(inp)
+        .or_else(|| parse_iana(inp))
+        .or_else(|| parse_iso(inp))
+        .or_else(|| parse_iso_garbage(inp))
 }
 
 #[test]
@@ -632,4 +684,38 @@ fn test_file_iter_primary_dialects_and_bare_subtags() {
     assert_eq!(to_tags("ar"), vec!["ar", "en-US"]);
     assert_eq!(to_tags("en-US"), vec!["en-US"]);
     assert_eq!(to_tags("en"), vec!["en", "en-US"]);
+}
+
+#[test]
+fn lang_parse_edge_cases() {
+    assert_eq!(
+        Lang::from_str("es-419"),
+        Ok(Lang::Iso(IsoLang::Spanish, Some(IsoCountry::Other("419".into()))))
+    );
+    assert_eq!(
+        Lang::from_str("de-1996"),
+        Ok(Lang::Iso(IsoLang::Deutsch, None))
+    );
+    assert_eq!(
+        Lang::from_str("de-CH-1996"),
+        Ok(Lang::Iso(IsoLang::Deutsch, Some(IsoCountry::CH)))
+    );
+    assert_eq!(
+        Lang::from_str("x-a-b"),
+        Ok(Lang::Unofficial("a-b".into()))
+    );
+    assert_eq!(
+        Lang::parse("en-foo"),
+        Err(("-foo", Some(Lang::Iso(IsoLang::English, None))))
+    );
+    assert_eq!(
+        Lang::parse("en-123456789"),
+        Err(("9", Some(Lang::Iso(IsoLang::English, None))))
+    );
+    assert_eq!(Lang::parse("English"), Err(("English", None)));
+    assert_eq!(Lang::parse("x-"), Err(("x-", None)));
+    assert_eq!(IsoLang::from_str("eng"), Ok(IsoLang::English));
+    assert_eq!(IsoLang::from_str("zz"), Ok(IsoLang::Other("zz".into())));
+    assert_eq!(IsoCountry::from_str("US"), Ok(IsoCountry::US));
+    assert_eq!(IsoCountry::from_str("ZZ"), Ok(IsoCountry::Other("ZZ".into())));
 }

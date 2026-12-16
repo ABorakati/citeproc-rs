@@ -135,7 +135,6 @@ pub use self::xml_json::{
 
 use self::attr::*;
 use roxmltree::{Children, Node};
-use semver::VersionReq;
 
 use roxmltree::Document;
 use std::str::FromStr;
@@ -1733,19 +1732,23 @@ impl FromNode for CslVersionReq {
         } else {
             version
         };
-        let req = match VersionReq::parse(normalized) {
-            Ok(r) => r,
-            Err(_) if normalized.starts_with("1.") => VersionReq::exact(&COMPILED_VERSION_M),
-            Err(_) => {
-                return Err(InvalidCsl::new(
-                    node,
-                    &format!("could not parse version string \"{}\"", &raw_version),
-                )
-                .into());
+        let req = if version.is_empty() {
+            VersionReq::parse(">=0.0.0").unwrap()
+        } else {
+            match VersionReq::parse(normalized) {
+                Ok(r) => r,
+                Err(_) if normalized.starts_with("1.") => VersionReq::exact(&COMPILED_VERSION_M),
+                Err(_) => {
+                    return Err(InvalidCsl::new(
+                        node,
+                        &format!("could not parse version string \"{}\"", &raw_version),
+                    )
+                    .into());
+                }
             }
         };
         // Accept CSL 1.0.x, CSL 1.1 / CSL-M 1.1mlz*, and forward-compatible CSL 1.x versions
-        let supported_1x = semver::Version {
+        let supported_1x = Version {
             major: 1,
             minor: 99,
             patch: 0,
