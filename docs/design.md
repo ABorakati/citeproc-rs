@@ -187,7 +187,7 @@ unitary `<choose>` block.
 
 ### Modular output formats, SIMD kernels, and streaming queue (`crates/io`)
 
-* Output generation is abstracted behind `OutputFormat` (`Markup` for HTML, Plain text, and RTF; `Pandoc` for structured AST output) in [`crates/io/src/output`](../crates/io/src/output).
+* Output generation is abstracted behind `OutputFormat` (`Markup` for HTML, Plain text, and RTF) in [`crates/io/src/output`](../crates/io/src/output).
 * `Blob` nodes store formatting attributes inline via `SmallVec<[Decor; 2]>` and leaf/builder fragments use `MarkupBuild = SmallVec<[Blob; 1]>` to eliminate single-element heap allocations; `Blob::has_numeric` (`tree_has_numeric` / `blob_has_numeric`) maintains numeric flags bottom-up in `O(1)` per subtree.
 * Runtime-dispatched SIMD kernels (AVX2/SSE2 on `x86_64`, NEON on `aarch64`, SWAR/scalar fallbacks on `wasm32`) are isolated strictly inside [`crates/io/src/simd.rs`](../crates/io/src/simd.rs) for UTF-16 length measurement, HTML/RTF escaping, French orthography pre-scanning, clean-ASCII ingest checks (`Markup::ingest`), and tag/quote flag scanning.
 * Flip-flop resolution (`flip_flop::resolve`) uses pass-by-value `Copy` environments (`DecorEnv` / `LayoutEnv` with 3-byte MRU `NoDecor` tracking) and borrowed `first_byte_mask` state in `flip_flopper`, avoiding intermediate `String` allocations.
