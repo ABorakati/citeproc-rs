@@ -4,21 +4,19 @@
 //
 // Copyright © 2018 Corporation for Digital Scholarship
 
-use cfg_if::cfg_if;
-cfg_if! {
-    if #[cfg(feature="jemalloc")] {
-        use jemallocator::Jemalloc;
-        #[global_allocator]
-        static A: Jemalloc = Jemalloc;
-    } else if #[cfg(not(target_arch = "wasm32"))] {
-        #[global_allocator]
-        static A: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
-    } else {
-        use std::alloc::System;
-        #[global_allocator]
-        static A: System = System;
-    }
-}
+#[cfg(feature = "jemalloc")]
+use jemallocator::Jemalloc;
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static A: Jemalloc = Jemalloc;
+
+#[cfg(all(not(feature = "jemalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static A: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
+#[cfg(all(not(feature = "jemalloc"), target_arch = "wasm32"))]
+#[global_allocator]
+static A: std::alloc::System = std::alloc::System;
 
 #[macro_use]
 extern crate criterion;

@@ -376,32 +376,27 @@ enum ConfigCell {
 
 mod parser {
     use super::*;
-    use nom::{
-        branch::alt,
-        bytes::complete::{take_while, take_while1},
-        character::complete::char,
-        combinator::recognize,
-        multi::{many1, separated_list1},
-        IResult,
-    };
 
-    fn author(inp: &str) -> IResult<&str, ConfigCell> {
-        let (rest, _a) = char('A')(inp)?;
-        let (rest, lowers) = recognize(take_while(|c: char| c == 'a'))(rest)?;
+    fn author(inp: &str) -> Result<(&str, ConfigCell), ()> {
+        let rest = inp.strip_prefix('A').ok_or(())?;
+        let count = rest.bytes().take_while(|&b| b == b'a').count();
         Ok((
-            rest,
+            &rest[count..],
             ConfigCell::Author {
-                first_n_letters: 1 + lowers.len() as u32,
+                first_n_letters: 1 + count as u32,
             },
         ))
     }
 
-    fn year(inp: &str) -> IResult<&str, ConfigCell> {
-        let (rest, zeroes) = recognize(take_while1(|c| c == '0'))(inp)?;
+    fn year(inp: &str) -> Result<(&str, ConfigCell), ()> {
+        let count = inp.bytes().take_while(|&b| b == b'0').count();
+        if count == 0 {
+            return Err(());
+        }
         Ok((
-            rest,
+            &inp[count..],
             ConfigCell::Year {
-                last_n_digits: zeroes.len() as u32,
+                last_n_digits: count as u32,
             },
         ))
     }
@@ -414,7 +409,31 @@ mod parser {
         )
     }
 
-    pub(super) fn colon_separated(inp: &str) -> IResult<&str, Vec<Vec<ConfigCell>>> {
-        separated_list1(char(':'), many1(alt((author, year))))(inp)
+    fn cells(mut inp: &str) -> Result<(&str, Vec<ConfigCell>), ()> {
+        let mut out = Vec::new();
+        while let Ok((rest, cell)) = author(inp).or_else(|_| year(inp)) {
+            out.push(cell);
+            inp = rest;
+        }
+        if out.is_empty() {
+            Err(())
+        } else {
+            Ok((inp, out))
+        }
+    }
+
+    pub(super) fn colon_separated(inp: &str) -> Result<(&str, Vec<Vec<ConfigCell>>), ()> {
+        let (mut rest, first) = cells(inp)?;
+        let mut groups = vec![first];
+        while let Some(after_colon) = rest.strip_prefix(':') {
+            match cells(after_colon) {
+                Ok((next_rest, group)) => {
+                    groups.push(group);
+                    rest = next_rest;
+                }
+                Err(()) => break,
+            }
+        }
+        Ok((rest, groups))
     }
 }

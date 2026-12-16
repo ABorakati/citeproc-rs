@@ -15,10 +15,10 @@ use citeproc_io::{
 };
 
 use core::fmt::Write;
-use lazy_static::lazy_static;
 use serde::{Deserialize, Deserializer};
 use std::mem;
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(untagged)]
@@ -90,44 +90,50 @@ impl Results {
 impl FromStr for Results {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        use nom::{
-            branch::alt,
-            bytes::complete::{tag, take_until},
-            character::complete::{char, digit1},
-            combinator::map,
-            multi::separated_list1,
-            sequence::{delimited, preceded, tuple},
-            IResult,
-        };
-        fn dots(inp: &str) -> IResult<&str, ResultKind> {
-            map(alt((tag(".."), tag(">>"))), |s| match s {
-                ".." => ResultKind::Dots,
-                ">>" => ResultKind::Arrows,
-                _ => unreachable!(),
-            })(inp)
-        }
-        fn num(inp: &str) -> IResult<&str, u32> {
-            map(delimited(char('['), digit1, char(']')), |ds: &str| {
-                u32::from_str(ds).unwrap()
-            })(inp)
-        }
-        fn formatted(inp: &str) -> IResult<&str, &str> {
-            preceded(char(' '), take_until("\n"))(inp)
-        }
-        fn total(inp: &str) -> IResult<&str, CiteResult> {
-            map(tuple((dots, num, formatted)), |(k, n, f)| CiteResult {
-                kind: k,
+        let mut results = Vec::new();
+        for line in s.split('\n') {
+            if line.is_empty() {
+                break;
+            }
+            let (kind, rest) = if let Some(r) = line.strip_prefix("..") {
+                (ResultKind::Dots, r)
+            } else if let Some(r) = line.strip_prefix(">>") {
+                (ResultKind::Arrows, r)
+            } else if results.is_empty() {
+                return Err(());
+            } else {
+                break;
+            };
+            let rest = match rest.strip_prefix('[') {
+                Some(r) => r,
+                None if results.is_empty() => return Err(()),
+                None => break,
+            };
+            let close_bracket = match rest.find(']') {
+                Some(idx) if idx > 0 && rest[..idx].bytes().all(|b| b.is_ascii_digit()) => idx,
+                _ if results.is_empty() => return Err(()),
+                _ => break,
+            };
+            let n = u32::from_str(&rest[..close_bracket]).map_err(|_| ())?;
+            let text = match rest[close_bracket + 1..].strip_prefix(' ') {
+                Some(t) => t,
+                None if results.is_empty() => return Err(()),
+                None => break,
+            };
+            results.push(CiteResult {
+                kind,
                 // id: n,
                 // incorrect, but we don't actually know except by looking at the instructions what
                 // the right note number is
                 note: ClusterNumber::Note(IntraNote::Single(n)),
-                text: f.to_string(),
-            })(inp)
+                text: text.to_string(),
+            });
         }
-        fn whole_thing(inp: &str) -> IResult<&str, Vec<CiteResult>> {
-            separated_list1(char('\n'), total)(inp)
+        if results.is_empty() {
+            Err(())
+        } else {
+            Ok(Results(results))
         }
-        Ok(Results(whole_thing(s).unwrap().1))
     }
 }
 
@@ -354,12 +360,10 @@ enum Chunk {
 
 pub fn parse_human_test(contents: &str, csl_features: Option<csl::Features>) -> TestCase {
     use regex::Regex;
-    lazy_static! {
-        static ref BEGIN: Regex = Regex::new(r">>=+ ([A-Z\-]+) =+>>").unwrap();
-    }
-    lazy_static! {
-        static ref END: Regex = Regex::new(r"<<=+ ([A-Z\-]+) =+<<").unwrap();
-    }
+    static BEGIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r">>=+ ([A-Z\-]+) =+>>").unwrap());
+    static END: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<<=+ ([A-Z\-]+) =+<<").unwrap());
     let mut state = None;
     let mut chunks = vec![];
     // some of the files use two or four equals signs, most use five.

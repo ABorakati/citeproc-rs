@@ -515,12 +515,8 @@ impl CondChecker for UselessCondChecker {
         None
     }
     fn features(&self) -> &csl::version::Features {
-        lazy_static::lazy_static! {
-            static ref NO_FEATURES: Features = {
-                Features::new()
-            };
-        };
-        &*NO_FEATURES
+        static NO_FEATURES: std::sync::OnceLock<Features> = std::sync::OnceLock::new();
+        NO_FEATURES.get_or_init(Features::new)
     }
 }
 

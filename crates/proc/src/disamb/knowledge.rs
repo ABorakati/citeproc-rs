@@ -272,6 +272,57 @@ impl Knowledge {
     }
 }
 
+const ALL_CSL_TYPES: &[CslType] = &[
+    CslType::Article,
+    CslType::ArticleMagazine,
+    CslType::ArticleNewspaper,
+    CslType::ArticleJournal,
+    CslType::Bill,
+    CslType::Book,
+    CslType::Broadcast,
+    CslType::Chapter,
+    CslType::Classic,
+    CslType::Collection,
+    CslType::Dataset,
+    CslType::Document,
+    CslType::Entry,
+    CslType::EntryDictionary,
+    CslType::EntryEncyclopedia,
+    CslType::Event,
+    CslType::Figure,
+    CslType::Graphic,
+    CslType::Hearing,
+    CslType::Interview,
+    CslType::Legislation,
+    CslType::LegalCase,
+    CslType::Manuscript,
+    CslType::Map,
+    CslType::MotionPicture,
+    CslType::MusicalScore,
+    CslType::Pamphlet,
+    CslType::PaperConference,
+    CslType::Patent,
+    CslType::Performance,
+    CslType::Periodical,
+    CslType::Post,
+    CslType::PostWeblog,
+    CslType::PersonalCommunication,
+    CslType::Regulation,
+    CslType::Report,
+    CslType::Review,
+    CslType::ReviewBook,
+    CslType::Software,
+    CslType::Song,
+    CslType::Speech,
+    CslType::Standard,
+    CslType::Thesis,
+    CslType::Treaty,
+    CslType::Webpage,
+    CslType::Video,
+    CslType::Gazette,
+    CslType::LegalCommentary,
+];
+
 // XXX: turn this into an imperative routine that makes inferences (and can do from multiple vars
 // at once) using a macro?
 // Just so it doesn't have to iterate over every single cond in the database and mostly construct
@@ -317,12 +368,12 @@ pub fn cond_inferences(pair: &(Cond, bool)) -> Vec<(Cond, bool)> {
         }
         (Cond::Context(Context::Citation), _) => vec![(Cond::Context(Context::Bibliography), !t)],
         (Cond::Disambiguate(d), _) => vec![(Cond::Disambiguate(!d), !t)],
-        (Cond::Type(csl_type), true) => {
-            <CslType as strum::IntoEnumIterator>::iter()
-                .filter(|ty| *ty != *csl_type)
-                .map(|ty| (Cond::Type(ty), false))
-                .collect()
-        }
+        (Cond::Type(csl_type), true) => ALL_CSL_TYPES
+            .iter()
+            .copied()
+            .filter(|ty| *ty != *csl_type)
+            .map(|ty| (Cond::Type(ty), false))
+            .collect(),
         _ => vec![]
         // No need, we will add these manually anyway
         // (Cond::IsUncertainDate)
@@ -404,4 +455,67 @@ fn inferences() {
     // inferences no longer known
     assert!(!k.is_determined(ibid));
     assert!(!k.is_determined(subsequent));
+}
+
+#[test]
+fn all_csl_types_exhaustive() {
+    fn variant_index(ty: CslType) -> usize {
+        match ty {
+            CslType::Article => 0,
+            CslType::ArticleMagazine => 1,
+            CslType::ArticleNewspaper => 2,
+            CslType::ArticleJournal => 3,
+            CslType::Bill => 4,
+            CslType::Book => 5,
+            CslType::Broadcast => 6,
+            CslType::Chapter => 7,
+            CslType::Classic => 8,
+            CslType::Collection => 9,
+            CslType::Dataset => 10,
+            CslType::Document => 11,
+            CslType::Entry => 12,
+            CslType::EntryDictionary => 13,
+            CslType::EntryEncyclopedia => 14,
+            CslType::Event => 15,
+            CslType::Figure => 16,
+            CslType::Graphic => 17,
+            CslType::Hearing => 18,
+            CslType::Interview => 19,
+            CslType::Legislation => 20,
+            CslType::LegalCase => 21,
+            CslType::Manuscript => 22,
+            CslType::Map => 23,
+            CslType::MotionPicture => 24,
+            CslType::MusicalScore => 25,
+            CslType::Pamphlet => 26,
+            CslType::PaperConference => 27,
+            CslType::Patent => 28,
+            CslType::Performance => 29,
+            CslType::Periodical => 30,
+            CslType::Post => 31,
+            CslType::PostWeblog => 32,
+            CslType::PersonalCommunication => 33,
+            CslType::Regulation => 34,
+            CslType::Report => 35,
+            CslType::Review => 36,
+            CslType::ReviewBook => 37,
+            CslType::Software => 38,
+            CslType::Song => 39,
+            CslType::Speech => 40,
+            CslType::Standard => 41,
+            CslType::Thesis => 42,
+            CslType::Treaty => 43,
+            CslType::Webpage => 44,
+            CslType::Video => 45,
+            CslType::Gazette => 46,
+            CslType::LegalCommentary => 47,
+        }
+    }
+    let mut seen = FnvHashSet::default();
+    for (i, &ty) in ALL_CSL_TYPES.iter().enumerate() {
+        let idx = variant_index(ty);
+        assert_eq!(idx, i, "ALL_CSL_TYPES order/variant mismatch for {:?}", ty);
+        assert!(seen.insert(idx), "duplicate CslType {:?}", ty);
+    }
+    assert_eq!(seen.len(), 48);
 }

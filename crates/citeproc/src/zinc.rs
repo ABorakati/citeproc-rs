@@ -41,20 +41,58 @@ const DEFAULT_LOCALE_CACHE_CAP: usize = 128;
 // Error Type
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ZincError {
-    #[error("invalid input: {0}")]
     InvalidInput(String),
-    #[error("{0}")]
     NoBibliography(String),
-    #[error("CSL style parse error: {0}")]
-    Style(#[from] csl::StyleError),
-    #[error("citation engine error: {0}")]
-    Engine(#[from] EngineError),
-    #[error("JSON serialization error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("internal citation engine error: {0}")]
+    Style(csl::StyleError),
+    Engine(EngineError),
+    Json(serde_json::Error),
     Internal(String),
+}
+
+impl std::fmt::Display for ZincError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ZincError::InvalidInput(s) => write!(f, "invalid input: {}", s),
+            ZincError::NoBibliography(s) => write!(f, "{}", s),
+            ZincError::Style(e) => write!(f, "CSL style parse error: {}", e),
+            ZincError::Engine(e) => write!(f, "citation engine error: {}", e),
+            ZincError::Json(e) => write!(f, "JSON serialization error: {}", e),
+            ZincError::Internal(s) => write!(f, "internal citation engine error: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for ZincError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ZincError::Style(e) => Some(e),
+            ZincError::Engine(e) => Some(e),
+            ZincError::Json(e) => Some(e),
+            ZincError::InvalidInput(_)
+            | ZincError::NoBibliography(_)
+            | ZincError::Internal(_) => None,
+        }
+    }
+}
+
+impl From<csl::StyleError> for ZincError {
+    fn from(e: csl::StyleError) -> Self {
+        ZincError::Style(e)
+    }
+}
+
+impl From<EngineError> for ZincError {
+    fn from(e: EngineError) -> Self {
+        ZincError::Engine(e)
+    }
+}
+
+impl From<serde_json::Error> for ZincError {
+    fn from(e: serde_json::Error) -> Self {
+        ZincError::Json(e)
+    }
 }
 
 impl ZincError {
