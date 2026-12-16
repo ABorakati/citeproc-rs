@@ -384,6 +384,23 @@ impl<O: OutputFormat> CiteEdgeData<O> {
     pub(crate) fn inner(&self) -> O::Build {
         self.build().clone()
     }
+    pub(crate) fn into_inner(self) -> O::Build {
+        match self {
+            Self::Title(b)
+            | Self::Output(b)
+            | Self::Locator(b)
+            | Self::LocatorLabel(b)
+            | Self::YearSuffix(b)
+            | Self::CitationNumber(b)
+            | Self::CitationNumberLabel(b)
+            | Self::Frnn(b)
+            | Self::FrnnLabel(b)
+            | Self::Accessed(b)
+            | Self::Year(b)
+            | Self::Term(b)
+            | Self::Label(b) => b,
+        }
+    }
     fn build(&self) -> &O::Build {
         match self {
             Self::Title(b)
@@ -556,6 +573,64 @@ impl<'a, O: OutputFormat<Output = SmartString>> IrTreeRef<'a, O> {
     }
 }
 
+impl<O: OutputFormat<Output = SmartString>> IrTree<O> {
+    /// Consumes `IR::Rendered(Some(..))` and `IR::Seq(..)` payloads by move while flattening,
+    /// avoiding cloning `Vec<Blob>` on owned trees. Equivalent to `IrTreeRef::flatten`.
+    pub(crate) fn flatten_owned(
+        node: NodeId,
+        arena: &mut IrArena<O>,
+        fmt: &O,
+        override_delim: Option<&str>,
+    ) -> Option<O::Build> {
+        let (ref ir, gv) = *arena.get(node)?.get();
+        match ir {
+            IR::Rendered(None) => None,
+            IR::Name(nir) => nir.flatten_names(IrTreeRef { node, arena }, fmt),
+            IR::Seq(seq) if !gv.should_render_tree(seq.is_implicit_conditional()) => None,
+            IR::Rendered(Some(_)) => {
+                if let IR::Rendered(ref mut opt) = arena.get_mut(node)?.get_mut().0 {
+                    opt.take().map(CiteEdgeData::into_inner)
+                } else {
+                    None
+                }
+            }
+            IR::ConditionalDisamb(_) => {
+                Self::flatten_children_seq_owned(node, arena, fmt, override_delim)
+            }
+            IR::YearSuffix(_) | IR::NameCounter(_) | IR::Substitute => {
+                Self::flatten_children_seq_owned(node, arena, fmt, None)
+            }
+            IR::Seq(_) => {
+                let IR::Seq(seq) =
+                    std::mem::replace(&mut arena.get_mut(node)?.get_mut().0, IR::Rendered(None))
+                else {
+                    unreachable!()
+                };
+                seq.flatten_seq_owned(node, arena, fmt, override_delim)
+            }
+        }
+    }
+
+    fn flatten_children_seq_owned(
+        node: NodeId,
+        arena: &mut IrArena<O>,
+        fmt: &O,
+        override_delim: Option<&str>,
+    ) -> Option<O::Build> {
+        let children: smallvec::SmallVec<[NodeId; 8]> = node.children(arena).collect();
+        let mut group = Vec::with_capacity(children.len());
+        for child in children {
+            if let Some(built) = Self::flatten_owned(child, arena, fmt, override_delim) {
+                group.push(built);
+            }
+        }
+        if group.is_empty() {
+            return None;
+        }
+        Some(fmt.seq(group))
+    }
+}
+
 impl<'a> IrTreeRef<'a, Markup> {
     pub fn to_edge_stream(&self, fmt: &Markup) -> Vec<EdgeData> {
         let mut edges = Vec::new();
@@ -654,6 +729,86 @@ impl IrSeq {
         // on that blob (`fmt.group` made it).
         let grp = fmt.affixed_quoted(grp, decoded_af.as_deref(), quotes.clone());
         // TODO: pass in_bibliography from ctx
+        Some(fmt.with_display(grp, display, true))
+    }
+
+    fn flatten_seq_owned<O: OutputFormat<Output = SmartString>>(
+        self,
+        node: NodeId,
+        arena: &mut IrArena<O>,
+        fmt: &O,
+        override_delim: Option<&str>,
+    ) -> Option<O::Build> {
+        let IrSeq {
+            formatting,
+            delimiter,
+            affixes,
+            quotes,
+            display,
+            text_case,
+            is_english,
+            locale,
+            strip_periods: _,
+            dropped_gv: _,
+            should_inherit_delim,
+            is_layout: _,
+            first_field_empty: _,
+            is_macro,
+            is_wrapper,
+            layout_head_blob: _,
+            layout_tail_blob: _,
+            decor_scope,
+        } = self;
+        let delim_opt = override_delim
+            .filter(|_| should_inherit_delim)
+            .or(delimiter.as_deref());
+        let children: smallvec::SmallVec<[NodeId; 8]> = node.children(arena).collect();
+        let mut xs = Vec::with_capacity(children.len());
+        for child in children {
+            if let Some(built) = IrTree::flatten_owned(child, arena, fmt, delim_opt) {
+                xs.push(built);
+            }
+        }
+        if xs.is_empty() {
+            return None;
+        }
+        let apply_case = |grp: &mut O::Build| {
+            if text_case != TextCase::None {
+                fmt.apply_text_case(
+                    grp,
+                    &IngestOptions {
+                        text_case,
+                        is_english,
+                        locale,
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let decoded_af = crate::renderer::decode_affixes(affixes.as_ref());
+        if should_inherit_delim {
+            return Some(fmt.seq(xs));
+        }
+        if is_wrapper {
+            let mut leaf = fmt.seq(xs);
+            apply_case(&mut leaf);
+            let leaf = fmt.with_format(leaf, formatting);
+            let leaf = fmt.affixed_quoted(leaf, decoded_af.as_deref(), quotes);
+            return Some(fmt.with_display(leaf, display, true));
+        }
+        if is_macro {
+            let inner = fmt.group(xs, "", None);
+            let mut outer = fmt.group(vec![inner], "", formatting);
+            apply_case(&mut outer);
+            let outer = fmt.affixed_quoted(outer, decoded_af.as_deref(), quotes);
+            return Some(fmt.with_display(outer, display, true));
+        }
+        let delim_raw = delim_opt.unwrap_or("");
+        let delim = crate::renderer::decode_xml_numeric_entities(delim_raw);
+        let grp = fmt.group(xs, delim.as_ref(), formatting);
+        let mut grp = fmt.decor_scope(grp, decor_scope);
+        apply_case(&mut grp);
+        let grp = fmt.affixed_quoted(grp, decoded_af.as_deref(), quotes);
         Some(fmt.with_display(grp, display, true))
     }
 

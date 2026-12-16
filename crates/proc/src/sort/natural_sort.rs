@@ -150,7 +150,95 @@ impl<'a> PartialOrd for CmpRange<'a> {
     }
 }
 
-use citeproc_unicode::LocaleCollator;
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct OwnedCmpDate {
+    year: Option<i32>,
+    rest: SmartString,
+}
+
+impl OwnedCmpDate {
+    /// Returns true if this date is the zero sentinel used for the absent end date of a single
+    /// date (e.g. `Date::new(0, 0, 0)` -> `P000000000_00`).
+    fn is_empty_end_sentinel(&self) -> bool {
+        self.year == Some(0) && self.rest.bytes().all(|b| b == b'0')
+    }
+}
+
+impl Ord for OwnedCmpDate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.year
+            .cmp(&other.year)
+            .then_with(|| self.rest.cmp(&other.rest))
+    }
+}
+
+impl PartialOrd for OwnedCmpDate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> From<CmpDate<'a>> for OwnedCmpDate {
+    fn from(d: CmpDate<'a>) -> Self {
+        Self {
+            year: d.year,
+            rest: SmartString::from(d.rest),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum OwnedCmpRange {
+    Single(OwnedCmpDate),
+    Range(OwnedCmpDate, OwnedCmpDate),
+}
+
+impl Ord for OwnedCmpRange {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (OwnedCmpRange::Single(a), OwnedCmpRange::Single(b)) => a.cmp(b),
+            (OwnedCmpRange::Single(a), OwnedCmpRange::Range(b, c)) => {
+                if c.is_empty_end_sentinel() {
+                    a.cmp(b)
+                } else {
+                    a.cmp(b).then(Ordering::Less)
+                }
+            }
+            (OwnedCmpRange::Range(a, b), OwnedCmpRange::Single(c)) => {
+                if b.is_empty_end_sentinel() {
+                    a.cmp(c)
+                } else {
+                    a.cmp(c).then(Ordering::Greater)
+                }
+            }
+            (OwnedCmpRange::Range(a, b), OwnedCmpRange::Range(c, d)) => a.cmp(c).then_with(|| {
+                match (b.is_empty_end_sentinel(), d.is_empty_end_sentinel()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => b.cmp(d),
+                }
+            }),
+        }
+    }
+}
+
+impl PartialOrd for OwnedCmpRange {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> From<CmpRange<'a>> for OwnedCmpRange {
+    fn from(r: CmpRange<'a>) -> Self {
+        match r {
+            CmpRange::Single(a) => OwnedCmpRange::Single(a.into()),
+            CmpRange::Range(a, b) => OwnedCmpRange::Range(a.into(), b.into()),
+        }
+    }
+}
+
+use citeproc_unicode::{CollationSortKey, LocaleCollator};
 use csl::Affixes;
 use nom::{
     branch::alt,
@@ -160,6 +248,7 @@ use nom::{
     sequence::delimited,
     IResult,
 };
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::str::FromStr;
 
@@ -311,19 +400,63 @@ impl<'a> Iterator for TokenIterator<'a> {
 
 use citeproc_io::SmartString;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct NaturalCmp(SmartString);
-impl NaturalCmp {
-    pub fn new(s: SmartString) -> Option<Self> {
-        if s.is_empty() {
-            None
-        } else {
-            Some(NaturalCmp(s))
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum NaturalToken {
+    Str(CollationSortKey),
+    Num(u32),
+    CitationNumber(u32),
+    Date(OwnedCmpRange),
+}
+
+impl NaturalToken {
+    fn cmp_opt(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (NaturalToken::Str(a), NaturalToken::Str(b)) => Some(a.cmp(b)),
+            (NaturalToken::Date(a), NaturalToken::Date(b)) => Some(a.cmp(b)),
+            (NaturalToken::Num(a), NaturalToken::Num(b)) => Some(a.cmp(b)),
+            // Dates and numbers precede alphabetic strings (e.g. "2000" < "n.d.").
+            (NaturalToken::Date(_), NaturalToken::Str(_))
+            | (NaturalToken::Num(_), NaturalToken::Str(_)) => Some(Ordering::Less),
+            (NaturalToken::Str(_), NaturalToken::Date(_))
+            | (NaturalToken::Str(_), NaturalToken::Num(_)) => Some(Ordering::Greater),
+            // Don't compare cnums here. If we've extracted it and it goes first, then it's already
+            // been compared.
+            (NaturalToken::CitationNumber(_), NaturalToken::CitationNumber(_)) => None,
+            _ => None,
         }
     }
+}
 
-    pub fn cmp_with(&self, other: &Self, collator: &LocaleCollator) -> Ordering {
-        natural_cmp_with(&self.0, &other.0, collator)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalCmp {
+    tokens: SmallVec<[NaturalToken; 4]>,
+}
+
+impl NaturalCmp {
+    pub fn with_collator(s: &str, collator: &LocaleCollator) -> Option<Self> {
+        if s.is_empty() {
+            return None;
+        }
+        let tokens = (TokenIterator { remain: s })
+            .map(|t| match t {
+                Token::Str(st) => NaturalToken::Str(collator.sort_key(st)),
+                Token::Num(n) => NaturalToken::Num(n),
+                Token::CitationNumber(n) => NaturalToken::CitationNumber(n),
+                Token::Date(d) => NaturalToken::Date(d.into()),
+            })
+            .collect();
+        Some(NaturalCmp { tokens })
+    }
+
+    pub fn cmp_keys(&self, other: &Self) -> Ordering {
+        for (a_t, b_t) in self.tokens.iter().zip(other.tokens.iter()) {
+            if let Some(ord) = a_t.cmp_opt(b_t) {
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+        self.tokens.len().cmp(&other.tokens.len())
     }
 }
 
@@ -443,3 +576,40 @@ fn natural_cmp_strings() {
     assert_eq!(natural_cmp("Aaa", "ABC"), Ordering::Less);
     assert_eq!(natural_cmp("AAA", "Aaa"), Ordering::Equal);
 }
+
+#[test]
+fn natural_cmp_with_collator_parity() {
+    use citeproc_unicode::CollationOptions;
+    let collator = LocaleCollator::with_options("en-US", CollationOptions::citeproc_js());
+    let samples = [
+        "",
+        "a",
+        "z",
+        "AAA",
+        "Aaa",
+        "ABC",
+        "a\u{E000}2008_0407\u{E001}",
+        "a\u{E000}2009_0407\u{E001}",
+        "a\u{E000}2009_0407/2010_0509\u{E001}",
+        "\u{e000}-044_0315/0000_00\u{e001}",
+        "\u{e000}-100_0713/0000_00\u{e001}",
+        "\u{E002}1000\u{E003}",
+        "\u{E002}2000\u{E003}",
+        "n.d.",
+    ];
+    for &a in &samples {
+        for &b in &samples {
+            let expected = natural_cmp_with(a, b, &collator);
+            let ka = NaturalCmp::with_collator(a, &collator);
+            let kb = NaturalCmp::with_collator(b, &collator);
+            let actual = match (&ka, &kb) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(x), Some(y)) => x.cmp_keys(y),
+            };
+            assert_eq!(actual, expected, "mismatch for {a:?} vs {b:?}");
+        }
+    }
+}
+

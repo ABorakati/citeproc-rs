@@ -58,6 +58,32 @@ pub struct CiteContext<
     pub year_suffix: Option<u32>,
     /// Precomputed `style_uses_explicit_year_suffix(style)` from Salsa (`None` falls back to walk).
     pub uses_explicit_year_suffix: Option<bool>,
+    pub quotes: citeproc_io::output::LocalizedQuotes,
+    pub effective_locale: Option<csl::Atom>,
+    pub is_english: bool,
+    pub ref_var_masks: ([u64; 4], u64),
+}
+
+pub(crate) fn compute_effective_locale(
+    style: &Style,
+    locale: &Locale,
+    refr: &Reference,
+) -> Option<csl::Atom> {
+    refr.language
+        .as_ref()
+        .or_else(|| style.default_locale.as_ref())
+        .or_else(|| locale.lang.as_ref())
+        .map(|l| csl::Atom::from(l.to_string()))
+}
+
+pub(crate) fn compute_is_english(style: &Style, refr: &Reference) -> bool {
+    let default_is_english = style
+        .default_locale
+        .as_ref()
+        .map_or(true, |x| x.is_english());
+    refr.language
+        .as_ref()
+        .map_or(default_is_english, |l| l.is_english())
 }
 
 use std::fmt;
@@ -96,6 +122,10 @@ impl<'c, O: OutputFormat, I: OutputFormat> CiteContext<'c, O, I> {
             sort_key: self.sort_key.clone(),
             year_suffix: self.year_suffix,
             uses_explicit_year_suffix: self.uses_explicit_year_suffix,
+            quotes: self.quotes.clone(),
+            effective_locale: self.effective_locale.clone(),
+            is_english: self.is_english,
+            ref_var_masks: self.ref_var_masks,
         }
     }
 }
@@ -355,6 +385,43 @@ where
     }
     fn features(&self) -> &Features {
         &self.style.features
+    }
+    fn fast_cond_state(&self) -> Option<([u64; 4], u64)> {
+        let (mut vars, _non_empty_ord) = self.ref_var_masks;
+        let type_bit = if self.reference.custom_type.is_some() {
+            0
+        } else {
+            self.reference.csl_type.bit_mask()
+        };
+        #[inline]
+        fn set_var_bit(vars: &mut [u64; 4], var: AnyVariable, present: bool) {
+            let (word, mask) = var.bit_index();
+            if present {
+                vars[word] |= mask;
+            } else {
+                vars[word] &= !mask;
+            }
+        }
+        if self.reference.language.is_some() {
+            set_var_bit(&mut vars, AnyVariable::Ordinary(Variable::Language), true);
+        }
+        set_var_bit(&mut vars, AnyVariable::Name(NameVariable::Dummy), false);
+        set_var_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::Locator),
+            self.cite.locators.is_some(),
+        );
+        set_var_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber),
+            self.position.1.is_some(),
+        );
+        set_var_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::CitationNumber),
+            self.bib_number.is_some(),
+        );
+        Some((vars, type_bit))
     }
 }
 

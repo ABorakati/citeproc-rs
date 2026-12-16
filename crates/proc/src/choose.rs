@@ -341,14 +341,39 @@ where
     let mut tests = conditions
         .iter()
         .map(|c| eval_condset(c, checker, current_count));
-    let disambiguate = conditions.iter().any(|c| {
-        c.conds.contains(&Cond::Disambiguate(true)) || c.conds.contains(&Cond::Disambiguate(false))
-    });
+    let disambiguate = conditions.iter().any(|c| c.compiled.has_disambiguate);
 
     (run_matcher(&mut tests, match_type), disambiguate)
 }
 
 fn eval_condset<'c, Ck>(cond_set: &'c CondSet, checker: &Ck, current_count: u32) -> bool
+where
+    Ck: CondChecker,
+{
+    let c = &cond_set.compiled;
+    if !c.has_slow_conds {
+        if let Some((var_bits, type_bit)) = checker.fast_cond_state() {
+            let total = (c.has_type_cond as u32) + (c.var_cond_count as u32);
+            let type_hit = (c.has_type_cond && (c.type_mask & type_bit) != 0) as u32;
+            let var_hits = (c.var_mask[0] & var_bits[0]).count_ones()
+                + (c.var_mask[1] & var_bits[1]).count_ones()
+                + (c.var_mask[2] & var_bits[2]).count_ones()
+                + (c.var_mask[3] & var_bits[3]).count_ones();
+            let hits = type_hit + var_hits;
+            let fast_ans = match cond_set.match_type {
+                Match::All => hits == total,
+                Match::Any => hits > 0,
+                Match::None => hits == 0,
+                Match::Nand => hits < total,
+            };
+            debug_assert_eq!(fast_ans, eval_condset_slow(cond_set, checker, current_count));
+            return fast_ans;
+        }
+    }
+    eval_condset_slow(cond_set, checker, current_count)
+}
+
+fn eval_condset_slow<'c, Ck>(cond_set: &'c CondSet, checker: &Ck, current_count: u32) -> bool
 where
     Ck: CondChecker,
 {
@@ -574,6 +599,21 @@ impl<'a, 'c, O: OutputFormat, I: OutputFormat> CondChecker for CiteCondChecker<'
     fn features(&self) -> &Features {
         self.0.features()
     }
+    fn fast_cond_state(&self) -> Option<([u64; 4], u64)> {
+        let (mut vars, type_bit) = self.0.fast_cond_state()?;
+        let (w, m) = AnyVariable::Ordinary(csl::Variable::CitationLabel).bit_index();
+        if (vars[w] & m) != 0
+            && self
+                .0
+                .reference
+                .ordinary
+                .get(&csl::Variable::CitationLabel)
+                .map_or(true, |s| s.is_empty())
+        {
+            vars[w] &= !m;
+        }
+        Some((vars, type_bit))
+    }
 }
 
 /// Owning variant of [`CiteCondChecker`] for walkers whose `StyleWalker::get_checker`
@@ -640,6 +680,9 @@ impl<'c, O: OutputFormat, I: OutputFormat> CondChecker for OwnedCiteCondChecker<
     fn features(&self) -> &Features {
         self.0.features()
     }
+    fn fast_cond_state(&self) -> Option<([u64; 4], u64)> {
+        CiteCondChecker(&self.0).fast_cond_state()
+    }
 }
 
 pub trait CondChecker {
@@ -688,6 +731,9 @@ pub trait CondChecker {
     fn get_date(&self, dvar: DateVariable) -> Option<&DateOrRange>;
     fn position(&self) -> Option<Position>;
     fn features(&self) -> &Features;
+    fn fast_cond_state(&self) -> Option<([u64; 4], u64)> {
+        None
+    }
     fn has_year_only(&self, dvar: DateVariable) -> bool {
         self.get_date(dvar)
             .map(|dor| match dor {
@@ -1041,10 +1087,7 @@ mod phase3_choose_and_locale_tests {
         // Direct CondSet check: disabled `condition_date_parts` must evaluate to false, not vacuously true
         let mut conds = fnv::FnvHashSet::default();
         conds.insert(csl::Cond::HasYearOnly(csl::DateVariable::Issued));
-        let cond_set = csl::CondSet {
-            match_type: csl::Match::All,
-            conds,
-        };
+        let cond_set = csl::CondSet::new(csl::Match::All, conds);
         assert!(!super::eval_condset(
             &cond_set,
             &super::UselessCondChecker,

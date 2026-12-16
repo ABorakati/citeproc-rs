@@ -865,4 +865,173 @@ fn test_global_with_initials_three_same_surname_authors_no_rollback() {
     assert_eq!(out.as_str(), "A. Smith 2020; J. Smith 2021; J. Smith 2022");
 }
 
+#[test]
+fn test_compute_ref_first_edges_matches_dfa() {
+    use crate::disamb::compute_ref_first_edges;
 
+    let person = |family: &str, given: &str| {
+        citeproc_io::Name::Person(citeproc_io::PersonName {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    };
+
+    let mut r_single = Reference::empty("r_single".into(), CslType::Book);
+    r_single.ordinary.insert(Variable::Title, "Single Work".into());
+    r_single
+        .name
+        .insert(csl::NameVariable::Author, vec![person("Smith", "Jane")]);
+    r_single.date.insert(
+        csl::DateVariable::Issued,
+        citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2020, 0, 0)),
+    );
+
+    let mut r_multi = Reference::empty("r_multi".into(), CslType::ArticleJournal);
+    r_multi.ordinary.insert(Variable::Title, "Team Work".into());
+    r_multi.name.insert(
+        csl::NameVariable::Author,
+        vec![
+            person("Brown", "Alice"),
+            person("Green", "Bob"),
+            person("White", "Carol"),
+        ],
+    );
+    r_multi.date.insert(
+        csl::DateVariable::Issued,
+        citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2021, 0, 0)),
+    );
+
+    let mut r_authorless = Reference::empty("r_authorless".into(), CslType::Book);
+    r_authorless
+        .ordinary
+        .insert(Variable::Title, "Anonymous Report".into());
+    r_authorless.date.insert(
+        csl::DateVariable::Issued,
+        citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2019, 0, 0)),
+    );
+
+    let r_empty = Reference::empty("r_empty".into(), CslType::Book);
+
+    // 1. Standard author-date style
+    let author_date_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-year-suffix="true" disambiguate-add-givenname="true">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <names variable="author">
+          <name form="short" and="text" initialize-with=". "/>
+          <substitute><text variable="title"/></substitute>
+        </names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+</style>"#;
+
+    // 2. Multi-author style with et-al expansion and subsequent-min
+    let multi_author_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation disambiguate-add-names="true" disambiguate-add-givenname="true" givenname-disambiguation-rule="all-names" et-al-min="3" et-al-use-first="1" et-al-subsequent-min="2" et-al-subsequent-use-first="1">
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <names variable="author">
+          <name form="short" and="symbol" initialize-with=". "/>
+        </names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+</style>"#;
+
+    // 3. Authorless / fallback substitute style
+    let authorless_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation>
+    <layout delimiter="; ">
+      <names variable="author">
+        <name form="short"/>
+        <substitute>
+          <names variable="editor"/>
+          <text variable="title"/>
+        </substitute>
+      </names>
+      <date prefix=" " variable="issued"><date-part name="year"/></date>
+    </layout>
+  </citation>
+</style>"#;
+
+    // 4. Note / ibid style with position and locator branches
+    let note_ibid_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <citation disambiguate-add-names="true">
+    <layout delimiter="; " suffix=".">
+      <choose>
+        <if position="ibid-with-locator">
+          <text term="ibid"/>
+          <text prefix=", " variable="locator"/>
+        </if>
+        <else-if position="ibid">
+          <text term="ibid"/>
+        </else-if>
+        <else-if position="subsequent">
+          <names variable="author"><name form="short"/></names>
+          <text prefix=", " variable="locator"/>
+        </else-if>
+        <else>
+          <names variable="author"><name/></names>
+          <text prefix=", " variable="title"/>
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>"#;
+
+    // 5. Formatted-prefix style (prefix + font-style + empty leading group)
+    let formatted_prefix_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <macro name="lead">
+    <group prefix="[" suffix="]" font-style="italic">
+      <names variable="author">
+        <name form="short"/>
+      </names>
+    </group>
+  </macro>
+  <citation>
+    <layout delimiter="; ">
+      <text macro="lead"/>
+      <text variable="title" prefix=" " font-style="italic"/>
+      <date variable="issued" prefix=" (" suffix=")"><date-part name="year"/></date>
+    </layout>
+  </citation>
+</style>"#;
+
+    let styles = [
+        ("author_date", author_date_csl),
+        ("multi_author", multi_author_csl),
+        ("authorless", authorless_csl),
+        ("note_ibid", note_ibid_csl),
+        ("formatted_prefix", formatted_prefix_csl),
+    ];
+    let refs = [
+        ("single", &r_single),
+        ("multi", &r_multi),
+        ("authorless", &r_authorless),
+        ("empty", &r_empty),
+    ];
+
+    for (style_name, xml) in styles {
+        let mut db = MockProcessor::new();
+        db.set_style_text(xml);
+        for (ref_name, refr) in refs {
+            let expected = create_dfa::<Markup>(&db, refr).first_edges();
+            let actual = compute_ref_first_edges(&db, refr);
+            assert_eq!(
+                actual, expected,
+                "first_edges mismatch for style={}, ref={}",
+                style_name, ref_name
+            );
+        }
+    }
+}

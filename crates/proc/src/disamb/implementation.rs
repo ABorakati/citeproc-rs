@@ -33,20 +33,28 @@ fn ref_sequence_with_stack<'c>(
 ) -> (RefIR, GroupVars) {
     let mut contents = Vec::with_capacity(els.len());
     let mut overall_gv = GroupVars::new();
+    let explicit_ys = ctx.uses_explicit_year_suffix.unwrap_or(true);
 
     let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
     for el in els {
         let (ch_ir, ch_gv) = el.ref_ir(db, ctx, state, child_stack);
         // keep this in sync with helpers::ref_sequence and helpers::sequence
+        let mut break_first_edge = false;
         let rendered = match &ch_ir {
             RefIR::Edge(None) if !ch_gv.is_unresolved() => false,
             _ => {
+                if ctx.first_edge_only
+                    && !implicit_conditional
+                    && !super::ref_ir_can_be_empty(ctx.format, &ch_ir, None, explicit_ys)
+                {
+                    break_first_edge = true;
+                }
                 contents.push(ch_ir);
                 true
             }
         };
         overall_gv = overall_gv.neighbour(ch_gv);
-        if rendered && stop_after_first {
+        if break_first_edge || (rendered && stop_after_first) {
             break;
         }
     }

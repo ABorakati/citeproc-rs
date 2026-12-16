@@ -169,6 +169,144 @@ impl LocaleCollator {
     pub fn sort_strs<S: AsRef<str>>(&self, slice: &mut [S]) {
         slice.sort_by(|a, b| self.compare(a.as_ref(), b.as_ref()));
     }
+
+    /// Build a precomputed [`CollationSortKey`] for `s` using this collator.
+    #[inline]
+    pub fn sort_key(&self, s: &str) -> CollationSortKey {
+        CollationSortKey::new(self, s)
+    }
+}
+
+std::thread_local! {
+    static SORT_KEY_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+}
+
+#[derive(Clone)]
+enum KeyBytes {
+    Inline { len: u8, buf: [u8; 32] },
+    Heap(Box<[u8]>),
+}
+
+impl KeyBytes {
+    #[inline]
+    fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= 32 {
+            let mut buf = [0u8; 32];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(bytes.into())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..(*len as usize)],
+            Self::Heap(boxed) => boxed,
+        }
+    }
+}
+
+impl std::fmt::Debug for KeyBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl PartialEq for KeyBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for KeyBytes {}
+
+impl PartialOrd for KeyBytes {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeyBytes {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl std::hash::Hash for KeyBytes {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+/// Precomputed UCA collation sort key with an inline 8-byte big-endian prefix
+/// for fast comparison.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CollationSortKey {
+    prefix_u64: u64,
+    bytes: KeyBytes,
+}
+
+impl CollationSortKey {
+    /// Compute a [`CollationSortKey`] for `s` using `collator`.
+    pub fn new(collator: &LocaleCollator, s: &str) -> Self {
+        SORT_KEY_SCRATCH.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                buf.clear();
+                let _ = collator.inner.write_sort_key_to(s, &mut *buf);
+                Self::from_raw_bytes(&buf)
+            } else {
+                let mut buf = Vec::new();
+                let _ = collator.inner.write_sort_key_to(s, &mut buf);
+                Self::from_raw_bytes(&buf)
+            }
+        })
+    }
+
+    fn from_raw_bytes(raw: &[u8]) -> Self {
+        let mut prefix_bytes = [0u8; 8];
+        let prefix_len = raw.len().min(8);
+        prefix_bytes[..prefix_len].copy_from_slice(&raw[..prefix_len]);
+        Self {
+            prefix_u64: u64::from_be_bytes(prefix_bytes),
+            bytes: KeyBytes::from_slice(raw),
+        }
+    }
+
+    #[inline]
+    pub fn prefix_u64(&self) -> u64 {
+        self.prefix_u64
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.as_slice().is_empty()
+    }
+}
+
+impl AsRef<[u8]> for CollationSortKey {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
 }
 
 fn to_icu_options(options: CollationOptions) -> CollatorOptions {
@@ -437,4 +575,95 @@ mod tests {
         let primary = LocaleCollator::with_options("en-US", CollationOptions::citeproc_js());
         assert!(!Arc::ptr_eq(&a.inner, &primary.inner));
     }
+
+    #[test]
+    fn sort_key_matches_compare_across_locales_and_lengths() {
+        let cases: &[(&str, CollationOptions, &[&str])] = &[
+            (
+                "en-US",
+                CollationOptions::default(),
+                &[
+                    "",
+                    " ",
+                    "2",
+                    "10",
+                    "Aaa",
+                    "Aalto",
+                    "ABC",
+                    "Álvarez",
+                    "apple",
+                    "Apple",
+                    "item 2",
+                    "item 10",
+                    "Simple title, here A",
+                    "“Simple title here B”",
+                    "Simple “title” here C",
+                    "A very long title that definitely overflows the thirty-two byte inline buffer A",
+                    "A very long title that definitely overflows the thirty-two byte inline buffer B",
+                ],
+            ),
+            (
+                "en-US",
+                CollationOptions::citeproc_js(),
+                &["resume", "résumé", "[alpha]", "alpha", "item 2", "item 10"],
+            ),
+            ("sv-SE", CollationOptions::default(), &["a", "z", "å", "ä", "ö"]),
+            (
+                "es-ES",
+                CollationOptions::default(),
+                &["cana", "canto", "caña", "caos", "nino", "niño", "nube"],
+            ),
+            (
+                "fr-CA",
+                CollationOptions::default(),
+                &["cote", "côte", "coté", "côté"],
+            ),
+            (
+                "de-DE-u-co-phonebk",
+                CollationOptions::default(),
+                &["Adler", "Ähren", "Ahorn"],
+            ),
+        ];
+
+        for &(locale, opts, inputs) in cases {
+            let c = LocaleCollator::with_options(locale, opts);
+            let keys: Vec<CollationSortKey> = inputs.iter().map(|s| c.sort_key(s)).collect();
+            for (i, s) in inputs.iter().enumerate() {
+                let via_new = CollationSortKey::new(&c, s);
+                assert_eq!(keys[i], via_new);
+                assert_eq!(keys[i].len(), keys[i].as_bytes().len());
+                assert_eq!(keys[i].is_empty(), keys[i].as_bytes().is_empty());
+                assert_eq!(keys[i].as_ref(), keys[i].as_bytes());
+                let mut prefix = [0u8; 8];
+                let n = keys[i].as_bytes().len().min(8);
+                prefix[..n].copy_from_slice(&keys[i].as_bytes()[..n]);
+                assert_eq!(keys[i].prefix_u64(), u64::from_be_bytes(prefix));
+            }
+            for i in 0..inputs.len() {
+                for j in 0..inputs.len() {
+                    assert_eq!(
+                        keys[i].cmp(&keys[j]),
+                        c.compare(inputs[i], inputs[j]),
+                        "locale={locale} {:?} vs {:?}",
+                        inputs[i],
+                        inputs[j]
+                    );
+                    assert_eq!(
+                        keys[i] == keys[j],
+                        c.compare(inputs[i], inputs[j]) == Ordering::Equal
+                    );
+                }
+            }
+        }
+
+        // Verify KeyBytes comparison even with embedded 0x00 bytes and prefixes.
+        let k_short = CollationSortKey::from_raw_bytes(&[0x27]);
+        let k_zero = CollationSortKey::from_raw_bytes(&[0x27, 0x00]);
+        let k_zeros_long = CollationSortKey::from_raw_bytes(&[0x27, 0, 0, 0, 0, 0, 0, 0, 0x05]);
+        let k_next = CollationSortKey::from_raw_bytes(&[0x27, 0x01]);
+        assert!(k_short < k_zero);
+        assert!(k_zero < k_zeros_long);
+        assert!(k_zeros_long < k_next);
+    }
 }
+
