@@ -392,8 +392,7 @@ impl FromNode for Rights {
     const CHILD_DESC: &'static str = "rights";
 }
 
-#[derive(AsRefStr, EnumString, EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab-case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum CitationFormat {
@@ -403,20 +402,84 @@ pub enum CitationFormat {
     Label,
     Note,
 }
+
+impl CitationFormat {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            CitationFormat::AuthorDate => "author-date",
+            CitationFormat::Author => "author",
+            CitationFormat::Numeric => "numeric",
+            CitationFormat::Label => "label",
+            CitationFormat::Note => "note",
+        }
+    }
+}
+
+impl AsRef<str> for CitationFormat {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for CitationFormat {
+    type Err = crate::attr::EnumParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "author-date" => Ok(CitationFormat::AuthorDate),
+            "author" => Ok(CitationFormat::Author),
+            "numeric" => Ok(CitationFormat::Numeric),
+            "label" => Ok(CitationFormat::Label),
+            "note" => Ok(CitationFormat::Note),
+            _ => Err(crate::attr::EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl crate::attr::EnumProperty for CitationFormat {}
 impl EnumGetAttribute for CitationFormat {}
 
-#[derive(AsRefStr, EnumString, EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab-case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Rel {
-    #[strum(serialize = "self")]
     #[cfg_attr(feature = "serde", serde(rename = "self"))]
     RelSelf,
     Documentation,
     /// Not allowed in dependent styles
     Template,
 }
+
+impl Rel {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Rel::RelSelf => "self",
+            Rel::Documentation => "documentation",
+            Rel::Template => "template",
+        }
+    }
+}
+
+impl AsRef<str> for Rel {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for Rel {
+    type Err = crate::attr::EnumParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "self" => Ok(Rel::RelSelf),
+            "documentation" => Ok(Rel::Documentation),
+            "template" => Ok(Rel::Template),
+            _ => Err(crate::attr::EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl crate::attr::EnumProperty for Rel {}
 impl EnumGetAttribute for Rel {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

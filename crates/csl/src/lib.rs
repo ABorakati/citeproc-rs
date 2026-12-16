@@ -11,8 +11,6 @@ pub mod atom;
 pub use atom::Atom;
 
 #[macro_use]
-extern crate strum_macros;
-#[macro_use]
 extern crate log;
 
 use std::sync::Arc;

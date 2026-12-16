@@ -115,16 +115,9 @@ pub trait EnumGetAttribute: FromStr + EnumProperty {}
 impl<T: EnumGetAttribute> GetAttribute for T {
     fn get_attr(s: &str, features: &Features) -> Result<Self, UnknownAttributeValue> {
         match T::from_str(s) {
-            Ok(a) => {
-                if let Some(csv) = a.get_str("feature") {
-                    for feat in csv.split(',') {
-                        if !features.str_enabled(feat) {
-                            return Err(UnknownAttributeValue::new(s));
-                        }
-                    }
-                }
-                Ok(a)
-            }
+            Ok(a) => features
+                .filter_arg(a)
+                .ok_or_else(|| UnknownAttributeValue::new(s)),
             Err(_) => Err(UnknownAttributeValue::new(s)),
         }
     }
@@ -306,8 +299,3 @@ pub(crate) fn attribute_array<T: GetAttribute>(
         None => Ok(vec![]),
     }
 }
-
-// Temporary bridge impls for enums owned by Subagent 1 so `csl` compiles standalone.
-impl EnumProperty for crate::version::CslVariant {}
-impl EnumProperty for crate::style::info::CitationFormat {}
-impl EnumProperty for crate::style::info::Rel {}

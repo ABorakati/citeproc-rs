@@ -141,7 +141,7 @@ impl fmt::Display for InvalidCsl {
 
 impl std::error::Error for InvalidCsl {}
 
-#[derive(Debug, AsRefStr)]
+#[derive(Debug)]
 pub enum NeedVarType {
     Any,
     TextVariable,
@@ -155,6 +155,23 @@ pub enum NeedVarType {
     CondIsPlural,
     // in <name variable="">
     Name,
+}
+
+impl AsRef<str> for NeedVarType {
+    fn as_ref(&self) -> &str {
+        match self {
+            NeedVarType::Any => "Any",
+            NeedVarType::TextVariable => "TextVariable",
+            NeedVarType::NumberVariable => "NumberVariable",
+            NeedVarType::Date => "Date",
+            NeedVarType::CondDate => "CondDate",
+            NeedVarType::CondType => "CondType",
+            NeedVarType::CondPosition => "CondPosition",
+            NeedVarType::CondLocator => "CondLocator",
+            NeedVarType::CondIsPlural => "CondIsPlural",
+            NeedVarType::Name => "Name",
+        }
+    }
 }
 
 // TODO: create a trait for producing hints

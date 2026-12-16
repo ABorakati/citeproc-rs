@@ -4,11 +4,10 @@
 //
 // Copyright © 2018 Corporation for Digital Scholarship
 
-use crate::attr::EnumGetAttribute;
+use crate::attr::{EnumGetAttribute, EnumParseError, EnumProperty};
 use crate::Atom;
 use std::cmp::Ordering;
 use std::str::FromStr;
-use strum::EnumProperty;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Version {
@@ -654,14 +653,40 @@ impl CslVersionReq {
     }
 }
 
-#[derive(AsRefStr, EnumString, EnumProperty, Debug, PartialEq, Eq, Copy, Clone)]
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum CslVariant {
-    // these strums are for reading from the <style> element
-    #[strum(serialize = "csl", serialize = "CSL")]
     Csl,
-    #[strum(serialize = "csl-m", serialize = "CSL-M")]
     CslM,
 }
+
+impl CslVariant {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            CslVariant::Csl => "CSL",
+            CslVariant::CslM => "CSL-M",
+        }
+    }
+}
+
+impl AsRef<str> for CslVariant {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for CslVariant {
+    type Err = EnumParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "csl" | "CSL" => Ok(CslVariant::Csl),
+            "csl-m" | "CSL-M" => Ok(CslVariant::CslM),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for CslVariant {}
 impl EnumGetAttribute for CslVariant {}
 
 impl Default for CslVariant {
