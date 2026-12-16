@@ -13,9 +13,6 @@ use csl::{Atom, Locale, QuoteTerm, SimpleTermSelector};
 #[cfg(feature = "markup")]
 pub mod markup;
 
-// #[cfg(feature = "pandoc")]
-// pub mod pandoc;
-
 pub mod links;
 pub mod micro_html;
 mod flip_flopper;

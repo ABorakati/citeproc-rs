@@ -241,8 +241,8 @@ fn session_example(style_xml: String) -> Result<(), citeproc::ZincError> {
 | `citeproc-proc` | `crates/proc` | Core CSL evaluation, 4-stage flat-slot concurrent & incremental memoization engine (`IrStore`), O(1) `citation-number` & pre-tokenized `NaturalCmp` sorting, collapsing, move-flattened bibliography IR, and zero-alloc `tree_first_edge` + `FirstEdges`-gated bounded DFA / CSR NFA disambiguation |
 | `citeproc-parity` | `crates/parity` | JSONL parity CLI runner comparing `citeproc-rs` against `citeproc-js` |
 
-Upstream crates not part of the active workspace (`crates/wasm`, `crates/cli`, `crates/tools`,
-`crates/pandoc-types`) remain in the repository for reference.
+Upstream crates not part of the active workspace (`crates/wasm`, `crates/tools`) remain in the
+repository for reference.
 
 ## Building, testing, and parity checks
 
