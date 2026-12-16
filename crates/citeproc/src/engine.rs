@@ -283,18 +283,49 @@ pub(crate) fn parse_lang_lenient(lang: &str) -> Result<Lang, EngineError> {
 // Engine Types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum EngineError {
-    #[error("CSL style parse error: {0}")]
-    StyleParse(#[from] StyleError),
-    #[error("invalid locale tag: {0}")]
+    StyleParse(StyleError),
     InvalidLocale(String),
-    #[error("cluster reordering error: {0}")]
-    Reordering(#[from] ReorderingError),
-    #[error("non-existent cluster: {0}")]
+    Reordering(ReorderingError),
     NonExistentCluster(String),
-    #[error("invalid input: {0}")]
     InvalidInput(String),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::StyleParse(e) => write!(f, "CSL style parse error: {}", e),
+            EngineError::InvalidLocale(s) => write!(f, "invalid locale tag: {}", s),
+            EngineError::Reordering(e) => write!(f, "cluster reordering error: {}", e),
+            EngineError::NonExistentCluster(s) => write!(f, "non-existent cluster: {}", s),
+            EngineError::InvalidInput(s) => write!(f, "invalid input: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EngineError::StyleParse(e) => Some(e),
+            EngineError::Reordering(e) => Some(e),
+            EngineError::InvalidLocale(_)
+            | EngineError::NonExistentCluster(_)
+            | EngineError::InvalidInput(_) => None,
+        }
+    }
+}
+
+impl From<StyleError> for EngineError {
+    fn from(e: StyleError) -> Self {
+        EngineError::StyleParse(e)
+    }
+}
+
+impl From<ReorderingError> for EngineError {
+    fn from(e: ReorderingError) -> Self {
+        EngineError::Reordering(e)
+    }
 }
 
 /// Output format supported by [`Engine`], matching `citeproc-js` (`html`, `text`/`plain`, `rtf`).

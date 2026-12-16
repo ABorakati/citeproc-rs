@@ -256,8 +256,8 @@ impl DateOrRange {
 impl FromStr for DateOrRange {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let nom_res = range(s.as_bytes()).ok();
-        if let Some((left_overs, parsed)) = nom_res.as_ref() {
+        let iso_res = range(s.as_bytes());
+        if let Some((left_overs, parsed)) = iso_res.as_ref() {
             if left_overs.is_empty() {
                 return Ok(parsed.clone());
             }
@@ -273,7 +273,7 @@ impl FromStr for DateOrRange {
 
         match citeproc_parse::date::parse_raw_date(s) {
             citeproc_parse::ParsedDate::Literal { .. } => {
-                if let Some((_left_overs, parsed)) = nom_res {
+                if let Some((_left_overs, parsed)) = iso_res {
                     Ok(parsed)
                 } else {
                     Err(())
@@ -321,6 +321,28 @@ fn test_date_parsing() {
         DateOrRange::from_str("1998-12-34"),
         Ok(DateOrRange::new(1998, 12, 0))
     );
+    // invalid 00 month/day and out-of-range days/months
+    assert_eq!(
+        DateOrRange::from_str("1998-00-01"),
+        Ok(DateOrRange::new(1998, 0, 0))
+    );
+    assert_eq!(
+        DateOrRange::from_str("1998-01-00"),
+        Ok(DateOrRange::new(1998, 1, 0))
+    );
+    assert_eq!(
+        DateOrRange::from_str("1998-01-31"),
+        Ok(DateOrRange::new(1998, 1, 31))
+    );
+    assert_eq!(
+        DateOrRange::from_str("1998-01-32"),
+        Ok(DateOrRange::new(1998, 1, 0))
+    );
+    assert_eq!(
+        DateOrRange::from_str("1998-18"),
+        Ok(DateOrRange::new(1998, 0, 0))
+    );
+    assert_eq!(DateOrRange::from_str(""), Err(()));
 }
 
 #[cfg(test)]
@@ -471,8 +493,7 @@ fn test_various_invalid_dates_month_normalization() {
     assert_eq!(Date::from_parts(&[1965, 24, 0]), Some(Date::new(1965, 16, 0)));
 }
 
-// substantial portions of the following copied from
-// and updated to nom v4
+// substantial portions of the following originally adapted from
 // https://github.com/badboy/iso8601/blob/master/src/parsers.rs
 /*
 Copyright (c) 2015 Jan-Erik Rediger, Hendrik Sollich
@@ -497,149 +518,81 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 
-use nom::{
-    branch::alt,
-    bytes::complete::{tag, take_while_m_n},
-    character::is_digit,
-    combinator::opt,
-    sequence::preceded,
-    IResult,
-};
+use std::str::FromStr;
 
-use std::str::{from_utf8_unchecked, FromStr};
-
-fn to_string(s: &[u8]) -> &str {
-    unsafe { from_utf8_unchecked(s) }
-}
-fn to_i32(s: &str) -> i32 {
-    FromStr::from_str(s).unwrap()
-}
-fn to_u32(s: &str) -> u32 {
-    FromStr::from_str(s).unwrap()
-}
-
-fn buf_to_u32(s: &[u8]) -> u32 {
-    to_u32(to_string(s))
-}
-fn buf_to_i32(s: &[u8]) -> i32 {
-    to_i32(to_string(s))
-}
-
-fn take_4_digits(inp: &[u8]) -> IResult<&[u8], &[u8]> {
-    take_while_m_n(4, 4, is_digit)(inp)
-}
-
-fn year_prefix(inp: &[u8]) -> IResult<&[u8], &[u8]> {
-    alt((tag("+"), tag("-")))(inp)
-}
-
-fn year(inp: &[u8]) -> IResult<&[u8], i32> {
-    let (rem1, pref) = opt(year_prefix)(inp)?;
-    let (rem2, y) = take_4_digits(rem1)?;
-    Ok((
-        rem2,
-        match pref {
-            Some(b"-") => -buf_to_i32(y),
-            _ => buf_to_i32(y),
-        },
-    ))
-}
-
-fn char_between<'a>(min: char, max: char) -> impl Fn(&'a [u8]) -> IResult<&'a [u8], &'a [u8]> {
-    take_while_m_n(1, 1, move |c: u8| c >= (min as u8) && c <= (max as u8))
+fn year(inp: &[u8]) -> Option<(&[u8], i32)> {
+    let (neg, rest) = match inp.first() {
+        Some(b'-') => (true, &inp[1..]),
+        Some(b'+') => (false, &inp[1..]),
+        _ => (false, inp),
+    };
+    if rest.len() < 4
+        || !rest[0].is_ascii_digit()
+        || !rest[1].is_ascii_digit()
+        || !rest[2].is_ascii_digit()
+        || !rest[3].is_ascii_digit()
+    {
+        return None;
+    }
+    let y = ((rest[0] - b'0') as i32) * 1000
+        + ((rest[1] - b'0') as i32) * 100
+        + ((rest[2] - b'0') as i32) * 10
+        + ((rest[3] - b'0') as i32);
+    Some((&rest[4..], if neg { -y } else { y }))
 }
 
 // DD
-fn day_zero(inp: &[u8]) -> IResult<&[u8], u32> {
-    let (rem, dig) = preceded(tag("0"), char_between('1', '9'))(inp)?;
-    Ok((rem, buf_to_u32(dig)))
-}
-
-fn day_one(inp: &[u8]) -> IResult<&[u8], u32> {
-    let (rem, dig) = preceded(tag("1"), char_between('0', '9'))(inp)?;
-    Ok((rem, 10 + buf_to_u32(dig)))
-}
-
-fn day_two(inp: &[u8]) -> IResult<&[u8], u32> {
-    let (rem, dig) = preceded(tag("2"), char_between('0', '9'))(inp)?;
-    Ok((rem, 20 + buf_to_u32(dig)))
-}
-
-fn day_three(inp: &[u8]) -> IResult<&[u8], u32> {
-    let (rem, dig) = preceded(tag("3"), char_between('0', '1'))(inp)?;
-    Ok((rem, 30 + buf_to_u32(dig)))
-}
-
-fn day(inp: &[u8]) -> IResult<&[u8], u32> {
-    alt((day_zero, day_one, day_two, day_three))(inp)
+fn day(inp: &[u8]) -> Option<(&[u8], u32)> {
+    if inp.len() < 2 {
+        return None;
+    }
+    let d = match (inp[0], inp[1]) {
+        (b'0', b'1'..=b'9') => (inp[1] - b'0') as u32,
+        (b'1', b'0'..=b'9') => 10 + (inp[1] - b'0') as u32,
+        (b'2', b'0'..=b'9') => 20 + (inp[1] - b'0') as u32,
+        (b'3', b'0'..=b'1') => 30 + (inp[1] - b'0') as u32,
+        _ => return None,
+    };
+    Some((&inp[2..], d))
 }
 
 // MM
-fn lower_month(inp: &[u8]) -> IResult<&[u8], u32> {
-    let (rem, dig) = preceded(tag("0"), char_between('1', '9'))(inp)?;
-    Ok((rem, buf_to_u32(dig)))
+fn month(inp: &[u8]) -> Option<(&[u8], u32)> {
+    if inp.len() < 2 {
+        return None;
+    }
+    let m = match (inp[0], inp[1]) {
+        (b'0', b'1'..=b'9') => (inp[1] - b'0') as u32,
+        (b'1', b'0'..=b'2') => 10 + (inp[1] - b'0') as u32,
+        _ => return None,
+    };
+    Some((&inp[2..], m))
 }
 
-fn upper_month(inp: &[u8]) -> IResult<&[u8], u32> {
-    let (rem, dig) = preceded(tag("1"), char_between('0', '2'))(inp)?;
-    Ok((rem, 10 + buf_to_u32(dig)))
-}
-
-fn month(inp: &[u8]) -> IResult<&[u8], u32> {
-    alt((lower_month, upper_month))(inp)
-}
-
-// Custom stuff built on top of that:
-
-fn and_day(inp: &[u8]) -> IResult<&[u8], u32> {
-    let (rem, _) = tag("-")(inp)?;
-    Ok(day(rem)?)
-}
-
-enum MonthDay {
-    Month(u32),
-    MonthDay(u32, u32),
-}
-
-fn month_day(inp: &[u8]) -> IResult<&[u8], MonthDay> {
-    let (rem1, _) = tag("-")(inp)?;
+fn month_day(inp: &[u8]) -> Option<(&[u8], u32, u32)> {
+    let rem1 = inp.strip_prefix(b"-")?;
     let (rem2, m) = month(rem1)?;
-    let (rem3, ad) = opt(and_day)(rem2)?;
-    Ok((
-        rem3,
-        match ad {
-            Some(d) => MonthDay::MonthDay(m, d),
-            None => MonthDay::Month(m),
-        },
-    ))
+    if let Some((rem3, d)) = rem2.strip_prefix(b"-").and_then(day) {
+        Some((rem3, m, d))
+    } else {
+        Some((rem2, m, 0))
+    }
 }
 
-fn ymd_date(inp: &[u8]) -> IResult<&[u8], Date> {
+fn ymd_date(inp: &[u8]) -> Option<(&[u8], Date)> {
     let (rem1, y) = year(inp)?;
-    let (rem2, md) = opt(month_day)(rem1)?;
-    Ok((
-        rem2,
-        match md {
-            None => Date::new(y, 0, 0),
-            Some(MonthDay::MonthDay(m, d)) => Date::new(y, m, d),
-            Some(MonthDay::Month(m)) => Date::new(y, m, 0),
-        },
-    ))
+    if let Some((rem2, m, d)) = month_day(rem1) {
+        Some((rem2, Date::new(y, m, d)))
+    } else {
+        Some((rem1, Date::new(y, 0, 0)))
+    }
 }
 
-fn and_ymd(inp: &[u8]) -> IResult<&[u8], Date> {
-    let (rem1, _) = tag("/")(inp)?;
-    Ok(ymd_date(rem1)?)
-}
-
-fn range(inp: &[u8]) -> IResult<&[u8], DateOrRange> {
+fn range(inp: &[u8]) -> Option<(&[u8], DateOrRange)> {
     let (rem1, d1) = ymd_date(inp)?;
-    let (rem2, d2o) = opt(and_ymd)(rem1)?;
-    Ok((
-        rem2,
-        match d2o {
-            None => DateOrRange::Single(d1),
-            Some(d2) => DateOrRange::Range(d1, d2),
-        },
-    ))
+    if let Some((rem2, d2)) = rem1.strip_prefix(b"/").and_then(ymd_date) {
+        Some((rem2, DateOrRange::Range(d1, d2)))
+    } else {
+        Some((rem1, DateOrRange::Single(d1)))
+    }
 }

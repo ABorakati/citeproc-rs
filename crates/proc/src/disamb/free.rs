@@ -11,82 +11,244 @@ use csl::{Cond, Position};
 use csl::{CondSet, Match};
 use csl::FnvHashSet;
 
-bitflags::bitflags! {
-    /// A convenient enum of the only conds that can actually change between cites
-    pub struct FreeCond: u64 {
-        const YEAR_SUFFIX        = 1;
-        const YEAR_SUFFIX_FALSE   = 1 << 1;
+/// A convenient enum of the only conds that can actually change between cites
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct FreeCond(u64);
 
-        const FIRST             = 1 << 2;
-        const FIRST_FALSE        = 1 << 3;
-        const IBID              = 1 << 4;
-        const IBID_FALSE         = 1 << 5;
-        const NEAR_NOTE          = 1 << 6;
-        const NEAR_NOTE_FALSE     = 1 << 7;
-        const FAR_NOTE           = 1 << 8;
-        const FAR_NOTE_FALSE      = 1 << 9;
-        const IBID_WITH_LOCATOR      = 1 << 10;
-        const IBID_WITH_LOCATOR_FALSE = 1 << 11;
-        const SUBSEQUENT        = 1 << 12; // Cool: FRNN = SUBSEQUENT.
-        const SUBSEQUENT_FALSE   = 1 << 13;
+impl FreeCond {
+    pub const YEAR_SUFFIX: Self = Self(1);
+    pub const YEAR_SUFFIX_FALSE: Self = Self(1 << 1);
 
-        const LOCATOR           = 1 << 14;
-        const LOCATOR_FALSE      = 1 << 15;
+    pub const FIRST: Self = Self(1 << 2);
+    pub const FIRST_FALSE: Self = Self(1 << 3);
+    pub const IBID: Self = Self(1 << 4);
+    pub const IBID_FALSE: Self = Self(1 << 5);
+    pub const NEAR_NOTE: Self = Self(1 << 6);
+    pub const NEAR_NOTE_FALSE: Self = Self(1 << 7);
+    pub const FAR_NOTE: Self = Self(1 << 8);
+    pub const FAR_NOTE_FALSE: Self = Self(1 << 9);
+    pub const IBID_WITH_LOCATOR: Self = Self(1 << 10);
+    pub const IBID_WITH_LOCATOR_FALSE: Self = Self(1 << 11);
+    pub const SUBSEQUENT: Self = Self(1 << 12); // Cool: FRNN = SUBSEQUENT.
+    pub const SUBSEQUENT_FALSE: Self = Self(1 << 13);
 
-        const LT_BOOK               = 1 << 16;
-        const LT_BOOK_FALSE         = 1 << 17;
-        const LT_CHAPTER        = 1 << 18;
-        const LT_CHAPTER_FALSE  = 1 << 19;
-        const LT_COLUMN     = 1 << 20;
-        const LT_COLUMN_FALSE = 1 << 21;
-        const LT_FIGURE     = 1 << 22;
-        const LT_FIGURE_FALSE = 1 << 23;
-        const LT_FOLIO  = 1 << 24;
-        const LT_FOLIO_FALSE = 1 << 25;
-        const LT_ISSUE  = 1 << 26;
-        const LT_ISSUE_FALSE = 1 << 27;
-        const LT_LINE   = 1 << 28;
-        const LT_LINE_FALSE = 1 << 29;
-        const LT_NOTE   = 1 << 30;
-        const LT_NOTE_FALSE = 1 << 31;
-        const LT_OPUS   = 1 << 32;
-        const LT_OPUS_FALSE = 1 << 33;
-        const LT_PAGE   = 1 << 34;
-        const LT_PAGE_FALSE = 1 << 35;
-        const LT_PARAGRAPH  = 1 << 36;
-        const LT_PARAGRAPH_FALSE = 1 << 37;
-        const LT_PART   = 1 << 38;
-        const LT_PART_FALSE = 1 << 39;
-        const LT_SECTION     = 1 << 40;
-        const LT_SECTION_FALSE = 1 << 41;
-        const LT_SUBVERBO   = 1 << 42;
-        const LT_SUBVERBO_FALSE = 1 << 43;
-        const LT_VERSE  = 1 << 44;
-        const LT_VERSE_FALSE = 1 << 45;
-        const LT_VOLUME     = 1 << 46;
-        const LT_VOLUME_FALSE = 1 << 47;
+    pub const LOCATOR: Self = Self(1 << 14);
+    pub const LOCATOR_FALSE: Self = Self(1 << 15);
 
-        const DISAMBIGUATE = 1 << 48;
-        const DISAMBIGUATE_FALSE = 1 << 49;
+    pub const LT_BOOK: Self = Self(1 << 16);
+    pub const LT_BOOK_FALSE: Self = Self(1 << 17);
+    pub const LT_CHAPTER: Self = Self(1 << 18);
+    pub const LT_CHAPTER_FALSE: Self = Self(1 << 19);
+    pub const LT_COLUMN: Self = Self(1 << 20);
+    pub const LT_COLUMN_FALSE: Self = Self(1 << 21);
+    pub const LT_FIGURE: Self = Self(1 << 22);
+    pub const LT_FIGURE_FALSE: Self = Self(1 << 23);
+    pub const LT_FOLIO: Self = Self(1 << 24);
+    pub const LT_FOLIO_FALSE: Self = Self(1 << 25);
+    pub const LT_ISSUE: Self = Self(1 << 26);
+    pub const LT_ISSUE_FALSE: Self = Self(1 << 27);
+    pub const LT_LINE: Self = Self(1 << 28);
+    pub const LT_LINE_FALSE: Self = Self(1 << 29);
+    pub const LT_NOTE: Self = Self(1 << 30);
+    pub const LT_NOTE_FALSE: Self = Self(1 << 31);
+    pub const LT_OPUS: Self = Self(1 << 32);
+    pub const LT_OPUS_FALSE: Self = Self(1 << 33);
+    pub const LT_PAGE: Self = Self(1 << 34);
+    pub const LT_PAGE_FALSE: Self = Self(1 << 35);
+    pub const LT_PARAGRAPH: Self = Self(1 << 36);
+    pub const LT_PARAGRAPH_FALSE: Self = Self(1 << 37);
+    pub const LT_PART: Self = Self(1 << 38);
+    pub const LT_PART_FALSE: Self = Self(1 << 39);
+    pub const LT_SECTION: Self = Self(1 << 40);
+    pub const LT_SECTION_FALSE: Self = Self(1 << 41);
+    pub const LT_SUBVERBO: Self = Self(1 << 42);
+    pub const LT_SUBVERBO_FALSE: Self = Self(1 << 43);
+    pub const LT_VERSE: Self = Self(1 << 44);
+    pub const LT_VERSE_FALSE: Self = Self(1 << 45);
+    pub const LT_VOLUME: Self = Self(1 << 46);
+    pub const LT_VOLUME_FALSE: Self = Self(1 << 47);
 
-        // TODO(CSL-M): enable these
+    pub const DISAMBIGUATE: Self = Self(1 << 48);
+    pub const DISAMBIGUATE_FALSE: Self = Self(1 << 49);
 
-        // const LT_ARTICLE    = 1 << 48;
-        // const LT_ARTICLE_FALSE1 << 49;
-        // const LT_SUBPARAGRAPH   = 1 << 50;
-        // const LT_SUBPARAGRAPH_FALSE << 51;
-        // const LT_RULE   = 1 << 52;
-        // const LT_RULE_FALSE << 53;
-        // const LT_SUBSECTION     = 1 << 54;
-        // const LT_SUBSECTION_FALSE 1 << 55;
-        // const LT_SCHEDULE   = 1 << 56;
-        // const LT_SCHEDULE_FALSE << 57;
-        // const LT_TITLE  = 1 << 58;
-        // const LT_TITLE_FALSE<< 59;
-        // const LT_SUPPLEMENT     = 1 << 60;
-        // const LT_SUPPLEMENT_FALSE 1 << 61;
+    // TODO(CSL-M): enable these
 
-        // No disambiguate, because you can't use this to do any more disambiguation, so unhelpful.
+    // pub const LT_ARTICLE: Self = Self(1 << 48);
+    // pub const LT_ARTICLE_FALSE: Self = Self(1 << 49);
+    // pub const LT_SUBPARAGRAPH: Self = Self(1 << 50);
+    // pub const LT_SUBPARAGRAPH_FALSE: Self = Self(1 << 51);
+    // pub const LT_RULE: Self = Self(1 << 52);
+    // pub const LT_RULE_FALSE: Self = Self(1 << 53);
+    // pub const LT_SUBSECTION: Self = Self(1 << 54);
+    // pub const LT_SUBSECTION_FALSE: Self = Self(1 << 55);
+    // pub const LT_SCHEDULE: Self = Self(1 << 56);
+    // pub const LT_SCHEDULE_FALSE: Self = Self(1 << 57);
+    // pub const LT_TITLE: Self = Self(1 << 58);
+    // pub const LT_TITLE_FALSE: Self = Self(1 << 59);
+    // pub const LT_SUPPLEMENT: Self = Self(1 << 60);
+    // pub const LT_SUPPLEMENT_FALSE: Self = Self(1 << 61);
+
+    // No disambiguate, because you can't use this to do any more disambiguation, so unhelpful.
+
+    pub const ALL_BITS: u64 = Self::YEAR_SUFFIX.0
+        | Self::YEAR_SUFFIX_FALSE.0
+        | Self::FIRST.0
+        | Self::FIRST_FALSE.0
+        | Self::IBID.0
+        | Self::IBID_FALSE.0
+        | Self::NEAR_NOTE.0
+        | Self::NEAR_NOTE_FALSE.0
+        | Self::FAR_NOTE.0
+        | Self::FAR_NOTE_FALSE.0
+        | Self::IBID_WITH_LOCATOR.0
+        | Self::IBID_WITH_LOCATOR_FALSE.0
+        | Self::SUBSEQUENT.0
+        | Self::SUBSEQUENT_FALSE.0
+        | Self::LOCATOR.0
+        | Self::LOCATOR_FALSE.0
+        | Self::LT_BOOK.0
+        | Self::LT_BOOK_FALSE.0
+        | Self::LT_CHAPTER.0
+        | Self::LT_CHAPTER_FALSE.0
+        | Self::LT_COLUMN.0
+        | Self::LT_COLUMN_FALSE.0
+        | Self::LT_FIGURE.0
+        | Self::LT_FIGURE_FALSE.0
+        | Self::LT_FOLIO.0
+        | Self::LT_FOLIO_FALSE.0
+        | Self::LT_ISSUE.0
+        | Self::LT_ISSUE_FALSE.0
+        | Self::LT_LINE.0
+        | Self::LT_LINE_FALSE.0
+        | Self::LT_NOTE.0
+        | Self::LT_NOTE_FALSE.0
+        | Self::LT_OPUS.0
+        | Self::LT_OPUS_FALSE.0
+        | Self::LT_PAGE.0
+        | Self::LT_PAGE_FALSE.0
+        | Self::LT_PARAGRAPH.0
+        | Self::LT_PARAGRAPH_FALSE.0
+        | Self::LT_PART.0
+        | Self::LT_PART_FALSE.0
+        | Self::LT_SECTION.0
+        | Self::LT_SECTION_FALSE.0
+        | Self::LT_SUBVERBO.0
+        | Self::LT_SUBVERBO_FALSE.0
+        | Self::LT_VERSE.0
+        | Self::LT_VERSE_FALSE.0
+        | Self::LT_VOLUME.0
+        | Self::LT_VOLUME_FALSE.0
+        | Self::DISAMBIGUATE.0
+        | Self::DISAMBIGUATE_FALSE.0;
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u64) -> Self {
+        Self(bits & Self::ALL_BITS)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+impl std::ops::BitOr for FreeCond {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for FreeCond {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for FreeCond {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::BitAndAssign for FreeCond {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl std::ops::Sub for FreeCond {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 & !rhs.0)
+    }
+}
+
+impl std::ops::Not for FreeCond {
+    type Output = Self;
+    #[inline]
+    fn not(self) -> Self {
+        Self(!self.0 & Self::ALL_BITS)
+    }
+}
+
+impl std::iter::FromIterator<FreeCond> for FreeCond {
+    fn from_iter<T: IntoIterator<Item = FreeCond>>(iter: T) -> Self {
+        let mut res = Self::empty();
+        for item in iter {
+            res |= item;
+        }
+        res
+    }
+}
+
+impl std::iter::Extend<FreeCond> for FreeCond {
+    fn extend<T: IntoIterator<Item = FreeCond>>(&mut self, iter: T) {
+        for item in iter {
+            *self |= item;
+        }
     }
 }
 
@@ -123,6 +285,25 @@ fn test_invert() {
         (FreeCond::LT_VOLUME | FreeCond::LT_PAGE).invert()
             == (FreeCond::LT_VOLUME_FALSE | FreeCond::LT_PAGE_FALSE)
     );
+}
+
+#[test]
+fn test_free_cond_bitflag_ops() {
+    assert_eq!(FreeCond::ALL_BITS, (1u64 << 50) - 1);
+    assert_eq!(FreeCond::from_bits_truncate(u64::MAX).bits(), FreeCond::ALL_BITS);
+    assert_eq!((!FreeCond::empty()).bits(), FreeCond::ALL_BITS);
+    assert!(!(!FreeCond::FIRST).contains(FreeCond::FIRST));
+    assert_eq!(
+        (FreeCond::FIRST | FreeCond::LOCATOR) - FreeCond::FIRST,
+        FreeCond::LOCATOR
+    );
+    let mut fc = FreeCond::empty();
+    fc.insert(FreeCond::IBID);
+    assert!(fc.contains(FreeCond::IBID));
+    fc.insert(FreeCond::LOCATOR);
+    fc.remove(FreeCond::IBID);
+    assert_eq!(fc, FreeCond::LOCATOR);
+    assert!(FreeCond::FIRST.union(FreeCond::LOCATOR).contains(FreeCond::FIRST));
 }
 
 macro_rules! match_fc {
@@ -223,33 +404,33 @@ impl FreeCond {
         )
     }
     pub fn is_incompatible(self) -> bool {
-        lazy_static::lazy_static! {
-            static ref INCOMPAT: Vec<FreeCond> = vec![
-                FreeCond::IBID | FreeCond::NEAR_NOTE,
-                FreeCond::IBID | FreeCond::FAR_NOTE,
-                FreeCond::IBID_WITH_LOCATOR | FreeCond::NEAR_NOTE,
-                FreeCond::IBID_WITH_LOCATOR | FreeCond::FAR_NOTE,
-                FreeCond::IBID_FALSE | FreeCond::IBID_WITH_LOCATOR,
-                FreeCond::SUBSEQUENT_FALSE | FreeCond::IBID,
-                FreeCond::SUBSEQUENT_FALSE | FreeCond::FAR_NOTE,
-                FreeCond::SUBSEQUENT_FALSE | FreeCond::NEAR_NOTE,
-                FreeCond::SUBSEQUENT_FALSE | FreeCond::IBID_WITH_LOCATOR,
-                FreeCond::SUBSEQUENT_FALSE | FreeCond::FIRST_FALSE,
-                FreeCond::FIRST | FreeCond::IBID,
-                FreeCond::FIRST | FreeCond::FAR_NOTE,
-                FreeCond::FIRST | FreeCond::NEAR_NOTE,
-                FreeCond::FIRST | FreeCond::IBID_WITH_LOCATOR,
-                FreeCond::FIRST | FreeCond::SUBSEQUENT,
-                FreeCond::IBID_WITH_LOCATOR | FreeCond::LOCATOR_FALSE,
-                FreeCond::IBID | FreeCond::IBID_WITH_LOCATOR_FALSE | FreeCond::LOCATOR,
-                FreeCond::FIRST_FALSE
-                    | FreeCond::IBID_FALSE
-                    | FreeCond::SUBSEQUENT_FALSE
-                    | FreeCond::FAR_NOTE_FALSE
-                    | FreeCond::NEAR_NOTE_FALSE
-                    | FreeCond::IBID_WITH_LOCATOR_FALSE,
-            ];
-        }
+        const INCOMPAT: &[FreeCond] = &[
+            FreeCond::IBID.union(FreeCond::NEAR_NOTE),
+            FreeCond::IBID.union(FreeCond::FAR_NOTE),
+            FreeCond::IBID_WITH_LOCATOR.union(FreeCond::NEAR_NOTE),
+            FreeCond::IBID_WITH_LOCATOR.union(FreeCond::FAR_NOTE),
+            FreeCond::IBID_FALSE.union(FreeCond::IBID_WITH_LOCATOR),
+            FreeCond::SUBSEQUENT_FALSE.union(FreeCond::IBID),
+            FreeCond::SUBSEQUENT_FALSE.union(FreeCond::FAR_NOTE),
+            FreeCond::SUBSEQUENT_FALSE.union(FreeCond::NEAR_NOTE),
+            FreeCond::SUBSEQUENT_FALSE.union(FreeCond::IBID_WITH_LOCATOR),
+            FreeCond::SUBSEQUENT_FALSE.union(FreeCond::FIRST_FALSE),
+            FreeCond::FIRST.union(FreeCond::IBID),
+            FreeCond::FIRST.union(FreeCond::FAR_NOTE),
+            FreeCond::FIRST.union(FreeCond::NEAR_NOTE),
+            FreeCond::FIRST.union(FreeCond::IBID_WITH_LOCATOR),
+            FreeCond::FIRST.union(FreeCond::SUBSEQUENT),
+            FreeCond::IBID_WITH_LOCATOR.union(FreeCond::LOCATOR_FALSE),
+            FreeCond::IBID
+                .union(FreeCond::IBID_WITH_LOCATOR_FALSE)
+                .union(FreeCond::LOCATOR),
+            FreeCond::FIRST_FALSE
+                .union(FreeCond::IBID_FALSE)
+                .union(FreeCond::SUBSEQUENT_FALSE)
+                .union(FreeCond::FAR_NOTE_FALSE)
+                .union(FreeCond::NEAR_NOTE_FALSE)
+                .union(FreeCond::IBID_WITH_LOCATOR_FALSE),
+        ];
         if self.intersects(self.invert()) {
             return true;
         }
@@ -369,7 +550,7 @@ fn cond_to_frees(c: &Cond) -> Option<(FreeCond, FreeCond)> {
 /// Reference.
 ///
 ///
-/// Being made of bitflags, it is probably faster than constructing a whole knowledge database
+/// Being made of bitfields, it is probably faster than constructing a whole knowledge database
 /// again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreeCondSets(pub FnvHashSet<FreeCond>);

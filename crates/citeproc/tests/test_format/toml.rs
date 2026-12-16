@@ -12,7 +12,6 @@ use citeproc_io::{
 use csl::Lang;
 use csl::LocatorType;
 use directories::ProjectDirs;
-use lazy_static::lazy_static;
 use std::mem;
 use std::str::FromStr;
 use std::sync::Arc;

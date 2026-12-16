@@ -240,54 +240,64 @@ impl<'a> From<CmpRange<'a>> for OwnedCmpRange {
 
 use citeproc_unicode::{CollationSortKey, LocaleCollator};
 use csl::Affixes;
-use nom::{
-    branch::alt,
-    bytes::complete::{take_while, take_while1, take_while_m_n},
-    character::complete::char,
-    combinator::{map, map_res, opt},
-    sequence::delimited,
-    IResult,
-};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::str::FromStr;
 
-fn take_8_digits(inp: &str) -> IResult<&str, u32> {
-    map_res(
-        take_while_m_n(1, 8, |c: char| c.is_ascii_digit()),
-        u32::from_str,
-    )(inp)
-}
-
-fn year_prefix(inp: &str) -> IResult<&str, char> {
-    alt((char('+'), char('-')))(inp)
+fn take_8_digits(inp: &str) -> Option<(&str, u32)> {
+    let count = inp
+        .bytes()
+        .take(8)
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if count == 0 {
+        return None;
+    }
+    let val = u32::from_str(&inp[..count]).ok()?;
+    Some((&inp[count..], val))
 }
 
 /// Parses a `citeproc_unicode::encode_sort_year` token (`N{10digits}_` or `P{9digits}_`).
-fn encoded_year(inp: &str) -> IResult<&str, i32> {
-    let (rem1, tag) = alt((char('N'), char('P')))(inp)?;
-    let (rem2, y) = take_while1(|c: char| c.is_ascii_digit())(rem1)?;
-    let (rem3, _) = char('_')(rem2)?;
-    let parsed = i64::from_str(y).map_err(|_| {
-        nom::Err::Error(nom::error::Error::new(inp, nom::error::ErrorKind::Digit))
-    })?;
+fn encoded_year(inp: &str) -> Option<(&str, i32)> {
+    let (tag, rem1) = if let Some(rest) = inp.strip_prefix('N') {
+        ('N', rest)
+    } else if let Some(rest) = inp.strip_prefix('P') {
+        ('P', rest)
+    } else {
+        return None;
+    };
+    let digits_len = rem1.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let y = &rem1[..digits_len];
+    let rem3 = rem1[digits_len..].strip_prefix('_')?;
+    let parsed = i64::from_str(y).ok()?;
     let val = if tag == 'N' {
         const NEG_OFFSET: i64 = (i32::MAX as i64) + 1;
         (parsed - NEG_OFFSET).clamp(i32::MIN as i64, i32::MAX as i64) as i32
     } else {
         parsed.clamp(i32::MIN as i64, i32::MAX as i64) as i32
     };
-    Ok((rem3, val))
+    Some((rem3, val))
 }
 
-fn signed_year(inp: &str) -> IResult<&str, i32> {
-    let (rem1, pref) = opt(year_prefix)(inp)?;
-    let (rem2, y) = take_while1(|c: char| c.is_ascii_digit())(rem1)?;
-    let (rem3, _) = char('_')(rem2)?;
-    let parsed = i32::from_str(y).map_err(|_| {
-        nom::Err::Error(nom::error::Error::new(inp, nom::error::ErrorKind::Digit))
-    })?;
-    Ok((
+fn signed_year(inp: &str) -> Option<(&str, i32)> {
+    let (pref, rem1) = if let Some(rest) = inp.strip_prefix('+') {
+        (Some('+'), rest)
+    } else if let Some(rest) = inp.strip_prefix('-') {
+        (Some('-'), rest)
+    } else {
+        (None, inp)
+    };
+    let digits_len = rem1.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let y = &rem1[..digits_len];
+    let rem3 = rem1[digits_len..].strip_prefix('_')?;
+    let parsed = i32::from_str(y).ok()?;
+    Some((
         rem3,
         match pref {
             Some('-') => parsed.saturating_neg(),
@@ -296,29 +306,33 @@ fn signed_year(inp: &str) -> IResult<&str, i32> {
     ))
 }
 
-fn year(inp: &str) -> IResult<&str, i32> {
-    alt((encoded_year, signed_year))(inp)
+fn year(inp: &str) -> Option<(&str, i32)> {
+    encoded_year(inp).or_else(|| signed_year(inp))
 }
 
-fn date(inp: &str) -> IResult<&str, CmpDate<'_>> {
-    let (rem1, year) = opt(year)(inp)?;
-    fn still_date(c: char) -> bool {
-        c != DATE_END && c != '/'
-    }
-    let (rem2, rest) = take_while(still_date)(rem1)?;
-    Ok((rem2, CmpDate { year, rest }))
+fn date(inp: &str) -> (&str, CmpDate<'_>) {
+    let (rem1, year) = match year(inp) {
+        Some((rem, y)) => (rem, Some(y)),
+        None => (inp, None),
+    };
+    let end = rem1
+        .find(|c| c == DATE_END || c == '/')
+        .unwrap_or(rem1.len());
+    let (rest, rem2) = rem1.split_at(end);
+    (rem2, CmpDate { year, rest })
 }
 
-fn range(inp: &str) -> IResult<&str, Token<'_>> {
-    let (rem1, _) = char(DATE_START)(inp)?;
-    let (rem2, first) = date(rem1)?;
-    fn and_ymd(inp: &str) -> IResult<&str, CmpDate<'_>> {
-        let (rem1, _) = char('/')(inp)?;
-        Ok(date(rem1)?)
-    }
-    let (rem3, d2) = opt(and_ymd)(rem2)?;
-    let (rem4, _) = char(DATE_END)(rem3)?;
-    Ok((
+fn range(inp: &str) -> Option<(&str, Token<'_>)> {
+    let rem1 = inp.strip_prefix(DATE_START)?;
+    let (rem2, first) = date(rem1);
+    let (rem3, d2) = if let Some(after_slash) = rem2.strip_prefix('/') {
+        let (r, d) = date(after_slash);
+        (r, Some(d))
+    } else {
+        (rem2, None)
+    };
+    let rem4 = rem3.strip_prefix(DATE_END)?;
+    Some((
         rem4,
         Token::Date(match d2 {
             None => CmpRange::Single(first),
@@ -327,27 +341,36 @@ fn range(inp: &str) -> IResult<&str, Token<'_>> {
     ))
 }
 
-fn citation_number(inp: &str) -> IResult<&str, Token<'_>> {
-    delimited(
-        char(CITATION_NUM_START),
-        map(take_8_digits, Token::CitationNumber),
-        char(CITATION_NUM_END),
-    )(inp)
+fn citation_number(inp: &str) -> Option<(&str, Token<'_>)> {
+    let rem1 = inp.strip_prefix(CITATION_NUM_START)?;
+    let (rem2, val) = take_8_digits(rem1)?;
+    let rem3 = rem2.strip_prefix(CITATION_NUM_END)?;
+    Some((rem3, Token::CitationNumber(val)))
 }
 
-fn num(inp: &str) -> IResult<&str, Token<'_>> {
-    delimited(char(NUM_START), map(take_8_digits, Token::Num), char(NUM_END))(inp)
+fn num(inp: &str) -> Option<(&str, Token<'_>)> {
+    let rem1 = inp.strip_prefix(NUM_START)?;
+    let (rem2, val) = take_8_digits(rem1)?;
+    let rem3 = rem2.strip_prefix(NUM_END)?;
+    Some((rem3, Token::Num(val)))
 }
 
-fn str_token(inp: &str) -> IResult<&str, Token<'_>> {
-    fn normal(c: char) -> bool {
-        !(c == DATE_START || c == NUM_START || c == CITATION_NUM_START)
+fn str_token(inp: &str) -> Option<(&str, Token<'_>)> {
+    let end = inp
+        .find(|c| c == DATE_START || c == NUM_START || c == CITATION_NUM_START)
+        .unwrap_or(inp.len());
+    if end == 0 {
+        return None;
     }
-    map(take_while1(normal), Token::Str)(inp)
+    let (tok, rem) = inp.split_at(end);
+    Some((rem, Token::Str(tok)))
 }
 
-fn token(inp: &str) -> IResult<&str, Token<'_>> {
-    alt((str_token, citation_number, num, range))(inp)
+fn token(inp: &str) -> Option<(&str, Token<'_>)> {
+    str_token(inp)
+        .or_else(|| citation_number(inp))
+        .or_else(|| num(inp))
+        .or_else(|| range(inp))
 }
 
 struct TokenIterator<'a> {
@@ -390,7 +413,7 @@ impl<'a> Iterator for TokenIterator<'a> {
         if self.remain.is_empty() {
             return None;
         }
-        if let Ok((remainder, token)) = token(self.remain) {
+        if let Some((remainder, token)) = token(self.remain) {
             self.remain = remainder;
             Some(token)
         } else {

@@ -167,19 +167,34 @@ impl ClusterPosition {
     }
 }
 
-#[derive(Debug, Copy, Clone, thiserror::Error, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub enum ReorderingError {
-    #[error(
-        "set_cluster_order called with a note number {0} that was out of order (e.g. [1, 2, 3, 1])"
-    )]
     NonMonotonicNoteNumber(u32),
-    #[error("call to set_cluster_order must not provide a preview position")]
     ClusterOrderWithZero,
-    #[error("call to preview_citation_cluster must provide exactly one preview position")]
     DidNotSupplyZeroPosition,
-    #[error("non-existent cluster {0:?}")]
     NonExistentCluster(ClusterId),
 }
+
+impl std::fmt::Display for ReorderingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReorderingError::NonMonotonicNoteNumber(n) => write!(
+                f,
+                "set_cluster_order called with a note number {} that was out of order (e.g. [1, 2, 3, 1])",
+                n
+            ),
+            ReorderingError::ClusterOrderWithZero => {
+                f.write_str("call to set_cluster_order must not provide a preview position")
+            }
+            ReorderingError::DidNotSupplyZeroPosition => f.write_str(
+                "call to preview_citation_cluster must provide exactly one preview position",
+            ),
+            ReorderingError::NonExistentCluster(id) => write!(f, "non-existent cluster {:?}", id),
+        }
+    }
+}
+
+impl std::error::Error for ReorderingError {}
 
 impl ReorderingError {
     pub(crate) fn to_external(self, interner: &Interner) -> string_id::ReorderingError {
@@ -260,12 +275,36 @@ pub mod string_id {
         pub bib_entries: Vec<BibEntry<Markup>>,
     }
 
-    #[derive(Debug, thiserror::Error)]
+    #[derive(Debug)]
     pub enum ReorderingError {
-        #[error("{0}")]
-        Internal(#[from] super::ReorderingError),
-        #[error("non-existent cluster id {0:?}")]
+        Internal(super::ReorderingError),
         NonExistentCluster(SmartString),
+    }
+
+    impl std::fmt::Display for ReorderingError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ReorderingError::Internal(e) => write!(f, "{}", e),
+                ReorderingError::NonExistentCluster(id) => {
+                    write!(f, "non-existent cluster id {:?}", id)
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for ReorderingError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                ReorderingError::Internal(e) => Some(e),
+                ReorderingError::NonExistentCluster(_) => None,
+            }
+        }
+    }
+
+    impl From<super::ReorderingError> for ReorderingError {
+        fn from(e: super::ReorderingError) -> Self {
+            ReorderingError::Internal(e)
+        }
     }
 }
 

@@ -4,29 +4,31 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-use cfg_if::cfg_if;
-cfg_if! {
-    if #[cfg(all(feature = "test-allocator-dlmalloc", not(windows)))] {
-        #[global_allocator]
-        static A: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
-    } else if #[cfg(all(feature = "test-allocator-rusty-alloc", not(target_arch = "wasm32")))] {
-        #[global_allocator]
-        static A: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
-    } else {
-        use std::alloc::System;
-        #[global_allocator]
-        static A: System = System;
-    }
-}
+#[cfg(all(feature = "test-allocator-dlmalloc", not(windows)))]
+#[global_allocator]
+static A: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
+#[cfg(all(
+    not(all(feature = "test-allocator-dlmalloc", not(windows))),
+    all(feature = "test-allocator-rusty-alloc", not(target_arch = "wasm32"))
+))]
+#[global_allocator]
+static A: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
+#[cfg(all(
+    not(all(feature = "test-allocator-dlmalloc", not(windows))),
+    not(all(feature = "test-allocator-rusty-alloc", not(target_arch = "wasm32")))
+))]
+#[global_allocator]
+static A: std::alloc::System = std::alloc::System;
 
 mod test_format;
 use test_format::{humans::parse_human_test, yaml::parse_yaml_test};
 
-use lazy_static::lazy_static;
 use std::collections::HashSet;
 use std::fs::{self, read_to_string};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{LazyLock, Once};
 
 fn manifest_data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
@@ -43,19 +45,15 @@ fn ignore_file(file: &str) -> HashSet<String> {
     m
 }
 
-lazy_static! {
-    static ref IGNORES: HashSet<String> = {
-        let ignores = read_to_string(manifest_data_dir().join("ignore.txt")).unwrap();
-        ignore_file(&ignores)
-    };
-}
+static IGNORES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let ignores = read_to_string(manifest_data_dir().join("ignore.txt")).unwrap();
+    ignore_file(&ignores)
+});
 
-lazy_static! {
-    static ref SNAPSHOTS: HashSet<String> = {
-        let snapshot = include_str!("./data/snapshot.txt");
-        ignore_file(snapshot)
-    };
-}
+static SNAPSHOTS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let snapshot = include_str!("./data/snapshot.txt");
+    ignore_file(snapshot)
+});
 
 fn is_ignore(path: &Path) -> bool {
     let fname = path.file_name().unwrap().to_string_lossy();

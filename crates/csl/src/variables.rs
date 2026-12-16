@@ -6,19 +6,21 @@
 
 use std::str::FromStr;
 
-use super::attr::{EnumGetAttribute, GetAttribute};
+use super::attr::{EnumGetAttribute, EnumParseError, EnumProperty, GetAttribute};
 use super::error::*;
 use super::version::Features;
 use super::IsIndependent;
 use super::Style;
 
-#[derive(Debug, Eq, Copy, Clone, PartialEq, EnumProperty, Hash)]
+#[derive(Debug, Eq, Copy, Clone, PartialEq, Hash)]
 pub enum AnyVariable {
     Ordinary(Variable),
     Name(NameVariable),
     Date(DateVariable),
     Number(NumberVariable),
 }
+
+impl EnumProperty for AnyVariable {}
 
 impl AnyVariable {
     /// Returns `(word_index, bit_mask)` into a `[u64; 4]` variable bitset:
@@ -37,7 +39,7 @@ impl AnyVariable {
 }
 
 impl FromStr for AnyVariable {
-    type Err = strum::ParseError;
+    type Err = EnumParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         use self::AnyVariable::*;
         if let Ok(v) = Variable::from_str(s) {
@@ -49,7 +51,7 @@ impl FromStr for AnyVariable {
         } else if let Ok(v) = NumberVariable::from_str(s) {
             return Ok(Number(v));
         }
-        Err(strum::ParseError::VariantNotFound)
+        Err(EnumParseError::VariantNotFound)
     }
 }
 
@@ -136,12 +138,10 @@ impl IsIndependent for Variable {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Variable {
     /// Not sure where this is from, but it appears sometimes.
-    #[strum(serialize = "journalAbbreviation", serialize = "journal-abbreviation")]
     JournalAbbreviation,
     /// abstract of the item (e.g. the abstract of a journal article)
     Abstract,
@@ -151,7 +151,6 @@ pub enum Variable {
     Archive,
     /// storage location within an archive (e.g. a box and folder number)
     /// technically the spec says use an underscore, but that's probably a typo.
-    #[strum(serialize = "archive_location", serialize = "archive-location")]
     ArchiveLocation,
     /// geographic location of the archive,
     ArchivePlace,
@@ -170,7 +169,6 @@ pub enum Variable {
     /// physical (e.g. size) or temporal (e.g. running time) dimensions of the item
     Dimensions,
     /// Digital Object Identifier (e.g. “10.1128/AEM.02591-07”)
-    #[strum(serialize = "DOI", serialize = "doi")]
     DOI,
     /// name of the related event (e.g. the conference name when citing a conference paper)
     Event,
@@ -180,10 +178,8 @@ pub enum Variable {
     /// class, type or genre of the item (e.g. “adventure” for an adventure movie, “PhD dissertation” for a PhD thesis)
     Genre,
     /// International Standard Book Number
-    #[strum(serialize = "ISBN", serialize = "isbn")]
     ISBN,
     /// International Standard Serial Number
-    #[strum(serialize = "ISSN", serialize = "issn")]
     ISSN,
     /// geographic scope of relevance (e.g. “US” for a US patent)
     Jurisdiction,
@@ -200,10 +196,8 @@ pub enum Variable {
     /// title of the original version (e.g. “Война и мир”, the untranslated Russian title of “War and Peace”)
     OriginalTitle,
     /// PubMed Central reference number
-    #[strum(serialize = "PMCID", serialize = "pmcid")]
     PMCID,
     /// PubMed reference number
-    #[strum(serialize = "PMID", serialize = "pmid")]
     PMID,
     /// publisher
     Publisher,
@@ -222,10 +216,8 @@ pub enum Variable {
     /// primary title of the item
     Title,
     /// short/abbreviated form of “title” (also accessible through the “short” form of the “title” variable)
-    #[strum(serialize = "title-short", serialize = "shortTitle")]
     TitleShort,
     ///  URL (e.g. “https://aem.asm.org/cgi/content/full/74/9/2766”)
-    #[strum(serialize = "URL", serialize = "url")]
     URL,
     /// disambiguating year suffix in author-date styles (e.g. “a” in “Doe, 1999a”)
     YearSuffix,
@@ -235,7 +227,6 @@ pub enum Variable {
     EventTitle,
     PartTitle,
     ReviewedGenre,
-    #[strum(serialize = "archive-collection", serialize = "archive_collection")]
     ArchiveCollection,
     VolumeTitle,
     VolumeTitleShort,
@@ -245,7 +236,6 @@ pub enum Variable {
     // Global-per-document config should be its own thing separate from references.
     // TODO: delete any noRef="true" and replace with serde directives not to read from
     // CSL-JSON.
-    #[strum(props(noRef = "true"))]
     Hereinafter,
 
     /// CSL-M: committee
@@ -274,6 +264,161 @@ pub enum Variable {
 
     // TODO: should not be accessible in condition blocks
     Language,
+}
+
+impl Variable {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Variable::JournalAbbreviation => "journal-abbreviation",
+            Variable::Abstract => "abstract",
+            Variable::Annote => "annote",
+            Variable::Archive => "archive",
+            Variable::ArchiveLocation => "archive-location",
+            Variable::ArchivePlace => "archive-place",
+            Variable::Authority => "authority",
+            Variable::CitationLabel => "citation-label",
+            Variable::CollectionTitle => "collection-title",
+            Variable::CollectionTitleShort => "collection-title-short",
+            Variable::ContainerTitle => "container-title",
+            Variable::ContainerTitleShort => "container-title-short",
+            Variable::Dimensions => "dimensions",
+            Variable::DOI => "doi",
+            Variable::Event => "event",
+            Variable::EventPlace => "event-place",
+            Variable::Genre => "genre",
+            Variable::ISBN => "isbn",
+            Variable::ISSN => "issn",
+            Variable::Jurisdiction => "jurisdiction",
+            Variable::Keyword => "keyword",
+            Variable::Medium => "medium",
+            Variable::Note => "note",
+            Variable::OriginalPublisher => "original-publisher",
+            Variable::OriginalPublisherPlace => "original-publisher-place",
+            Variable::OriginalTitle => "original-title",
+            Variable::PMCID => "pmcid",
+            Variable::PMID => "pmid",
+            Variable::Publisher => "publisher",
+            Variable::PublisherPlace => "publisher-place",
+            Variable::References => "references",
+            Variable::ReviewedTitle => "reviewed-title",
+            Variable::Scale => "scale",
+            Variable::Source => "source",
+            Variable::Status => "status",
+            Variable::Title => "title",
+            Variable::TitleShort => "title-short",
+            Variable::URL => "url",
+            Variable::YearSuffix => "year-suffix",
+            Variable::CitationKey => "citation-key",
+            Variable::EventTitle => "event-title",
+            Variable::PartTitle => "part-title",
+            Variable::ReviewedGenre => "reviewed-genre",
+            Variable::ArchiveCollection => "archive_collection",
+            Variable::VolumeTitle => "volume-title",
+            Variable::VolumeTitleShort => "volume-title-short",
+            Variable::Hereinafter => "hereinafter",
+            Variable::Committee => "committee",
+            Variable::DocumentName => "document-name",
+            Variable::GazetteFlag => "gazette-flag",
+            Variable::AdminFlag => "admin-flag",
+            Variable::Country => "country",
+            Variable::CourtClass => "court-class",
+            Variable::LanguageName => "language-name",
+            Variable::LanguageNameOriginal => "language-name-original",
+            Variable::LocatorRevision => "locator-revision",
+            Variable::TitleMain => "title-main",
+            Variable::TitleSub => "title-sub",
+            Variable::AltContainerTitle => "alt-container-title",
+            Variable::AltTitle => "alt-title",
+            Variable::License => "license",
+            Variable::Language => "language",
+        }
+    }
+}
+
+impl AsRef<str> for Variable {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Variable {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "journalAbbreviation" | "journal-abbreviation" => Ok(Variable::JournalAbbreviation),
+            "abstract" => Ok(Variable::Abstract),
+            "annote" => Ok(Variable::Annote),
+            "archive" => Ok(Variable::Archive),
+            "archive_location" | "archive-location" => Ok(Variable::ArchiveLocation),
+            "archive-place" => Ok(Variable::ArchivePlace),
+            "authority" => Ok(Variable::Authority),
+            "citation-label" => Ok(Variable::CitationLabel),
+            "collection-title" => Ok(Variable::CollectionTitle),
+            "collection-title-short" => Ok(Variable::CollectionTitleShort),
+            "container-title" => Ok(Variable::ContainerTitle),
+            "container-title-short" => Ok(Variable::ContainerTitleShort),
+            "dimensions" => Ok(Variable::Dimensions),
+            "DOI" | "doi" => Ok(Variable::DOI),
+            "event" => Ok(Variable::Event),
+            "event-place" => Ok(Variable::EventPlace),
+            "genre" => Ok(Variable::Genre),
+            "ISBN" | "isbn" => Ok(Variable::ISBN),
+            "ISSN" | "issn" => Ok(Variable::ISSN),
+            "jurisdiction" => Ok(Variable::Jurisdiction),
+            "keyword" => Ok(Variable::Keyword),
+            "medium" => Ok(Variable::Medium),
+            "note" => Ok(Variable::Note),
+            "original-publisher" => Ok(Variable::OriginalPublisher),
+            "original-publisher-place" => Ok(Variable::OriginalPublisherPlace),
+            "original-title" => Ok(Variable::OriginalTitle),
+            "PMCID" | "pmcid" => Ok(Variable::PMCID),
+            "PMID" | "pmid" => Ok(Variable::PMID),
+            "publisher" => Ok(Variable::Publisher),
+            "publisher-place" => Ok(Variable::PublisherPlace),
+            "references" => Ok(Variable::References),
+            "reviewed-title" => Ok(Variable::ReviewedTitle),
+            "scale" => Ok(Variable::Scale),
+            "source" => Ok(Variable::Source),
+            "status" => Ok(Variable::Status),
+            "title" => Ok(Variable::Title),
+            "title-short" | "shortTitle" => Ok(Variable::TitleShort),
+            "URL" | "url" => Ok(Variable::URL),
+            "year-suffix" => Ok(Variable::YearSuffix),
+            "citation-key" => Ok(Variable::CitationKey),
+            "event-title" => Ok(Variable::EventTitle),
+            "part-title" => Ok(Variable::PartTitle),
+            "reviewed-genre" => Ok(Variable::ReviewedGenre),
+            "archive-collection" | "archive_collection" => Ok(Variable::ArchiveCollection),
+            "volume-title" => Ok(Variable::VolumeTitle),
+            "volume-title-short" => Ok(Variable::VolumeTitleShort),
+            "hereinafter" => Ok(Variable::Hereinafter),
+            "committee" => Ok(Variable::Committee),
+            "document-name" => Ok(Variable::DocumentName),
+            "gazette-flag" => Ok(Variable::GazetteFlag),
+            "admin-flag" => Ok(Variable::AdminFlag),
+            "country" => Ok(Variable::Country),
+            "court-class" => Ok(Variable::CourtClass),
+            "language-name" => Ok(Variable::LanguageName),
+            "language-name-original" => Ok(Variable::LanguageNameOriginal),
+            "locator-revision" => Ok(Variable::LocatorRevision),
+            "title-main" => Ok(Variable::TitleMain),
+            "title-sub" => Ok(Variable::TitleSub),
+            "alt-container-title" => Ok(Variable::AltContainerTitle),
+            "alt-title" => Ok(Variable::AltTitle),
+            "license" => Ok(Variable::License),
+            "language" => Ok(Variable::Language),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Variable {
+    fn get_str(&self, prop: &str) -> Option<&'static str> {
+        match (self, prop) {
+            (Variable::Hereinafter, "noRef") => Some("true"),
+            _ => None,
+        }
+    }
 }
 
 impl Variable {
@@ -370,8 +515,7 @@ impl IsIndependent for NumberVariable {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NumberVariable {
     ChapterNumber,
@@ -429,6 +573,84 @@ pub enum NumberVariable {
 }
 
 impl NumberVariable {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            NumberVariable::ChapterNumber => "chapter-number",
+            NumberVariable::CollectionNumber => "collection-number",
+            NumberVariable::Edition => "edition",
+            NumberVariable::Issue => "issue",
+            NumberVariable::Number => "number",
+            NumberVariable::NumberOfPages => "number-of-pages",
+            NumberVariable::NumberOfVolumes => "number-of-volumes",
+            NumberVariable::Volume => "volume",
+            NumberVariable::Locator => "locator",
+            NumberVariable::Page => "page",
+            NumberVariable::PageFirst => "page-first",
+            NumberVariable::FirstReferenceNoteNumber => "first-reference-note-number",
+            NumberVariable::FirstContainerReferenceNoteNumber => "first-container-reference-note-number",
+            NumberVariable::CitationNumber => "citation-number",
+            NumberVariable::CallNumber => "call-number",
+            NumberVariable::Division => "division",
+            NumberVariable::LocatorExtra => "locator-extra",
+            NumberVariable::Section => "section",
+            NumberVariable::Version => "version",
+            NumberVariable::PartNumber => "part-number",
+            NumberVariable::PrintingNumber => "printing-number",
+            NumberVariable::SupplementNumber => "supplement-number",
+            NumberVariable::PublicationNumber => "publication-number",
+            NumberVariable::Supplement => "supplement",
+            NumberVariable::Authority => "authority",
+            NumberVariable::Part => "part",
+            NumberVariable::Printing => "printing",
+        }
+    }
+}
+
+impl AsRef<str> for NumberVariable {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for NumberVariable {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "chapter-number" => Ok(NumberVariable::ChapterNumber),
+            "collection-number" => Ok(NumberVariable::CollectionNumber),
+            "edition" => Ok(NumberVariable::Edition),
+            "issue" => Ok(NumberVariable::Issue),
+            "number" => Ok(NumberVariable::Number),
+            "number-of-pages" => Ok(NumberVariable::NumberOfPages),
+            "number-of-volumes" => Ok(NumberVariable::NumberOfVolumes),
+            "volume" => Ok(NumberVariable::Volume),
+            "locator" => Ok(NumberVariable::Locator),
+            "page" => Ok(NumberVariable::Page),
+            "page-first" => Ok(NumberVariable::PageFirst),
+            "first-reference-note-number" => Ok(NumberVariable::FirstReferenceNoteNumber),
+            "first-container-reference-note-number" => Ok(NumberVariable::FirstContainerReferenceNoteNumber),
+            "citation-number" => Ok(NumberVariable::CitationNumber),
+            "call-number" => Ok(NumberVariable::CallNumber),
+            "division" => Ok(NumberVariable::Division),
+            "locator-extra" => Ok(NumberVariable::LocatorExtra),
+            "section" => Ok(NumberVariable::Section),
+            "version" => Ok(NumberVariable::Version),
+            "part-number" => Ok(NumberVariable::PartNumber),
+            "printing-number" => Ok(NumberVariable::PrintingNumber),
+            "supplement-number" => Ok(NumberVariable::SupplementNumber),
+            "publication-number" => Ok(NumberVariable::PublicationNumber),
+            "supplement" => Ok(NumberVariable::Supplement),
+            "authority" => Ok(NumberVariable::Authority),
+            "part" => Ok(NumberVariable::Part),
+            "printing" => Ok(NumberVariable::Printing),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for NumberVariable {}
+
+impl NumberVariable {
     pub const fn bit_index(self) -> (usize, u64) {
         let idx = match self {
             NumberVariable::ChapterNumber => 0,
@@ -477,10 +699,7 @@ impl NumberVariable {
     }
 }
 
-#[derive(
-    AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd,
-)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd)]
 #[non_exhaustive]
 pub enum NameVariable {
     /// author
@@ -511,7 +730,6 @@ pub enum NameVariable {
     Translator,
 
     /// CSL 1.0.2: editor-translator / editortranslator
-    #[strum(serialize = "editortranslator", serialize = "editor-translator")]
     EditorTranslator,
 
     /// CSL-M: authority as a name variable
@@ -539,6 +757,92 @@ pub enum NameVariable {
     Commenter,
     AltTranslator,
 }
+
+impl NameVariable {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            NameVariable::Author => "author",
+            NameVariable::CollectionEditor => "collection-editor",
+            NameVariable::Composer => "composer",
+            NameVariable::ContainerAuthor => "container-author",
+            NameVariable::Director => "director",
+            NameVariable::Editor => "editor",
+            NameVariable::EditorialDirector => "editorial-director",
+            NameVariable::Illustrator => "illustrator",
+            NameVariable::Interviewer => "interviewer",
+            NameVariable::OriginalAuthor => "original-author",
+            NameVariable::Recipient => "recipient",
+            NameVariable::ReviewedAuthor => "reviewed-author",
+            NameVariable::Translator => "translator",
+            NameVariable::EditorTranslator => "editor-translator",
+            NameVariable::Authority => "authority",
+            NameVariable::Dummy => "dummy",
+            NameVariable::Curator => "curator",
+            NameVariable::ScriptWriter => "script-writer",
+            NameVariable::Performer => "performer",
+            NameVariable::Producer => "producer",
+            NameVariable::ExecutiveProducer => "executive-producer",
+            NameVariable::Guest => "guest",
+            NameVariable::Narrator => "narrator",
+            NameVariable::Chair => "chair",
+            NameVariable::Compiler => "compiler",
+            NameVariable::Contributor => "contributor",
+            NameVariable::SeriesCreator => "series-creator",
+            NameVariable::Organizer => "organizer",
+            NameVariable::Host => "host",
+            NameVariable::Commenter => "commenter",
+            NameVariable::AltTranslator => "alt-translator",
+        }
+    }
+}
+
+impl AsRef<str> for NameVariable {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for NameVariable {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "author" => Ok(NameVariable::Author),
+            "collection-editor" => Ok(NameVariable::CollectionEditor),
+            "composer" => Ok(NameVariable::Composer),
+            "container-author" => Ok(NameVariable::ContainerAuthor),
+            "director" => Ok(NameVariable::Director),
+            "editor" => Ok(NameVariable::Editor),
+            "editorial-director" => Ok(NameVariable::EditorialDirector),
+            "illustrator" => Ok(NameVariable::Illustrator),
+            "interviewer" => Ok(NameVariable::Interviewer),
+            "original-author" => Ok(NameVariable::OriginalAuthor),
+            "recipient" => Ok(NameVariable::Recipient),
+            "reviewed-author" => Ok(NameVariable::ReviewedAuthor),
+            "translator" => Ok(NameVariable::Translator),
+            "editortranslator" | "editor-translator" => Ok(NameVariable::EditorTranslator),
+            "authority" => Ok(NameVariable::Authority),
+            "dummy" => Ok(NameVariable::Dummy),
+            "curator" => Ok(NameVariable::Curator),
+            "script-writer" => Ok(NameVariable::ScriptWriter),
+            "performer" => Ok(NameVariable::Performer),
+            "producer" => Ok(NameVariable::Producer),
+            "executive-producer" => Ok(NameVariable::ExecutiveProducer),
+            "guest" => Ok(NameVariable::Guest),
+            "narrator" => Ok(NameVariable::Narrator),
+            "chair" => Ok(NameVariable::Chair),
+            "compiler" => Ok(NameVariable::Compiler),
+            "contributor" => Ok(NameVariable::Contributor),
+            "series-creator" => Ok(NameVariable::SeriesCreator),
+            "organizer" => Ok(NameVariable::Organizer),
+            "host" => Ok(NameVariable::Host),
+            "commenter" => Ok(NameVariable::Commenter),
+            "alt-translator" => Ok(NameVariable::AltTranslator),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for NameVariable {}
 
 impl NameVariable {
     pub const fn bit_index(self) -> (usize, u64) {
@@ -585,8 +889,7 @@ impl Default for NameVariable {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DateVariable {
     /// date the item has been accessed
@@ -612,6 +915,52 @@ pub enum DateVariable {
     /// citeproc-js / CSL-M: alt-event
     AltEvent,
 }
+
+impl DateVariable {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DateVariable::Accessed => "accessed",
+            DateVariable::Container => "container",
+            DateVariable::EventDate => "event-date",
+            DateVariable::Issued => "issued",
+            DateVariable::OriginalDate => "original-date",
+            DateVariable::Submitted => "submitted",
+            DateVariable::LocatorDate => "locator-date",
+            DateVariable::PublicationDate => "publication-date",
+            DateVariable::AvailableDate => "available-date",
+            DateVariable::AltIssued => "alt-issued",
+            DateVariable::AltEvent => "alt-event",
+        }
+    }
+}
+
+impl AsRef<str> for DateVariable {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DateVariable {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "accessed" => Ok(DateVariable::Accessed),
+            "container" => Ok(DateVariable::Container),
+            "event-date" => Ok(DateVariable::EventDate),
+            "issued" => Ok(DateVariable::Issued),
+            "original-date" => Ok(DateVariable::OriginalDate),
+            "submitted" => Ok(DateVariable::Submitted),
+            "locator-date" => Ok(DateVariable::LocatorDate),
+            "publication-date" => Ok(DateVariable::PublicationDate),
+            "available-date" => Ok(DateVariable::AvailableDate),
+            "alt-issued" => Ok(DateVariable::AltIssued),
+            "alt-event" => Ok(DateVariable::AltEvent),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DateVariable {}
 
 impl DateVariable {
     pub const fn bit_index(self) -> (usize, u64) {

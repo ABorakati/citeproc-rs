@@ -6,7 +6,7 @@
 
 use super::terms::{TermForm, TermFormExtended, TextTermSelector};
 use super::IsIndependent;
-use crate::attr::EnumGetAttribute;
+use crate::attr::{EnumGetAttribute, EnumParseError, EnumProperty, IntoEnumIterator};
 use crate::error::*;
 use crate::locale::{Lang, Locale};
 use crate::terms::LocatorType;
@@ -124,12 +124,39 @@ impl BodyDate {
 }
 
 /// e.g. for <text variable="title" form="short" />
-#[derive(AsRefStr, EnumString, EnumProperty, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum VariableForm {
     Long,
     Short,
 }
+
+impl VariableForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            VariableForm::Long => "long",
+            VariableForm::Short => "short",
+        }
+    }
+}
+
+impl AsRef<str> for VariableForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for VariableForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(VariableForm::Long),
+            "short" => Ok(VariableForm::Short),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for VariableForm {}
 
 impl EnumGetAttribute for VariableForm {}
 impl Default for VariableForm {
@@ -138,14 +165,45 @@ impl Default for VariableForm {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum NumericForm {
     Numeric,
     Ordinal,
     Roman,
     LongOrdinal,
 }
+
+impl NumericForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            NumericForm::Numeric => "numeric",
+            NumericForm::Ordinal => "ordinal",
+            NumericForm::Roman => "roman",
+            NumericForm::LongOrdinal => "long-ordinal",
+        }
+    }
+}
+
+impl AsRef<str> for NumericForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for NumericForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "numeric" => Ok(NumericForm::Numeric),
+            "ordinal" => Ok(NumericForm::Ordinal),
+            "roman" => Ok(NumericForm::Roman),
+            "long-ordinal" => Ok(NumericForm::LongOrdinal),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for NumericForm {}
 
 impl EnumGetAttribute for NumericForm {}
 impl Default for NumericForm {
@@ -248,21 +306,50 @@ impl fmt::Debug for Formatting {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-#[strum(serialize_all = "kebab_case")]
 pub enum DisplayMode {
     Block,
     LeftMargin,
     RightInline,
     Indent,
 }
+
+impl DisplayMode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DisplayMode::Block => "block",
+            DisplayMode::LeftMargin => "left-margin",
+            DisplayMode::RightInline => "right-inline",
+            DisplayMode::Indent => "indent",
+        }
+    }
+}
+
+impl AsRef<str> for DisplayMode {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DisplayMode {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "block" => Ok(DisplayMode::Block),
+            "left-margin" => Ok(DisplayMode::LeftMargin),
+            "right-inline" => Ok(DisplayMode::RightInline),
+            "indent" => Ok(DisplayMode::Indent),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DisplayMode {}
 impl EnumGetAttribute for DisplayMode {}
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum TextCase {
-    #[strum(serialize = "none", serialize = "normal")]
     None,
     Lowercase,
     Uppercase,
@@ -272,6 +359,44 @@ pub enum TextCase {
     Title,
 }
 
+impl TextCase {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            TextCase::None => "normal",
+            TextCase::Lowercase => "lowercase",
+            TextCase::Uppercase => "uppercase",
+            TextCase::CapitalizeFirst => "capitalize-first",
+            TextCase::CapitalizeAll => "capitalize-all",
+            TextCase::Sentence => "sentence",
+            TextCase::Title => "title",
+        }
+    }
+}
+
+impl AsRef<str> for TextCase {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for TextCase {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" | "normal" => Ok(TextCase::None),
+            "lowercase" => Ok(TextCase::Lowercase),
+            "uppercase" => Ok(TextCase::Uppercase),
+            "capitalize-first" => Ok(TextCase::CapitalizeFirst),
+            "capitalize-all" => Ok(TextCase::CapitalizeAll),
+            "sentence" => Ok(TextCase::Sentence),
+            "title" => Ok(TextCase::Title),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for TextCase {}
+
 impl EnumGetAttribute for TextCase {}
 impl Default for TextCase {
     fn default() -> Self {
@@ -279,14 +404,43 @@ impl Default for TextCase {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-#[strum(serialize_all = "kebab_case")]
 pub enum FontStyle {
     Normal,
     Italic,
     Oblique,
 }
+
+impl FontStyle {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            FontStyle::Normal => "normal",
+            FontStyle::Italic => "italic",
+            FontStyle::Oblique => "oblique",
+        }
+    }
+}
+
+impl AsRef<str> for FontStyle {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for FontStyle {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "normal" => Ok(FontStyle::Normal),
+            "italic" => Ok(FontStyle::Italic),
+            "oblique" => Ok(FontStyle::Oblique),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for FontStyle {}
 
 impl EnumGetAttribute for FontStyle {}
 impl Default for FontStyle {
@@ -295,13 +449,40 @@ impl Default for FontStyle {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-#[strum(serialize_all = "kebab_case")]
 pub enum FontVariant {
     Normal,
     SmallCaps,
 }
+
+impl FontVariant {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            FontVariant::Normal => "normal",
+            FontVariant::SmallCaps => "small-caps",
+        }
+    }
+}
+
+impl AsRef<str> for FontVariant {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for FontVariant {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "normal" => Ok(FontVariant::Normal),
+            "small-caps" => Ok(FontVariant::SmallCaps),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for FontVariant {}
 
 impl EnumGetAttribute for FontVariant {}
 impl Default for FontVariant {
@@ -310,14 +491,43 @@ impl Default for FontVariant {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-#[strum(serialize_all = "kebab_case")]
 pub enum FontWeight {
     Normal,
     Bold,
     Light,
 }
+
+impl FontWeight {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            FontWeight::Normal => "normal",
+            FontWeight::Bold => "bold",
+            FontWeight::Light => "light",
+        }
+    }
+}
+
+impl AsRef<str> for FontWeight {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for FontWeight {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "normal" => Ok(FontWeight::Normal),
+            "bold" => Ok(FontWeight::Bold),
+            "light" => Ok(FontWeight::Light),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for FontWeight {}
 
 impl EnumGetAttribute for FontWeight {}
 impl Default for FontWeight {
@@ -326,13 +536,40 @@ impl Default for FontWeight {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-#[strum(serialize_all = "kebab_case")]
 pub enum TextDecoration {
     None,
     Underline,
 }
+
+impl TextDecoration {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            TextDecoration::None => "none",
+            TextDecoration::Underline => "underline",
+        }
+    }
+}
+
+impl AsRef<str> for TextDecoration {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for TextDecoration {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(TextDecoration::None),
+            "underline" => Ok(TextDecoration::Underline),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for TextDecoration {}
 
 impl EnumGetAttribute for TextDecoration {}
 impl Default for TextDecoration {
@@ -341,16 +578,43 @@ impl Default for TextDecoration {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VerticalAlignment {
-    #[strum(serialize = "baseline")]
     Baseline,
-    #[strum(serialize = "sup")]
     Superscript,
-    #[strum(serialize = "sub")]
     Subscript,
 }
+
+impl VerticalAlignment {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            VerticalAlignment::Baseline => "baseline",
+            VerticalAlignment::Superscript => "sup",
+            VerticalAlignment::Subscript => "sub",
+        }
+    }
+}
+
+impl AsRef<str> for VerticalAlignment {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for VerticalAlignment {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "baseline" => Ok(VerticalAlignment::Baseline),
+            "sup" => Ok(VerticalAlignment::Superscript),
+            "sub" => Ok(VerticalAlignment::Subscript),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for VerticalAlignment {}
 
 impl EnumGetAttribute for VerticalAlignment {}
 impl Default for VerticalAlignment {
@@ -359,13 +623,42 @@ impl Default for VerticalAlignment {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Plural {
     Contextual,
     Always,
     Never,
 }
+
+impl Plural {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Plural::Contextual => "contextual",
+            Plural::Always => "always",
+            Plural::Never => "never",
+        }
+    }
+}
+
+impl AsRef<str> for Plural {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Plural {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "contextual" => Ok(Plural::Contextual),
+            "always" => Ok(Plural::Always),
+            "never" => Ok(Plural::Never),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Plural {}
 impl EnumGetAttribute for Plural {}
 
 impl Default for Plural {
@@ -691,13 +984,42 @@ pub(crate) struct ConditionParser {
     pub custom_conditions: Vec<(Atom, Atom)>,
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Context {
     Citation,
     Bibliography,
     Alternative,
 }
+
+impl Context {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Context::Citation => "citation",
+            Context::Bibliography => "bibliography",
+            Context::Alternative => "alternative",
+        }
+    }
+}
+
+impl AsRef<str> for Context {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Context {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "citation" => Ok(Context::Citation),
+            "bibliography" => Ok(Context::Bibliography),
+            "alternative" => Ok(Context::Alternative),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Context {}
 impl EnumGetAttribute for Context {}
 
 impl ConditionParser {
@@ -736,8 +1058,7 @@ impl ConditionParser {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Match {
     Any,
     All,
@@ -745,6 +1066,38 @@ pub enum Match {
     /// CSL-M `nand`
     Nand,
 }
+
+impl Match {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Match::Any => "any",
+            Match::All => "all",
+            Match::None => "none",
+            Match::Nand => "nand",
+        }
+    }
+}
+
+impl AsRef<str> for Match {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Match {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "any" => Ok(Match::Any),
+            "all" => Ok(Match::All),
+            "none" => Ok(Match::None),
+            "nand" => Ok(Match::Nand),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Match {}
 
 impl EnumGetAttribute for Match {}
 impl Default for Match {
@@ -793,12 +1146,39 @@ pub struct Names {
 /// The attributes name-form and name-delimiter correspond to the form and delimiter attributes on
 /// cs:name. Similarly, names-delimiter corresponds to the delimiter attribute on cs:names.
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum NameAnd {
     Text,
     Symbol,
 }
+
+impl NameAnd {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            NameAnd::Text => "text",
+            NameAnd::Symbol => "symbol",
+        }
+    }
+}
+
+impl AsRef<str> for NameAnd {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for NameAnd {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "text" => Ok(NameAnd::Text),
+            "symbol" => Ok(NameAnd::Symbol),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for NameAnd {}
 
 impl EnumGetAttribute for NameAnd {}
 
@@ -842,12 +1222,39 @@ pub struct InstitutionPart {
 
 type IfShort = bool;
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum InstitutionPartName {
     Long(IfShort),
     Short,
 }
+
+impl InstitutionPartName {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            InstitutionPartName::Long(..) => "long",
+            InstitutionPartName::Short => "short",
+        }
+    }
+}
+
+impl AsRef<str> for InstitutionPartName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for InstitutionPartName {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(InstitutionPartName::Long(Default::default())),
+            "short" => Ok(InstitutionPartName::Short),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for InstitutionPartName {}
 
 impl EnumGetAttribute for InstitutionPartName {}
 
@@ -857,14 +1264,45 @@ impl Default for InstitutionPartName {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum InstitutionParts {
     Long,
     Short,
     ShortLong,
     LongShort,
 }
+
+impl InstitutionParts {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            InstitutionParts::Long => "long",
+            InstitutionParts::Short => "short",
+            InstitutionParts::ShortLong => "short-long",
+            InstitutionParts::LongShort => "long-short",
+        }
+    }
+}
+
+impl AsRef<str> for InstitutionParts {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for InstitutionParts {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(InstitutionParts::Long),
+            "short" => Ok(InstitutionParts::Short),
+            "short-long" => Ok(InstitutionParts::ShortLong),
+            "long-short" => Ok(InstitutionParts::LongShort),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for InstitutionParts {}
 
 impl EnumGetAttribute for InstitutionParts {}
 
@@ -874,8 +1312,7 @@ impl Default for InstitutionParts {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum InstitutionUseFirst {
     /// Set with `use-first="1"`
     Normal(u32),
@@ -885,6 +1322,34 @@ pub enum InstitutionUseFirst {
     /// no personal names are associated with the organization.
     Substitute(u32),
 }
+
+impl InstitutionUseFirst {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            InstitutionUseFirst::Normal(..) => "normal",
+            InstitutionUseFirst::Substitute(..) => "substitute",
+        }
+    }
+}
+
+impl AsRef<str> for InstitutionUseFirst {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for InstitutionUseFirst {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "normal" => Ok(InstitutionUseFirst::Normal(Default::default())),
+            "substitute" => Ok(InstitutionUseFirst::Substitute(Default::default())),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for InstitutionUseFirst {}
 
 #[derive(Debug, Eq, Clone, PartialEq, Hash)]
 pub struct Name {
@@ -1094,13 +1559,42 @@ pub struct NameEtAl {
     pub formatting: Option<Formatting>,
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum DemoteNonDroppingParticle {
     Never,
     SortOnly,
     DisplayAndSort,
 }
+
+impl DemoteNonDroppingParticle {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DemoteNonDroppingParticle::Never => "never",
+            DemoteNonDroppingParticle::SortOnly => "sort-only",
+            DemoteNonDroppingParticle::DisplayAndSort => "display-and-sort",
+        }
+    }
+}
+
+impl AsRef<str> for DemoteNonDroppingParticle {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DemoteNonDroppingParticle {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "never" => Ok(DemoteNonDroppingParticle::Never),
+            "sort-only" => Ok(DemoteNonDroppingParticle::SortOnly),
+            "display-and-sort" => Ok(DemoteNonDroppingParticle::DisplayAndSort),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DemoteNonDroppingParticle {}
 impl EnumGetAttribute for DemoteNonDroppingParticle {}
 
 impl Default for DemoteNonDroppingParticle {
@@ -1109,14 +1603,45 @@ impl Default for DemoteNonDroppingParticle {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum DelimiterPrecedes {
     Contextual,
     AfterInvertedName,
     Always,
     Never,
 }
+
+impl DelimiterPrecedes {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DelimiterPrecedes::Contextual => "contextual",
+            DelimiterPrecedes::AfterInvertedName => "after-inverted-name",
+            DelimiterPrecedes::Always => "always",
+            DelimiterPrecedes::Never => "never",
+        }
+    }
+}
+
+impl AsRef<str> for DelimiterPrecedes {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DelimiterPrecedes {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "contextual" => Ok(DelimiterPrecedes::Contextual),
+            "after-inverted-name" => Ok(DelimiterPrecedes::AfterInvertedName),
+            "always" => Ok(DelimiterPrecedes::Always),
+            "never" => Ok(DelimiterPrecedes::Never),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DelimiterPrecedes {}
 
 impl EnumGetAttribute for DelimiterPrecedes {}
 impl Default for DelimiterPrecedes {
@@ -1125,29 +1650,112 @@ impl Default for DelimiterPrecedes {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum NameForm {
     Long,
     Short,
     Count,
 }
+
+impl NameForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            NameForm::Long => "long",
+            NameForm::Short => "short",
+            NameForm::Count => "count",
+        }
+    }
+}
+
+impl AsRef<str> for NameForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for NameForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(NameForm::Long),
+            "short" => Ok(NameForm::Short),
+            "count" => Ok(NameForm::Count),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for NameForm {}
 impl EnumGetAttribute for NameForm {}
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum NameAsSortOrder {
     First,
     All,
 }
+
+impl NameAsSortOrder {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            NameAsSortOrder::First => "first",
+            NameAsSortOrder::All => "all",
+        }
+    }
+}
+
+impl AsRef<str> for NameAsSortOrder {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for NameAsSortOrder {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "first" => Ok(NameAsSortOrder::First),
+            "all" => Ok(NameAsSortOrder::All),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for NameAsSortOrder {}
 impl EnumGetAttribute for NameAsSortOrder {}
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum NamePartName {
     Given,
     Family,
 }
+
+impl NamePartName {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            NamePartName::Given => "given",
+            NamePartName::Family => "family",
+        }
+    }
+}
+
+impl AsRef<str> for NamePartName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for NamePartName {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "given" => Ok(NamePartName::Given),
+            "family" => Ok(NamePartName::Family),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for NamePartName {}
 impl EnumGetAttribute for NamePartName {}
 
 #[derive(Debug, Eq, Clone, PartialEq, Hash)]
@@ -1161,8 +1769,7 @@ pub struct NamePart {
 #[derive(Debug, Eq, Clone, PartialEq)]
 pub struct Substitute(pub Vec<Element>);
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum GivenNameDisambiguationRule {
     AllNames,
     AllNamesWithInitials,
@@ -1170,6 +1777,40 @@ pub enum GivenNameDisambiguationRule {
     PrimaryNameWithInitials,
     ByCite,
 }
+
+impl GivenNameDisambiguationRule {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            GivenNameDisambiguationRule::AllNames => "all-names",
+            GivenNameDisambiguationRule::AllNamesWithInitials => "all-names-with-initials",
+            GivenNameDisambiguationRule::PrimaryName => "primary-name",
+            GivenNameDisambiguationRule::PrimaryNameWithInitials => "primary-name-with-initials",
+            GivenNameDisambiguationRule::ByCite => "by-cite",
+        }
+    }
+}
+
+impl AsRef<str> for GivenNameDisambiguationRule {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for GivenNameDisambiguationRule {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "all-names" => Ok(GivenNameDisambiguationRule::AllNames),
+            "all-names-with-initials" => Ok(GivenNameDisambiguationRule::AllNamesWithInitials),
+            "primary-name" => Ok(GivenNameDisambiguationRule::PrimaryName),
+            "primary-name-with-initials" => Ok(GivenNameDisambiguationRule::PrimaryNameWithInitials),
+            "by-cite" => Ok(GivenNameDisambiguationRule::ByCite),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for GivenNameDisambiguationRule {}
 
 impl EnumGetAttribute for GivenNameDisambiguationRule {}
 
@@ -1179,14 +1820,45 @@ impl Default for GivenNameDisambiguationRule {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Collapse {
     CitationNumber,
     Year,
     YearSuffix,
     YearSuffixRanged,
 }
+
+impl Collapse {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Collapse::CitationNumber => "citation-number",
+            Collapse::Year => "year",
+            Collapse::YearSuffix => "year-suffix",
+            Collapse::YearSuffixRanged => "year-suffix-ranged",
+        }
+    }
+}
+
+impl AsRef<str> for Collapse {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Collapse {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "citation-number" => Ok(Collapse::CitationNumber),
+            "year" => Ok(Collapse::Year),
+            "year-suffix" => Ok(Collapse::YearSuffix),
+            "year-suffix-ranged" => Ok(Collapse::YearSuffixRanged),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Collapse {}
 impl EnumGetAttribute for Collapse {}
 
 #[derive(Debug, Eq, Clone, PartialEq)]
@@ -1280,22 +1952,80 @@ pub struct InText {
     pub after_collapse_delimiter: Option<SmartString>,
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SecondFieldAlign {
     Flush,
     Margin,
 }
+
+impl SecondFieldAlign {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            SecondFieldAlign::Flush => "flush",
+            SecondFieldAlign::Margin => "margin",
+        }
+    }
+}
+
+impl AsRef<str> for SecondFieldAlign {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for SecondFieldAlign {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "flush" => Ok(SecondFieldAlign::Flush),
+            "margin" => Ok(SecondFieldAlign::Margin),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for SecondFieldAlign {}
 impl EnumGetAttribute for SecondFieldAlign {}
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SubsequentAuthorSubstituteRule {
     CompleteAll,
     CompleteEach,
     PartialEach,
     PartialFirst,
 }
+
+impl SubsequentAuthorSubstituteRule {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            SubsequentAuthorSubstituteRule::CompleteAll => "complete-all",
+            SubsequentAuthorSubstituteRule::CompleteEach => "complete-each",
+            SubsequentAuthorSubstituteRule::PartialEach => "partial-each",
+            SubsequentAuthorSubstituteRule::PartialFirst => "partial-first",
+        }
+    }
+}
+
+impl AsRef<str> for SubsequentAuthorSubstituteRule {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for SubsequentAuthorSubstituteRule {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "complete-all" => Ok(SubsequentAuthorSubstituteRule::CompleteAll),
+            "complete-each" => Ok(SubsequentAuthorSubstituteRule::CompleteEach),
+            "partial-each" => Ok(SubsequentAuthorSubstituteRule::PartialEach),
+            "partial-first" => Ok(SubsequentAuthorSubstituteRule::PartialFirst),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for SubsequentAuthorSubstituteRule {}
 impl EnumGetAttribute for SubsequentAuthorSubstituteRule {}
 
 impl Default for SubsequentAuthorSubstituteRule {
@@ -1345,12 +2075,39 @@ pub enum SortSource {
     CustomVariable(Atom),
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum SortDirection {
     Ascending,
     Descending,
 }
+
+impl SortDirection {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            SortDirection::Ascending => "ascending",
+            SortDirection::Descending => "descending",
+        }
+    }
+}
+
+impl AsRef<str> for SortDirection {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for SortDirection {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ascending" => Ok(SortDirection::Ascending),
+            "descending" => Ok(SortDirection::Descending),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for SortDirection {}
 impl EnumGetAttribute for SortDirection {}
 
 impl Default for SortDirection {
@@ -1377,14 +2134,41 @@ pub struct MacroMap {
     pub elements: Vec<Element>,
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
-#[strum(serialize_all = "kebab_case")]
 pub enum StyleClass {
     InText,
     Note,
 }
+
+impl StyleClass {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            StyleClass::InText => "in-text",
+            StyleClass::Note => "note",
+        }
+    }
+}
+
+impl AsRef<str> for StyleClass {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for StyleClass {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "in-text" => Ok(StyleClass::InText),
+            "note" => Ok(StyleClass::Note),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for StyleClass {}
 
 impl EnumGetAttribute for StyleClass {}
 impl Default for StyleClass {
@@ -1495,13 +2279,42 @@ impl FromStr for RangeDelimiter {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum DateParts {
     YearMonthDay,
     YearMonth,
     Year,
 }
+
+impl DateParts {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DateParts::YearMonthDay => "year-month-day",
+            DateParts::YearMonth => "year-month",
+            DateParts::Year => "year",
+        }
+    }
+}
+
+impl AsRef<str> for DateParts {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DateParts {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "year-month-day" => Ok(DateParts::YearMonthDay),
+            "year-month" => Ok(DateParts::YearMonth),
+            "year" => Ok(DateParts::Year),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DateParts {}
 
 impl EnumGetAttribute for DateParts {}
 impl Default for DateParts {
@@ -1510,23 +2323,81 @@ impl Default for DateParts {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 /// Strictly used for parsing day/month/year
 pub(crate) enum DatePartName {
     Day,
     Month,
     Year,
 }
+
+impl DatePartName {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DatePartName::Day => "day",
+            DatePartName::Month => "month",
+            DatePartName::Year => "year",
+        }
+    }
+}
+
+impl AsRef<str> for DatePartName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DatePartName {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "day" => Ok(DatePartName::Day),
+            "month" => Ok(DatePartName::Month),
+            "year" => Ok(DatePartName::Year),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DatePartName {}
 impl EnumGetAttribute for DatePartName {}
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum DayForm {
     Numeric,
     NumericLeadingZeros,
     Ordinal,
 }
+
+impl DayForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DayForm::Numeric => "numeric",
+            DayForm::NumericLeadingZeros => "numeric-leading-zeros",
+            DayForm::Ordinal => "ordinal",
+        }
+    }
+}
+
+impl AsRef<str> for DayForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DayForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "numeric" => Ok(DayForm::Numeric),
+            "numeric-leading-zeros" => Ok(DayForm::NumericLeadingZeros),
+            "ordinal" => Ok(DayForm::Ordinal),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DayForm {}
 impl EnumGetAttribute for DayForm {}
 impl Default for DayForm {
     fn default() -> Self {
@@ -1534,14 +2405,45 @@ impl Default for DayForm {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum MonthForm {
     Long,
     Short,
     Numeric,
     NumericLeadingZeros,
 }
+
+impl MonthForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            MonthForm::Long => "long",
+            MonthForm::Short => "short",
+            MonthForm::Numeric => "numeric",
+            MonthForm::NumericLeadingZeros => "numeric-leading-zeros",
+        }
+    }
+}
+
+impl AsRef<str> for MonthForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for MonthForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(MonthForm::Long),
+            "short" => Ok(MonthForm::Short),
+            "numeric" => Ok(MonthForm::Numeric),
+            "numeric-leading-zeros" => Ok(MonthForm::NumericLeadingZeros),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for MonthForm {}
 impl EnumGetAttribute for MonthForm {}
 impl Default for MonthForm {
     fn default() -> Self {
@@ -1549,14 +2451,43 @@ impl Default for MonthForm {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum YearForm {
     Long,
     Short,
     /// CSL-M Japanese imperial calendar year
     Imperial,
 }
+
+impl YearForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            YearForm::Long => "long",
+            YearForm::Short => "short",
+            YearForm::Imperial => "imperial",
+        }
+    }
+}
+
+impl AsRef<str> for YearForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for YearForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "long" => Ok(YearForm::Long),
+            "short" => Ok(YearForm::Short),
+            "imperial" => Ok(YearForm::Imperial),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for YearForm {}
 impl EnumGetAttribute for YearForm {}
 impl Default for YearForm {
     fn default() -> Self {
@@ -1564,19 +2495,56 @@ impl Default for YearForm {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum DateForm {
     Text,
     Numeric,
 }
+
+impl DateForm {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            DateForm::Text => "text",
+            DateForm::Numeric => "numeric",
+        }
+    }
+}
+
+impl AsRef<str> for DateForm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DateForm {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "text" => Ok(DateForm::Text),
+            "numeric" => Ok(DateForm::Numeric),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for DateForm {}
 impl EnumGetAttribute for DateForm {}
 
-#[derive(Debug, Display, Eq, Copy, Clone, PartialEq)]
+#[derive(Debug, Eq, Copy, Clone, PartialEq)]
 pub enum DatePartForm {
     Day(DayForm),
     Month(MonthForm, StripPeriods),
     Year(YearForm),
+}
+
+impl fmt::Display for DatePartForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            DatePartForm::Day(..) => f.pad("Day"),
+            DatePartForm::Month(..) => f.pad("Month"),
+            DatePartForm::Year(..) => f.pad("Year"),
+        }
+    }
 }
 
 impl DatePartForm {
@@ -1650,8 +2618,7 @@ pub struct LocalizedDate {
     pub text_case: TextCase,
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Position {
     First,
     Ibid,
@@ -1661,9 +2628,7 @@ pub enum Position {
 
     // Not supported as a condition check, but this means both ibid and near, which is usually the
     // case for an ibid, except when near-note-distance="0" and the ibid refers to a previous cluster.
-    #[strum(props(csl = "0", cslM = "0"))]
     IbidNear,
-    #[strum(props(csl = "0", cslM = "0"))]
     IbidWithLocatorNear,
 
     /// CSL-M: far-note (`subsequent && !near-note`)
@@ -1671,6 +2636,58 @@ pub enum Position {
 
     /// CSL-M: container-subsequent
     ContainerSubsequent,
+}
+
+impl Position {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Position::First => "first",
+            Position::Ibid => "ibid",
+            Position::IbidWithLocator => "ibid-with-locator",
+            Position::Subsequent => "subsequent",
+            Position::NearNote => "near-note",
+            Position::IbidNear => "ibid-near",
+            Position::IbidWithLocatorNear => "ibid-with-locator-near",
+            Position::FarNote => "far-note",
+            Position::ContainerSubsequent => "container-subsequent",
+        }
+    }
+}
+
+impl AsRef<str> for Position {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for Position {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "first" => Ok(Position::First),
+            "ibid" => Ok(Position::Ibid),
+            "ibid-with-locator" => Ok(Position::IbidWithLocator),
+            "subsequent" => Ok(Position::Subsequent),
+            "near-note" => Ok(Position::NearNote),
+            "ibid-near" => Ok(Position::IbidNear),
+            "ibid-with-locator-near" => Ok(Position::IbidWithLocatorNear),
+            "far-note" => Ok(Position::FarNote),
+            "container-subsequent" => Ok(Position::ContainerSubsequent),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for Position {
+    fn get_str(&self, prop: &str) -> Option<&'static str> {
+        match (self, prop) {
+            (Position::IbidNear, "csl") => Some("0"),
+            (Position::IbidNear, "cslM") => Some("0"),
+            (Position::IbidWithLocatorNear, "csl") => Some("0"),
+            (Position::IbidWithLocatorNear, "cslM") => Some("0"),
+            _ => None,
+        }
+    }
 }
 
 impl EnumGetAttribute for Position {}
@@ -1702,22 +2719,54 @@ impl Position {
 }
 
 /// [Spec](https://docs.citationstyles.org/en/stable/specification.html#appendix-v-page-range-formats)
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum PageRangeFormat {
     Chicago,
-    #[strum(serialize = "chicago-15")]
     Chicago15,
-    #[strum(serialize = "chicago-16")]
     Chicago16,
     Expanded,
     Minimal,
     MinimalTwo,
 }
+
+impl PageRangeFormat {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            PageRangeFormat::Chicago => "chicago",
+            PageRangeFormat::Chicago15 => "chicago-15",
+            PageRangeFormat::Chicago16 => "chicago-16",
+            PageRangeFormat::Expanded => "expanded",
+            PageRangeFormat::Minimal => "minimal",
+            PageRangeFormat::MinimalTwo => "minimal-two",
+        }
+    }
+}
+
+impl AsRef<str> for PageRangeFormat {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for PageRangeFormat {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "chicago" => Ok(PageRangeFormat::Chicago),
+            "chicago-15" => Ok(PageRangeFormat::Chicago15),
+            "chicago-16" => Ok(PageRangeFormat::Chicago16),
+            "expanded" => Ok(PageRangeFormat::Expanded),
+            "minimal" => Ok(PageRangeFormat::Minimal),
+            "minimal-two" => Ok(PageRangeFormat::MinimalTwo),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for PageRangeFormat {}
 impl EnumGetAttribute for PageRangeFormat {}
 
-#[derive(AsRefStr, EnumProperty, EnumIter, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
-#[strum(serialize_all = "kebab_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum CslType {
     Article,
     ArticleMagazine,
@@ -1740,13 +2789,10 @@ pub enum CslType {
     Hearing,
     Interview,
     Legislation,
-    #[strum(serialize = "legal_case", serialize = "legal-case")]
     LegalCase,
     Manuscript,
     Map,
-    #[strum(serialize = "motion_picture", serialize = "motion-picture")]
     MotionPicture,
-    #[strum(serialize = "musical_score", serialize = "musical-score")]
     MusicalScore,
     Pamphlet,
     PaperConference,
@@ -1755,7 +2801,6 @@ pub enum CslType {
     Periodical,
     Post,
     PostWeblog,
-    #[strum(serialize = "personal_communication", serialize = "personal-communication")]
     PersonalCommunication,
     Regulation,
     Report,
@@ -1772,9 +2817,192 @@ pub enum CslType {
     // CSL-M item types (un-gated)
     Video,
     Gazette,
-    #[strum(serialize = "legal_commentary", serialize = "legal-commentary")]
     LegalCommentary,
 }
+
+impl CslType {
+    pub const ALL: &'static [CslType] = &[
+        CslType::Article,
+        CslType::ArticleMagazine,
+        CslType::ArticleNewspaper,
+        CslType::ArticleJournal,
+        CslType::Bill,
+        CslType::Book,
+        CslType::Broadcast,
+        CslType::Chapter,
+        CslType::Classic,
+        CslType::Collection,
+        CslType::Dataset,
+        CslType::Document,
+        CslType::Entry,
+        CslType::EntryDictionary,
+        CslType::EntryEncyclopedia,
+        CslType::Event,
+        CslType::Figure,
+        CslType::Graphic,
+        CslType::Hearing,
+        CslType::Interview,
+        CslType::Legislation,
+        CslType::LegalCase,
+        CslType::Manuscript,
+        CslType::Map,
+        CslType::MotionPicture,
+        CslType::MusicalScore,
+        CslType::Pamphlet,
+        CslType::PaperConference,
+        CslType::Patent,
+        CslType::Performance,
+        CslType::Periodical,
+        CslType::Post,
+        CslType::PostWeblog,
+        CslType::PersonalCommunication,
+        CslType::Regulation,
+        CslType::Report,
+        CslType::Review,
+        CslType::ReviewBook,
+        CslType::Software,
+        CslType::Song,
+        CslType::Speech,
+        CslType::Standard,
+        CslType::Thesis,
+        CslType::Treaty,
+        CslType::Webpage,
+        CslType::Video,
+        CslType::Gazette,
+        CslType::LegalCommentary,
+    ];
+
+    pub fn iter() -> std::iter::Copied<std::slice::Iter<'static, Self>> {
+        Self::ALL.iter().copied()
+    }
+}
+
+impl IntoEnumIterator for CslType {
+    type Iterator = std::iter::Copied<std::slice::Iter<'static, Self>>;
+    fn iter() -> Self::Iterator {
+        Self::iter()
+    }
+}
+
+impl CslType {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            CslType::Article => "article",
+            CslType::ArticleMagazine => "article-magazine",
+            CslType::ArticleNewspaper => "article-newspaper",
+            CslType::ArticleJournal => "article-journal",
+            CslType::Bill => "bill",
+            CslType::Book => "book",
+            CslType::Broadcast => "broadcast",
+            CslType::Chapter => "chapter",
+            CslType::Classic => "classic",
+            CslType::Collection => "collection",
+            CslType::Dataset => "dataset",
+            CslType::Document => "document",
+            CslType::Entry => "entry",
+            CslType::EntryDictionary => "entry-dictionary",
+            CslType::EntryEncyclopedia => "entry-encyclopedia",
+            CslType::Event => "event",
+            CslType::Figure => "figure",
+            CslType::Graphic => "graphic",
+            CslType::Hearing => "hearing",
+            CslType::Interview => "interview",
+            CslType::Legislation => "legislation",
+            CslType::LegalCase => "legal-case",
+            CslType::Manuscript => "manuscript",
+            CslType::Map => "map",
+            CslType::MotionPicture => "motion-picture",
+            CslType::MusicalScore => "musical-score",
+            CslType::Pamphlet => "pamphlet",
+            CslType::PaperConference => "paper-conference",
+            CslType::Patent => "patent",
+            CslType::Performance => "performance",
+            CslType::Periodical => "periodical",
+            CslType::Post => "post",
+            CslType::PostWeblog => "post-weblog",
+            CslType::PersonalCommunication => "personal-communication",
+            CslType::Regulation => "regulation",
+            CslType::Report => "report",
+            CslType::Review => "review",
+            CslType::ReviewBook => "review-book",
+            CslType::Software => "software",
+            CslType::Song => "song",
+            CslType::Speech => "speech",
+            CslType::Standard => "standard",
+            CslType::Thesis => "thesis",
+            CslType::Treaty => "treaty",
+            CslType::Webpage => "webpage",
+            CslType::Video => "video",
+            CslType::Gazette => "gazette",
+            CslType::LegalCommentary => "legal-commentary",
+        }
+    }
+}
+
+impl AsRef<str> for CslType {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for CslType {
+    type Err = EnumParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "article" => Ok(CslType::Article),
+            "article-magazine" => Ok(CslType::ArticleMagazine),
+            "article-newspaper" => Ok(CslType::ArticleNewspaper),
+            "article-journal" => Ok(CslType::ArticleJournal),
+            "bill" => Ok(CslType::Bill),
+            "book" => Ok(CslType::Book),
+            "broadcast" => Ok(CslType::Broadcast),
+            "chapter" => Ok(CslType::Chapter),
+            "classic" => Ok(CslType::Classic),
+            "collection" => Ok(CslType::Collection),
+            "dataset" => Ok(CslType::Dataset),
+            "document" => Ok(CslType::Document),
+            "entry" => Ok(CslType::Entry),
+            "entry-dictionary" => Ok(CslType::EntryDictionary),
+            "entry-encyclopedia" => Ok(CslType::EntryEncyclopedia),
+            "event" => Ok(CslType::Event),
+            "figure" => Ok(CslType::Figure),
+            "graphic" => Ok(CslType::Graphic),
+            "hearing" => Ok(CslType::Hearing),
+            "interview" => Ok(CslType::Interview),
+            "legislation" => Ok(CslType::Legislation),
+            "legal_case" | "legal-case" => Ok(CslType::LegalCase),
+            "manuscript" => Ok(CslType::Manuscript),
+            "map" => Ok(CslType::Map),
+            "motion_picture" | "motion-picture" => Ok(CslType::MotionPicture),
+            "musical_score" | "musical-score" => Ok(CslType::MusicalScore),
+            "pamphlet" => Ok(CslType::Pamphlet),
+            "paper-conference" => Ok(CslType::PaperConference),
+            "patent" => Ok(CslType::Patent),
+            "performance" => Ok(CslType::Performance),
+            "periodical" => Ok(CslType::Periodical),
+            "post" => Ok(CslType::Post),
+            "post-weblog" => Ok(CslType::PostWeblog),
+            "personal_communication" | "personal-communication" => Ok(CslType::PersonalCommunication),
+            "regulation" => Ok(CslType::Regulation),
+            "report" => Ok(CslType::Report),
+            "review" => Ok(CslType::Review),
+            "review-book" => Ok(CslType::ReviewBook),
+            "software" => Ok(CslType::Software),
+            "song" => Ok(CslType::Song),
+            "speech" => Ok(CslType::Speech),
+            "standard" => Ok(CslType::Standard),
+            "thesis" => Ok(CslType::Thesis),
+            "treaty" => Ok(CslType::Treaty),
+            "webpage" => Ok(CslType::Webpage),
+            "video" => Ok(CslType::Video),
+            "gazette" => Ok(CslType::Gazette),
+            "legal_commentary" | "legal-commentary" => Ok(CslType::LegalCommentary),
+            _ => Err(EnumParseError::VariantNotFound),
+        }
+    }
+}
+
+impl EnumProperty for CslType {}
 impl EnumGetAttribute for CslType {}
 
 impl CslType {

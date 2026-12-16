@@ -248,15 +248,6 @@ pub fn initialize<'n>(
     }
 }
 
-use nom::{
-    branch::alt,
-    bytes::complete::{take_while, take_while1, take_while_m_n},
-    character::complete::char as nom_char,
-    combinator::{map, opt, recognize, rest},
-    sequence::{terminated, tuple},
-    IResult,
-};
-
 // Need:
 // Ph.  => [Initial("Ph")]
 // MA.  => [Initial("M"), Initial("A")]
@@ -267,17 +258,19 @@ use nom::{
 
 /// Parse zero or more leading opening/inline HTML tags (`<b>`, `<i>`, `<span ...>`, etc.)
 /// or closing tags (`</b>`, `</span>`, etc.).
-fn html_tag(inp: &str) -> IResult<&str, &str> {
-    recognize(tuple((
-        nom_char('<'),
-        take_while1(|c: char| c != '>' && c != '<'),
-        nom_char('>'),
-    )))(inp)
+fn html_tag(inp: &str) -> Option<(&str, &str)> {
+    let after_lt = inp.strip_prefix('<')?;
+    let end = after_lt.find(|c| c == '>' || c == '<')?;
+    if end == 0 || !after_lt[end..].starts_with('>') {
+        return None;
+    }
+    let (tag, rem) = inp.split_at(1 + end + 1);
+    Some((rem, tag))
 }
 
 fn leading_html_tags(inp: &str) -> (&str, &str) {
     let mut rem = inp;
-    while let Ok((next, _)) = html_tag(rem) {
+    while let Some((next, _)) = html_tag(rem) {
         rem = next;
     }
     let consumed = inp.len() - rem.len();
@@ -287,7 +280,7 @@ fn leading_html_tags(inp: &str) -> (&str, &str) {
 fn trailing_close_tags(inp: &str) -> (&str, &str) {
     let mut rem = inp;
     while rem.starts_with("</") {
-        if let Ok((next, _)) = html_tag(rem) {
+        if let Some((next, _)) = html_tag(rem) {
             rem = next;
         } else {
             break;
@@ -297,60 +290,79 @@ fn trailing_close_tags(inp: &str) -> (&str, &str) {
     (&inp[..consumed], rem)
 }
 
-fn initial_start_char(inp: &str) -> IResult<&str, &str> {
-    take_while_m_n(1, 1, citeproc_unicode::is_name_initial_start)(inp)
+fn initial_start_char(inp: &str) -> Option<(&str, &str)> {
+    let ch = inp.chars().next()?;
+    if citeproc_unicode::is_name_initial_start(ch) {
+        let (matched, rem) = inp.split_at(ch.len_utf8());
+        Some((rem, matched))
+    } else {
+        None
+    }
 }
 
 fn normal(c: char) -> bool {
     !(c == '.' || c == '-' || c == '<' || c == '>')
 }
 
+fn take_while_normal(inp: &str) -> (&str, &str) {
+    let end = inp.find(|c| !normal(c)).unwrap_or(inp.len());
+    let (matched, rem) = inp.split_at(end);
+    (rem, matched)
+}
+
+fn take_while1_normal(inp: &str) -> Option<(&str, &str)> {
+    let (rem, matched) = take_while_normal(inp);
+    if matched.is_empty() {
+        None
+    } else {
+        Some((rem, matched))
+    }
+}
+
 // Don't need to be certain there's a dot on the end, as the whole-string-no-dots case is
 // already handled by name().
 // "M.Ph" => ["M", "Ph"]
 // "Ph."  => ["Ph"]
-fn without_dot(inp: &str) -> IResult<&str, &str> {
-    alt((
-        recognize(tuple((initial_start_char, take_while(normal)))),
-        initial_start_char,
-    ))(inp)
+fn without_dot(inp: &str) -> Option<(&str, &str)> {
+    let (after_first, _) = initial_start_char(inp)?;
+    let (rem, _) = take_while_normal(after_first);
+    let consumed = inp.len() - rem.len();
+    Some((rem, &inp[..consumed]))
 }
 
 // "P" => "P"
 // "Ph" => "Ph"
 // "Ph." => "Ph"
-fn initial_maybe_dot(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
-    map(
-        terminated(without_dot, opt(nom_char('.'))),
-        GivenNameToken::Initial,
-    )(inp)
+fn initial_maybe_dot(inp: &str) -> Option<(&str, GivenNameToken<'_>)> {
+    let (rem, init) = without_dot(inp)?;
+    let rem = rem.strip_prefix('.').unwrap_or(rem);
+    Some((rem, GivenNameToken::Initial(init)))
 }
 
 // "P." => "P"
 // "Ph." => "Ph"
 // "PA." => "PA"
-fn initial_with_dot(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
-    map(
-        terminated(without_dot, nom_char('.')),
-        GivenNameToken::Initial,
-    )(inp)
+fn initial_with_dot(inp: &str) -> Option<(&str, GivenNameToken<'_>)> {
+    let (rem, init) = without_dot(inp)?;
+    let rem = rem.strip_prefix('.')?;
+    Some((rem, GivenNameToken::Initial(init)))
 }
 
 // Anything starting with an initializable character and no dots/hyphens/tags in it.
-fn name(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
-    map(
-        recognize(tuple((initial_start_char, take_while1(normal)))),
-        GivenNameToken::Name,
-    )(inp)
+fn name(inp: &str) -> Option<(&str, GivenNameToken<'_>)> {
+    let (after_first, _) = initial_start_char(inp)?;
+    let (rem, _) = take_while1_normal(after_first)?;
+    let consumed = inp.len() - rem.len();
+    Some((rem, GivenNameToken::Name(&inp[..consumed])))
 }
 
-fn hyphen(inp: &str) -> IResult<&str, TaggedToken<'_>> {
-    let (after_dash, _) = nom_char('-')(inp)?;
+fn hyphen(inp: &str) -> Option<(&str, TaggedToken<'_>)> {
+    let after_dash = inp.strip_prefix('-')?;
     let (open, after_open) = leading_html_tags(after_dash);
-    let (after_seg, seg) = take_while1(normal)(after_open)?;
-    let (after_dot, _) = opt(nom_char('.'))(after_seg)?;
+    let (after_seg, seg) = take_while1_normal(after_open)?;
+    let after_dot = after_seg.strip_prefix('.').unwrap_or(after_seg);
     let (close, rem) = trailing_close_tags(after_dot);
-    Ok((
+    Some((
         rem,
         TaggedToken {
             open,
@@ -361,18 +373,18 @@ fn hyphen(inp: &str) -> IResult<&str, TaggedToken<'_>> {
 }
 
 // E.g. "de"
-fn other(inp: &str) -> IResult<&str, GivenNameToken<'_>> {
-    map(rest, GivenNameToken::Other)(inp)
+fn other(inp: &str) -> (&str, GivenNameToken<'_>) {
+    ("", GivenNameToken::Other(inp))
 }
 
-fn tagged_token(inp: &str, state: IterState) -> IResult<&str, TaggedToken<'_>> {
-    if let Ok(res) = hyphen(inp) {
-        return Ok(res);
+fn tagged_token(inp: &str, state: IterState) -> Option<(&str, TaggedToken<'_>)> {
+    if let Some(res) = hyphen(inp) {
+        return Some(res);
     }
     let (open, after_open) = leading_html_tags(inp);
     if after_open.is_empty() {
         // Standalone tags with no text after them: preserve as Other
-        return Ok((
+        return Some((
             "",
             TaggedToken {
                 open: "",
@@ -382,15 +394,22 @@ fn tagged_token(inp: &str, state: IterState) -> IResult<&str, TaggedToken<'_>> {
         ));
     }
     let (after_tok, tok) = match state {
-        IterState::Start => alt((initial_with_dot, name, initial_maybe_dot, other))(after_open)?,
-        IterState::TriedFull => alt((initial_maybe_dot, other))(after_open)?,
+        IterState::Start => initial_with_dot(after_open)
+            .or_else(|| name(after_open))
+            .or_else(|| initial_maybe_dot(after_open))
+            .unwrap_or_else(|| other(after_open)),
+        IterState::TriedFull => {
+            initial_maybe_dot(after_open).unwrap_or_else(|| other(after_open))
+        }
     };
     let (close, mut rem) = trailing_close_tags(after_tok);
     // Handle a trailing dot placed immediately after a closing tag, e.g. `<b>J</b>.`
-    if matches!(tok, GivenNameToken::Initial(_)) && rem.starts_with('.') {
-        rem = &rem[1..];
+    if matches!(tok, GivenNameToken::Initial(_)) {
+        if let Some(after_dot) = rem.strip_prefix('.') {
+            rem = after_dot;
+        }
     }
-    Ok((
+    Some((
         rem,
         TaggedToken {
             open,
@@ -442,7 +461,7 @@ fn tokenize<'a>(given_name: &'a str) -> impl Iterator<Item = TaggedToken<'a>> {
         fn next(&mut self) -> Option<Self::Item> {
             if self.remain.is_empty() {
                 None
-            } else if let Ok((remainder, token)) = tagged_token(self.remain, self.state) {
+            } else if let Some((remainder, token)) = tagged_token(self.remain, self.state) {
                 if remainder.len() >= self.remain.len() {
                     // Guard against zero-progress loops on malformed input
                     let fallback = self.remain;
