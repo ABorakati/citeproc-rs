@@ -2419,3 +2419,165 @@ fn concurrent_and_incremental_flat_store_matches_cold_oracle() {
         );
     }
 }
+
+#[test]
+fn warm_author_date_year_and_metadata_edits_match_cold_oracle() {
+    let other_surnames = ["Brown", "Jones", "Miller", "Tanaka", "Muller"];
+    let givens = [
+        "Alice",
+        "Aaron",
+        "Beatrice",
+        "Chidi",
+        "S A",
+        "Jean-Luc",
+        "Fiona M.",
+    ];
+
+    for &(arch_name, style_xml) in &[
+        ("apa-like", STYLE_AUTHOR_DATE),
+        ("chicago-sas-like", STYLE_AUTHOR_DATE_SAS),
+    ] {
+        let mut refs: Vec<Reference> = Vec::with_capacity(30);
+        // 20 colliding Smith works across 2020/2021 so bucket & matched_refs exceed 16 entries.
+        for i in 0..20usize {
+            let given = if i < 6 { "Alice" } else { givens[i % givens.len()] };
+            let yr = if i < 3 || (i >= 10 && i < 14) {
+                2020
+            } else {
+                2021
+            };
+            refs.push(make_ref(
+                &format!("smith-{i:02}"),
+                vec![person("Smith", given)],
+                yr,
+                &format!("Smith Study {i}"),
+                &format!("Study {i}"),
+                "Journal of Incremental Citations",
+            ));
+        }
+        // Plus 10 distinct-surname entries.
+        for j in 0..10usize {
+            refs.push(make_ref(
+                &format!("other-{j:02}"),
+                vec![person(
+                    other_surnames[j % other_surnames.len()],
+                    givens[j % givens.len()],
+                )],
+                2015 + (j as u32 % 5),
+                &format!("Other Study {j}"),
+                &format!("Other {j}"),
+                "Journal of Distinct Authors",
+            ));
+        }
+
+        let mut clusters = vec![
+            DocClusterSpec {
+                id: "c-smith-multi".into(),
+                cites: vec![
+                    Cite::basic("smith-00"),
+                    Cite::basic("smith-01"),
+                    cite_with_page("smith-02", "12-15"),
+                    Cite::basic("smith-03"),
+                ],
+                note_num: None,
+            },
+            DocClusterSpec {
+                id: "c-smith-02-page".into(),
+                cites: vec![cite_with_page("smith-02", "42")],
+                note_num: None,
+            },
+            DocClusterSpec {
+                id: "c-smith-colliders".into(),
+                cites: vec![
+                    Cite::basic("smith-04"),
+                    Cite::basic("smith-06"),
+                    Cite::basic("smith-08"),
+                ],
+                note_num: None,
+            },
+        ];
+        for (idx, r) in refs.iter().enumerate() {
+            clusters.push(DocClusterSpec {
+                id: format!("c-single-{idx:02}"),
+                cites: vec![Cite::basic(&r.id)],
+                note_num: None,
+            });
+        }
+
+        let mut inc = Processor::new(InitOptions {
+            style: style_xml,
+            format: SupportedFormat::Html,
+            ..Default::default()
+        })
+        .unwrap();
+        inc.reset_references(refs.clone());
+        for spec in &clusters {
+            let cid = inc.cluster_id(&spec.id);
+            inc.insert_cluster(Cluster::new(cid, spec.cites.clone(), None));
+        }
+        sync_order(&mut inc, &clusters);
+        let mut client = ClientRenderState::default();
+        client.apply(inc.batched_updates());
+        assert_matches_cold(
+            &format!("{arch_name}-cold"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Toggle year (2020 -> 2021) + title on `smith-02`, shifting both year-suffix groups & SAS neighbors.
+        refs[2].ordinary.insert(Variable::Title, "Alt Year Title A".into());
+        refs[2]
+            .date
+            .insert(DateVariable::Issued, DateOrRange::from_str("2021-03").unwrap());
+        inc.insert_reference(refs[2].clone());
+        client.apply(inc.batched_updates());
+        assert_matches_cold(
+            &format!("{arch_name}-toggle-year-2021"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Flip back to 2020 + original title (mimics warm benchmark alternation).
+        refs[2].ordinary.insert(Variable::Title, "Smith Study 2".into());
+        refs[2]
+            .date
+            .insert(DateVariable::Issued, DateOrRange::from_str("2020-03").unwrap());
+        inc.insert_reference(refs[2].clone());
+        client.apply(inc.batched_updates());
+        assert_matches_cold(
+            &format!("{arch_name}-toggle-year-back-2020"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Mutate surname (`Smith` -> `Zedler`), testing SavedGlobalNames / SavedFirstEdges miss + rebuild.
+        refs[2]
+            .name
+            .insert(NameVariable::Author, vec![person("Zedler", "Alice")]);
+        refs[2].ordinary.insert(Variable::Title, "Zedler Renamed Study".into());
+        inc.insert_reference(refs[2].clone());
+        client.apply(inc.batched_updates());
+        assert_matches_cold(
+            &format!("{arch_name}-surname-rename"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+    }
+}
+
