@@ -1275,6 +1275,23 @@ where
         self.variable
     }
 
+    #[inline]
+    pub fn can_add_names(&self) -> bool {
+        self.names_inheritance.name.enable_et_al()
+            && (self.name_counter.max_recorded as usize) < self.disamb_names.len()
+    }
+
+    #[inline]
+    pub fn can_expand_givennames(&self) -> bool {
+        self.disamb_names.iter().any(|dnr| match dnr {
+            DisambNameRatchet::Person(r) => {
+                let mut it = r.iter;
+                it.next().is_some()
+            }
+            DisambNameRatchet::Literal { .. } => false,
+        })
+    }
+
     pub fn achieved_count(&mut self, count: u16) {
         let (prev_best, _at) = self.achieved_at;
         if count < prev_best {

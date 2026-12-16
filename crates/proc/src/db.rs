@@ -1667,6 +1667,9 @@ fn disambiguate_add_names(
         if best <= 1 {
             return true;
         }
+        if !get_nir_mut(nid, &mut tree.arena).can_add_names() {
+            continue;
+        }
         let mut dfas = Vec::with_capacity(best as usize);
         let mut any_exceeded = false;
         for k in &initial_refs {
@@ -1830,69 +1833,79 @@ fn expand_one_name_ir_with_matchers(
         };
 
     let mut n = 0usize;
+    let mut any_changed = false;
     for dnr in nir.disamb_names.iter_mut() {
         if let DisambNameRatchet::Person(ratchet) = dnr {
-            if let Some(ref slot) = double_vec.get(n) {
-                // First, get the initial count
-                /* TODO: store format stack */
-                let mut edge =
-                    ratchet
-                        .data
-                        .single_name_edge_with(&style, &fmt, nps, Formatting::default());
-                let key = ratchet.data.family_match_key();
-                let mut min = name_ambiguity_number(&edge, key.as_ref(), slot);
-                trace!("nan for {}-th ({:?}) initially {}", n, edge, min);
-                let mut stage_dn = ratchet.data.clone();
-                // Then, try to improve it
-                let mut iter = ratchet.iter;
-                while min > 1 {
-                    if let Some(next) = iter.next() {
-                        stage_dn.apply_upto_pass(next);
-                        edge = stage_dn.single_name_edge_with(
-                            &style,
-                            &fmt,
-                            nps,
-                            Formatting::default(),
-                        );
-                        let new_count = name_ambiguity_number(&edge, key.as_ref(), slot);
-                        if new_count < min {
-                            // save the improvement
-                            min = new_count;
-                            ratchet.data = stage_dn.clone();
-                            ratchet.iter = iter;
-                            // Track the exact `citeproc-js` `disambig_settings.givens` level
-                            // (`util_names_disambig.js:82-87`, `util_names_render.js:718-757`):
-                            // when `initialize-with` is present (even if `initialize="false"`),
-                            // expanding `form="short"` -> `form="long"` stays at level 1.
-                            ratchet.givenname_level = match next {
-                                NameDisambPass::Initial => ratchet.givenname_level,
-                                NameDisambPass::WithFormLongWithInitials => {
-                                    ratchet.givenname_level.max(1)
-                                }
-                                NameDisambPass::WithFormLong => {
-                                    if stage_dn.el.initialize_with.is_some() {
+            let mut peek = ratchet.iter;
+            if peek.next().is_some() {
+                if let Some(ref slot) = double_vec.get(n) {
+                    // First, get the initial count
+                    /* TODO: store format stack */
+                    let mut edge = ratchet.data.single_name_edge_with(
+                        &style,
+                        &fmt,
+                        nps,
+                        Formatting::default(),
+                    );
+                    let key = ratchet.data.family_match_key();
+                    let mut min = name_ambiguity_number(&edge, key.as_ref(), slot);
+                    trace!("nan for {}-th ({:?}) initially {}", n, edge, min);
+                    let mut stage_dn = ratchet.data.clone();
+                    // Then, try to improve it
+                    let mut iter = ratchet.iter;
+                    while min > 1 {
+                        if let Some(next) = iter.next() {
+                            stage_dn.apply_upto_pass(next);
+                            edge = stage_dn.single_name_edge_with(
+                                &style,
+                                &fmt,
+                                nps,
+                                Formatting::default(),
+                            );
+                            let new_count = name_ambiguity_number(&edge, key.as_ref(), slot);
+                            if new_count < min {
+                                // save the improvement
+                                min = new_count;
+                                ratchet.data = stage_dn.clone();
+                                ratchet.iter = iter;
+                                any_changed = true;
+                                // Track the exact `citeproc-js` `disambig_settings.givens` level
+                                // (`util_names_disambig.js:82-87`, `util_names_render.js:718-757`):
+                                // when `initialize-with` is present (even if `initialize="false"`),
+                                // expanding `form="short"` -> `form="long"` stays at level 1.
+                                ratchet.givenname_level = match next {
+                                    NameDisambPass::Initial => ratchet.givenname_level,
+                                    NameDisambPass::WithFormLongWithInitials => {
                                         ratchet.givenname_level.max(1)
-                                    } else {
-                                        2
                                     }
-                                }
-                                NameDisambPass::WithInitializeFalse => 2,
-                            };
+                                    NameDisambPass::WithFormLong => {
+                                        if stage_dn.el.initialize_with.is_some() {
+                                            ratchet.givenname_level.max(1)
+                                        } else {
+                                            2
+                                        }
+                                    }
+                                    NameDisambPass::WithInitializeFalse => 2,
+                                };
+                            }
+                            trace!("nan for {}-th ({:?}) got to {}", n, edge, min);
+                        } else {
+                            break;
                         }
-                        trace!("nan for {}-th ({:?}) got to {}", n, edge, min);
-                    } else {
-                        break;
                     }
+                } else {
+                    // We've gone past the end of the slots.
+                    // None of the ambiguous references had this many names
+                    // so it's impossible to improve disamb by expanding this one (though adding it would
+                    // help. Since this name block was ambiguous, we know this name wasn't
+                    // initially rendered.)
                 }
-            } else {
-                // We've gone past the end of the slots.
-                // None of the ambiguous references had this many names
-                // so it's impossible to improve disamb by expanding this one (though adding it would
-                // help. Since this name block was ambiguous, we know this name wasn't
-                // initially rendered.)
             }
             n += 1;
         }
+    }
+    if !any_changed {
+        return None;
     }
     nir.intermediate_custom(
         &ctx.format,
@@ -1908,13 +1921,19 @@ fn disambiguate_add_givennames(
     tree: &mut IrTree,
     ctx: &mut CiteContext<'_, Markup>,
     also_add: bool,
-) -> Option<bool> {
+) -> bool {
     ctx.disamb_pass = Some(DisambPass::AddGivenName(
         ctx.style.citation.givenname_disambiguation_rule,
     ));
     let name_refs = list_all_name_blocks(tree.tree_ref());
     if name_refs.is_empty() {
-        return None;
+        return false;
+    }
+    if !name_refs
+        .iter()
+        .any(|&nid| get_nir_mut(nid, &mut tree.arena).can_expand_givennames())
+    {
+        return false;
     }
     let _fmt = db.get_formatter();
     let refs = refs_accepting_cite(
@@ -1927,8 +1946,12 @@ fn disambiguate_add_givennames(
     );
 
     let is_sort_key = ctx.sort_key.is_some();
+    let mut changed_any = false;
     for (n, nid) in name_refs.into_iter().enumerate() {
         let nir = get_nir_mut(nid, &mut tree.arena);
+        if !nir.can_expand_givennames() {
+            continue;
+        }
 
         let label_after_name = nir
             .names_inheritance
@@ -1946,14 +1969,15 @@ fn disambiguate_add_givennames(
                 built_label.as_ref(),
             );
             tree.replace_single_child(nid, seq);
+            tree.recompute_group_vars();
+            changed_any = true;
         }
-        // TODO: this is likely unnecessary
-        tree.recompute_group_vars();
     }
-    if also_add {
+    if also_add && tree_can_add_names(tree.tree_ref()) {
         disambiguate_add_names(db, tree, ctx, true);
+        changed_any = true;
     }
-    None
+    changed_any
 }
 
 fn disambiguate_add_year_suffix(
@@ -2258,6 +2282,24 @@ pub(crate) fn ir_gen2_matching_refs(db: &dyn IrDatabase, id: CiteId) -> Arc<Vec<
     Arc::new(refs)
 }
 
+fn tree_can_add_names(tree: IrTreeRef) -> bool {
+    list_all_name_blocks(tree).into_iter().any(|nid| {
+        matches!(
+            tree.arena.get(nid).map(|n| &n.get().0),
+            Some(IR::Name(nir)) if nir.can_add_names()
+        )
+    })
+}
+
+fn tree_can_expand_givennames(tree: IrTreeRef) -> bool {
+    list_all_name_blocks(tree).into_iter().any(|nid| {
+        matches!(
+            tree.arena.get(nid).map(|n| &n.get().0),
+            Some(IR::Name(nir)) if nir.can_expand_givennames()
+        )
+    })
+}
+
 struct IrGenCow {
     arc: Arc<IrGen>,
 }
@@ -2288,7 +2330,7 @@ impl IrGenCow {
         if self.disambiguation_finished {
             return;
         }
-        if ctx.style.citation.disambiguate_add_names {
+        if ctx.style.citation.disambiguate_add_names && tree_can_add_names(self.tree_ref()) {
             // Clone ir0; disambiguate by adding names
             let cloned = self.to_mut();
             cloned.disambiguation_finished =
@@ -2300,11 +2342,14 @@ impl IrGenCow {
         if self.disambiguation_finished {
             return;
         }
-        if ctx.style.citation.disambiguate_add_givenname {
+        if ctx.style.citation.disambiguate_add_givenname
+            && tree_can_expand_givennames(self.tree_ref())
+        {
             let cloned = self.to_mut();
             let also_add_names = ctx.style.citation.disambiguate_add_names;
-            disambiguate_add_givennames(db, cloned.tree_mut(), ctx, also_add_names);
-            self.update_is_ambiguous(db, ctx);
+            if disambiguate_add_givennames(db, cloned.tree_mut(), ctx, also_add_names) {
+                self.update_is_ambiguous(db, ctx);
+            }
         }
     }
     fn disambiguate_add_year_suffix(
@@ -2432,6 +2477,51 @@ fn apply_givenname_levels_to_tree(
     changed_any
 }
 
+pub(crate) fn extract_givenname_levels_from_gen2(
+    gen2: &IrGen,
+) -> Vec<(csl::NameVariable, Vec<u8>)> {
+    let name_blocks = list_all_name_blocks(gen2.tree_ref());
+    let mut out = Vec::with_capacity(name_blocks.len());
+    for nid in name_blocks {
+        if let Some(IR::Name(nir)) = gen2.tree.arena.get(nid).map(|n| &n.get().0) {
+            let mut levels = Vec::with_capacity(nir.disamb_names.len());
+            for dnr in &nir.disamb_names {
+                if let DisambNameRatchet::Person(ratchet) = dnr {
+                    levels.push(ratchet.givenname_level);
+                }
+            }
+            out.push((nir.variable(), levels));
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_add_names_counts_from_gen2(
+    gen2: &IrGen,
+) -> Vec<(csl::NameVariable, Option<usize>)> {
+    let name_blocks = list_all_name_blocks(gen2.tree_ref());
+    let mut out = Vec::with_capacity(name_blocks.len());
+    for nid in name_blocks {
+        if let Some(IR::Name(nir)) = gen2.tree.arena.get(nid).map(|n| &n.get().0) {
+            let target = if nir.name_counter.bump > 0 {
+                let first = nir.names_inheritance.name.et_al_use_first.unwrap_or(1);
+                let use_first = nir
+                    .names_inheritance
+                    .name
+                    .et_al_subsequent_use_first
+                    .unwrap_or(first) as usize;
+                let expanded =
+                    (use_first + nir.name_counter.bump as usize).min(nir.disamb_names.len());
+                Some(expanded)
+            } else {
+                None
+            };
+            out.push((nir.variable(), target));
+        }
+    }
+    out
+}
+
 pub(crate) fn citation_givenname_levels(
     db: &dyn IrDatabase,
     ref_id: Atom,
@@ -2446,20 +2536,7 @@ pub(crate) fn citation_givenname_levels(
     let cite = db.ghost_cite(ref_id);
     let ghost_id = db.cite(CiteData::BibliographyGhost { cite });
     let gen2 = db.ir_gen2_add_given_name(ghost_id);
-    let name_blocks = list_all_name_blocks(gen2.tree_ref());
-    let mut out = Vec::with_capacity(name_blocks.len());
-    for nid in name_blocks {
-        if let Some(IR::Name(nir)) = gen2.tree.arena.get(nid).map(|n| &n.get().0) {
-            let mut levels = Vec::with_capacity(nir.disamb_names.len());
-            for dnr in &nir.disamb_names {
-                if let DisambNameRatchet::Person(ratchet) = dnr {
-                    levels.push(ratchet.givenname_level);
-                }
-            }
-            out.push((nir.variable(), levels));
-        }
-    }
-    Arc::new(out)
+    Arc::new(extract_givenname_levels_from_gen2(&gen2))
 }
 
 pub(crate) fn citation_add_names_counts(
@@ -2473,26 +2550,7 @@ pub(crate) fn citation_add_names_counts(
     let cite = db.ghost_cite(ref_id);
     let ghost_id = db.cite(CiteData::BibliographyGhost { cite });
     let gen2 = db.ir_gen2_add_given_name(ghost_id);
-    let name_blocks = list_all_name_blocks(gen2.tree_ref());
-    let mut out = Vec::with_capacity(name_blocks.len());
-    for nid in name_blocks {
-        if let Some(IR::Name(nir)) = gen2.tree.arena.get(nid).map(|n| &n.get().0) {
-            let target = if nir.name_counter.bump > 0 {
-                let first = nir.names_inheritance.name.et_al_use_first.unwrap_or(1);
-                let use_first = nir
-                    .names_inheritance
-                    .name
-                    .et_al_subsequent_use_first
-                    .unwrap_or(first) as usize;
-                let expanded = (use_first + nir.name_counter.bump as usize).min(nir.disamb_names.len());
-                Some(expanded)
-            } else {
-                None
-            };
-            out.push((nir.variable(), target));
-        }
-    }
-    Arc::new(out)
+    Arc::new(extract_add_names_counts_from_gen2(&gen2))
 }
 
 fn apply_add_names_counts_to_tree(

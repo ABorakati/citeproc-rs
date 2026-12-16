@@ -269,7 +269,7 @@ fn record_bucket(first: Option<EdgeData>, bucket_hash: u64) {
                 return;
             }
             if !frame.buckets.iter().any(|(e, _)| *e == first) {
-                if frame.buckets.len() >= 8 {
+                if frame.buckets.len() >= 64 {
                     frame.unbounded = true;
                 } else {
                     frame.buckets.push((first, bucket_hash));
@@ -293,7 +293,7 @@ fn record_matched_ref(ref_id: &Atom, ref_nonce: u64, global_disamb_fp: u64) {
                 if *existing_nonce != ref_nonce || *existing_gfp != global_disamb_fp {
                     frame.unbounded = true;
                 }
-            } else if frame.matched_refs.len() >= 16 {
+            } else if frame.matched_refs.len() >= 512 {
                 frame.unbounded = true;
             } else {
                 frame
@@ -434,6 +434,11 @@ struct RefEpochMemo {
     first_edges: OnceLock<FirstEdges>,
     person_names: OnceLock<Arc<Vec<DisambNameData>>>,
     ghost_cite: OnceLock<Arc<Cite<Markup>>>,
+    ghost_cite_id: OnceLock<CiteId>,
+    global_disamb_fp: RwLock<Option<(Arc<GlobalNameDisamb>, u64)>>,
+    givenname_levels: RwLock<Option<(Arc<IrGen>, Arc<Vec<(NameVariable, Vec<u8>)>>, u64)>>,
+    add_names_counts: RwLock<Option<(Arc<IrGen>, Arc<Vec<(NameVariable, Option<usize>)>>, u64)>>,
+    last_bib_fp: RwLock<Option<(u64, BibEntryFp)>>,
     direct_nfas: RwLock<FnvHashMap<DirectNfaKey, Option<Arc<CachedNfa>>>>,
     identical_name_formatters: RwLock<FnvHashMap<(DirectNfaKey, u32), Option<Arc<RefNameIR>>>>,
     bib_sort_key: RwLock<Option<(BibSortFp, Option<Arc<Demoting>>)>>,
@@ -451,6 +456,11 @@ impl RefEpochMemo {
             first_edges: OnceLock::new(),
             person_names: OnceLock::new(),
             ghost_cite: OnceLock::new(),
+            ghost_cite_id: OnceLock::new(),
+            global_disamb_fp: RwLock::new(None),
+            givenname_levels: RwLock::new(None),
+            add_names_counts: RwLock::new(None),
+            last_bib_fp: RwLock::new(None),
             direct_nfas: RwLock::new(FnvHashMap::default()),
             identical_name_formatters: RwLock::new(FnvHashMap::default()),
             bib_sort_key: RwLock::new(None),
@@ -596,6 +606,7 @@ struct ClusterSortFp {
     style_epoch_id: u64,
     note_number: Option<ClusterNumber>,
     mode: Option<ClusterMode>,
+    max_cnum: u32,
     cites: SmallVec<[CiteSortEntryFp; 4]>,
 }
 
@@ -615,6 +626,7 @@ struct BuiltClusterFp {
     style_epoch_id: u64,
     suppress_trailing_punctuation: bool,
     mode: Option<ClusterMode>,
+    max_cnum: u32,
     cites: SmallVec<[BuiltCiteFp; 4]>,
 }
 
@@ -647,31 +659,84 @@ impl ClusterSlot {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 4: DocMemo + 16-Shard Cross-Revision Per-CiteId Caches
+// Stage 4: TopologyMemo + DocMemo + Persistent Cross-Revision Caches + CiteShards
 // ---------------------------------------------------------------------------
 
-struct DocMemo {
-    doc_revision: u64,
+struct TopologyMemo {
     cited_keys_ordered: OnceLock<Arc<Vec<Atom>>>,
     cited_keys: OnceLock<Arc<IndexSet<Atom>>>,
     disamb_participants: OnceLock<Arc<IndexSet<Atom>>>,
     has_multiple_disamb_participants: OnceLock<bool>,
     clusters_sorted: OnceLock<Arc<Vec<ClusterData>>>,
     all_cite_ids: OnceLock<Arc<Vec<CiteId>>>,
+    first_cite_by_ref: OnceLock<Arc<FnvHashMap<Atom, CiteId>>>,
+}
+
+impl TopologyMemo {
+    fn new() -> Self {
+        Self {
+            cited_keys_ordered: OnceLock::new(),
+            cited_keys: OnceLock::new(),
+            disamb_participants: OnceLock::new(),
+            has_multiple_disamb_participants: OnceLock::new(),
+            clusters_sorted: OnceLock::new(),
+            all_cite_ids: OnceLock::new(),
+            first_cite_by_ref: OnceLock::new(),
+        }
+    }
+}
+
+type FirstEdgeBucketMap = RwLock<FnvHashMap<Option<EdgeData>, (Arc<Vec<Atom>>, u64)>>;
+
+struct SavedGlobalNames {
+    style_epoch_id: u64,
+    entries: Vec<(Atom, u64, Arc<Vec<DisambNameData>>)>,
+    value: Arc<GlobalNameDisamb>,
+}
+
+struct SavedFirstEdges {
+    style_epoch_id: u64,
+    has_ibid: bool,
+    entries: Vec<(Atom, u64, FirstEdges)>,
+    index: Arc<FirstEdgeIndex>,
+    buckets: Arc<FirstEdgeBucketMap>,
+}
+
+struct SavedCitePositions {
+    style_epoch_id: u64,
+    clusters: Arc<Vec<ClusterData>>,
+    positions: Arc<FnvHashMap<CiteId, (Position, Option<u32>)>>,
+}
+
+struct SavedFrnn {
+    style_epoch_id: u64,
+    positions: Arc<FnvHashMap<CiteId, (Position, Option<u32>)>>,
+    pair: (Arc<FnvHashMap<Atom, SmallVec<[u32; 2]>>>, u64),
+}
+
+#[inline]
+fn clusters_slice_eq(a: &[ClusterData], b: &[ClusterData]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.id == y.id
+                && x.number == y.number
+                && (Arc::ptr_eq(&x.cites, &y.cites) || *x.cites == *y.cites)
+        })
+}
+
+struct DocMemo {
+    doc_revision: u64,
     clusters_cites_sorted: OnceLock<Arc<Vec<ClusterData>>>,
     cite_positions: OnceLock<Arc<FnvHashMap<CiteId, (Position, Option<u32>)>>>,
     ref_first_note_numbers: OnceLock<(Arc<FnvHashMap<Atom, SmallVec<[u32; 2]>>>, u64)>,
-    first_cite_by_ref: OnceLock<Arc<FnvHashMap<Atom, CiteId>>>,
-    ref_first_edges: OnceLock<Arc<FirstEdgeIndex>>,
-    first_edge_buckets: RwLock<FnvHashMap<Option<EdgeData>, (Arc<Vec<Atom>>, u64)>>,
+    first_edge_state: OnceLock<(Arc<FirstEdgeIndex>, Arc<FirstEdgeBucketMap>)>,
     any_ref_dfa_exceeded: OnceLock<bool>,
     global_name_disamb_passes: OnceLock<Arc<GlobalNameDisamb>>,
     disambiguated_person_names: OnceLock<Arc<FnvHashMap<DisambName, NameDisambPass>>>,
     sorted_refs: OnceLock<Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)>>,
     year_suffixes: OnceLock<Arc<FnvHashMap<Atom, u32>>>,
     disamb_group_flagged: OnceLock<Arc<FnvHashSet<Atom>>>,
-    citation_givenname_levels: RwLock<FnvHashMap<Atom, Arc<Vec<(NameVariable, Vec<u8>)>>>>,
-    citation_add_names_counts: RwLock<FnvHashMap<Atom, Arc<Vec<(NameVariable, Option<usize>)>>>>,
+    used_disambiguate_true: RwLock<FnvHashMap<Atom, bool>>,
     bibliography_rendered: OnceLock<RenderedBibliography>,
 }
 
@@ -679,26 +744,17 @@ impl DocMemo {
     fn new(doc_revision: u64) -> Self {
         Self {
             doc_revision,
-            cited_keys_ordered: OnceLock::new(),
-            cited_keys: OnceLock::new(),
-            disamb_participants: OnceLock::new(),
-            has_multiple_disamb_participants: OnceLock::new(),
-            clusters_sorted: OnceLock::new(),
-            all_cite_ids: OnceLock::new(),
             clusters_cites_sorted: OnceLock::new(),
             cite_positions: OnceLock::new(),
             ref_first_note_numbers: OnceLock::new(),
-            first_cite_by_ref: OnceLock::new(),
-            ref_first_edges: OnceLock::new(),
-            first_edge_buckets: RwLock::new(FnvHashMap::default()),
+            first_edge_state: OnceLock::new(),
             any_ref_dfa_exceeded: OnceLock::new(),
             global_name_disamb_passes: OnceLock::new(),
             disambiguated_person_names: OnceLock::new(),
             sorted_refs: OnceLock::new(),
             year_suffixes: OnceLock::new(),
             disamb_group_flagged: OnceLock::new(),
-            citation_givenname_levels: RwLock::new(FnvHashMap::default()),
-            citation_add_names_counts: RwLock::new(FnvHashMap::default()),
+            used_disambiguate_true: RwLock::new(FnvHashMap::default()),
             bibliography_rendered: OnceLock::new(),
         }
     }
@@ -808,9 +864,14 @@ pub struct IrStore {
     preview_cluster: ClusterSlot,
     overflow_clusters: FnvHashMap<ClusterId, ClusterSlot>,
 
-    // Stage 4 document-level & per-CiteId caches
+    // Stage 4 topology, document-level & per-CiteId caches
+    topology_memo: OnceLock<Arc<TopologyMemo>>,
     doc_revision_counter: u64,
     doc_memo: OnceLock<Arc<DocMemo>>,
+    saved_global_names: RwLock<Option<Arc<SavedGlobalNames>>>,
+    saved_first_edges: RwLock<Option<Arc<SavedFirstEdges>>>,
+    saved_cite_positions: RwLock<Option<Arc<SavedCitePositions>>>,
+    saved_frnn: RwLock<Option<Arc<SavedFrnn>>>,
     cite_shards: [RwLock<CiteShard>; SHARD_COUNT],
 }
 
@@ -846,8 +907,13 @@ impl IrStore {
             preview_cluster: ClusterSlot::new(),
             overflow_clusters: FnvHashMap::default(),
 
+            topology_memo: OnceLock::new(),
             doc_revision_counter: 1,
             doc_memo: OnceLock::new(),
+            saved_global_names: RwLock::new(None),
+            saved_first_edges: RwLock::new(None),
+            saved_cite_positions: RwLock::new(None),
+            saved_frnn: RwLock::new(None),
             cite_shards: Default::default(),
         }
     }
@@ -860,9 +926,21 @@ impl IrStore {
     }
 
     #[inline]
+    fn topology_memo_ref(&self) -> &Arc<TopologyMemo> {
+        self.topology_memo
+            .get_or_init(|| Arc::new(TopologyMemo::new()))
+    }
+
+    #[inline]
     fn doc_memo_ref(&self) -> &Arc<DocMemo> {
         let rev = self.doc_revision_counter;
         self.doc_memo.get_or_init(|| Arc::new(DocMemo::new(rev)))
+    }
+
+    #[inline]
+    fn bump_topology(&mut self) {
+        self.topology_memo = OnceLock::new();
+        self.bump_doc_revision();
     }
 
     #[inline]
@@ -887,8 +965,12 @@ impl IrStore {
     fn bump_style_epoch(&mut self) {
         self.style_epoch_counter += 1;
         self.style_epoch = OnceLock::new();
+        *self.saved_global_names.write() = None;
+        *self.saved_first_edges.write() = None;
+        *self.saved_cite_positions.write() = None;
+        *self.saved_frnn.write() = None;
         self.clear_cite_shards();
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -939,15 +1021,38 @@ impl IrStore {
         let style = &self.style;
         if !style.citation.disambiguate_add_givenname
             || style.citation.givenname_disambiguation_rule == GNDR::ByCite
+            || !self.all_keys.contains(ref_id)
         {
             return 0;
         }
-        let pnames = self.ref_person_names(db, ref_id.clone());
-        if pnames.is_empty() {
+        let Some((entry, _)) = self.ref_entry_and_nonce(ref_id) else {
             return 0;
+        };
+        let _pause = PauseRecorderGuard::enter();
+        let global = self.global_name_disamb_passes_paused(db);
+        let memo = entry.memo(self.style_epoch_counter);
+        {
+            let r = memo.global_disamb_fp.read();
+            if let Some((ref cached_global, fp)) = *r {
+                if Arc::ptr_eq(cached_global, global) {
+                    return fp;
+                }
+            }
         }
-        let global = self.global_name_disamb_passes(db);
-        compute_ref_global_disamb_fp(&pnames, &global)
+        let pnames = self.ref_person_names(db, ref_id.clone());
+        let fp = if pnames.is_empty() {
+            0
+        } else {
+            compute_ref_global_disamb_fp(&pnames, global)
+        };
+        let mut w = memo.global_disamb_fp.write();
+        if let Some((ref existing_global, existing_fp)) = *w {
+            if Arc::ptr_eq(existing_global, global) {
+                return existing_fp;
+            }
+        }
+        *w = Some((Arc::clone(global), fp));
+        fp
     }
 
     fn cite_position_and_present(&self, db: &dyn IrDatabase, id: CiteId) -> ((Position, Option<u32>), Atom, bool) {
@@ -1021,9 +1126,26 @@ impl IrStore {
         let doc = self.doc_memo_ref();
         doc.ref_first_note_numbers.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
+            let epoch_id = self.style_epoch_counter;
+            let positions = self.cite_positions(db);
+            let prev_opt = {
+                let r = self.saved_frnn.read();
+                r.clone()
+            };
+            if let Some(prev) = prev_opt {
+                if prev.style_epoch_id == epoch_id && Arc::ptr_eq(&prev.positions, &positions) {
+                    return prev.pair.clone();
+                }
+            }
             let map = db::ref_first_note_numbers(db);
             let h = hash_frnn_map(&map);
-            (map, h)
+            let pair = (map, h);
+            *self.saved_frnn.write() = Some(Arc::new(SavedFrnn {
+                style_epoch_id: epoch_id,
+                positions,
+                pair: pair.clone(),
+            }));
+            pair
         })
     }
 
@@ -1032,28 +1154,125 @@ impl IrStore {
         self.ref_first_note_numbers_pair(db).1
     }
 
+    fn compute_or_reuse_first_edge_state(
+        &self,
+        db: &dyn IrDatabase,
+    ) -> (Arc<FirstEdgeIndex>, Arc<FirstEdgeBucketMap>) {
+        let epoch_id = self.style_epoch_counter;
+        let has_ibid = self.style_direct_deps(db).0.has_ibid;
+        let participants = self.disamb_participants(db);
+        let prev_opt = {
+            let r = self.saved_first_edges.read();
+            r.clone()
+        };
+        if let Some(prev) = prev_opt {
+            if prev.style_epoch_id == epoch_id
+                && prev.has_ibid == has_ibid
+                && prev.entries.len() == participants.len()
+                && prev
+                    .entries
+                    .iter()
+                    .map(|(k, _, _)| k)
+                    .eq(participants.iter())
+            {
+                let mut edges_equal = true;
+                let mut patched: SmallVec<[(usize, u64, FirstEdges); 4]> = SmallVec::new();
+                for (idx, (k, old_nonce, old_fe)) in prev.entries.iter().enumerate() {
+                    let (cur_nonce, present) = self.ref_nonce_if_present(k);
+                    if !present {
+                        edges_equal = false;
+                        break;
+                    }
+                    if cur_nonce != *old_nonce {
+                        let cur_fe = self.ref_first_edges_of(db, k.clone());
+                        if cur_fe != *old_fe {
+                            edges_equal = false;
+                        }
+                        patched.push((idx, cur_nonce, cur_fe));
+                    }
+                }
+                if patched.is_empty() {
+                    return (Arc::clone(&prev.index), Arc::clone(&prev.buckets));
+                }
+                let mut updated_entries = prev.entries.clone();
+                for (idx, cur_nonce, cur_fe) in patched {
+                    updated_entries[idx].1 = cur_nonce;
+                    updated_entries[idx].2 = cur_fe;
+                }
+                let (index, buckets) = if edges_equal {
+                    (Arc::clone(&prev.index), Arc::clone(&prev.buckets))
+                } else {
+                    let index = Arc::new(FirstEdgeIndex::build(
+                        updated_entries
+                            .iter()
+                            .map(|(k, _, fe)| (k.clone(), fe.clone())),
+                    ));
+                    let buckets = Arc::new(RwLock::new(FnvHashMap::default()));
+                    (index, buckets)
+                };
+                let saved = Arc::new(SavedFirstEdges {
+                    style_epoch_id: epoch_id,
+                    has_ibid,
+                    entries: updated_entries,
+                    index: Arc::clone(&index),
+                    buckets: Arc::clone(&buckets),
+                });
+                *self.saved_first_edges.write() = Some(saved);
+                return (index, buckets);
+            }
+        }
+
+        let mut entries = Vec::with_capacity(participants.len());
+        for k in participants.iter() {
+            let (nonce, _) = self.ref_nonce_if_present(k);
+            let fe = self.ref_first_edges_of(db, k.clone());
+            entries.push((k.clone(), nonce, fe));
+        }
+        let index = Arc::new(FirstEdgeIndex::build(
+            entries.iter().map(|(k, _, fe)| (k.clone(), fe.clone())),
+        ));
+        let buckets = Arc::new(RwLock::new(FnvHashMap::default()));
+        let saved = Arc::new(SavedFirstEdges {
+            style_epoch_id: epoch_id,
+            has_ibid,
+            entries,
+            index: Arc::clone(&index),
+            buckets: Arc::clone(&buckets),
+        });
+        *self.saved_first_edges.write() = Some(saved);
+        (index, buckets)
+    }
+
+    #[inline]
+    fn first_edge_state(
+        &self,
+        db: &dyn IrDatabase,
+    ) -> &(Arc<FirstEdgeIndex>, Arc<FirstEdgeBucketMap>) {
+        let doc = self.doc_memo_ref();
+        doc.first_edge_state.get_or_init(|| {
+            let _pause = PauseRecorderGuard::enter();
+            self.compute_or_reuse_first_edge_state(db)
+        })
+    }
+
     fn first_edge_bucket_pair(
         &self,
         db: &dyn IrDatabase,
         first: Option<&EdgeData>,
     ) -> (Arc<Vec<Atom>>, u64) {
-        let doc = self.doc_memo_ref();
+        let (idx, buckets) = self.first_edge_state(db);
         {
-            let r = doc.first_edge_buckets.read();
+            let r = buckets.read();
             if let Some(pair) = r.get(&first.cloned()) {
                 return (Arc::clone(&pair.0), pair.1);
             }
         }
-        let idx = doc.ref_first_edges.get_or_init(|| {
-            let _pause = PauseRecorderGuard::enter();
-            db::ref_first_edges(db)
-        });
         let computed = {
             let _pause = PauseRecorderGuard::enter();
             idx.candidates_vec_and_hash(first)
         };
         let key = first.cloned();
-        let mut w = doc.first_edge_buckets.write();
+        let mut w = buckets.write();
         if let Some(existing) = w.get(&key) {
             return (Arc::clone(&existing.0), existing.1);
         }
@@ -1090,13 +1309,13 @@ impl IrStore {
                 || (has_non_empty_cite_group && style.class != csl::StyleClass::Note));
         let need_cnum = is_citation_number_collapse
             || self.style_cite_uses_citation_number(db)
-            || use_grouped_sort
-            || style.citation.group_collapsing().is_some();
+            || (use_grouped_sort && self.style_cite_sort_uses_citation_number(db));
         let sorted_refs_opt = if need_cnum {
             Some(self.sorted_refs(db))
         } else {
             None
         };
+        let expected_max_cnum = sorted_refs_opt.as_ref().map_or(0, |sr| sr.1.len() as u32);
         let mut dirty = 0usize;
         for cluster in clusters {
             let Some(slot) = self.cluster_slot(cluster.id) else {
@@ -1121,6 +1340,7 @@ impl IrStore {
                     if fp.style_epoch_id != epoch_id
                         || fp.suppress_trailing_punctuation != suppress_tp
                         || fp.mode != slot.mode
+                        || fp.max_cnum != expected_max_cnum
                         || fp.cites.len() != expected_cites.len()
                     {
                         false
@@ -1435,7 +1655,7 @@ impl IrStore {
             return;
         }
         self.all_keys = keys;
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -1448,7 +1668,7 @@ impl IrStore {
             return;
         }
         self.all_uncited = uncited;
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -1461,7 +1681,7 @@ impl IrStore {
             return;
         }
         self.all_cluster_ids = ids;
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -1474,7 +1694,7 @@ impl IrStore {
             return;
         }
         self.clusters_ordered = ordered;
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -1488,7 +1708,7 @@ impl IrStore {
             return;
         }
         slot.note_number = num;
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -1502,7 +1722,7 @@ impl IrStore {
             return;
         }
         slot.mode = mode;
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -1518,7 +1738,7 @@ impl IrStore {
             return;
         }
         slot.cites = cites;
-        self.bump_doc_revision();
+        self.bump_topology();
     }
 
     #[inline]
@@ -1543,36 +1763,61 @@ impl IrStore {
         cdb::compute_ghost_cite(db, ref_id)
     }
 
+    fn ghost_cite_id(&self, db: &dyn CiteDatabase, ref_id: &Atom) -> CiteId {
+        if let Some(entry) = self.ref_entries.get(ref_id) {
+            let epoch_id = self.style_epoch_counter;
+            let memo = entry.memo(epoch_id);
+            return *memo.ghost_cite_id.get_or_init(|| {
+                let _pause = PauseRecorderGuard::enter();
+                let cite = Arc::clone(memo.ghost_cite.get_or_init(|| {
+                    cdb::compute_ghost_cite(db, ref_id.clone())
+                }));
+                self.cite(CiteData::BibliographyGhost { cite })
+            });
+        }
+        let _pause = PauseRecorderGuard::enter();
+        let cite = cdb::compute_ghost_cite(db, ref_id.clone());
+        self.cite(CiteData::BibliographyGhost { cite })
+    }
+
     pub fn cited_keys(&self, db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
-        Arc::clone(self.doc_memo_ref().cited_keys.get_or_init(|| {
+        Arc::clone(self.topology_memo_ref().cited_keys.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
             cdb::compute_cited_keys(db)
         }))
     }
 
     pub fn cited_keys_ordered(&self, db: &dyn CiteDatabase) -> Arc<Vec<Atom>> {
-        Arc::clone(self.doc_memo_ref().cited_keys_ordered.get_or_init(|| {
-            let _pause = PauseRecorderGuard::enter();
-            cdb::compute_cited_keys_ordered(db)
-        }))
+        Arc::clone(
+            self.topology_memo_ref()
+                .cited_keys_ordered
+                .get_or_init(|| {
+                    let _pause = PauseRecorderGuard::enter();
+                    cdb::compute_cited_keys_ordered(db)
+                }),
+        )
     }
 
     pub fn disamb_participants(&self, db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
-        Arc::clone(self.doc_memo_ref().disamb_participants.get_or_init(|| {
-            let _pause = PauseRecorderGuard::enter();
-            cdb::compute_disamb_participants(db)
-        }))
+        Arc::clone(
+            self.topology_memo_ref()
+                .disamb_participants
+                .get_or_init(|| {
+                    let _pause = PauseRecorderGuard::enter();
+                    cdb::compute_disamb_participants(db)
+                }),
+        )
     }
 
     pub fn all_cite_ids(&self, db: &dyn CiteDatabase) -> Arc<Vec<CiteId>> {
-        Arc::clone(self.doc_memo_ref().all_cite_ids.get_or_init(|| {
+        Arc::clone(self.topology_memo_ref().all_cite_ids.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
             cdb::compute_all_cite_ids(db)
         }))
     }
 
     pub fn clusters_sorted(&self, db: &dyn CiteDatabase) -> Arc<Vec<ClusterData>> {
-        Arc::clone(self.doc_memo_ref().clusters_sorted.get_or_init(|| {
+        Arc::clone(self.topology_memo_ref().clusters_sorted.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
             cdb::compute_clusters_sorted(db)
         }))
@@ -1625,10 +1870,7 @@ impl IrStore {
 
     pub fn ref_first_edges(&self, db: &dyn IrDatabase) -> Arc<FirstEdgeIndex> {
         record_unbounded();
-        Arc::clone(self.doc_memo_ref().ref_first_edges.get_or_init(|| {
-            let _pause = PauseRecorderGuard::enter();
-            db::ref_first_edges(db)
-        }))
+        Arc::clone(&self.first_edge_state(db).0)
     }
 
     pub fn ref_candidates_for_first_edge(
@@ -2145,8 +2387,7 @@ impl IrStore {
         let style_epoch_id = self.style_epoch_counter;
         let global_disamb_fp = self.ref_global_disamb_fp_paused(db, &ref_id);
         let bib_number_if_cite_uses_cnum = if self.style_cite_uses_citation_number(db) {
-            let cite = self.ghost_cite(db, ref_id.clone());
-            let ghost_id = self.cite(CiteData::BibliographyGhost { cite });
+            let ghost_id = self.ghost_cite_id(db, &ref_id);
             self.bib_number(db, ghost_id).map(|b| b.get())
         } else {
             None
@@ -2177,7 +2418,7 @@ impl IrStore {
 
     pub fn has_multiple_disamb_participants(&self, db: &dyn IrDatabase) -> bool {
         *self
-            .doc_memo_ref()
+            .topology_memo_ref()
             .has_multiple_disamb_participants
             .get_or_init(|| {
                 let _pause = PauseRecorderGuard::enter();
@@ -2202,7 +2443,7 @@ impl IrStore {
     }
 
     pub fn first_cite_by_ref(&self, db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, CiteId>> {
-        Arc::clone(self.doc_memo_ref().first_cite_by_ref.get_or_init(|| {
+        Arc::clone(self.topology_memo_ref().first_cite_by_ref.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
             db::first_cite_by_ref(db)
         }))
@@ -2213,9 +2454,20 @@ impl IrStore {
         self.first_cite_by_ref(db).get(&ref_id).copied()
     }
 
-    #[inline]
     pub fn ref_used_disambiguate_true(&self, db: &dyn IrDatabase, ref_id: Atom) -> bool {
-        db::ref_used_disambiguate_true(db, ref_id)
+        let doc = self.doc_memo_ref();
+        {
+            let r = doc.used_disambiguate_true.read();
+            if let Some(&cached) = r.get(&ref_id) {
+                return cached;
+            }
+        }
+        let val = {
+            let _pause = PauseRecorderGuard::enter();
+            db::ref_used_disambiguate_true(db, ref_id.clone())
+        };
+        let mut w = doc.used_disambiguate_true.write();
+        *w.entry(ref_id).or_insert(val)
     }
 
     pub fn built_cluster(&self, db: &dyn IrDatabase, cluster_id: ClusterId) -> Arc<MarkupOutput> {
@@ -2237,8 +2489,7 @@ impl IrStore {
                 || (has_non_empty_cite_group && style.class != csl::StyleClass::Note));
         let need_cnum = is_citation_number_collapse
             || self.style_cite_uses_citation_number(db)
-            || use_grouped_sort
-            || style.citation.group_collapsing().is_some();
+            || (use_grouped_sort && self.style_cite_sort_uses_citation_number(db));
         let has_intext = style.intext.is_some();
 
         let slot_opt = self.cluster_slot(cluster_id);
@@ -2250,6 +2501,7 @@ impl IrStore {
                         style_epoch_id,
                         suppress_trailing_punctuation: self.suppress_trailing_punctuation,
                         mode: slot.mode.clone(),
+                        max_cnum: 0,
                         cites: SmallVec::new(),
                     };
                     {
@@ -2293,6 +2545,7 @@ impl IrStore {
         } else {
             None
         };
+        let max_cnum = sorted_refs_opt.as_ref().map_or(0, |sr| sr.1.len() as u32);
 
         let mut held_irs: SmallVec<[Arc<IrGen>; 4]> = SmallVec::with_capacity(cite_ids.len());
         let mut held_intexts: SmallVec<[Option<Arc<IrGen>>; 2]> = SmallVec::new();
@@ -2344,6 +2597,7 @@ impl IrStore {
             style_epoch_id: self.style_epoch_counter,
             suppress_trailing_punctuation: self.suppress_trailing_punctuation,
             mode: cluster_mode,
+            max_cnum,
             cites: cites_fp,
         };
 
@@ -2375,6 +2629,18 @@ impl IrStore {
             return None;
         }
         let style_epoch_id = self.style_epoch_counter;
+        let doc_rev = self.doc_memo_ref().doc_revision;
+        let entry_memo = self
+            .ref_entry_and_nonce(ref_id)
+            .map(|(entry, _)| entry.memo(style_epoch_id));
+        if let Some(ref memo) = entry_memo {
+            let r = memo.last_bib_fp.read();
+            if let Some((cached_rev, fp)) = *r {
+                if cached_rev == doc_rev && fp.style_epoch_id == style_epoch_id {
+                    return Some(fp);
+                }
+            }
+        }
         let bib_number_if_bib_uses_cnum = if self.style_bib_uses_citation_number(db) {
             self.ref_bib_number_for(db, ref_id.clone())
         } else {
@@ -2392,20 +2658,18 @@ impl IrStore {
             false
         };
         let add_names_counts_hash = if self.style.citation.disambiguate_add_names {
-            let counts = self.citation_add_names_counts(db, ref_id.clone());
-            hash_add_names_counts(&counts)
+            self.citation_add_names_counts_with_hash(db, ref_id).1
         } else {
             0
         };
         let givenname_levels_hash = if self.style.citation.disambiguate_add_givenname
             && self.style.citation.givenname_disambiguation_rule == GNDR::ByCite
         {
-            let levels = self.citation_givenname_levels(db, ref_id.clone());
-            hash_givenname_levels(&levels)
+            self.citation_givenname_levels_with_hash(db, ref_id).1
         } else {
             0
         };
-        Some(BibEntryFp {
+        let fp = BibEntryFp {
             style_epoch_id,
             present: true,
             bib_number_if_bib_uses_cnum,
@@ -2414,7 +2678,11 @@ impl IrStore {
             used_disambiguate_true,
             add_names_counts_hash,
             givenname_levels_hash,
-        })
+        };
+        if let Some(ref memo) = entry_memo {
+            *memo.last_bib_fp.write() = Some((doc_rev, fp));
+        }
+        Some(fp)
     }
 
     pub fn bib_item_gen0(&self, db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
@@ -2653,16 +2921,94 @@ impl IrStore {
         Arc::clone(w.entry(key).or_insert(val))
     }
 
+    fn compute_or_reuse_global_name_disamb(&self, db: &dyn IrDatabase) -> Arc<GlobalNameDisamb> {
+        let style = &self.style;
+        if !style.citation.disambiguate_add_givenname
+            || style.citation.givenname_disambiguation_rule == GNDR::ByCite
+        {
+            return Arc::new(GlobalNameDisamb::default());
+        }
+        let epoch_id = self.style_epoch_counter;
+        let participants = self.disamb_participants(db);
+        let prev_opt = {
+            let r = self.saved_global_names.read();
+            r.clone()
+        };
+        if let Some(prev) = prev_opt {
+            if prev.style_epoch_id == epoch_id
+                && prev.entries.len() == participants.len()
+                && prev
+                    .entries
+                    .iter()
+                    .map(|(k, _, _)| k)
+                    .eq(participants.iter())
+            {
+                let mut all_equal = true;
+                let mut patched: SmallVec<[(usize, u64, Arc<Vec<DisambNameData>>); 4]> =
+                    SmallVec::new();
+                for (idx, (k, old_nonce, old_names)) in prev.entries.iter().enumerate() {
+                    let (cur_nonce, present) = self.ref_nonce_if_present(k);
+                    if !present {
+                        all_equal = false;
+                        break;
+                    }
+                    if cur_nonce != *old_nonce {
+                        let cur_names = self.ref_person_names(db, k.clone());
+                        if *cur_names != **old_names {
+                            all_equal = false;
+                            break;
+                        }
+                        patched.push((idx, cur_nonce, cur_names));
+                    }
+                }
+                if all_equal {
+                    if !patched.is_empty() {
+                        let mut updated_entries = prev.entries.clone();
+                        for (idx, cur_nonce, cur_names) in patched {
+                            updated_entries[idx].1 = cur_nonce;
+                            updated_entries[idx].2 = cur_names;
+                        }
+                        let saved = Arc::new(SavedGlobalNames {
+                            style_epoch_id: epoch_id,
+                            entries: updated_entries,
+                            value: Arc::clone(&prev.value),
+                        });
+                        *self.saved_global_names.write() = Some(saved);
+                    }
+                    return Arc::clone(&prev.value);
+                }
+            }
+        }
+
+        let val = global_name_disamb_passes(db);
+        let mut entries = Vec::with_capacity(participants.len());
+        for k in participants.iter() {
+            let (nonce, _) = self.ref_nonce_if_present(k);
+            let names = self.ref_person_names(db, k.clone());
+            entries.push((k.clone(), nonce, names));
+        }
+        let saved = Arc::new(SavedGlobalNames {
+            style_epoch_id: epoch_id,
+            entries,
+            value: Arc::clone(&val),
+        });
+        *self.saved_global_names.write() = Some(saved);
+        val
+    }
+
+    #[inline]
+    fn global_name_disamb_passes_paused(&self, db: &dyn IrDatabase) -> &Arc<GlobalNameDisamb> {
+        self.doc_memo_ref()
+            .global_name_disamb_passes
+            .get_or_init(|| {
+                let _pause = PauseRecorderGuard::enter();
+                self.compute_or_reuse_global_name_disamb(db)
+            })
+    }
+
     pub fn global_name_disamb_passes(&self, db: &dyn IrDatabase) -> Arc<GlobalNameDisamb> {
         record_unbounded();
-        Arc::clone(
-            self.doc_memo_ref()
-                .global_name_disamb_passes
-                .get_or_init(|| {
-                    let _pause = PauseRecorderGuard::enter();
-                    global_name_disamb_passes(db)
-                }),
-        )
+        Arc::clone(self.global_name_disamb_passes_paused(db))
     }
 
     pub fn disambiguated_person_names(
@@ -2687,10 +3033,7 @@ impl IrStore {
     ) -> Option<NameDisambPass> {
         let data = self.lookup_disamb_name(id);
         let (nonce, present) = self.ref_nonce_if_present(&data.ref_id);
-        let global = self.doc_memo_ref().global_name_disamb_passes.get_or_init(|| {
-            let _pause = PauseRecorderGuard::enter();
-            global_name_disamb_passes(db)
-        });
+        let global = self.global_name_disamb_passes_paused(db);
         let gfp = if present {
             self.ref_global_disamb_fp_paused(db, &data.ref_id)
         } else {
@@ -2711,6 +3054,9 @@ impl IrStore {
     }
 
     pub fn clusters_cites_sorted(&self, db: &dyn IrDatabase) -> Arc<Vec<ClusterData>> {
+        if self.style.citation.sort.is_none() {
+            return self.clusters_sorted(db);
+        }
         Arc::clone(self.doc_memo_ref().clusters_cites_sorted.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
             sort::clusters_cites_sorted(db)
@@ -2740,18 +3086,13 @@ impl IrStore {
         }
 
         let style_epoch_id = self.style_epoch_counter;
-        let need_cnum = self.style_cite_sort_uses_citation_number(db)
-            || self
-                .style
-                .citation
-                .sort
-                .as_ref()
-                .map_or(false, |s| s.keys.len() == 1);
+        let need_cnum = self.style_cite_sort_uses_citation_number(db);
         let sorted_refs_opt = if need_cnum {
             Some(self.sorted_refs(db))
         } else {
             None
         };
+        let max_cnum = sorted_refs_opt.as_ref().map_or(0, |sr| sr.1.len() as u32);
         let mut cites_fp: SmallVec<[CiteSortEntryFp; 4]> = SmallVec::with_capacity(cites.len());
         for &cid in cites.iter() {
             let data = self.lookup_cite(cid);
@@ -2781,6 +3122,7 @@ impl IrStore {
             style_epoch_id,
             note_number: Some(note_number),
             mode,
+            max_cnum,
             cites: cites_fp,
         };
         {
@@ -2814,7 +3156,27 @@ impl IrStore {
     ) -> Arc<FnvHashMap<CiteId, (Position, Option<u32>)>> {
         Arc::clone(self.doc_memo_ref().cite_positions.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
-            db::cite_positions(db)
+            let epoch_id = self.style_epoch_counter;
+            let clusters = self.clusters_cites_sorted(db);
+            let prev_opt = {
+                let r = self.saved_cite_positions.read();
+                r.clone()
+            };
+            if let Some(prev) = prev_opt {
+                if prev.style_epoch_id == epoch_id
+                    && (Arc::ptr_eq(&prev.clusters, &clusters)
+                        || clusters_slice_eq(&prev.clusters, &clusters))
+                {
+                    return Arc::clone(&prev.positions);
+                }
+            }
+            let positions = db::cite_positions(db);
+            *self.saved_cite_positions.write() = Some(Arc::new(SavedCitePositions {
+                style_epoch_id: epoch_id,
+                clusters,
+                positions: Arc::clone(&positions),
+            }));
+            positions
         }))
     }
 
@@ -2835,31 +3197,88 @@ impl IrStore {
         Arc::clone(map)
     }
 
+    fn citation_givenname_levels_with_hash(
+        &self,
+        db: &dyn IrDatabase,
+        ref_id: &Atom,
+    ) -> (Arc<Vec<(NameVariable, Vec<u8>)>>, u64) {
+        let style = &self.style;
+        if !style.citation.disambiguate_add_givenname
+            || style.citation.givenname_disambiguation_rule != GNDR::ByCite
+            || !self.all_keys.contains(ref_id)
+        {
+            return (Arc::new(Vec::new()), 0);
+        }
+        let Some((entry, _)) = self.ref_entry_and_nonce(ref_id) else {
+            return (Arc::new(Vec::new()), 0);
+        };
+        let _pause = PauseRecorderGuard::enter();
+        let ghost_id = self.ghost_cite_id(db, ref_id);
+        let gen2 = self.ir_gen2_add_given_name(db, ghost_id);
+        let memo = entry.memo(self.style_epoch_counter);
+        {
+            let r = memo.givenname_levels.read();
+            if let Some((ref cached_gen2, ref cached_levels, h)) = *r {
+                if Arc::ptr_eq(cached_gen2, &gen2) {
+                    return (Arc::clone(cached_levels), h);
+                }
+            }
+        }
+        let vec = db::extract_givenname_levels_from_gen2(&gen2);
+        let h = hash_givenname_levels(&vec);
+        let arc = Arc::new(vec);
+        let mut w = memo.givenname_levels.write();
+        if let Some((ref existing_gen2, ref existing_levels, existing_h)) = *w {
+            if Arc::ptr_eq(existing_gen2, &gen2) {
+                return (Arc::clone(existing_levels), existing_h);
+            }
+        }
+        *w = Some((gen2, Arc::clone(&arc), h));
+        (arc, h)
+    }
+
     pub fn citation_givenname_levels(
         &self,
         db: &dyn IrDatabase,
         ref_id: Atom,
     ) -> Arc<Vec<(NameVariable, Vec<u8>)>> {
-        let style = &self.style;
-        if !style.citation.disambiguate_add_givenname
-            || style.citation.givenname_disambiguation_rule != GNDR::ByCite
-            || !self.all_keys.contains(&ref_id)
-        {
-            return Arc::new(Vec::new());
+        self.citation_givenname_levels_with_hash(db, &ref_id).0
+    }
+
+    fn citation_add_names_counts_with_hash(
+        &self,
+        db: &dyn IrDatabase,
+        ref_id: &Atom,
+    ) -> (Arc<Vec<(NameVariable, Option<usize>)>>, u64) {
+        if !self.style.citation.disambiguate_add_names || !self.all_keys.contains(ref_id) {
+            return (Arc::new(Vec::new()), 0);
         }
-        let doc = self.doc_memo_ref();
+        let Some((entry, _)) = self.ref_entry_and_nonce(ref_id) else {
+            return (Arc::new(Vec::new()), 0);
+        };
+        let _pause = PauseRecorderGuard::enter();
+        let ghost_id = self.ghost_cite_id(db, ref_id);
+        let gen2 = self.ir_gen2_add_given_name(db, ghost_id);
+        let memo = entry.memo(self.style_epoch_counter);
         {
-            let r = doc.citation_givenname_levels.read();
-            if let Some(cached) = r.get(&ref_id) {
-                return Arc::clone(cached);
+            let r = memo.add_names_counts.read();
+            if let Some((ref cached_gen2, ref cached_counts, h)) = *r {
+                if Arc::ptr_eq(cached_gen2, &gen2) {
+                    return (Arc::clone(cached_counts), h);
+                }
             }
         }
-        let val = {
-            let _pause = PauseRecorderGuard::enter();
-            db::citation_givenname_levels(db, ref_id.clone())
-        };
-        let mut w = doc.citation_givenname_levels.write();
-        Arc::clone(w.entry(ref_id).or_insert(val))
+        let vec = db::extract_add_names_counts_from_gen2(&gen2);
+        let h = hash_add_names_counts(&vec);
+        let arc = Arc::new(vec);
+        let mut w = memo.add_names_counts.write();
+        if let Some((ref existing_gen2, ref existing_counts, existing_h)) = *w {
+            if Arc::ptr_eq(existing_gen2, &gen2) {
+                return (Arc::clone(existing_counts), existing_h);
+            }
+        }
+        *w = Some((gen2, Arc::clone(&arc), h));
+        (arc, h)
     }
 
     pub fn citation_add_names_counts(
@@ -2867,22 +3286,7 @@ impl IrStore {
         db: &dyn IrDatabase,
         ref_id: Atom,
     ) -> Arc<Vec<(NameVariable, Option<usize>)>> {
-        if !self.style.citation.disambiguate_add_names || !self.all_keys.contains(&ref_id) {
-            return Arc::new(Vec::new());
-        }
-        let doc = self.doc_memo_ref();
-        {
-            let r = doc.citation_add_names_counts.read();
-            if let Some(cached) = r.get(&ref_id) {
-                return Arc::clone(cached);
-            }
-        }
-        let val = {
-            let _pause = PauseRecorderGuard::enter();
-            db::citation_add_names_counts(db, ref_id.clone())
-        };
-        let mut w = doc.citation_add_names_counts.write();
-        Arc::clone(w.entry(ref_id).or_insert(val))
+        self.citation_add_names_counts_with_hash(db, &ref_id).0
     }
 
     pub fn bib_sort_key(&self, db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<Demoting>> {
