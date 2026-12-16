@@ -5,6 +5,7 @@
 // Copyright © 2019 Corporation for Digital Scholarship
 
 use super::{FormatOptions, MarkupWriter};
+#[cfg(test)]
 use crate::output::superscript::citeproc_js_superscript;
 use crate::output::FormatCmd;
 use crate::String;
@@ -25,7 +26,7 @@ impl<'a> HtmlWriter<'a> {
 
 /// The whitespace citeproc-js's HTML format writes around each display div
 /// (`CSL.Output.Formats.html["@display/*"]`), as (before the open tag, after the close tag).
-fn display_whitespace(cmd: FormatCmd) -> (&'static str, &'static str) {
+pub(super) fn display_whitespace(cmd: FormatCmd) -> (&'static str, &'static str) {
     match cmd {
         FormatCmd::DisplayBlock => ("\n\n    ", "\n"),
         FormatCmd::DisplayLeftMargin => ("\n    ", ""),
@@ -39,7 +40,7 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         self.dest
     }
     fn write_escaped(&mut self, text: &str) {
-        write!(self.dest, "{}", escape_html(text)).unwrap();
+        crate::simd::escape_html_into(text, self.dest);
     }
     fn stack_preorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter() {
@@ -69,14 +70,17 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
             trailing_slash,
             in_attr,
             |b, s| write!(b, "{}", escape_html_attribute(s)),
-            |b, s| write!(b, "{}", escape_html(s)),
+            |b, s| {
+                crate::simd::escape_html_into(s, b);
+                Ok(())
+            },
         )
         .unwrap()
     }
 }
 
 impl FormatCmd {
-    fn html_tag(self, _options: &FormatOptions) -> (&'static str, &'static str) {
+    pub(super) fn html_tag(self, _options: &FormatOptions) -> (&'static str, &'static str) {
         match self {
             FormatCmd::DisplayBlock => ("div", r#" class="csl-block""#),
             FormatCmd::DisplayIndent => ("div", r#" class="csl-indent""#),
@@ -108,16 +112,19 @@ impl FormatCmd {
     }
 }
 
+#[cfg(test)]
 struct HtmlEscaper<'a> {
     text: &'a str,
 }
 
+#[cfg(test)]
 #[inline]
 fn is_ascii_js_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
 }
 
 /// JavaScript's `\s` (ECMAScript WhiteSpace and LineTerminator).
+#[cfg(test)]
 #[inline]
 fn is_js_space(c: char) -> bool {
     matches!(
@@ -132,6 +139,7 @@ fn is_js_space(c: char) -> bool {
 /// the numeric entities `&#38;`, `&#60;` and `&#62;`, quote marks stay as they are, and each
 /// pair of whitespace characters (`/\s\s/g`, left to right) becomes a no-break space and a space,
 /// and each Unicode superscript character in citeproc-js's table becomes its own `<sup>` element.
+#[cfg(test)]
 impl fmt::Display for HtmlEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self.text;
@@ -236,7 +244,7 @@ impl fmt::Display for HtmlEscaper<'_> {
     }
 }
 
-struct HtmlAttrEscaper<'a> {
+pub(super) struct HtmlAttrEscaper<'a> {
     attr_inner: &'a str,
 }
 
@@ -267,10 +275,11 @@ impl fmt::Display for HtmlAttrEscaper<'_> {
     }
 }
 
-fn escape_html_attribute(attr_inner: &str) -> HtmlAttrEscaper<'_> {
+pub(super) fn escape_html_attribute(attr_inner: &str) -> HtmlAttrEscaper<'_> {
     HtmlAttrEscaper { attr_inner }
 }
 
+#[cfg(test)]
 fn escape_html(text: &str) -> HtmlEscaper<'_> {
     HtmlEscaper { text }
 }
@@ -438,5 +447,23 @@ mod tests {
             fmt.output(all, false),
             r#"<sup><span style="text-decoration:underline;"><b><span style="font-variant:small-caps;"><i>x</i></span></b></span></sup>"#
         );
+    }
+
+    #[test]
+    fn test_html_escaper_matches_simd() {
+        use core::fmt::Write;
+        for sample in [
+            "",
+            "Smith & Jones <x> \"q\" O'Brien",
+            "a  b   c\t\nd\u{a0} e \u{a0}f\u{202f}\u{3000}g",
+            "1ʳᵉ édition H₂O x²³ ᶜ 💩",
+            &format!("{}  & < > \u{2074} {}", "a".repeat(31), "b".repeat(33)),
+        ] {
+            let mut oracle = crate::String::new();
+            write!(oracle, "{}", super::escape_html(sample)).unwrap();
+            let mut fast = crate::String::new();
+            crate::simd::escape_html_into(sample, &mut fast);
+            assert_eq!(fast, oracle, "sample {:?}", sample);
+        }
     }
 }

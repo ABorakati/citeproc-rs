@@ -116,17 +116,60 @@ impl RefIR {
         }
     }
 
+    pub(crate) fn structural_hash(&self) -> u64 {
+        use std::hash::Hasher;
+        let mut h = fnv::FnvHasher::default();
+        self.hash_into(&mut h);
+        crate::disamb::finite_automata::fmix64(h.finish())
+    }
+
+    fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        match self {
+            RefIR::Edge(opt_e) => {
+                0u8.hash(state);
+                opt_e.hash(state);
+            }
+            RefIR::Name(rnir, nfa) => {
+                1u8.hash(state);
+                rnir.variable.hash(state);
+                rnir.disamb_name_ids.hash(state);
+                nfa.structural_hash().hash(state);
+            }
+            RefIR::Seq(seq) => {
+                2u8.hash(state);
+                seq.contents.len().hash(state);
+                for item in &seq.contents {
+                    item.hash_into(state);
+                }
+                seq.formatting.hash(state);
+                seq.affixes.hash(state);
+                seq.delimiter.hash(state);
+                if let Some(ref q) = seq.quotes {
+                    true.hash(state);
+                    q.outer.hash(state);
+                    q.inner.hash(state);
+                    q.punctuation_in_quote.hash(state);
+                } else {
+                    false.hash(state);
+                }
+                seq.text_case.hash(state);
+                seq.should_inherit_delim.hash(state);
+            }
+        }
+    }
+
     pub(crate) fn keep_first_ysh(
         &mut self,
-        ysh_explicit_edge: EdgeData,
-        ysh_plain_edge: EdgeData,
-        ysh_edge: EdgeData,
+        ysh_explicit_edge: &EdgeData,
+        ysh_plain_edge: &EdgeData,
+        ysh_edge: &EdgeData,
     ) {
-        let found = &mut false;
+        let mut found = false;
         self.visit_ysh(ysh_explicit_edge, &mut |opt_e| {
-            if !*found {
+            if !found {
                 // first time
-                *found = true;
+                found = true;
                 *opt_e = Some(ysh_edge.clone());
             } else {
                 // subsequent ones are extraneous, so make them disappear
@@ -135,8 +178,8 @@ impl RefIR {
             false
         });
         self.visit_ysh(ysh_plain_edge, &mut |opt_e| {
-            if !*found {
-                *found = true;
+            if !found {
+                found = true;
                 *opt_e = Some(ysh_edge.clone());
             } else {
                 *opt_e = None;
@@ -145,16 +188,15 @@ impl RefIR {
         });
     }
 
-    pub(crate) fn visit_ysh<F>(&mut self, ysh_edge: EdgeData, callback: &mut F) -> bool
+    pub(crate) fn visit_ysh<F>(&mut self, ysh_edge: &EdgeData, callback: &mut F) -> bool
     where
-        F: (FnMut(&mut Option<EdgeData>) -> bool),
+        F: FnMut(&mut Option<EdgeData>) -> bool,
     {
         match self {
-            RefIR::Edge(ref mut opt_e) if opt_e.as_ref() == Some(&ysh_edge) => callback(opt_e),
+            RefIR::Edge(ref mut opt_e) if opt_e.as_ref() == Some(ysh_edge) => callback(opt_e),
             RefIR::Seq(seq) => {
                 for ir in seq.contents.iter_mut() {
-                    let done = ir.visit_ysh(ysh_edge.clone(), callback);
-                    if done {
+                    if ir.visit_ysh(ysh_edge, callback) {
                         return true;
                     }
                 }

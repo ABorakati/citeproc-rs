@@ -58,6 +58,8 @@ pub struct CiteContext<
     pub year_suffix: Option<u32>,
     /// Precomputed `style_uses_explicit_year_suffix(style)` from Salsa (`None` falls back to walk).
     pub uses_explicit_year_suffix: Option<bool>,
+    /// Precomputed `reference.present_var_masks()` for O(1) bitvector `<choose>` evaluation.
+    pub ref_var_masks: ([u64; 4], u64),
 }
 
 use std::fmt;
@@ -96,6 +98,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> CiteContext<'c, O, I> {
             sort_key: self.sort_key.clone(),
             year_suffix: self.year_suffix,
             uses_explicit_year_suffix: self.uses_explicit_year_suffix,
+            ref_var_masks: self.ref_var_masks,
         }
     }
 }
@@ -206,6 +209,31 @@ where
     O: OutputFormat,
     I: OutputFormat,
 {
+    #[inline]
+    fn fast_cond_state(&self) -> Option<([u64; 4], u64)> {
+        let mut masks = self.ref_var_masks.0;
+        const DYN_NUM_CLEAR: u64 = (1u64 << (NumberVariable::Locator as u32))
+            | (1u64 << (NumberVariable::FirstReferenceNoteNumber as u32))
+            | (1u64 << (NumberVariable::CitationNumber as u32))
+            | (1u64 << (NumberVariable::PageFirst as u32));
+        masks[1] &= !DYN_NUM_CLEAR;
+        if self.cite.locators.is_some() {
+            masks[1] |= 1u64 << (NumberVariable::Locator as u32);
+        }
+        if self.position.1.is_some() {
+            masks[1] |= 1u64 << (NumberVariable::FirstReferenceNoteNumber as u32);
+        }
+        if self.bib_number.is_some() {
+            masks[1] |= 1u64 << (NumberVariable::CitationNumber as u32);
+        }
+        let type_bit = if self.reference.custom_type.is_none() {
+            self.reference.csl_type.bit_mask()
+        } else {
+            0
+        };
+        Some((masks, type_bit))
+    }
+
     fn has_variable(&self, var: AnyVariable) -> bool {
         match var {
             AnyVariable::Name(NameVariable::Dummy) => false,

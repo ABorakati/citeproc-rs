@@ -592,32 +592,36 @@ impl BlobRenderer for Markup {
             return std::string::String::new();
         }
         match *self {
-            Markup::Plain(_) => s.to_string(),
-            Markup::Html(options) => {
-                let mut dest = String::new();
-                HtmlWriter::new(&mut dest, options).write_escaped(s);
-                dest.into()
+            Markup::Plain(_) => s.to_owned(),
+            Markup::Html(_) => {
+                let mut dest = std::string::String::with_capacity(s.len());
+                crate::simd::escape_html_std_into(s, &mut dest);
+                dest
             }
-            Markup::Rtf(options) => {
-                let mut dest = String::new();
-                RtfWriter::new(&mut dest, options).write_escaped(s);
-                dest.into()
+            Markup::Rtf(_) => {
+                let mut dest = std::string::String::with_capacity(s.len());
+                crate::simd::escape_rtf_std_into(s, &mut dest);
+                dest
             }
+        }
+    }
+
+    #[inline]
+    fn escape_into(&self, s: &str, out: &mut std::string::String) {
+        if s.is_empty() {
+            return;
+        }
+        match *self {
+            Markup::Plain(_) => out.push_str(s),
+            Markup::Html(_) => crate::simd::escape_html_std_into(s, out),
+            Markup::Rtf(_) => crate::simd::escape_rtf_std_into(s, out),
         }
     }
 
     fn decorate(&self, d: &Decor, s: std::string::String) -> std::string::String {
         match d {
             Decor::Format(cmd) | Decor::Tag(cmd) => self.wrap_cmd(*cmd, &s),
-            Decor::Display(mode) => {
-                let cmd = match mode {
-                    DisplayMode::Block => FormatCmd::DisplayBlock,
-                    DisplayMode::Indent => FormatCmd::DisplayIndent,
-                    DisplayMode::LeftMargin => FormatCmd::DisplayLeftMargin,
-                    DisplayMode::RightInline => FormatCmd::DisplayRightInline,
-                };
-                self.wrap_cmd(cmd, &s)
-            }
+            Decor::Display(mode) => self.wrap_cmd(display_mode_cmd(*mode), &s),
             Decor::Quotes { inner, localized } => {
                 // `LocalizedQuotes::opening(true)` is the outer pair (citeproc-js `@quotes/true`).
                 let (open, close) = (localized.opening(!*inner), localized.closing(!*inner));
@@ -627,9 +631,145 @@ impl BlobRenderer for Markup {
             Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase => s,
         }
     }
+
+    #[inline]
+    fn write_decor_open(&self, d: &Decor, out: &mut std::string::String) -> bool {
+        match d {
+            Decor::Format(cmd) | Decor::Tag(cmd) => self.write_cmd_open(*cmd, out),
+            Decor::Display(mode) => self.write_cmd_open(display_mode_cmd(*mode), out),
+            Decor::Quotes { inner, localized } => {
+                self.escape_into(localized.opening(!*inner), out);
+                true
+            }
+            Decor::Link(link) => self.write_link_open(link, out),
+            Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase => false,
+        }
+    }
+
+    #[inline]
+    fn write_decor_close(&self, d: &Decor, opened: bool, out: &mut std::string::String) {
+        if !opened {
+            return;
+        }
+        match d {
+            Decor::Format(cmd) | Decor::Tag(cmd) => self.write_cmd_close(*cmd, out),
+            Decor::Display(mode) => self.write_cmd_close(display_mode_cmd(*mode), out),
+            Decor::Quotes { inner, localized } => {
+                self.escape_into(localized.closing(!*inner), out);
+            }
+            Decor::Link(_) => match *self {
+                Markup::Html(_) => out.push_str("</a>"),
+                Markup::Rtf(_) => out.push_str("}}"),
+                Markup::Plain(_) => {}
+            },
+            Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase => {}
+        }
+    }
+}
+
+#[inline]
+fn display_mode_cmd(mode: DisplayMode) -> FormatCmd {
+    match mode {
+        DisplayMode::Block => FormatCmd::DisplayBlock,
+        DisplayMode::Indent => FormatCmd::DisplayIndent,
+        DisplayMode::LeftMargin => FormatCmd::DisplayLeftMargin,
+        DisplayMode::RightInline => FormatCmd::DisplayRightInline,
+    }
 }
 
 impl Markup {
+    #[inline]
+    fn write_cmd_open(&self, cmd: FormatCmd, out: &mut std::string::String) -> bool {
+        match *self {
+            Markup::Html(options) => {
+                out.push_str(html::display_whitespace(cmd).0);
+                let tag = cmd.html_tag(&options);
+                out.push('<');
+                out.push_str(tag.0);
+                out.push_str(tag.1);
+                out.push('>');
+                true
+            }
+            Markup::Rtf(_) => {
+                let (pre, post) = cmd.rtf_tags();
+                out.push_str(pre);
+                !pre.is_empty() || !post.is_empty()
+            }
+            Markup::Plain(_) => match cmd {
+                FormatCmd::DisplayBlock => {
+                    out.push('\n');
+                    true
+                }
+                FormatCmd::DisplayIndent => {
+                    out.push_str("\n    ");
+                    true
+                }
+                FormatCmd::DisplayLeftMargin => true,
+                _ => false,
+            },
+        }
+    }
+
+    #[inline]
+    fn write_cmd_close(&self, cmd: FormatCmd, out: &mut std::string::String) {
+        match *self {
+            Markup::Html(options) => {
+                let tag = cmd.html_tag(&options);
+                out.push_str("</");
+                out.push_str(tag.0);
+                out.push('>');
+                out.push_str(html::display_whitespace(cmd).1);
+            }
+            Markup::Rtf(_) => {
+                out.push_str(cmd.rtf_tags().1);
+            }
+            Markup::Plain(_) => {
+                if cmd == FormatCmd::DisplayLeftMargin && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+
+    fn write_link_open(&self, link: &Link, out: &mut std::string::String) -> bool {
+        let (a_href, href_close) = match *self {
+            Markup::Html(_) => (r#"<a href=""#, r#"">"#),
+            Markup::Rtf(_) => (r#"{\field{\*\fldinst{HYPERLINK ""#, r#""}}{\fldrslt "#),
+            Markup::Plain(_) => return false,
+        };
+        if !self.options().link_anchors {
+            return false;
+        }
+        let url = match link {
+            Link::Url { url, .. } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
+        };
+        if !allow_url_scheme(url.scheme()) {
+            warn!(
+                "refusing to render url anchor for scheme {} on url {}",
+                url.scheme(),
+                url
+            );
+            return false;
+        }
+        out.push_str(a_href);
+        ESC_BUF.with(|tls_buf| {
+            let mut tls_buf = tls_buf.borrow_mut();
+            tls_buf.clear();
+            write!(tls_buf, "{}", url).unwrap();
+            match *self {
+                Markup::Html(_) => {
+                    write!(out, "{}", html::escape_html_attribute(&tls_buf)).unwrap();
+                }
+                Markup::Rtf(_) => {
+                    write!(out, "{}", rtf::rtf_escape_url_in_attr(&tls_buf)).unwrap();
+                }
+                Markup::Plain(_) => {}
+            }
+        });
+        out.push_str(href_close);
+        true
+    }
+
     fn wrap_cmd(&self, cmd: FormatCmd, s: &str) -> std::string::String {
         let mut dest = String::new();
         let stack = [cmd];
@@ -706,15 +846,27 @@ impl Markup {
         }
         match *self {
             Markup::Plain(_) => String::from(s),
-            Markup::Html(options) => {
-                let mut dest = String::new();
-                HtmlWriter::new(&mut dest, options).write_escaped(s);
-                dest
+            Markup::Html(_) => {
+                if s.len() <= 23 {
+                    let mut dest = String::new();
+                    crate::simd::escape_html_into(s, &mut dest);
+                    dest
+                } else {
+                    let mut dest = std::string::String::with_capacity(s.len());
+                    crate::simd::escape_html_std_into(s, &mut dest);
+                    dest.into()
+                }
             }
-            Markup::Rtf(options) => {
-                let mut dest = String::new();
-                RtfWriter::new(&mut dest, options).write_escaped(s);
-                dest
+            Markup::Rtf(_) => {
+                if s.len() <= 23 {
+                    let mut dest = String::new();
+                    crate::simd::escape_rtf_into(s, &mut dest);
+                    dest
+                } else {
+                    let mut dest = std::string::String::with_capacity(s.len());
+                    crate::simd::escape_rtf_std_into(s, &mut dest);
+                    dest.into()
+                }
             }
         }
     }

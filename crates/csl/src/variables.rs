@@ -20,6 +20,28 @@ pub enum AnyVariable {
     Number(NumberVariable),
 }
 
+impl AnyVariable {
+    #[inline]
+    pub const fn bit_index(self) -> (usize, u64) {
+        match self {
+            AnyVariable::Ordinary(v) => (0, 1u64 << (v as u32)),
+            AnyVariable::Number(v) => (1, 1u64 << (v as u32)),
+            AnyVariable::Name(v) => (1, 1u64 << (32 + (v as u32))),
+            AnyVariable::Date(v) => (2, 1u64 << (v as u32)),
+        }
+    }
+}
+
+#[inline]
+pub const fn any_var_to_linear_index(v: AnyVariable) -> usize {
+    match v {
+        AnyVariable::Ordinary(v) => v as usize,
+        AnyVariable::Number(v) => 64 + (v as usize),
+        AnyVariable::Name(v) => 96 + (v as usize),
+        AnyVariable::Date(v) => 128 + (v as usize),
+    }
+}
+
 impl FromStr for AnyVariable {
     type Err = strum::ParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -120,7 +142,7 @@ impl IsIndependent for Variable {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(AsRefStr, EnumIter, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[strum(serialize_all = "kebab_case")]
 #[non_exhaustive]
 pub enum Variable {
@@ -261,6 +283,13 @@ pub enum Variable {
 }
 
 impl Variable {
+    pub const COUNT: usize = 62;
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn should_replace_hyphens(self) -> bool {
         false
     }
@@ -287,7 +316,7 @@ impl IsIndependent for NumberVariable {
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(AsRefStr, EnumIter, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[strum(serialize_all = "kebab_case")]
 #[non_exhaustive]
 pub enum NumberVariable {
@@ -346,6 +375,13 @@ pub enum NumberVariable {
 }
 
 impl NumberVariable {
+    pub const COUNT: usize = 27;
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn should_replace_hyphens(self, style: &Style) -> bool {
         match self {
             NumberVariable::Locator => true,
@@ -363,7 +399,7 @@ impl NumberVariable {
 }
 
 #[derive(
-    AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd,
+    AsRefStr, EnumIter, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd,
 )]
 #[strum(serialize_all = "kebab_case")]
 #[non_exhaustive]
@@ -425,13 +461,22 @@ pub enum NameVariable {
     AltTranslator,
 }
 
+impl NameVariable {
+    pub const COUNT: usize = 31;
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 impl Default for NameVariable {
     fn default() -> Self {
         NameVariable::Dummy
     }
 }
 
-#[derive(AsRefStr, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(AsRefStr, EnumIter, EnumProperty, EnumString, Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[strum(serialize_all = "kebab_case")]
 #[non_exhaustive]
 pub enum DateVariable {
@@ -457,4 +502,64 @@ pub enum DateVariable {
     AltIssued,
     /// citeproc-js / CSL-M: alt-event
     AltEvent,
+}
+
+impl DateVariable {
+    pub const COUNT: usize = 11;
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+const _: () = {
+    assert!(Variable::COUNT <= 64);
+    assert!(NumberVariable::COUNT <= 32);
+    assert!(NameVariable::COUNT <= 32);
+    assert!(DateVariable::COUNT <= 32);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use strum::IntoEnumIterator;
+
+    #[test]
+    fn variable_bit_indices_and_counts_are_canonical() {
+        let mut seen_bits = HashSet::new();
+        let mut seen_linear = HashSet::new();
+        let mut check = |av: AnyVariable, expected_word: usize, idx: usize, max: usize| {
+            assert!(idx < max);
+            let (w, bit) = av.bit_index();
+            let lin = any_var_to_linear_index(av);
+            assert_eq!((w, bit.count_ones()), (expected_word, 1));
+            assert_eq!((w, bit), (lin / 64, 1u64 << (lin % 64)));
+            assert!(seen_bits.insert((w, bit)));
+            assert!(seen_linear.insert(lin));
+        };
+
+        for (i, v) in Variable::iter().enumerate() {
+            assert_eq!(v.index(), i);
+            check(AnyVariable::Ordinary(v), 0, v as usize, 64);
+        }
+        for (i, v) in NumberVariable::iter().enumerate() {
+            assert_eq!(v.index(), i);
+            check(AnyVariable::Number(v), 1, v as usize, 32);
+        }
+        for (i, v) in NameVariable::iter().enumerate() {
+            assert_eq!(v.index(), i);
+            check(AnyVariable::Name(v), 1, v as usize, 32);
+        }
+        for (i, v) in DateVariable::iter().enumerate() {
+            assert_eq!(v.index(), i);
+            check(AnyVariable::Date(v), 2, v as usize, 32);
+        }
+
+        let total =
+            Variable::COUNT + NumberVariable::COUNT + NameVariable::COUNT + DateVariable::COUNT;
+        assert_eq!(seen_bits.len(), total);
+        assert_eq!(seen_linear.len(), total);
+    }
 }

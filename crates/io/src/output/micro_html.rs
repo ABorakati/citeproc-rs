@@ -48,6 +48,9 @@ fn is_plain_html5_text(fragment: &str) -> bool {
 /// space (U+202F). It does not depend on the locale, and affixes and delimiters never pass
 /// through it (they are not appended, they sit in the token strings).
 pub fn french_orthography(s: &str) -> std::borrow::Cow<'_, str> {
+    if !crate::simd::french_orthography_needs_edit(s) {
+        return std::borrow::Cow::Borrowed(s);
+    }
     const NARROW_NBSP: char = '\u{202f}';
     let mut chars = s.char_indices().peekable();
     let mut out: Option<std::string::String> = None;

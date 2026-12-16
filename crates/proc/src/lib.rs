@@ -11,7 +11,7 @@ extern crate log;
 extern crate citeproc_db;
 
 use citeproc_io::output::OutputFormat;
-use std::collections::HashSet;
+use smallvec::SmallVec;
 
 macro_rules! smart_format {
     ($lit:literal, $($expr:expr),*) => {
@@ -240,16 +240,263 @@ impl NamesInheritance {
     }
 }
 
-use fnv::FnvHashSet;
+/// 256-bit inline `Copy` bitset over `AnyVariable`:
+/// - word 0: `Variable` (62 variants, bits 0..62; bits 64+ overflow to word 3)
+/// - word 1 low 32 bits: `NumberVariable` (27 variants, bits 0..27)
+/// - word 1 high 32 bits: `NameVariable` (31 variants, bits 32..63)
+/// - word 2: `DateVariable` (11 variants, bits 0..11)
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct VarBitSet([u64; 4]);
+
+static ALL_ORDINARY_VARS: [AnyVariable; 62] = [
+    AnyVariable::Ordinary(Variable::JournalAbbreviation),
+    AnyVariable::Ordinary(Variable::Abstract),
+    AnyVariable::Ordinary(Variable::Annote),
+    AnyVariable::Ordinary(Variable::Archive),
+    AnyVariable::Ordinary(Variable::ArchiveLocation),
+    AnyVariable::Ordinary(Variable::ArchivePlace),
+    AnyVariable::Ordinary(Variable::Authority),
+    AnyVariable::Ordinary(Variable::CitationLabel),
+    AnyVariable::Ordinary(Variable::CollectionTitle),
+    AnyVariable::Ordinary(Variable::CollectionTitleShort),
+    AnyVariable::Ordinary(Variable::ContainerTitle),
+    AnyVariable::Ordinary(Variable::ContainerTitleShort),
+    AnyVariable::Ordinary(Variable::Dimensions),
+    AnyVariable::Ordinary(Variable::DOI),
+    AnyVariable::Ordinary(Variable::Event),
+    AnyVariable::Ordinary(Variable::EventPlace),
+    AnyVariable::Ordinary(Variable::Genre),
+    AnyVariable::Ordinary(Variable::ISBN),
+    AnyVariable::Ordinary(Variable::ISSN),
+    AnyVariable::Ordinary(Variable::Jurisdiction),
+    AnyVariable::Ordinary(Variable::Keyword),
+    AnyVariable::Ordinary(Variable::Medium),
+    AnyVariable::Ordinary(Variable::Note),
+    AnyVariable::Ordinary(Variable::OriginalPublisher),
+    AnyVariable::Ordinary(Variable::OriginalPublisherPlace),
+    AnyVariable::Ordinary(Variable::OriginalTitle),
+    AnyVariable::Ordinary(Variable::PMCID),
+    AnyVariable::Ordinary(Variable::PMID),
+    AnyVariable::Ordinary(Variable::Publisher),
+    AnyVariable::Ordinary(Variable::PublisherPlace),
+    AnyVariable::Ordinary(Variable::References),
+    AnyVariable::Ordinary(Variable::ReviewedTitle),
+    AnyVariable::Ordinary(Variable::Scale),
+    AnyVariable::Ordinary(Variable::Source),
+    AnyVariable::Ordinary(Variable::Status),
+    AnyVariable::Ordinary(Variable::Title),
+    AnyVariable::Ordinary(Variable::TitleShort),
+    AnyVariable::Ordinary(Variable::URL),
+    AnyVariable::Ordinary(Variable::YearSuffix),
+    AnyVariable::Ordinary(Variable::CitationKey),
+    AnyVariable::Ordinary(Variable::EventTitle),
+    AnyVariable::Ordinary(Variable::PartTitle),
+    AnyVariable::Ordinary(Variable::ReviewedGenre),
+    AnyVariable::Ordinary(Variable::ArchiveCollection),
+    AnyVariable::Ordinary(Variable::VolumeTitle),
+    AnyVariable::Ordinary(Variable::VolumeTitleShort),
+    AnyVariable::Ordinary(Variable::Hereinafter),
+    AnyVariable::Ordinary(Variable::Committee),
+    AnyVariable::Ordinary(Variable::DocumentName),
+    AnyVariable::Ordinary(Variable::GazetteFlag),
+    AnyVariable::Ordinary(Variable::AdminFlag),
+    AnyVariable::Ordinary(Variable::Country),
+    AnyVariable::Ordinary(Variable::CourtClass),
+    AnyVariable::Ordinary(Variable::LanguageName),
+    AnyVariable::Ordinary(Variable::LanguageNameOriginal),
+    AnyVariable::Ordinary(Variable::LocatorRevision),
+    AnyVariable::Ordinary(Variable::TitleMain),
+    AnyVariable::Ordinary(Variable::TitleSub),
+    AnyVariable::Ordinary(Variable::AltContainerTitle),
+    AnyVariable::Ordinary(Variable::AltTitle),
+    AnyVariable::Ordinary(Variable::License),
+    AnyVariable::Ordinary(Variable::Language),
+];
+
+static ALL_NUMBER_VARS: [AnyVariable; 27] = [
+    AnyVariable::Number(NumberVariable::ChapterNumber),
+    AnyVariable::Number(NumberVariable::CollectionNumber),
+    AnyVariable::Number(NumberVariable::Edition),
+    AnyVariable::Number(NumberVariable::Issue),
+    AnyVariable::Number(NumberVariable::Number),
+    AnyVariable::Number(NumberVariable::NumberOfPages),
+    AnyVariable::Number(NumberVariable::NumberOfVolumes),
+    AnyVariable::Number(NumberVariable::Volume),
+    AnyVariable::Number(NumberVariable::Locator),
+    AnyVariable::Number(NumberVariable::Page),
+    AnyVariable::Number(NumberVariable::PageFirst),
+    AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber),
+    AnyVariable::Number(NumberVariable::FirstContainerReferenceNoteNumber),
+    AnyVariable::Number(NumberVariable::CitationNumber),
+    AnyVariable::Number(NumberVariable::CallNumber),
+    AnyVariable::Number(NumberVariable::Division),
+    AnyVariable::Number(NumberVariable::LocatorExtra),
+    AnyVariable::Number(NumberVariable::Section),
+    AnyVariable::Number(NumberVariable::Version),
+    AnyVariable::Number(NumberVariable::PartNumber),
+    AnyVariable::Number(NumberVariable::PrintingNumber),
+    AnyVariable::Number(NumberVariable::SupplementNumber),
+    AnyVariable::Number(NumberVariable::PublicationNumber),
+    AnyVariable::Number(NumberVariable::Supplement),
+    AnyVariable::Number(NumberVariable::Authority),
+    AnyVariable::Number(NumberVariable::Part),
+    AnyVariable::Number(NumberVariable::Printing),
+];
+
+static ALL_NAME_VARS: [AnyVariable; 31] = [
+    AnyVariable::Name(NameVariable::Author),
+    AnyVariable::Name(NameVariable::CollectionEditor),
+    AnyVariable::Name(NameVariable::Composer),
+    AnyVariable::Name(NameVariable::ContainerAuthor),
+    AnyVariable::Name(NameVariable::Director),
+    AnyVariable::Name(NameVariable::Editor),
+    AnyVariable::Name(NameVariable::EditorialDirector),
+    AnyVariable::Name(NameVariable::Illustrator),
+    AnyVariable::Name(NameVariable::Interviewer),
+    AnyVariable::Name(NameVariable::OriginalAuthor),
+    AnyVariable::Name(NameVariable::Recipient),
+    AnyVariable::Name(NameVariable::ReviewedAuthor),
+    AnyVariable::Name(NameVariable::Translator),
+    AnyVariable::Name(NameVariable::EditorTranslator),
+    AnyVariable::Name(NameVariable::Authority),
+    AnyVariable::Name(NameVariable::Dummy),
+    AnyVariable::Name(NameVariable::Curator),
+    AnyVariable::Name(NameVariable::ScriptWriter),
+    AnyVariable::Name(NameVariable::Performer),
+    AnyVariable::Name(NameVariable::Producer),
+    AnyVariable::Name(NameVariable::ExecutiveProducer),
+    AnyVariable::Name(NameVariable::Guest),
+    AnyVariable::Name(NameVariable::Narrator),
+    AnyVariable::Name(NameVariable::Chair),
+    AnyVariable::Name(NameVariable::Compiler),
+    AnyVariable::Name(NameVariable::Contributor),
+    AnyVariable::Name(NameVariable::SeriesCreator),
+    AnyVariable::Name(NameVariable::Organizer),
+    AnyVariable::Name(NameVariable::Host),
+    AnyVariable::Name(NameVariable::Commenter),
+    AnyVariable::Name(NameVariable::AltTranslator),
+];
+
+static ALL_DATE_VARS: [AnyVariable; 11] = [
+    AnyVariable::Date(DateVariable::Accessed),
+    AnyVariable::Date(DateVariable::Container),
+    AnyVariable::Date(DateVariable::EventDate),
+    AnyVariable::Date(DateVariable::Issued),
+    AnyVariable::Date(DateVariable::OriginalDate),
+    AnyVariable::Date(DateVariable::Submitted),
+    AnyVariable::Date(DateVariable::LocatorDate),
+    AnyVariable::Date(DateVariable::PublicationDate),
+    AnyVariable::Date(DateVariable::AvailableDate),
+    AnyVariable::Date(DateVariable::AltIssued),
+    AnyVariable::Date(DateVariable::AltEvent),
+];
+
+struct VarBitSetDiffIter {
+    words: [u64; 4],
+    word_idx: usize,
+}
+
+impl Iterator for VarBitSetDiffIter {
+    type Item = &'static AnyVariable;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.word_idx < 4 {
+            let w = self.words[self.word_idx];
+            if w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                self.words[self.word_idx] = w & (w - 1);
+                if let Some(var) = VarBitSet::from_word_bit(self.word_idx, bit) {
+                    return Some(var);
+                }
+            } else {
+                self.word_idx += 1;
+            }
+        }
+        None
+    }
+}
+
+impl VarBitSet {
+    #[inline]
+    pub(crate) fn slot(var: AnyVariable) -> (usize, u64) {
+        var.bit_index()
+    }
+
+    #[inline]
+    fn from_word_bit(word: usize, bit: usize) -> Option<&'static AnyVariable> {
+        match word {
+            0 => ALL_ORDINARY_VARS.get(bit),
+            1 => {
+                if bit < 32 {
+                    ALL_NUMBER_VARS.get(bit)
+                } else {
+                    ALL_NAME_VARS.get(bit - 32)
+                }
+            }
+            2 => ALL_DATE_VARS.get(bit),
+            3 => ALL_ORDINARY_VARS.get(64 + bit),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, var: AnyVariable) -> bool {
+        let (w, mask) = Self::slot(var);
+        let prev = self.0[w];
+        self.0[w] = prev | mask;
+        (prev & mask) == 0
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, var: &AnyVariable) -> bool {
+        let (w, mask) = Self::slot(*var);
+        (self.0[w] & mask) != 0
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        (self.0[0].count_ones()
+            + self.0[1].count_ones()
+            + self.0[2].count_ones()
+            + self.0[3].count_ones()) as usize
+    }
+
+    #[inline]
+    pub(crate) fn extend(&mut self, iter: impl IntoIterator<Item = AnyVariable>) {
+        for var in iter {
+            self.insert(var);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn difference(&self, other: &Self) -> impl Iterator<Item = &'static AnyVariable> {
+        VarBitSetDiffIter {
+            words: [
+                self.0[0] & !other.0[0],
+                self.0[1] & !other.0[1],
+                self.0[2] & !other.0[2],
+                self.0[3] & !other.0[3],
+            ],
+            word_idx: 0,
+        }
+    }
+}
+
+impl core::iter::Extend<AnyVariable> for VarBitSet {
+    #[inline]
+    fn extend<T: IntoIterator<Item = AnyVariable>>(&mut self, iter: T) {
+        VarBitSet::extend(self, iter);
+    }
+}
 
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
 pub struct IrState {
-    /// This can be a set because macros are strictly non-recursive.
-    /// So the same macro name anywhere above indicates attempted recursion.
-    /// When you exit a frame, delete from the set.
-    macro_stack: HashSet<SmartString>,
+    /// Stack of macros currently being expanded (macros are strictly non-recursive).
+    /// Inline `SmallVec` eliminates `HashSet`'s SipHash seeding and heap allocations.
+    macro_stack: SmallVec<[SmartString; 8]>,
     pub name_override: NameOverrider,
-    suppressed: FnvHashSet<AnyVariable>,
+    suppressed: VarBitSet,
     pub disamb_count: u32,
     strip_periods_depth: u32,
     /// For each macro currently being expanded, the value of
@@ -526,7 +773,7 @@ impl IrState {
         self.strip_periods_depth > 0
     }
 
-    pub(crate) fn suppressed_set(&self) -> &FnvHashSet<AnyVariable> {
+    pub(crate) fn suppressed_set(&self) -> &VarBitSet {
         &self.suppressed
     }
 
@@ -548,14 +795,14 @@ impl IrState {
     /// must not panic because `catch_unwind` is unavailable on wasm32.
     #[must_use]
     pub fn push_macro(&mut self, macro_name: &SmartString) -> bool {
-        if self.macro_stack.contains(macro_name) {
+        if self.macro_stack.iter().any(|m| m == macro_name) {
             log::error!(
                 "macro recursion: {} called from within itself; rendering nothing",
                 macro_name
             );
             return false;
         }
-        self.macro_stack.insert(macro_name.clone());
+        self.macro_stack.push(macro_name.clone());
         // The macro body is not lexically inside the `<substitute>` that called it.
         self.macro_scopes
             .push(std::mem::replace(&mut self.name_override.direct_in_substitute, false));
@@ -563,7 +810,11 @@ impl IrState {
     }
 
     pub fn pop_macro(&mut self, macro_name: &SmartString) {
-        self.macro_stack.remove(macro_name);
+        if self.macro_stack.last().is_some_and(|m| m == macro_name) {
+            self.macro_stack.pop();
+        } else if let Some(pos) = self.macro_stack.iter().rposition(|m| m == macro_name) {
+            self.macro_stack.remove(pos);
+        }
         if let Some(direct_in_substitute) = self.macro_scopes.pop() {
             self.name_override.direct_in_substitute = direct_in_substitute;
         }
@@ -597,5 +848,80 @@ mod macro_stack_tests {
         assert!(!state.push_macro(&b));
         state.pop_macro(&b);
         assert!(state.push_macro(&b));
+    }
+
+    #[test]
+    fn cross_crate_var_bit_index_parity() {
+        use citeproc_io::{Date, DateOrRange, Name, NumberLike, Reference};
+        use csl::{Atom, CslType};
+        use strum::IntoEnumIterator;
+
+        let mut set = VarBitSet::default();
+        for v in Variable::iter() {
+            let av = AnyVariable::Ordinary(v);
+            let mut r = Reference::empty(Atom::from("r"), CslType::Book);
+            r.ordinary.insert(v, "val".into());
+            let (masks, non_empty) = r.present_var_masks();
+            let (w, bit) = av.bit_index();
+            assert_eq!(VarBitSet::slot(av), (w, bit));
+            assert_eq!(
+                VarBitSet::from_word_bit(w, bit.trailing_zeros() as usize),
+                Some(&av)
+            );
+            assert_eq!(masks[w], bit);
+            assert_eq!(non_empty, bit);
+            assert!(set.insert(av));
+        }
+        for v in NumberVariable::iter() {
+            let av = AnyVariable::Number(v);
+            let mut r = Reference::empty(Atom::from("r"), CslType::Book);
+            r.number.insert(v, NumberLike::Num(1));
+            let (masks, _) = r.present_var_masks();
+            let (w, bit) = av.bit_index();
+            assert_eq!(VarBitSet::slot(av), (w, bit));
+            assert_eq!(
+                VarBitSet::from_word_bit(w, bit.trailing_zeros() as usize),
+                Some(&av)
+            );
+            assert_eq!(masks[w], bit);
+            assert!(set.insert(av));
+        }
+        for v in NameVariable::iter() {
+            let av = AnyVariable::Name(v);
+            let mut r = Reference::empty(Atom::from("r"), CslType::Book);
+            r.name.insert(v, vec![Name::from_literal("Author")]);
+            let (masks, _) = r.present_var_masks();
+            let (w, bit) = av.bit_index();
+            assert_eq!(VarBitSet::slot(av), (w, bit));
+            assert_eq!(
+                VarBitSet::from_word_bit(w, bit.trailing_zeros() as usize),
+                Some(&av)
+            );
+            if v == NameVariable::Dummy {
+                assert_eq!(masks, [0; 4]);
+            } else {
+                assert_eq!(masks[w], bit);
+            }
+            assert!(set.insert(av));
+        }
+        for v in DateVariable::iter() {
+            let av = AnyVariable::Date(v);
+            let mut r = Reference::empty(Atom::from("r"), CslType::Book);
+            r.date.insert(v, DateOrRange::Single(Date::new(2020, 1, 1)));
+            let (masks, _) = r.present_var_masks();
+            let (w, bit) = av.bit_index();
+            assert_eq!(VarBitSet::slot(av), (w, bit));
+            assert_eq!(
+                VarBitSet::from_word_bit(w, bit.trailing_zeros() as usize),
+                Some(&av)
+            );
+            assert_eq!(masks[w], bit);
+            assert!(set.insert(av));
+        }
+        let total =
+            Variable::COUNT + NumberVariable::COUNT + NameVariable::COUNT + DateVariable::COUNT;
+        assert_eq!(set.len(), total);
+        let diff: Vec<AnyVariable> = set.difference(&VarBitSet::default()).copied().collect();
+        assert_eq!(diff.len(), total);
     }
 }

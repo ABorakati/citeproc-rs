@@ -143,9 +143,10 @@ impl BibNumber {
 pub fn bib_sort_key(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<Demoting>> {
     let style = db.style();
     let sort = style.bibliography.as_ref()?.sort.as_ref()?;
-    if sort.keys.is_empty() || sort_uses_citation_number(&style, sort) {
+    if db.style_bib_sort_uses_citation_number() {
         return None;
     }
+    let collator = make_collator(&sort_lang(db));
     let refr_arc = db.reference(ref_id.clone());
     let dummy_cnum = BibNumber::Cited(0);
     with_bib_context(
@@ -163,6 +164,7 @@ pub fn bib_sort_key(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<Demoting>> 
                 dummy_cnum,
                 sort,
                 0,
+                &collator,
             )))
         },
         |_, _, _| None,
@@ -243,6 +245,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
                                 dummy_cnum,
                                 cite_sort,
                                 0,
+                                &collator,
                             )
                         });
                         (a, key)
@@ -286,7 +289,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
         preordered
     } else if let Some(ref sort) = bib {
         let collator = make_collator(&sort_lang(db));
-        let uses_cnum = sort.keys.is_empty() || sort_uses_citation_number(&style, sort);
+        let uses_cnum = db.style_bib_sort_uses_citation_number();
         let mut keyed: Vec<(Atom, Option<Arc<Demoting>>)> = if !uses_cnum {
             preordered
                 .into_iter()
@@ -319,6 +322,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
                                 a_cnum,
                                 sort,
                                 max_cnum,
+                                &collator,
                             )))
                         },
                         |_, _, _| None,
@@ -529,6 +533,7 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
                                         a_cnum,
                                         sort,
                                         max_cnum,
+                                        &collator,
                                     )
                                 },
                             );
@@ -589,6 +594,7 @@ pub(crate) fn grouped_sort_cluster(
     struct Entry {
         orig_idx: usize,
         authorstring: SmartString,
+        author_key: citeproc_unicode::CollationSortKey,
         demoting: Option<Demoting>,
         anchor_step1_idx: usize,
         step1_pos: usize,
@@ -604,6 +610,7 @@ pub(crate) fn grouped_sort_cluster(
                 .and_then(|node| tree.with_node(node).flatten(&plain_fmt, None))
                 .map(|flat| plain_fmt.output(flat, false))
                 .unwrap_or_default();
+            let author_key = author_collator.sort_key(&authorstring);
             let cite_id = cite_in_cluster.cite_id;
             let demoting = db
                 .reference(cite_in_cluster.cite.ref_id.clone())
@@ -624,6 +631,7 @@ pub(crate) fn grouped_sort_cluster(
                                 a_cnum,
                                 sort,
                                 max_cnum,
+                                &key_collator,
                             )
                         },
                     )
@@ -631,6 +639,7 @@ pub(crate) fn grouped_sort_cluster(
             Entry {
                 orig_idx,
                 authorstring,
+                author_key,
                 demoting,
                 anchor_step1_idx: 0,
                 step1_pos: 0,
@@ -640,7 +649,8 @@ pub(crate) fn grouped_sort_cluster(
 
     // Pass 1: stably sort by [authorstring (dir0), ...citation sort keys]
     entries.sort_by(|a, b| {
-        let auth_ord = author_collator.compare(&a.authorstring, &b.authorstring);
+        let auth_ord = a.author_key.cmp(&b.author_key);
+        debug_assert_eq!(auth_ord, author_collator.compare(&a.authorstring, &b.authorstring));
         let auth_ord = if is_desc0 {
             auth_ord.reverse()
         } else {
@@ -713,6 +723,29 @@ pub fn bib_number(db: &dyn IrDatabase, id: CiteId) -> Option<BibNumber> {
     lookup_ref_ids.get(&cite.ref_id).cloned()
 }
 
+#[derive(Debug)]
+struct CollatedStr {
+    raw: SmartString,
+    key: citeproc_unicode::CollationSortKey,
+}
+
+impl CollatedStr {
+    #[inline]
+    fn new(raw: SmartString, collator: &LocaleCollator) -> Self {
+        let key = collator.sort_key(&raw);
+        Self { raw, key }
+    }
+}
+
+impl PartialEq for CollatedStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for CollatedStr {}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SortItem {
     direction: Option<SortDirection>,
@@ -722,9 +755,9 @@ struct SortItem {
 enum SortValue {
     Macro(Option<u32>, Option<NaturalCmp>),
     Cnum(Option<u32>),
-    OrdinaryVariable(Option<SmartString>),
+    OrdinaryVariable(Option<CollatedStr>),
     Number(Option<citeproc_io::NumericValueOwned>),
-    Names(Option<Vec<SmartString>>),
+    Names(Option<Vec<CollatedStr>>),
     Date(Option<DateOrRange>),
 }
 
@@ -786,9 +819,10 @@ fn compare_date_or_range(a: &DateOrRange, b: &DateOrRange, collator: &LocaleColl
     }
 }
 
-fn compare_name_lists(a: &[SmartString], b: &[SmartString], collator: &LocaleCollator) -> Ordering {
+fn compare_name_lists(a: &[CollatedStr], b: &[CollatedStr], collator: &LocaleCollator) -> Ordering {
     for (x, y) in a.iter().zip(b.iter()) {
-        let ord = collator.compare(x, y);
+        let ord = x.key.cmp(&y.key);
+        debug_assert_eq!(ord, collator.compare(&x.raw, &y.raw));
         if ord != Ordering::Equal {
             return ord;
         }
@@ -822,10 +856,11 @@ impl SortItem {
             SortValue::Macro(None, Some(text)) => NaturalCmp::new(UNDEFINED.into())
                 .map_or(Ordering::Greater, |undefined| undefined.cmp_with(text, collator)),
             SortValue::Macro(None, None) => Ordering::Equal,
-            SortValue::OrdinaryVariable(Some(text)) => collator.compare(UNDEFINED, text),
+            SortValue::OrdinaryVariable(Some(text)) => collator.compare(UNDEFINED, &text.raw),
             SortValue::OrdinaryVariable(None) => Ordering::Equal,
             SortValue::Names(Some(names)) => {
-                compare_name_lists(&[SmartString::from(UNDEFINED)], names, collator)
+                let undef = [CollatedStr::new(SmartString::from(UNDEFINED), collator)];
+                compare_name_lists(&undef, names, collator)
             }
             SortValue::Names(None) => Ordering::Equal,
         }
@@ -851,7 +886,11 @@ impl Demoting {
                 }
             }
             (OrdinaryVariable(a), OrdinaryVariable(b)) => {
-                compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| collator.compare(x, y))
+                compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
+                    let ord = x.key.cmp(&y.key);
+                    debug_assert_eq!(ord, collator.compare(&x.raw, &y.raw));
+                    ord
+                })
             }
             (Number(a), Number(b)) => compare_demoting_none_with(a.as_ref(), b.as_ref(), |x, y| {
                 x.partial_cmp(y).unwrap_or(Ordering::Equal)
@@ -932,6 +971,7 @@ fn ctx_sort_items(
     a_cnum: BibNumber,
     sort: &Sort,
     max_cnum: u32,
+    collator: &LocaleCollator,
 ) -> Demoting {
     // Match `citeproc-js` (`registry.js:795`): `CSL.getSortKeys(Item, key_type)` calls
     // `CSL.getCite.call(this, Item)` without a cite-level `item` object, so cite-level
@@ -997,7 +1037,7 @@ fn ctx_sort_items(
                     key_cnum(key),
                 );
                 let cnum = natural_sort::extract_citation_number(&a_string);
-                let a_nat = NaturalCmp::new(encode_sort_spaces(a_string));
+                let a_nat = NaturalCmp::with_collator(encode_sort_spaces(a_string), collator);
                 SortValue::Macro(cnum, a_nat)
             }
             // For variables, we're not going to use the CiteContext wrappers, because if a
@@ -1011,7 +1051,7 @@ fn ctx_sort_items(
                     }
                     let got = sort_ctx
                         .get_ordinary(v, VariableForm::default())
-                        .map(strip_markup);
+                        .map(|s| CollatedStr::new(strip_markup(s), collator));
                     SortValue::OrdinaryVariable(got)
                 }
                 AnyVariable::Number(NumberVariable::CitationNumber) => {
@@ -1045,7 +1085,7 @@ fn ctx_sort_items(
                         let encoded = if s.is_empty() {
                             None
                         } else {
-                            Some(encode_sort_spaces(s))
+                            Some(CollatedStr::new(encode_sort_spaces(s), collator))
                         };
                         SortValue::OrdinaryVariable(encoded)
                     } else {
@@ -1056,7 +1096,11 @@ fn ctx_sort_items(
                             key,
                             cite_or_bib,
                         )
-                        .map(|v| v.into_iter().map(encode_sort_spaces).collect());
+                        .map(|v| {
+                            v.into_iter()
+                                .map(|s| CollatedStr::new(encode_sort_spaces(s), collator))
+                                .collect()
+                        });
                         SortValue::Names(a_strings)
                     }
                 }
@@ -1071,7 +1115,12 @@ fn ctx_sort_items(
                     .reference
                     .custom(name.as_ref())
                     .filter(|v| !v.is_empty())
-                    .map(|s| encode_sort_spaces(micro_html_to_string(s, &Default::default())));
+                    .map(|s| {
+                        CollatedStr::new(
+                            encode_sort_spaces(micro_html_to_string(s, &Default::default())),
+                            collator,
+                        )
+                    });
                 SortValue::OrdinaryVariable(got)
             }
         };

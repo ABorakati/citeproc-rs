@@ -66,7 +66,7 @@ use fnv::FnvHashMap;
 #[macro_use]
 pub(crate) mod test;
 
-mod finite_automata;
+pub(crate) mod finite_automata;
 mod free;
 pub(crate) mod implementation;
 // pub(crate) mod knowledge;
@@ -235,10 +235,7 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
                 for cs in ifc_cond_sets {
                     merged.extend(cs.conds.iter().cloned());
                 }
-                csl::CondSet {
-                    match_type: ifc_match.clone(),
-                    conds: merged,
-                }
+                csl::CondSet::new(ifc_match.clone(), merged)
             }
         };
         let branches: Vec<(csl::CondSet, FreeCondSets)> = iter::once(ifthen)
@@ -1235,6 +1232,7 @@ pub fn create_direct_ref_nfa(
     };
 
     let mut unique_irs: Vec<RefIR> = Vec::new();
+    let mut hashes: smallvec::SmallVec<[u64; 64]> = smallvec::SmallVec::new();
     for &ys in year_suffix_opts {
         let mut ctx = base_ctx.clone();
         ctx.year_suffix = ys;
@@ -1249,12 +1247,10 @@ pub fn create_direct_ref_nfa(
                 &mut state,
                 Formatting::default(),
             );
-            ir.keep_first_ysh(
-                ysh_explicit_edge.clone(),
-                ysh_plain_edge.clone(),
-                ysh_edge.clone(),
-            );
-            if !unique_irs.iter().any(|existing| existing == &ir) {
+            ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
+            let h = ir.structural_hash();
+            if !has_matching_ir(&hashes, h, |idx| &unique_irs[idx] == &ir) {
+                hashes.push(h);
                 unique_irs.push(ir);
             }
         }
@@ -1268,6 +1264,14 @@ pub fn create_direct_ref_nfa(
         nfa.accepting.insert(last);
     }
     CachedNfa::from_nfa(nfa)
+}
+
+#[inline]
+fn has_matching_ir(hashes: &[u64], h: u64, mut eq_at: impl FnMut(usize) -> bool) -> bool {
+    hashes
+        .iter()
+        .enumerate()
+        .any(|(idx, &existing_h)| existing_h == h && eq_at(idx))
 }
 
 /// Direct single-context fallback matcher: evaluates `other_ref` strictly at `cite_ctx`'s
@@ -1321,6 +1325,7 @@ fn create_ref_ir_pruned<O: OutputFormat>(
         name_nfa_cache: None,
         skip_name_nfa: false,
         uses_explicit_year_suffix: None,
+        ref_var_masks: refr.present_var_masks(),
     };
 
     // Stage 1: discover which citation positions are actually reachable for this reference.
@@ -1463,7 +1468,9 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     // evaluations to keep huge styles bounded and fast.
     const MAX_RAW_EVALS: usize = MAX_BRANCH_RUNS * 4;
     let has_disamb_cond = db.style_has_disambiguate_cond();
-    let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(MAX_BRANCH_RUNS.min(tier1_specs.len() + tier2_specs.len()));
+    let cap = MAX_BRANCH_RUNS.min(tier1_specs.len() + tier2_specs.len());
+    let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(cap);
+    let mut hashes: smallvec::SmallVec<[u64; 64]> = smallvec::SmallVec::new();
     let mut runs_exceeded = false;
     let mut raw_evals = 0usize;
 
@@ -1518,12 +1525,10 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                 &mut state,
                 Formatting::default(),
             );
-            ir.keep_first_ysh(
-                ysh_explicit_edge.clone(),
-                ysh_plain_edge.clone(),
-                ysh_edge.clone(),
-            );
-            if !vec.iter().any(|(_, existing)| existing == &ir) {
+            ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
+            let h = ir.structural_hash();
+            if !has_matching_ir(&hashes, h, |idx| &vec[idx].1 == &ir) {
+                hashes.push(h);
                 vec.push((fc, ir));
             }
         }

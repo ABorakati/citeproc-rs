@@ -310,20 +310,186 @@ impl<'a> Iterator for TokenIterator<'a> {
 }
 
 use citeproc_io::SmartString;
+use smallvec::SmallVec;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct NaturalCmp(SmartString);
+#[derive(Debug, Clone, Copy)]
+struct SpanCmpDate {
+    year: Option<i32>,
+    rest_start: u32,
+    rest_end: u32,
+}
+
+impl SpanCmpDate {
+    #[inline]
+    fn as_cmp_date<'a>(self, raw: &'a str) -> CmpDate<'a> {
+        CmpDate {
+            year: self.year,
+            rest: &raw[self.rest_start as usize..self.rest_end as usize],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SpanCmpRange {
+    Single(SpanCmpDate),
+    Range(SpanCmpDate, SpanCmpDate),
+}
+
+impl SpanCmpRange {
+    #[inline]
+    fn as_cmp_range<'a>(self, raw: &'a str) -> CmpRange<'a> {
+        match self {
+            SpanCmpRange::Single(d) => CmpRange::Single(d.as_cmp_date(raw)),
+            SpanCmpRange::Range(d1, d2) => CmpRange::Range(d1.as_cmp_date(raw), d2.as_cmp_date(raw)),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PreToken {
+    Str(citeproc_unicode::CollationSortKey),
+    Num(u32),
+    CitationNumber,
+    Date(SpanCmpRange),
+}
+
+impl PreToken {
+    #[inline]
+    fn cmp_with(a: &Self, raw_a: &str, b: &Self, raw_b: &str) -> Option<Ordering> {
+        match (a, b) {
+            (PreToken::Str(ka), PreToken::Str(kb)) => Some(ka.cmp(kb)),
+            (PreToken::Date(da), PreToken::Date(db)) => {
+                Some(da.as_cmp_range(raw_a).cmp(&db.as_cmp_range(raw_b)))
+            }
+            (PreToken::Num(na), PreToken::Num(nb)) => Some(na.cmp(nb)),
+            (PreToken::Date(_), PreToken::Str(_)) | (PreToken::Num(_), PreToken::Str(_)) => {
+                Some(Ordering::Less)
+            }
+            (PreToken::Str(_), PreToken::Date(_)) | (PreToken::Str(_), PreToken::Num(_)) => {
+                Some(Ordering::Greater)
+            }
+            (PreToken::CitationNumber, PreToken::CitationNumber) => None,
+            _ => None,
+        }
+    }
+}
+
+fn parse_spanned_date_token<'a>(
+    base: &'a str,
+    remain: &'a str,
+) -> Option<(&'a str, SpanCmpRange)> {
+    let rem1 = remain.strip_prefix(DATE_START)?;
+    let (after_y1, yr1) = opt(year)(rem1).ok()?;
+    let r1_start = base.len() - after_y1.len();
+    let split1 = after_y1
+        .find(|c: char| c == DATE_END || c == '/')
+        .unwrap_or(after_y1.len());
+    let (rest1, after_r1) = after_y1.split_at(split1);
+    let r1_end = r1_start + rest1.len();
+    let first = SpanCmpDate {
+        year: yr1,
+        rest_start: r1_start as u32,
+        rest_end: r1_end as u32,
+    };
+    if let Some(after_slash) = after_r1.strip_prefix('/') {
+        let (after_y2, yr2) = opt(year)(after_slash).ok()?;
+        let r2_start = base.len() - after_y2.len();
+        let split2 = after_y2
+            .find(|c: char| c == DATE_END || c == '/')
+            .unwrap_or(after_y2.len());
+        let (rest2, after_r2) = after_y2.split_at(split2);
+        let r2_end = r2_start + rest2.len();
+        let after_end = after_r2.strip_prefix(DATE_END)?;
+        Some((
+            after_end,
+            SpanCmpRange::Range(
+                first,
+                SpanCmpDate {
+                    year: yr2,
+                    rest_start: r2_start as u32,
+                    rest_end: r2_end as u32,
+                },
+            ),
+        ))
+    } else {
+        let after_end = after_r1.strip_prefix(DATE_END)?;
+        Some((after_end, SpanCmpRange::Single(first)))
+    }
+}
+
+fn pretokenize(raw: &str, collator: &LocaleCollator) -> Option<SmallVec<[PreToken; 2]>> {
+    if raw.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut out = SmallVec::new();
+    let mut remain = raw;
+    while !remain.is_empty() {
+        if remain.starts_with(DATE_START) {
+            let (next_rem, span_range) = parse_spanned_date_token(raw, remain)?;
+            remain = next_rem;
+            out.push(PreToken::Date(span_range));
+        } else {
+            let (next_rem, tok) = token(remain).ok()?;
+            remain = next_rem;
+            let pre_tok = match tok {
+                Token::Str(s) => PreToken::Str(collator.sort_key(s)),
+                Token::Num(n) => PreToken::Num(n),
+                Token::CitationNumber(_) => PreToken::CitationNumber,
+                Token::Date(_) => return None,
+            };
+            out.push(pre_tok);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug)]
+pub struct NaturalCmp {
+    raw: SmartString,
+    pre: Option<SmallVec<[PreToken; 2]>>,
+}
+
+impl PartialEq for NaturalCmp {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for NaturalCmp {}
+
 impl NaturalCmp {
     pub fn new(s: SmartString) -> Option<Self> {
         if s.is_empty() {
             None
         } else {
-            Some(NaturalCmp(s))
+            Some(NaturalCmp { raw: s, pre: None })
         }
     }
 
+    pub fn with_collator(s: SmartString, collator: &LocaleCollator) -> Option<Self> {
+        if s.is_empty() {
+            return None;
+        }
+        let pre = pretokenize(&s, collator);
+        Some(NaturalCmp { raw: s, pre })
+    }
+
     pub fn cmp_with(&self, other: &Self, collator: &LocaleCollator) -> Ordering {
-        natural_cmp_with(&self.0, &other.0, collator)
+        if let (Some(pa), Some(pb)) = (&self.pre, &other.pre) {
+            for (a_t, b_t) in pa.iter().zip(pb.iter()) {
+                if let Some(ord) = PreToken::cmp_with(a_t, &self.raw, b_t, &other.raw) {
+                    if ord != Ordering::Equal {
+                        debug_assert_eq!(ord, natural_cmp_with(&self.raw, &other.raw, collator));
+                        return ord;
+                    }
+                }
+            }
+            let ord = pa.len().cmp(&pb.len());
+            debug_assert_eq!(ord, natural_cmp_with(&self.raw, &other.raw, collator));
+            return ord;
+        }
+        natural_cmp_with(&self.raw, &other.raw, collator)
     }
 }
 

@@ -68,17 +68,26 @@ where
     let mut overall_gv = GroupVars::Plain;
     let mut dropped_gv = GroupVars::Plain;
 
-    // We will edit this later if it turns out it has content & isn't discarded
-    let self_node = arena.new_node((IR::Rendered(None), GroupVars::Plain));
+    // Defer allocating `self_node` until a child actually renders (or we know zero children
+    // rendered at the end), recycling the first isolated unrendered leaf if one appears.
     if els.is_empty() {
-        return self_node;
+        return arena.new_node((IR::Rendered(None), GroupVars::Plain));
     }
+
+    let mut self_node: Option<NodeId> = None;
+    let mut orphan_recycle: Option<NodeId> = None;
 
     let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
     let (mut head_blob, mut tail_blob) = (false, false);
     for (idx, el) in els.iter().enumerate() {
         let child = el.intermediate(db, state, ctx, arena);
-        let (ref ch_ir, ch_gv) = *arena.get(child).unwrap().get();
+        let (is_unrendered, ch_gv) = {
+            let (ref ch_ir, ch_gv) = *arena.get(child).unwrap().get();
+            (
+                matches!(ch_ir, IR::Rendered(None)) && !ch_gv.is_unresolved(),
+                ch_gv,
+            )
+        };
         // we either append the child node to our node, or add it to the "dropped_gv" which means
         // that some element that did not render, but was Missing, may cause a group to hide
         // itself.
@@ -92,15 +101,32 @@ where
         // determined by collapsing a seq with no child nodes at all into IR::Rendered(None)
         //
         // keep this in sync with same bit in implementation of `ref_sequence` below
-        let rendered = match ch_ir {
-            IR::Rendered(None) if !ch_gv.is_unresolved() => {
-                dropped_gv = dropped_gv.neighbour(ch_gv);
-                false
+        let rendered = if is_unrendered {
+            dropped_gv = dropped_gv.neighbour(ch_gv);
+            if self_node.is_none() && orphan_recycle.is_none() {
+                let n = arena.get(child).unwrap();
+                if n.parent().is_none()
+                    && n.previous_sibling().is_none()
+                    && n.next_sibling().is_none()
+                    && n.first_child().is_none()
+                {
+                    orphan_recycle = Some(child);
+                }
             }
-            _ => {
-                self_node.append(child, arena);
-                true
-            }
+            false
+        } else {
+            let sn = match self_node {
+                Some(sn) => sn,
+                None => {
+                    let sn = orphan_recycle
+                        .take()
+                        .unwrap_or_else(|| arena.new_node((IR::Rendered(None), GroupVars::Plain)));
+                    self_node = Some(sn);
+                    sn
+                }
+            };
+            sn.append(child, arena);
+            true
         };
         if !rendered && leaves_empty_blob(el, ctx.in_bibliography) {
             head_blob |= idx == 0;
@@ -120,7 +146,8 @@ where
     }
     state.name_override.leave_sequence(saved_guard);
 
-    let ir = if self_node.children(arena).next().is_none() {
+    let is_empty = self_node.is_none();
+    let ir = if is_empty {
         IR::Rendered(None)
     } else {
         let mut seq = IrSeq {
@@ -144,16 +171,20 @@ where
     };
 
     let (set_ir, set_gv) = if implicit_conditional {
-        let is_empty = self_node.children(arena).next().is_none();
         overall_gv.implicit_conditional(ir, is_empty)
     } else {
         (ir, overall_gv)
     };
 
-    let (self_ir, self_gv) = arena.get_mut(self_node).unwrap().get_mut();
-    *self_ir = set_ir;
-    *self_gv = set_gv;
-    self_node
+    match self_node.or(orphan_recycle) {
+        Some(node) => {
+            let (self_ir, self_gv) = arena.get_mut(node).unwrap().get_mut();
+            *self_ir = set_ir;
+            *self_gv = set_gv;
+            node
+        }
+        None => arena.new_node((set_ir, set_gv)),
+    }
 }
 
 pub fn ref_sequence<'c>(

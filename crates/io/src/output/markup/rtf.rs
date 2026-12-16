@@ -5,6 +5,7 @@
 // Copyright © 2019 Corporation for Digital Scholarship
 
 use super::{FormatOptions, MarkupWriter};
+#[cfg(test)]
 use crate::output::superscript::citeproc_js_superscript;
 use crate::output::FormatCmd;
 use crate::String;
@@ -29,7 +30,7 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
     }
 
     fn write_escaped(&mut self, text: &str) {
-        write!(self.dest, "{}", rtf_escape(text)).unwrap()
+        crate::simd::escape_rtf_into(text, self.dest);
     }
 
     fn write_url(&mut self, url: &url::Url, trailing_slash: bool, in_attr: bool) {
@@ -39,7 +40,10 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
             trailing_slash,
             in_attr,
             |b, s| write!(b, "{}", rtf_escape_url_in_attr(s)),
-            |b, s| write!(b, "{}", rtf_escape(s)),
+            |b, s| {
+                crate::simd::escape_rtf_into(s, b);
+                Ok(())
+            },
         )
         .unwrap();
     }
@@ -63,7 +67,7 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
 /// the text before and after `%%STRING%%`. A `false` entry of citeproc-js (`@font-weight/light`,
 /// `@text-decoration/none`, `@vertical-align/baseline`) is an empty pair: no decoration at all.
 impl FormatCmd {
-    fn rtf_tags(self) -> (&'static str, &'static str) {
+    pub(super) fn rtf_tags(self) -> (&'static str, &'static str) {
         use super::FormatCmd::*;
         match self {
             // JS:22428 `@display/block`
@@ -105,6 +109,7 @@ impl FormatCmd {
 }
 
 /// `\uc0\uN{}` for each UTF-16 code unit of `c` (JS:22393-22394, a regexp over code units).
+#[cfg(test)]
 fn write_unicode_escape(f: &mut fmt::Formatter, c: char) -> fmt::Result {
     let mut utf16_buffer = [0; 2];
     // The spec says 'most control words' accept signed 16-bit, but Word and TextEdit both produce
@@ -116,6 +121,7 @@ fn write_unicode_escape(f: &mut fmt::Formatter, c: char) -> fmt::Result {
     Ok(())
 }
 
+#[cfg(test)]
 struct RtfEscaper<'a>(&'a str);
 
 /// `CSL.Output.Formats.rtf.text_escape` (JS:22383-22396), one character at a time. The four
@@ -128,6 +134,7 @@ struct RtfEscaper<'a>(&'a str);
 /// 4. a tab becomes `\tab{}`.
 ///
 /// Newlines and the other ASCII control characters are left alone.
+#[cfg(test)]
 impl fmt::Display for RtfEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let s = self.0;
@@ -180,6 +187,7 @@ impl fmt::Display for RtfEscaper<'_> {
 
 /// Step 3 of `text_escape` for a character that is not backslash, brace or tab (the text inside a
 /// superscript).
+#[cfg(test)]
 fn write_char_escaped(f: &mut fmt::Formatter, c: char) -> fmt::Result {
     if (c as u32) >= 0x7f {
         write_unicode_escape(f, c)
@@ -188,6 +196,7 @@ fn write_char_escaped(f: &mut fmt::Formatter, c: char) -> fmt::Result {
     }
 }
 
+#[cfg(test)]
 fn rtf_escape(s: &str) -> RtfEscaper<'_> {
     RtfEscaper(s)
 }
@@ -214,7 +223,7 @@ const PERCENT_ENCODABLE: &AsciiSet = &CONTROLS
     .add(b'}');
 const RE_ENCODE_URL: &AsciiSet = &PERCENT_ENCODABLE.remove(b'%');
 
-struct RtfUrlEscaper<'a>(&'a str);
+pub(super) struct RtfUrlEscaper<'a>(&'a str);
 
 impl fmt::Display for RtfUrlEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -222,7 +231,7 @@ impl fmt::Display for RtfUrlEscaper<'_> {
     }
 }
 
-fn rtf_escape_url_in_attr(s: &str) -> RtfUrlEscaper<'_> {
+pub(super) fn rtf_escape_url_in_attr(s: &str) -> RtfUrlEscaper<'_> {
     RtfUrlEscaper(s)
 }
 
@@ -233,7 +242,10 @@ mod test {
     fn rtf_escape(s: &str) -> String {
         let mut buf = String::new();
         write!(&mut buf, "{}", super::rtf_escape(s)).unwrap();
-        buf
+        let mut fast = String::new();
+        crate::simd::escape_rtf_into(s, &mut fast);
+        pretty_assertions::assert_eq!(buf, fast);
+        fast
     }
 
     macro_rules! assert_eq {
@@ -310,7 +322,7 @@ mod test {
         use crate::output::links::try_link_doi_wrapped;
         use crate::output::markup::Markup;
         use crate::output::OutputFormat;
-        use csl::{FontWeight, Formatting, Variable};
+        use csl::{FontWeight, Formatting};
 
         let fmt = Markup::rtf();
 

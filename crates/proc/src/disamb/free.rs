@@ -740,11 +740,7 @@ fn free_all_branches_match_all() {
     if_inner.scalar_multiply_cond(ibid, true);
     let mut if_branch_conds = FnvHashSet::default();
     if_branch_conds.insert(Cond::Position(Position::First));
-    let if_branch = CondSet {
-        match_type: Match::All,
-        // should not end up in the output
-        conds: if_branch_conds,
-    };
+    let if_branch = CondSet::new(Match::All, if_branch_conds);
     let cs = vec![(&if_branch, if_inner)];
     let all = FreeCondSets::all_branches(cs.into_iter(), None);
     let mut result = FnvHashSet::default();
@@ -763,11 +759,7 @@ fn free_all_branches_match_none() {
     if_inner.scalar_multiply_cond(ibid, true);
     let mut if_branch_conds = FnvHashSet::default();
     if_branch_conds.insert(Cond::Variable(AnyVariable::Number(NumberVariable::Locator)));
-    let if_branch = CondSet {
-        match_type: Match::None,
-        // should not end up in the output
-        conds: if_branch_conds,
-    };
+    let if_branch = CondSet::new(Match::None, if_branch_conds);
     let cs = vec![(&if_branch, if_inner)];
     let all = FreeCondSets::all_branches(cs.into_iter(), None);
     let mut result = FnvHashSet::default();
@@ -791,11 +783,7 @@ fn free_all_branches_match_any() {
     if_branch_conds.insert(Cond::Variable(AnyVariable::Number(NumberVariable::Locator)));
     if_branch_conds.insert(Cond::Locator(LocatorType::Page));
 
-    let if_branch = CondSet {
-        match_type: Match::Any,
-        // should not end up in the output
-        conds: if_branch_conds,
-    };
+    let if_branch = CondSet::new(Match::Any, if_branch_conds);
     let cs = vec![(&if_branch, if_inner)];
     let all = FreeCondSets::all_branches(cs.into_iter(), None);
     let mut result = FnvHashSet::default();

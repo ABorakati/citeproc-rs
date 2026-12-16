@@ -383,11 +383,23 @@ impl Blob {
 // Character tables. JS:5783-5864
 // ---------------------------------------------------------------------------------------------
 
+#[inline]
 fn first(s: &str) -> Option<char> {
-    s.chars().next()
+    let &b = s.as_bytes().first()?;
+    if b < 0x80 {
+        Some(b as char)
+    } else {
+        s.chars().next()
+    }
 }
+#[inline]
 fn last(s: &str) -> Option<char> {
-    s.chars().next_back()
+    let &b = s.as_bytes().last()?;
+    if b < 0x80 {
+        Some(b as char)
+    } else {
+        s.chars().next_back()
+    }
 }
 fn drop_first(s: &mut String) {
     if !s.is_empty() {
@@ -398,59 +410,96 @@ fn prepend(s: &mut String, c: &str) {
     s.insert_str(0, c);
 }
 
+const PUNCT_MASK: u64 = (1u64 << b'!')
+    | (1u64 << b'?')
+    | (1u64 << b'.')
+    | (1u64 << b':')
+    | (1u64 << b',')
+    | (1u64 << b';');
+const PUNCT_OR_ASCII_SPACE_MASK: u64 = PUNCT_MASK | (1u64 << b' ');
+const SWAP_IN_MASK: u64 = (1u64 << b'!') | (1u64 << b'?') | (1u64 << b'.') | (1u64 << b',');
+const SWAP_OUT_MASK: u64 = (1u64 << b':') | (1u64 << b',') | (1u64 << b';');
+
+/// Maps ASCII `b'!'..=b'?'` (33..=63) to `0..=5` (`!`, `?`, `.`, `:`, `,`, `;`) or `6` (non-punct).
+const PUNCT_IDX: [u8; 31] = [
+    0, // 33 '!'
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, // 34..=43
+    4, // 44 ','
+    6, // 45 '-'
+    2, // 46 '.'
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, // 47..=57
+    3, // 58 ':'
+    5, // 59 ';'
+    6, 6, 6, // 60..=62
+    1, // 63 '?'
+];
+
+#[inline]
+fn punct_idx(c: char) -> usize {
+    let u = (c as u32).wrapping_sub(b'!' as u32);
+    if u < 31 {
+        PUNCT_IDX[u as usize] as usize
+    } else {
+        6
+    }
+}
+
+/// 6x6 lookup table for `LtoR_MAP[first][second]` indexed by `punct_idx` (`!`, `?`, `.`, `:`, `,`, `;`).
+const LTOR_TABLE: [[Option<&'static str>; 6]; 6] = [
+    // '!'
+    [None, Some("!?"), Some("!"), Some("!"), Some("!,"), Some("!;")],
+    // '?'
+    [Some("?!"), None, Some("?"), Some("?"), Some("?,"), Some("?;")],
+    // '.'
+    [Some(".!"), Some(".?"), None, Some(".:"), Some(".,"), Some(".;")],
+    // ':'
+    [Some("!"), Some("?"), Some(":"), None, Some(":,"), Some(":;")],
+    // ','
+    [Some(",!"), Some(",?"), Some(",."), Some(",:"), None, Some(",;")],
+    // ';'
+    [Some("!"), Some("?"), Some(";"), Some(";"), Some(";,"), None],
+];
+
 /// `LtoR_MAP[first][second]` (JS:5800-5850), which `RtoL_MAP[second][first]` (JS:5865-5872)
 /// mirrors.
+#[inline]
 fn ltor(first: char, second: char) -> Option<&'static str> {
-    Some(match (first, second) {
-        ('!', '.') => "!",
-        ('!', '?') => "!?",
-        ('!', ':') => "!",
-        ('!', ',') => "!,",
-        ('!', ';') => "!;",
-        ('?', '!') => "?!",
-        ('?', '.') => "?",
-        ('?', ':') => "?",
-        ('?', ',') => "?,",
-        ('?', ';') => "?;",
-        ('.', '!') => ".!",
-        ('.', '?') => ".?",
-        ('.', ':') => ".:",
-        ('.', ',') => ".,",
-        ('.', ';') => ".;",
-        (':', '!') => "!",
-        (':', '?') => "?",
-        (':', '.') => ":",
-        (':', ',') => ":,",
-        (':', ';') => ":;",
-        (',', '!') => ",!",
-        (',', '?') => ",?",
-        (',', ':') => ",:",
-        (',', '.') => ",.",
-        (',', ';') => ",;",
-        (';', '!') => "!",
-        (';', '?') => "?",
-        (';', ':') => ";",
-        (';', ',') => ";,",
-        (';', '.') => ";",
-        _ => return None,
-    })
+    let r = punct_idx(first);
+    let c = punct_idx(second);
+    if r < 6 && c < 6 {
+        LTOR_TABLE[r][c]
+    } else {
+        None
+    }
 }
 
 /// `PUNCT[c]`: the keys of `LtoR_MAP`.
+#[inline]
 fn is_punct(c: Option<char>) -> bool {
-    matches!(c, Some('!' | '?' | '.' | ':' | ',' | ';'))
+    let Some(ch) = c else { return false };
+    let code = ch as u32;
+    code < 64 && ((PUNCT_MASK >> code) & 1) != 0
 }
 /// `PUNCT_OR_SPACE[c]`: also space and no-break space (JS:5854-5855).
+#[inline]
 fn is_punct_or_space(c: Option<char>) -> bool {
-    is_punct(c) || matches!(c, Some(' ' | '\u{a0}'))
+    let Some(ch) = c else { return false };
+    let code = ch as u32;
+    (code < 64 && ((PUNCT_OR_ASCII_SPACE_MASK >> code) & 1) != 0) || ch == '\u{a0}'
 }
 /// `SWAP_IN[c]`: the keys of `LtoR_MAP` not in `NO_SWAP_IN` (`;` and `:`).
+#[inline]
 fn is_swap_in(c: Option<char>) -> bool {
-    matches!(c, Some('!' | '?' | '.' | ','))
+    let Some(ch) = c else { return false };
+    let code = ch as u32;
+    code < 64 && ((SWAP_IN_MASK >> code) & 1) != 0
 }
 /// `SWAP_OUT[c]`: the keys of `LtoR_MAP` not in `NO_SWAP_OUT` (`.`, `!` and `?`).
+#[inline]
 fn is_swap_out(c: Option<char>) -> bool {
-    matches!(c, Some(':' | ',' | ';'))
+    let Some(ch) = c else { return false };
+    let code = ch as u32;
+    code < 64 && ((SWAP_OUT_MASK >> code) & 1) != 0
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -623,12 +672,10 @@ pub fn purge_empty_blobs(parent: &mut Blob) {
         if v.is_empty() {
             return;
         }
-        for i in (0..v.len()).rev() {
-            purge_empty_blobs(&mut v[i]);
-            if v[i].is_empty() {
-                v.remove(i);
-            }
-        }
+        v.retain_mut(|b| {
+            purge_empty_blobs(b);
+            !b.is_empty()
+        });
     }
 }
 
@@ -957,6 +1004,20 @@ pub trait BlobRenderer {
     fn escape(&self, s: &str) -> std::string::String;
     /// `state.fun.decorate[name][value]`: wraps the rendered string `s`.
     fn decorate(&self, d: &Decor, s: std::string::String) -> std::string::String;
+
+    /// Appends escaped `s` directly into `out`.
+    fn escape_into(&self, s: &str, out: &mut std::string::String) {
+        if !s.is_empty() {
+            out.push_str(&self.escape(s));
+        }
+    }
+
+    /// Writes the opening markup for `d` into `out`, returning whether `d` produced an active
+    /// wrapper that needs a matching `write_decor_close`.
+    fn write_decor_open(&self, d: &Decor, out: &mut std::string::String) -> bool;
+
+    /// Writes the closing markup for `d` into `out` when `opened` is `true`.
+    fn write_decor_close(&self, d: &Decor, opened: bool, out: &mut std::string::String);
 }
 
 /// A `CSL.NumericBlob` waiting in the render list, with the decorations of its ancestors.
@@ -982,8 +1043,9 @@ impl Item {
     }
 }
 
+#[inline]
 fn u16len(s: &str) -> usize {
-    s.encode_utf16().count()
+    crate::simd::utf16_len(s)
 }
 
 /// `blob.status` bookkeeping of `CSL.NumericBlob.prototype.checkNext`. JS:18724-18755.
@@ -1085,6 +1147,43 @@ pub struct Queue<'r, R: BlobRenderer> {
     pub offset: Option<usize>,
 }
 
+fn roots_have_numeric(blobs: &[Blob]) -> bool {
+    for b in blobs {
+        if b.num.is_some() {
+            return true;
+        }
+        if let Content::Blobs(children) = &b.content {
+            if roots_have_numeric(children) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+enum OpenedDecors {
+    Small(u64),
+    Large(Vec<bool>),
+}
+
+impl OpenedDecors {
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        match self {
+            Self::Small(mask) => *mask |= 1u64 << idx,
+            Self::Large(vec) => vec[idx] = true,
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        match self {
+            Self::Small(mask) => ((*mask >> idx) & 1) != 0,
+            Self::Large(vec) => vec[idx],
+        }
+    }
+}
+
 impl<'r, R: BlobRenderer> Queue<'r, R> {
     pub fn new(renderer: &'r R, base: Vec<Decor>, in_citation: bool) -> Self {
         Queue {
@@ -1100,10 +1199,210 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
     /// Renders a whole queue: `output.string(state, queue)` followed by the final
     /// `renderBlobs` that the callers run on the items it leaves (JS:8366, 8985).
     pub fn render(&mut self, roots: &[Blob]) -> std::string::String {
+        if !roots_have_numeric(roots) {
+            #[cfg(debug_assertions)]
+            let saved_offset = self.offset;
+            self.count_offset = false;
+            self.offset_characters = 0;
+            let out = if roots.is_empty() {
+                std::string::String::new()
+            } else {
+                let mut out = std::string::String::with_capacity(256);
+                let mut anc: Vec<Ancestor> = Vec::with_capacity(16);
+                self.stream_blobs(roots, "", &mut anc, &mut out);
+                out
+            };
+            #[cfg(debug_assertions)]
+            {
+                let fast_offset = self.offset;
+                self.offset = saved_offset;
+                self.count_offset = false;
+                self.offset_characters = 0;
+                let mut anc: Vec<Ancestor> = Vec::new();
+                let mut items = self.string(roots, None, &mut anc);
+                let legacy_out = self.render_items(&mut items, "");
+                assert_eq!(
+                    (&out, fast_offset),
+                    (&legacy_out, self.offset),
+                    "streaming Queue::render parity mismatch"
+                );
+                self.offset = fast_offset;
+            }
+            return out;
+        }
         let mut anc: Vec<Ancestor> = Vec::new();
-        let items = self.string(roots, None, &mut anc);
-        let mut items = items;
+        let mut items = self.string(roots, None, &mut anc);
         self.render_items(&mut items, "")
+    }
+
+    fn open_decors(
+        &self,
+        decs: &[Decor],
+        own: &[Decor],
+        anc: &[Ancestor],
+        display_filter: Option<bool>,
+        out: &mut std::string::String,
+    ) -> OpenedDecors {
+        let mut opened = if decs.len() <= 64 {
+            OpenedDecors::Small(0)
+        } else {
+            OpenedDecors::Large(vec![false; decs.len()])
+        };
+        for (idx, d) in decs.iter().enumerate().rev() {
+            let is_disp = matches!(d, Decor::Display(_));
+            if let Some(want_disp) = display_filter {
+                if is_disp != want_disp {
+                    continue;
+                }
+            }
+            if display_filter != Some(true) && self.is_orphan(own, anc, &[], d) {
+                continue;
+            }
+            if self.renderer.write_decor_open(d, out) {
+                opened.set(idx);
+            }
+        }
+        opened
+    }
+
+    fn close_decors(
+        &self,
+        decs: &[Decor],
+        opened: &OpenedDecors,
+        display_filter: Option<bool>,
+        out: &mut std::string::String,
+    ) {
+        for (idx, d) in decs.iter().enumerate() {
+            if let Some(want_disp) = display_filter {
+                if matches!(d, Decor::Display(_)) != want_disp {
+                    continue;
+                }
+            }
+            if opened.get(idx) {
+                self.renderer.write_decor_close(d, true, out);
+            }
+        }
+    }
+
+    fn stream_blobs<'t>(
+        &mut self,
+        blobs: &'t [Blob],
+        delim: &str,
+        anc: &mut Vec<Ancestor<'t>>,
+        out: &mut std::string::String,
+    ) {
+        let mut wrote_any = false;
+        for blobjr_i in blobs.iter() {
+            if blobjr_i.first_blob {
+                self.count_offset = true;
+            }
+            let mut child_rendered = false;
+            match &blobjr_i.content {
+                Content::Text(text) => {
+                    if !text.is_empty() {
+                        let checkpoint = out.len();
+                        if wrote_any && !delim.is_empty() {
+                            self.renderer.escape_into(delim, out);
+                        }
+                        if !blobjr_i.prefix.is_empty() {
+                            self.renderer.escape_into(&blobjr_i.prefix, out);
+                        }
+                        let decor_start = out.len();
+                        let opened = if blobjr_i.decorations.is_empty() {
+                            OpenedDecors::Small(0)
+                        } else {
+                            self.open_decors(
+                                &blobjr_i.decorations,
+                                &blobjr_i.decorations,
+                                anc,
+                                None,
+                                out,
+                            )
+                        };
+                        let escaped_start = out.len();
+                        self.renderer.escape_into(text, out);
+                        let escaped_end = out.len();
+                        if !blobjr_i.decorations.is_empty() {
+                            self.close_decors(&blobjr_i.decorations, &opened, None, out);
+                        }
+                        if out.len() == decor_start {
+                            out.truncate(checkpoint);
+                        } else {
+                            if !blobjr_i.suffix.is_empty() {
+                                self.renderer.escape_into(&blobjr_i.suffix, out);
+                            }
+                            if self.count_offset {
+                                self.offset_characters += u16len(&out[escaped_start..escaped_end])
+                                    + u16len(&blobjr_i.suffix)
+                                    + u16len(&blobjr_i.prefix);
+                            }
+                            child_rendered = true;
+                        }
+                    }
+                }
+                Content::Blobs(children) if !children.is_empty() => {
+                    let checkpoint = out.len();
+                    if wrote_any && !delim.is_empty() {
+                        self.renderer.escape_into(delim, out);
+                    }
+                    anc.push((&blobjr_i.decorations, blobjr_i.scope));
+                    let has_decors = !blobjr_i.decorations.is_empty();
+                    let has_display = has_decors
+                        && blobjr_i
+                            .decorations
+                            .iter()
+                            .any(|d| matches!(d, Decor::Display(_)));
+                    let last_own = &children.last().unwrap().decorations;
+                    let disp_opened = if has_display {
+                        self.open_decors(&blobjr_i.decorations, last_own, anc, Some(true), out)
+                    } else {
+                        OpenedDecors::Small(0)
+                    };
+                    if !blobjr_i.prefix.is_empty() {
+                        self.renderer.escape_into(&blobjr_i.prefix, out);
+                    }
+                    let inner_opened = if has_decors {
+                        self.open_decors(&blobjr_i.decorations, last_own, anc, Some(false), out)
+                    } else {
+                        OpenedDecors::Small(0)
+                    };
+                    let inner_start = out.len();
+                    self.stream_blobs(children, &blobjr_i.delimiter, anc, out);
+                    anc.pop();
+                    if out.len() == inner_start {
+                        out.truncate(checkpoint);
+                    } else {
+                        if has_decors {
+                            self.close_decors(&blobjr_i.decorations, &inner_opened, Some(false), out);
+                        }
+                        if !blobjr_i.suffix.is_empty() {
+                            self.renderer.escape_into(&blobjr_i.suffix, out);
+                        }
+                        if has_display {
+                            self.close_decors(&blobjr_i.decorations, &disp_opened, Some(true), out);
+                        }
+                        if self.count_offset
+                            && (!blobjr_i.prefix.is_empty() || !blobjr_i.suffix.is_empty())
+                        {
+                            self.offset_characters +=
+                                u16len(&blobjr_i.prefix) + u16len(&blobjr_i.suffix);
+                        }
+                        child_rendered = true;
+                    }
+                }
+                Content::Blobs(_) => {}
+            }
+            if blobjr_i.first_blob {
+                self.offset = Some(self.offset_characters);
+                self.count_offset = false;
+            }
+            if child_rendered {
+                if wrote_any && self.count_offset && !delim.is_empty() {
+                    self.offset_characters += u16len(delim);
+                }
+                wrote_any = true;
+            }
+        }
     }
 
     /// The cluster fold of `getCitationCluster`: renders each cite root with `Queue.string`,
@@ -1211,7 +1510,7 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
                 Content::Text(text) => {
                     if !text.is_empty() {
                         let mut b = self.renderer.escape(text);
-                        let blen = u16len(&b);
+                        let blen = if self.count_offset { u16len(&b) } else { 0 };
                         for d in &blobjr_i.decorations {
                             if self.is_orphan(&blobjr_i.decorations, anc, &[], d) {
                                 continue;
@@ -1322,8 +1621,23 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
         }
 
         let rest = ret.split_off(span_split);
-        let start_items = ret;
-        let mut blobs_start = self.render_blobs(start_items.clone(), blob_delimiter, blob);
+        let mut start_items = ret;
+        let saved_statuses: Option<Vec<Status>> = if rest.is_empty()
+            && start_items.iter().any(|item| matches!(item, Item::Num(_)))
+        {
+            Some(
+                start_items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Num(n) => Some(n.blob.num.as_ref().unwrap().status),
+                        Item::Str(_) => None,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let mut blobs_start = self.render_blobs(&mut start_items, blob_delimiter, blob);
         if blobs_start.is_truthy()
             && blob.map_or(false, |b| {
                 !b.decorations.is_empty() || !b.suffix.is_empty() || !b.prefix.is_empty()
@@ -1375,6 +1689,15 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
             out.extend(blobs_end);
         } else {
             // both empty: `ret` keeps the items it had
+            if let Some(statuses) = saved_statuses {
+                let mut idx = 0;
+                for item in start_items.iter_mut() {
+                    if let Item::Num(n) = item {
+                        n.blob.num.as_mut().unwrap().status = statuses[idx];
+                        idx += 1;
+                    }
+                }
+            }
             out = start_items;
         }
         out
@@ -1382,7 +1705,7 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
 
     /// `CSL.Output.Queue.prototype.renderBlobs`. JS:5624-5751. Returns the rendered string, or
     /// (JS:5632-5640) the lone numeric blob with its parent's strings and decorations.
-    fn render_blobs(&mut self, mut blobs: Vec<Item>, delim: &str, parent: Option<&Blob>) -> Item {
+    fn render_blobs(&mut self, blobs: &mut Vec<Item>, delim: &str, parent: Option<&Blob>) -> Item {
         if self.in_citation && blobs.len() == 1 && matches!(blobs[0], Item::Num(_)) {
             if let Some(parent) = parent {
                 if let Some(Item::Num(n)) = blobs.pop() {
@@ -1396,7 +1719,7 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
                 }
             }
         }
-        Item::Str(self.render_items(&mut blobs, delim))
+        Item::Str(self.render_items(blobs, delim))
     }
 
     fn render_items(&mut self, blobs: &mut Vec<Item>, delim: &str) -> std::string::String {
@@ -1508,18 +1831,21 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
             .unwrap_or(&n.blob.content);
         let s = match content {
             Content::Text(t) => {
-                strlen = u16len(t);
+                strlen = if saved { u16len(t) } else { 0 };
                 self.renderer.escape(t)
             }
             Content::Blobs(children) => {
-                let mut flat = std::string::String::new();
-                for c in children {
-                    c.flat_text(&mut flat);
-                }
-                strlen = u16len(&flat);
+                strlen = if saved {
+                    let mut flat = std::string::String::new();
+                    for c in children {
+                        c.flat_text(&mut flat);
+                    }
+                    u16len(&flat)
+                } else {
+                    0
+                };
                 let mut anc: Vec<Ancestor> = Vec::new();
-                let items = self.string(children, None, &mut anc);
-                let mut items = items;
+                let mut items = self.string(children, None, &mut anc);
                 self.render_items(&mut items, "")
             }
         };
@@ -1767,5 +2093,156 @@ mod tests {
         assert_eq!(shape("it's"), (true, 1));
         assert_eq!(shape("a\u{2018}b"), (true, 1));
         assert_eq!(shape("</i>x"), (true, 1));
+    }
+
+    #[test]
+    fn punct_tables_and_purge_parity() {
+        fn ref_ltor(first: char, second: char) -> Option<&'static str> {
+            Some(match (first, second) {
+                ('!', '.') => "!",
+                ('!', '?') => "!?",
+                ('!', ':') => "!",
+                ('!', ',') => "!,",
+                ('!', ';') => "!;",
+                ('?', '!') => "?!",
+                ('?', '.') => "?",
+                ('?', ':') => "?",
+                ('?', ',') => "?,",
+                ('?', ';') => "?;",
+                ('.', '!') => ".!",
+                ('.', '?') => ".?",
+                ('.', ':') => ".:",
+                ('.', ',') => ".,",
+                ('.', ';') => ".;",
+                (':', '!') => "!",
+                (':', '?') => "?",
+                (':', '.') => ":",
+                (':', ',') => ":,",
+                (':', ';') => ":;",
+                (',', '!') => ",!",
+                (',', '?') => ",?",
+                (',', ':') => ",:",
+                (',', '.') => ",.",
+                (',', ';') => ",;",
+                (';', '!') => "!",
+                (';', '?') => "?",
+                (';', ':') => ";",
+                (';', ',') => ";,",
+                (';', '.') => ";",
+                _ => return None,
+            })
+        }
+
+        let mut chars: Vec<char> = (0u8..=127u8).map(char::from).collect();
+        chars.push('\u{a0}');
+        chars.push('\u{202f}');
+        chars.push('é');
+
+        for &a in &chars {
+            assert_eq!(is_punct(Some(a)), matches!(a, '!' | '?' | '.' | ':' | ',' | ';'));
+            assert_eq!(
+                is_punct_or_space(Some(a)),
+                matches!(a, '!' | '?' | '.' | ':' | ',' | ';' | ' ' | '\u{a0}')
+            );
+            assert_eq!(is_swap_in(Some(a)), matches!(a, '!' | '?' | '.' | ','));
+            assert_eq!(is_swap_out(Some(a)), matches!(a, ':' | ',' | ';'));
+            for &b in &chars {
+                assert_eq!(ltor(a, b), ref_ltor(a, b), "({:?}, {:?})", a, b);
+            }
+        }
+        assert!(!is_punct(None));
+        assert!(!is_punct_or_space(None));
+        assert!(!is_swap_in(None));
+        assert!(!is_swap_out(None));
+
+        assert_eq!(first(""), None);
+        assert_eq!(last(""), None);
+        assert_eq!(first("abc"), Some('a'));
+        assert_eq!(last("abc"), Some('c'));
+        assert_eq!(first("éx"), Some('é'));
+        assert_eq!(last("xé"), Some('é'));
+
+        let mut root = Blob::level(vec![
+            Blob::text(""),
+            Blob::level(vec![Blob::text("")]),
+            Blob::text("keep1"),
+            Blob::text(""),
+            Blob::level(vec![Blob::text(""), Blob::text("keep2")]),
+        ]);
+        purge_empty_blobs(&mut root);
+        assert_eq!(root.children().len(), 2);
+        assert_eq!(root.children()[0], Blob::text("keep1"));
+        assert_eq!(root.children()[1].children(), &[Blob::text("keep2")]);
+    }
+
+    #[test]
+    fn streaming_render_invariants_and_formats() {
+        use csl::DisplayMode;
+
+        // 1. first_blob on container with escaped text, delimiter, affixes, Display outside affixes,
+        //    non-Display reverse/forward nesting inside affixes, and empty sibling rollback.
+        let mut leaf_a = Blob::text("A&B");
+        leaf_a.decorations = vec![
+            Decor::Format(FormatCmd::FontStyleItalic),
+            Decor::Format(FormatCmd::FontWeightBold),
+        ];
+        let mut leaf_b = Blob::text("²💩");
+        leaf_b.prefix = "(".into();
+        leaf_b.suffix = ")".into();
+
+        let empty_nested = Blob::level(vec![Blob::text("")]);
+
+        let mut margin = Blob::level(vec![leaf_a, empty_nested, leaf_b]);
+        margin.delimiter = ", ".into();
+        margin.prefix = "[".into();
+        margin.suffix = "]".into();
+        margin.first_blob = true;
+        margin.decorations = vec![
+            Decor::Format(FormatCmd::FontStyleNormal), // orphan unless ancestor/last_child has italic
+            Decor::Display(DisplayMode::LeftMargin),
+        ];
+
+        let mut link_leaf = Blob::text("https://example.com/?a=1&b=2");
+        link_leaf.decorations = vec![Decor::Link(Box::new(Link::Url {
+            url: url::Url::parse("https://example.com/?a=1&b=2").unwrap(),
+            trailing_slash: false,
+        }))];
+
+        let mut quoted = Blob::level(vec![link_leaf]);
+        quoted.decorations = vec![Decor::Quotes {
+            inner: false,
+            localized: Box::new(LocalizedQuotes {
+                outer: (csl::Atom::from("<"), csl::Atom::from(">")),
+                inner: (csl::Atom::from("'"), csl::Atom::from("'")),
+                punctuation_in_quote: false,
+            }),
+        }];
+
+        let mut outer = Blob::level(vec![margin, quoted]);
+        outer.delimiter = "; ".into();
+        let roots = [outer];
+
+        for fmt in [Markup::html(), Markup::rtf(), Markup::plain()] {
+            let mut q = Queue::new(&fmt, vec![], false);
+            let out = q.render(&roots);
+            assert!(q.offset.is_some());
+            assert!(!out.is_empty());
+        }
+
+        // 2. Child first_blob inside non-first_blob container with delimiter
+        let mut c0 = Blob::text("x");
+        c0.decorations = vec![Decor::Format(FormatCmd::FontStyleNormal)];
+        let mut c1 = Blob::text("y&z");
+        c1.first_blob = true;
+        let mut parent = Blob::level(vec![c0, c1]);
+        parent.delimiter = "; ".into();
+        parent.decorations = vec![Decor::Format(FormatCmd::FontStyleItalic)];
+        parent.scope = DecorScope::Children;
+
+        let html = Markup::html();
+        let mut q = Queue::new(&html, vec![], true);
+        let rendered = q.render(&[parent]);
+        assert_eq!(rendered, "<i><span style=\"font-style:normal;\">x</span>; y&#38;z</i>");
+        assert_eq!(q.offset, Some(7)); // utf16_len("y&#38;z") == 7, parent "; " not included
     }
 }

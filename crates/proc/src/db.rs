@@ -689,6 +689,7 @@ fn ambiguity_key_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<(SmartStri
         sort_key: None,
         year_suffix: None,
         uses_explicit_year_suffix: Some(uses_explicit_ys),
+        ref_var_masks: refr.present_var_masks(),
     };
     let mut state = IrState::new();
     let mut arena = IrArena::new();
@@ -907,6 +908,7 @@ macro_rules! preamble {
             sort_key: None,
             year_suffix: None,
             uses_explicit_year_suffix: Some($db.style_uses_explicit_year_suffix()),
+            ref_var_masks: $refr.present_var_masks(),
         };
     }};
 }
@@ -2037,6 +2039,7 @@ fn ir_gen2_matching_refs(db: &dyn IrDatabase, id: CiteId) -> Arc<Vec<Atom>> {
                 sort_key: None,
                 year_suffix: None,
                 uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
+                ref_var_masks: refr.present_var_masks(),
             };
             refs_accepting_cite(
                 db,
@@ -2576,6 +2579,7 @@ pub fn with_cite_context<T>(
         sort_key,
         year_suffix,
         uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
+        ref_var_masks: refr.present_var_masks(),
     };
     Some(f(ctx))
 }
@@ -2620,6 +2624,7 @@ pub fn with_bib_context<T>(
         sort_key,
         year_suffix,
         uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
+        ref_var_masks: refr.present_var_masks(),
     };
     if is_ref_missing {
         ref_missing(bib, ctx, false)

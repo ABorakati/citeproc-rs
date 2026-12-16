@@ -430,6 +430,60 @@ pub enum Cond {
 pub struct CondSet {
     pub match_type: Match,
     pub conds: FnvHashSet<Cond>,
+    pub compiled: CompiledCondSet,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompiledCondSet {
+    pub type_mask: u64,
+    pub var_mask: [u64; 4],
+    pub var_cond_count: u16,
+    pub has_type_cond: bool,
+    pub has_slow_conds: bool,
+    pub has_disambiguate: bool,
+}
+
+impl CondSet {
+    pub fn compile_conds(conds: &FnvHashSet<Cond>) -> CompiledCondSet {
+        let mut compiled = CompiledCondSet::default();
+        for cond in conds {
+            match cond {
+                Cond::Type(t) => {
+                    compiled.has_type_cond = true;
+                    compiled.type_mask |= 1u64 << (*t as u32);
+                }
+                Cond::Variable(AnyVariable::Number(NumberVariable::PageFirst)) => {
+                    compiled.has_slow_conds = true;
+                }
+                Cond::Variable(v) => {
+                    let (w, bit) = v.bit_index();
+                    compiled.var_mask[w] |= bit;
+                    compiled.var_cond_count += 1;
+                }
+                Cond::Disambiguate(_) => {
+                    compiled.has_disambiguate = true;
+                    compiled.has_slow_conds = true;
+                }
+                _ => {
+                    compiled.has_slow_conds = true;
+                }
+            }
+        }
+        compiled
+    }
+
+    pub fn new(match_type: Match, conds: FnvHashSet<Cond>) -> Self {
+        let compiled = Self::compile_conds(&conds);
+        CondSet {
+            match_type,
+            conds,
+            compiled,
+        }
+    }
+
+    pub fn compile(&self) -> CompiledCondSet {
+        self.compiled
+    }
 }
 
 impl From<ConditionParser> for CondSet {
@@ -533,10 +587,7 @@ impl From<ConditionParser> for CondSet {
             conds.insert(Cond::CustomCondition(k, v));
         }
 
-        CondSet {
-            match_type: cp.match_type,
-            conds,
-        }
+        CondSet::new(cp.match_type, conds)
     }
 }
 
@@ -1680,3 +1731,126 @@ pub enum CslType {
     LegalCommentary,
 }
 impl EnumGetAttribute for CslType {}
+
+impl CslType {
+    pub const COUNT: usize = 48;
+
+    #[inline]
+    pub const fn bit_mask(self) -> u64 {
+        1u64 << (self as u32)
+    }
+}
+
+const _: () = {
+    assert!(CslType::COUNT <= 64);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use strum::IntoEnumIterator;
+
+    fn parse_first_if_condset(if_attrs: &str) -> CondSet {
+        let xml = format!(
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <choose>
+                    <if {}>
+                      <text value="x"/>
+                    </if>
+                  </choose>
+                </layout>
+              </citation>
+            </style>"#,
+            if_attrs
+        );
+        let style = Style::parse_for_test(&xml, None).expect("style parses");
+        match &style.citation.layout.elements[0] {
+            Element::Choose(c) => {
+                let Conditions(_, sets) = &(c.0).0;
+                sets[0].clone()
+            }
+            other => panic!("expected Choose, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn csl_type_discriminants_fit_in_u64() {
+        let types: Vec<_> = CslType::iter().collect();
+        assert_eq!(types.len(), 48);
+        assert_eq!(CslType::COUNT, 48);
+        let mut seen = HashSet::new();
+        for t in types {
+            assert!((t as u32) < 64);
+            let mask = t.bit_mask();
+            assert_eq!(mask.count_ones(), 1);
+            assert!(seen.insert(mask));
+        }
+        assert_eq!(seen.len(), 48);
+    }
+
+    #[test]
+    fn compiled_condset_grouped_type_and_variable() {
+        let cs = parse_first_if_condset(r#"type="book chapter" variable="author issued""#);
+        let compiled = cs.compile();
+        assert!(compiled.has_type_cond);
+        assert_eq!(
+            compiled.type_mask,
+            CslType::Book.bit_mask() | CslType::Chapter.bit_mask()
+        );
+        assert_eq!(compiled.var_cond_count, 2);
+        let (w_author, b_author) = AnyVariable::Name(NameVariable::Author).bit_index();
+        let (w_issued, b_issued) = AnyVariable::Date(DateVariable::Issued).bit_index();
+        let mut expected_var_mask = [0u64; 4];
+        expected_var_mask[w_author] |= b_author;
+        expected_var_mask[w_issued] |= b_issued;
+        assert_eq!(compiled.var_mask, expected_var_mask);
+        assert!(!compiled.has_slow_conds);
+        assert!(!compiled.has_disambiguate);
+    }
+
+    #[test]
+    fn compiled_condset_disambiguate() {
+        let cs = parse_first_if_condset(r#"disambiguate="true""#);
+        let compiled = cs.compile();
+        assert!(!compiled.has_type_cond);
+        assert_eq!(compiled.type_mask, 0);
+        assert_eq!(compiled.var_mask, [0u64; 4]);
+        assert_eq!(compiled.var_cond_count, 0);
+        assert!(compiled.has_disambiguate);
+        assert!(compiled.has_slow_conds);
+
+        let cs_false = parse_first_if_condset(r#"disambiguate="false""#);
+        let compiled_false = cs_false.compile();
+        assert!(compiled_false.has_disambiguate);
+        assert!(compiled_false.has_slow_conds);
+    }
+
+    #[test]
+    fn compiled_condset_mixed_and_slow_conditions() {
+        let cs = parse_first_if_condset(
+            r#"match="any" type="article-journal" variable="title volume" position="first" is-numeric="volume""#,
+        );
+        let compiled = cs.compile();
+        assert!(compiled.has_type_cond);
+        assert_eq!(compiled.type_mask, CslType::ArticleJournal.bit_mask());
+        assert_eq!(compiled.var_cond_count, 2);
+        let (w_title, b_title) = AnyVariable::Ordinary(Variable::Title).bit_index();
+        let (w_vol, b_vol) = AnyVariable::Number(NumberVariable::Volume).bit_index();
+        let mut expected_var_mask = [0u64; 4];
+        expected_var_mask[w_title] |= b_title;
+        expected_var_mask[w_vol] |= b_vol;
+        assert_eq!(compiled.var_mask, expected_var_mask);
+        assert!(compiled.has_slow_conds);
+        assert!(!compiled.has_disambiguate);
+
+        assert!(parse_first_if_condset(r#"variable="page-first""#)
+            .compile()
+            .has_slow_conds);
+        assert!(parse_first_if_condset(r#"variable="page-first title""#)
+            .compile()
+            .has_slow_conds);
+    }
+}

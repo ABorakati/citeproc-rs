@@ -50,6 +50,7 @@ impl<'a, O: OutputFormat, I: OutputFormat> RenderContext for GenericContext<'a, 
 
 impl<'a, O: OutputFormat, I: OutputFormat> CondChecker for GenericContext<'a, O, I> {
     forward_inner! {
+        fn fast_cond_state(&self) -> Option<([u64; 4], u64)>;
         fn has_variable(&self, var: AnyVariable) -> bool;
         fn is_numeric(&self, var: AnyVariable) -> bool;
         fn is_multiple(&self, var: AnyVariable) -> bool;

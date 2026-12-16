@@ -31,6 +31,8 @@ pub use names::TrimInPlace;
 mod numeric;
 pub mod output;
 mod reference;
+pub mod simd;
+pub use simd::utf16_len;
 pub mod unicode;
 pub mod utils;
 
