@@ -13,8 +13,6 @@ plain = []
 markup = []
 
 [dependencies]
-# don't need lexical as it is only used to parse floats
-nom = { version = "7.1.3", default-features = false, features = ["std"] }
 csl = { path = "../csl", features = ["serde1"] }
 citeproc-unicode = { path = "../unicode" }
 citeproc-parse = { path = "../parse" }

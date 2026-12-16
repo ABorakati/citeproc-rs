@@ -178,7 +178,7 @@ pub fn parse_locator_labels(
 
 impl<'a> NumericValue<'a> {
     fn parse_full(input: &'a str, and_term: &'a str) -> Self {
-        if let Ok((remainder, mut parsed)) = num_tokens(and_term)(input) {
+        if let Some((remainder, mut parsed)) = num_tokens(input, and_term) {
             if remainder.is_empty() {
                 if parsed
                     .iter()
@@ -213,87 +213,114 @@ impl<'a> NumericValue<'a> {
     }
 }
 
-use nom::{
-    branch::alt,
-    bytes::complete::{escaped, is_not, tag},
-    character::complete::{char, digit1, one_of},
-    combinator::{map, map_parser},
-    multi::{fold_many1, many0, many0_count},
-    sequence::{delimited, tuple},
-    IResult,
-};
+fn take_space1(inp: &str) -> Option<&str> {
+    let bytes = inp.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i > 0 {
+        Some(&inp[i..])
+    } else {
+        None
+    }
+}
 
 /// `and` between numbers needs whitespace on both sides (`S12–S15` is a range even where the
 /// localized term for `and` is an en dash), and may follow a comma.
-fn sep_and<'a>(and_term: &'a str) -> impl Fn(&'a str) -> IResult<&'a str, NumericToken> + 'a {
-    move |inp| {
-        let (inp, comma) = alt((
-            map(tuple((many0_count(char(' ')), char(','))), |_| true),
-            map(nom::character::complete::space1, |_| false),
-        ))(inp)?;
-        let (inp, _) = if comma {
-            nom::character::complete::space1(inp)?
-        } else {
-            (inp, "")
-        };
-        let (inp, _and) = alt((tag(and_term), tag("and")))(inp)?;
-        let (inp, _) = nom::character::complete::space1(inp)?;
-        Ok((inp, if comma { CommaAnd } else { And }))
-    }
+fn sep_and<'a>(inp: &'a str, and_term: &str) -> Option<(&'a str, NumericToken)> {
+    let after_spaces = inp.trim_start_matches(' ');
+    let (after_ws, comma) = if let Some(after_comma) = after_spaces.strip_prefix(',') {
+        (take_space1(after_comma)?, true)
+    } else {
+        (take_space1(inp)?, false)
+    };
+    let after_and = if !and_term.is_empty() {
+        after_ws
+            .strip_prefix(and_term)
+            .or_else(|| after_ws.strip_prefix("and"))
+    } else {
+        after_ws.strip_prefix("and")
+    }?;
+    let rem = take_space1(after_and)?;
+    Some((rem, if comma { CommaAnd } else { And }))
 }
 
-fn sep_punctuation(inp: &str) -> IResult<&str, NumericToken> {
-    fn sep_from(input: char) -> NumericToken {
-        match input {
-            ',' => Comma,
-            '-' | '\u{2013}' => Hyphen,
-            '&' => Ampersand,
-            _ => unreachable!(),
-        }
-    }
-    delimited(
-        many0_count(char(' ')),
-        map(one_of(",&-\u{2013}"), sep_from),
-        many0_count(char(' ')),
-    )(inp)
+fn sep_punctuation(inp: &str) -> Option<(&str, NumericToken)> {
+    let s = inp.trim_start_matches(' ');
+    let mut chars = s.chars();
+    let tok = match chars.next()? {
+        ',' => Comma,
+        '-' | '\u{2013}' => Hyphen,
+        '&' => Ampersand,
+        _ => return None,
+    };
+    let rem = chars.as_str().trim_start_matches(' ');
+    Some((rem, tok))
 }
 
-fn sep<'a>(and_term: &'a str) -> impl Fn(&'a str) -> IResult<&'a str, NumericToken> + 'a {
-    move |inp| alt((sep_and(and_term), sep_punctuation))(inp)
+fn sep<'a>(inp: &'a str, and_term: &str) -> Option<(&'a str, NumericToken)> {
+    sep_and(inp, and_term).or_else(|| sep_punctuation(inp))
+}
+
+fn take_digits(inp: &str) -> Option<(&str, &str)> {
+    let bytes = inp.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 {
+        Some((&inp[i..], &inp[..i]))
+    } else {
+        None
+    }
 }
 
 /// Parses and counts leading zeros
-fn from_digits(input: &str) -> IResult<&str, u32> {
-    input
-        .parse::<u32>()
-        .map(|n| ("", n))
-        .map_err(|_| nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Digit)))
+fn from_digits(digits: &str) -> Option<u32> {
+    digits.parse::<u32>().ok()
 }
 
-fn int(inp: &str) -> IResult<&str, NumericToken> {
-    let (rem, digits) = digit1(inp)?;
-    let (_empty, parsed) = from_digits(digits)?;
-    Ok((rem, NumericToken::Num(parsed)))
+fn int(inp: &str) -> Option<(&str, NumericToken)> {
+    let (rem, digits) = take_digits(inp)?;
+    let parsed = from_digits(digits)?;
+    Some((rem, NumericToken::Num(parsed)))
 }
 
 // Try to parse affixed versions first, because
 // 2b => Affixed("2b")
 // not   Num(2), Err("b")
 
+fn is_escapable(c: char) -> bool {
+    matches!(c, '\\' | ' ' | ',' | '&' | '-' | '\u{2013}')
+}
+
 // Let people use \- etc to avoid making a separator
-fn esc<'a>(
-    f: impl Fn(&'a str) -> IResult<&'a str, &'a str>,
-) -> impl FnOnce(&'a str) -> IResult<&'a str, &'a str> {
-    move |i| {
-        // For whatever reason, escaped() accepts "" even if the inner parser does not.
-        // So we have to guard it
-        if i.len() == 0 {
-            return Err(nom::Err::Error(nom::error::Error::new(
-                i,
-                nom::error::ErrorKind::Escaped,
-            )));
+fn esc(inp: &str, is_normal: impl Fn(char) -> bool) -> Option<(&str, &str)> {
+    if inp.is_empty() {
+        return None;
+    }
+    let mut pos = 0;
+    while pos < inp.len() {
+        let ch = inp[pos..].chars().next()?;
+        if is_normal(ch) {
+            pos += ch.len_utf8();
+        } else if ch == '\\' {
+            let after_bs = pos + 1;
+            let esc_ch = inp[after_bs..].chars().next()?;
+            if is_escapable(esc_ch) {
+                pos = after_bs + esc_ch.len_utf8();
+            } else {
+                return None;
+            }
+        } else {
+            break;
         }
-        escaped(f, '\\', one_of(r#"\ ,&-\u{2013}"#))(i)
+    }
+    if pos == 0 {
+        None
+    } else {
+        Some((&inp[pos..], &inp[..pos]))
     }
 }
 
@@ -318,33 +345,26 @@ fn unescape(inp: &str) -> String {
     out
 }
 
-fn num_pre(inp: &str) -> IResult<&str, &str> {
+fn num_pre(inp: &str) -> Option<(&str, &str)> {
     // Note! Does not exclude zero. So this will pick up a leading zero prefix.
-    esc(is_not("\\ ,&-\u{2013}123456789"))(inp)
+    esc(inp, |c| {
+        !matches!(
+            c,
+            '\\' | ' ' | ',' | '&' | '-' | '\u{2013}' | '1'..='9'
+        )
+    })
 }
 
-fn non_sep(inp: &str) -> IResult<&str, &str> {
-    esc(is_not(" ,&-\u{2013}"))(inp)
+fn non_sep(inp: &str) -> Option<(&str, &str)> {
+    esc(inp, |c| !matches!(c, ' ' | ',' | '&' | '-' | '\u{2013}'))
 }
-use nom::error::Error as NomError;
 
-fn num_alpha_num(inp: &str) -> IResult<&str, NumericToken> {
-    #[derive(Debug, PartialEq)]
+fn num_alpha_num(inp: &str) -> Option<(&str, NumericToken)> {
     enum Blk {
         Num(usize, u32),
         Alpha(usize),
     }
-    impl Blk {
-        fn num(s: &str) -> IResult<&str, Self> {
-            let (rem, n) = from_digits(s)?;
-            Ok((rem, Blk::Num(s.len(), n)))
-        }
-        fn alpha(s: &str) -> Self {
-            Blk::Alpha(s.len())
-        }
-    }
 
-    #[derive(Clone, Debug)]
     enum Acc {
         Len(usize),
         LenNum {
@@ -354,134 +374,151 @@ fn num_alpha_num(inp: &str) -> IResult<&str, NumericToken> {
             post_num_len: usize,
         },
     }
+
     // Split it into a sequence of numeric / non-numerics, and save the last numeric one
-    let (rem, res) = fold_many1(
-        alt((map(num_pre, Blk::alpha), map_parser(digit1, Blk::num))),
-        || Acc::Len(0),
-        |acc, neu| match neu {
-            Blk::Num(new_num_len, new_num) => match acc {
-                Acc::Len(prefix) => Acc::LenNum {
-                    prefix,
-                    num_len: new_num_len,
-                    num: new_num,
-                    post_num_len: 0,
-                },
-                Acc::LenNum {
+    let mut cur = inp;
+    let mut acc: Option<Acc> = None;
+
+    loop {
+        let (rem, blk) = if let Some((rem, alpha)) = num_pre(cur) {
+            (rem, Blk::Alpha(alpha.len()))
+        } else if let Some((rem, digits)) = take_digits(cur) {
+            if let Some(n) = from_digits(digits) {
+                (rem, Blk::Num(digits.len(), n))
+            } else {
+                break;
+            }
+        } else {
+            break;
+        };
+
+        if rem.len() == cur.len() {
+            break;
+        }
+        cur = rem;
+
+        acc = Some(match (acc, blk) {
+            (None, Blk::Num(new_num_len, new_num)) => Acc::LenNum {
+                prefix: 0,
+                num_len: new_num_len,
+                num: new_num,
+                post_num_len: 0,
+            },
+            (None, Blk::Alpha(len)) => Acc::Len(len),
+            (Some(Acc::Len(prefix)), Blk::Num(new_num_len, new_num)) => Acc::LenNum {
+                prefix,
+                num_len: new_num_len,
+                num: new_num,
+                post_num_len: 0,
+            },
+            (
+                Some(Acc::LenNum {
                     prefix,
                     num_len: old_num_len,
                     num: _,
                     post_num_len,
-                } => Acc::LenNum {
-                    prefix: prefix + old_num_len + post_num_len,
-                    num_len: new_num_len,
-                    num: new_num,
-                    post_num_len: 0,
-                },
+                }),
+                Blk::Num(new_num_len, new_num),
+            ) => Acc::LenNum {
+                prefix: prefix + old_num_len + post_num_len,
+                num_len: new_num_len,
+                num: new_num,
+                post_num_len: 0,
             },
-            Blk::Alpha(len) => match acc {
-                Acc::Len(prefix) => Acc::Len(prefix + len),
-                Acc::LenNum {
+            (Some(Acc::Len(prefix)), Blk::Alpha(len)) => Acc::Len(prefix + len),
+            (
+                Some(Acc::LenNum {
                     prefix,
                     num_len,
                     num,
                     post_num_len,
-                } => Acc::LenNum {
-                    prefix,
-                    num_len,
-                    num,
-                    post_num_len: post_num_len + len,
-                },
+                }),
+                Blk::Alpha(len),
+            ) => Acc::LenNum {
+                prefix,
+                num_len,
+                num,
+                post_num_len: post_num_len + len,
             },
-        },
-    )(inp)?;
-    let token = match res {
-        Acc::Len(_len) => {
-            return Err(nom::Err::Error(NomError::new(
-                inp,
-                nom::error::ErrorKind::Many1,
-            )))
-        }
+        });
+    }
+
+    match acc? {
+        Acc::Len(_len) => None,
         Acc::LenNum {
             prefix,
             num_len,
             num,
             post_num_len,
         } => {
-            if prefix == 0 && post_num_len == 0 {
+            let token = if prefix == 0 && post_num_len == 0 {
                 Num(num)
             } else {
                 let pre = unescape(&inp[..prefix]);
                 let suf = unescape(&inp[prefix + num_len..prefix + num_len + post_num_len]);
                 Affixed(pre, num, suf)
-            }
+            };
+            Some((cur, token))
         }
-    };
-    Ok((rem, token))
+    }
 }
 
 #[test]
 fn test_affixed() {
-    assert_eq!(num_alpha_num("123"), Ok(("", nn(123))));
-    assert_eq!(num_alpha_num("123n110"), Ok(("", afxd("123n", 110, ""))));
+    assert_eq!(num_alpha_num("123"), Some(("", nn(123))));
+    assert_eq!(num_alpha_num("123n110"), Some(("", afxd("123n", 110, ""))));
 }
 
-fn roman_numeral(inp: &str) -> IResult<&str, NumericToken> {
+fn roman_numeral(inp: &str) -> Option<(&str, NumericToken)> {
     let (rest, potential) = non_sep(inp)?;
-    if let Some(rom) = roman::from(potential) {
-        return Ok((
-            rest,
-            NumericToken::Roman(
-                rom as u32,
-                potential.chars().nth(0).map_or(false, |x| x.is_uppercase()),
-            ),
-        ));
-    }
-    Err(nom::Err::Error(nom::error::Error::new(
-        inp,
-        nom::error::ErrorKind::Digit,
-    )))
+    let rom = roman::from(potential)?;
+    Some((
+        rest,
+        NumericToken::Roman(
+            rom,
+            potential.chars().next().map_or(false, |x| x.is_uppercase()),
+        ),
+    ))
 }
 
-fn num_ish(inp: &str) -> IResult<&str, NumericToken> {
-    alt((roman_numeral, num_alpha_num, int))(inp)
+fn num_ish(inp: &str) -> Option<(&str, NumericToken)> {
+    roman_numeral(inp)
+        .or_else(|| num_alpha_num(inp))
+        .or_else(|| int(inp))
 }
 
-fn num_tokens<'a>(
-    and_term: &'a str,
-) -> impl Fn(&'a str) -> IResult<&'a str, Vec<NumericToken>> + 'a {
-    move |inp| {
-        map(
-            tuple((num_ish, many0(tuple((sep(and_term), num_ish))))),
-            |(n, rest)| {
-                let mut new = Vec::with_capacity(rest.len() * 2);
-                new.push(n);
-                rest.into_iter().fold(new, |mut acc, p| {
-                    acc.push(p.0);
-                    acc.push(p.1);
-                    acc
-                })
-            },
-        )(inp)
+fn num_tokens<'a>(inp: &'a str, and_term: &str) -> Option<(&'a str, Vec<NumericToken>)> {
+    let (mut cur, first) = num_ish(inp)?;
+    let mut tokens = vec![first];
+    while let Some((after_sep, sep_tok)) = sep(cur, and_term) {
+        if let Some((after_num, num_tok)) = num_ish(after_sep) {
+            tokens.push(sep_tok);
+            tokens.push(num_tok);
+            cur = after_num;
+        } else {
+            break;
+        }
     }
+    Some((cur, tokens))
 }
 
 #[test]
 fn test_num_token_parser() {
-    assert_eq!(num_ish("2"), Ok(("", nn(2))));
-    assert_eq!(num_ish("2b"), Ok(("", afxd("", 2, "b"))));
-    assert_eq!(sep("et")("- "), Ok(("", Hyphen)));
-    assert_eq!(sep("et")(", "), Ok(("", Comma)));
+    assert_eq!(num_ish("2"), Some(("", nn(2))));
+    assert_eq!(num_ish("2b"), Some(("", afxd("", 2, "b"))));
+    assert_eq!(sep("- ", "et"), Some(("", Hyphen)));
+    assert_eq!(sep(", ", "et"), Some(("", Comma)));
     assert_eq!(
-        num_tokens("et")("2, 3"),
-        Ok(("", vec![nn(2), Comma, nn(3)]))
+        num_tokens("2, 3", "et"),
+        Some(("", vec![nn(2), Comma, nn(3)]))
     );
     assert_eq!(
-        num_tokens("et")("2 - 5, 9"),
-        Ok(("", vec![nn(2), Hyphen, nn(5), Comma, nn(9)]))
+        num_tokens("2 - 5, 9", "et"),
+        Some(("", vec![nn(2), Hyphen, nn(5), Comma, nn(9)]))
     );
     assert_eq!(
-        num_tokens("et")("2 - 5, 9, edition"),
-        Ok((", edition", vec![nn(2), Hyphen, nn(5), Comma, nn(9),]))
+        num_tokens("2 - 5, 9, edition", "et"),
+        Some((", edition", vec![nn(2), Hyphen, nn(5), Comma, nn(9),]))
     );
 }
 
@@ -635,3 +672,52 @@ fn test_citeproc_parse_numeric_and_locator_helpers() {
     assert_eq!(segs[1].label.as_deref(), Some("page"));
     assert_eq!(segs[1].value, "12");
 }
+
+#[test]
+fn test_numeric_edge_cases() {
+    // sep_and with localized and_term, tabs, comma+and, and empty and_term
+    assert_eq!(
+        num_tokens("1 et 2", "et"),
+        Some(("", vec![nn(1), And, nn(2)]))
+    );
+    assert_eq!(
+        num_tokens("1, et 2", "et"),
+        Some(("", vec![nn(1), CommaAnd, nn(2)]))
+    );
+    assert_eq!(
+        num_tokens("1 \tand\t 2", "et"),
+        Some(("", vec![nn(1), And, nn(2)]))
+    );
+    assert_eq!(
+        num_tokens("1\t and\t 2", "et"),
+        Some(("", vec![afxd("", 1, "\t"), And, nn(2)]))
+    );
+    assert_eq!(
+        num_tokens("1 ,\tand\t2", "et"),
+        Some(("", vec![nn(1), CommaAnd, nn(2)]))
+    );
+    assert_eq!(
+        num_tokens("1 and 2", ""),
+        Some(("", vec![nn(1), And, nn(2)]))
+    );
+    assert_eq!(
+        num_tokens("S12\u{2013}S15", "\u{2013}"),
+        Some(("", vec![afxd("S", 12, ""), Hyphen, afxd("S", 15, "")]))
+    );
+
+    // Zero handling
+    test_parse!("0", [nn(0)]);
+    test_parse!("000", [nn(0)]);
+    test_parse!("007", [afxd("00", 7, "")]);
+    test_parse!("0a", [nn(0), Str("a".into())], false);
+
+    // Backslash escapes for \, ' ', ,, &, -, \u{2013}
+    test_parse!("3\\–B", [afxd("", 3, "–B")]);
+    test_parse!("3\\ B", [afxd("", 3, " B")]);
+    test_parse!("3\\,B", [afxd("", 3, ",B")]);
+    test_parse!("3\\&B", [afxd("", 3, "&B")]);
+    test_parse!("3\\\\B", [afxd("", 3, "\\B")]);
+    test_parse!("3\\", [nn(3), Str("\\".into())], false);
+    test_parse!("3\\a", [nn(3), Str("\\a".into())], false);
+}
+
