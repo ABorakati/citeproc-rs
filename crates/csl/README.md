@@ -1,7 +1,8 @@
 # csl
 
-[Citation Style Language](https://citationstyles.org/) (CSL) is an XML-based 
-language for describing how to format bibliographic references.
+[Citation Style Language](https://citationstyles.org/) (CSL 1.0.2 and CSL-M) parser,
+locale model, and precompiled `<choose>` condition masks (`CompiledCondSet`).
 
-It is part of the [`citeproc-rs` 
-project](https://github.com/cormacrelf/citeproc-rs).
+Part of the [`citeproc-rs` project](https://github.com/ABorakati/citeproc-rs)
+(originally forked from [`zotero/citeproc-rs`](https://github.com/zotero/citeproc-rs)).
+
