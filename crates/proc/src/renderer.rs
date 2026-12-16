@@ -127,7 +127,12 @@ impl<'a, O: OutputFormat, I: OutputFormat> GenericContext<'a, O, I> {
                 ctx.style.citation.disambiguate_add_year_suffix,
                 ctx.uses_explicit_year_suffix,
             ),
-            GenericContext::Ref(ctx) => (ctx.year_suffix, ctx.uses_explicit_year_suffix),
+            GenericContext::Ref(ctx) => {
+                if ctx.style.citation.disambiguate_add_year_suffix {
+                    ctx.observe_dyn(crate::disamb::OBS_YEAR_SUFFIX);
+                }
+                (ctx.year_suffix, ctx.uses_explicit_year_suffix)
+            }
         };
         if !enabled {
             return false;

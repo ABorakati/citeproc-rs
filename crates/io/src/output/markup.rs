@@ -257,16 +257,28 @@ fn micro_blobs(nodes: Vec<MicroNode>, out: &mut Vec<Blob>) {
 }
 
 #[inline]
-fn bytes_all_clean_ascii(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&b| {
-        b < 0x80 && !matches!(b, b'<' | b'\'' | b'"' | b':' | b'.' | b';' | b'!' | b'?')
-    })
+fn bytes_ascii_no_tag_or_quote(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b < 0x80 && !matches!(b, b'<' | b'\'' | b'"'))
 }
 
 #[inline]
 fn is_clean_ascii_for_ingest(input: &str, options: &IngestOptions) -> bool {
-    if !bytes_all_clean_ascii(input.as_bytes()) {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || matches!(bytes[0], b':' | b'.' | b';' | b'!' | b'?') {
         return false;
+    }
+    let check_french = !options.is_number;
+    let mut prev_space = false;
+    for &b in bytes {
+        if b >= 0x80 || matches!(b, b'<' | b'\'' | b'"') {
+            return false;
+        }
+        if check_french && prev_space && matches!(b, b':' | b';' | b'?' | b'!') {
+            return false;
+        }
+        prev_space = b == b' ';
     }
     let straight = |s: &str| matches!(s, " \"" | " '" | "\"" | "'");
     for (open, close) in [
@@ -274,8 +286,12 @@ fn is_clean_ascii_for_ingest(input: &str, options: &IngestOptions) -> bool {
         (options.quotes.inner.0.as_ref(), options.quotes.inner.1.as_ref()),
     ] {
         if !open.is_empty() && !close.is_empty() && !straight(open) {
-            if (bytes_all_clean_ascii(open.as_bytes()) && input.contains(open))
-                || (bytes_all_clean_ascii(close.as_bytes()) && input.contains(close))
+            if (bytes_ascii_no_tag_or_quote(open.as_bytes())
+                && (input.contains(open)
+                    || open
+                        .strip_prefix(' ')
+                        .map_or(false, |tail| input.starts_with(tail))))
+                || (bytes_ascii_no_tag_or_quote(close.as_bytes()) && input.contains(close))
             {
                 return false;
             }
@@ -1258,16 +1274,22 @@ mod tests {
             inner: ("".into(), ")".into()),
             ..LocalizedQuotes::simple()
         };
+        let dot_and_space_quotes = LocalizedQuotes {
+            outer: (".".into(), ".".into()),
+            inner: (" END".into(), "Z".into()),
+            ..LocalizedQuotes::simple()
+        };
+        let number_opts = IngestOptions {
+            is_number: true,
+            ..Default::default()
+        };
         let option_sets = [
             IngestOptions::default(),
             IngestOptions {
                 not_serious: true,
                 ..Default::default()
             },
-            IngestOptions {
-                is_number: true,
-                ..Default::default()
-            },
+            number_opts.clone(),
             IngestOptions {
                 is_english: true,
                 ..Default::default()
@@ -1278,6 +1300,10 @@ mod tests {
             },
             IngestOptions {
                 quotes: asymmetric_empty,
+                ..Default::default()
+            },
+            IngestOptions {
+                quotes: dot_and_space_quotes,
                 ..Default::default()
             },
             IngestOptions {
@@ -1308,11 +1334,40 @@ mod tests {
             "'leading apostrophe",
             ": leading colon",
             ".leading period",
+            ";leading semicolon",
+            "!leading bang",
+            "?leading question",
+            " .leading dot after space",
+            " : leading colon after space",
+            "..",
+            ". .",
+            "p. 12",
+            "Title: Subtitle.",
+            "Vol. 1: pp. 10-20; What? Really!",
+            "https://example.com/a.html?x=1;y=2!",
+            "END of sentence",
             "a : b",
+            "a ; b",
+            "a ! b",
             "a ? b",
             "<i>italic</i>",
             "1\u{02b3}\u{1d49} \u{e9}dition",
         ];
+        assert!(is_clean_ascii_for_ingest("p. 12", &IngestOptions::default()));
+        assert!(is_clean_ascii_for_ingest(
+            "Title: Subtitle.",
+            &IngestOptions::default()
+        ));
+        assert!(is_clean_ascii_for_ingest(
+            "https://example.com/a.html?x=1;y=2!",
+            &IngestOptions::default()
+        ));
+        assert!(is_clean_ascii_for_ingest(
+            " .leading dot after space",
+            &IngestOptions::default()
+        ));
+        assert!(!is_clean_ascii_for_ingest("a : b", &IngestOptions::default()));
+        assert!(is_clean_ascii_for_ingest("a : b", &number_opts));
         for opts in &option_sets {
             for &s in &samples {
                 assert_eq!(

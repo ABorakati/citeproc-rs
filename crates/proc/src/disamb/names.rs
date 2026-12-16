@@ -90,6 +90,19 @@ fn stub_non_empty_nfa() -> SharedNfa {
     SharedNfa::new(nfa)
 }
 
+fn step_cannot_match_empty(step: &NameNfaStep) -> bool {
+    match step {
+        NameNfaStep::Edge(EdgeData::Output(s)) => !s.is_empty(),
+        NameNfaStep::Edge(_) => true,
+        NameNfaStep::Person(vs) => {
+            !vs.is_empty()
+                && vs
+                    .iter()
+                    .all(|v| !matches!(v, EdgeData::Output(s) if s.is_empty()))
+        }
+    }
+}
+
 impl Disambiguation<Markup> for Names {
     fn ref_ir(
         &self,
@@ -191,6 +204,19 @@ impl Disambiguation<Markup> for Names {
                 continue;
             }
             runner.bump_name_count = 0;
+            let name_count = nir.disamb_names.len();
+            let et_al_may_apply = (runner.et_al_enabled(Position::First)
+                && name_count >= runner.ea_min(Position::First))
+                || (runner.et_al_enabled(Position::Subsequent)
+                    && name_count >= runner.ea_min(Position::Subsequent));
+            if et_al_may_apply
+                && (names_inheritance.name.et_al_subsequent_min.is_some()
+                    || names_inheritance.name.et_al_subsequent_use_first.is_some()
+                    || (style.tracks_position
+                        && names_inheritance.name.et_al_use_last == Some(true)))
+            {
+                ctx.observe_dyn(super::OBS_POSITION);
+            }
             let mut nfa = Nfa::new();
             let start = nfa.graph.add_node(());
             nfa.start.insert(start);
@@ -247,8 +273,13 @@ impl Disambiguation<Markup> for Names {
                     }
                 }
                 push_wrap_prefix(fmt, wrap_tags, wrap_affixes, &mut steps);
+                let mut saw_empty_before_nonempty = false;
                 let mut iter = ntbs.into_iter().peekable();
                 while let Some(ntb) = iter.next() {
+                    if ctx.first_edge_only && steps.iter().any(step_cannot_match_empty) {
+                        break;
+                    }
+                    let prev_len = steps.len();
                     match ntb {
                         NameTokenBuilt::Built(b, _lat_cy) => {
                             if !fmt.is_empty(&b) {
@@ -295,6 +326,14 @@ impl Disambiguation<Markup> for Names {
                             }
                         },
                     }
+                    if ctx.first_edge_only {
+                        if steps[prev_len..].iter().any(step_cannot_match_empty) {
+                            break;
+                        }
+                        if prev_len == 0 {
+                            saw_empty_before_nonempty = true;
+                        }
+                    }
                 }
                 push_wrap_suffix(fmt, wrap_tags, wrap_affixes, &mut steps);
                 if label_after_name {
@@ -330,14 +369,26 @@ impl Disambiguation<Markup> for Names {
                     nfa.accepting.insert(spot);
                 }
                 max_counted_tokens = ntb_len;
+                if ctx.first_edge_only
+                    && !saw_empty_before_nonempty
+                    && ntb_len >= 1
+                    && names_inheritance.name.formatting.is_none()
+                    && names_inheritance.name.affixes.is_none()
+                {
+                    break;
+                }
             }
             if !nfa.accepting.is_empty() {
+                let stop_nir = ctx.first_edge_only && !super::nfa_can_match_empty(&nfa);
                 let rnir = RefNameIR::from_name_ir(&nir);
                 let shared_nfa = SharedNfa::new(nfa);
                 if cache_key.is_some() {
                     built_for_cache.push((rnir.clone(), shared_nfa.clone()));
                 }
                 seq.contents.push(RefIR::Name(rnir, shared_nfa));
+                if stop_nir {
+                    break;
+                }
             }
         }
 

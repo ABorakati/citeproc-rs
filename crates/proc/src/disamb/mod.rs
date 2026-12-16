@@ -76,6 +76,9 @@ mod ref_context;
 pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
 pub use ref_context::{NameNfaCache, NameNfaCacheKey, RefContext, MAX_DISAMB_COUNT};
+pub(crate) use ref_context::{
+    OBS_DISAMB, OBS_FRNN, OBS_LOCATOR, OBS_POSITION, OBS_YEAR_SUFFIX,
+};
 
 pub use finite_automata::{
     CachedNfa, Dfa, EdgeData, FirstEdgeIndex, FirstEdges, Nfa, NfaEdge, SharedNfa, MAX_DFA_STATES,
@@ -905,7 +908,7 @@ pub fn create_dfa<O: OutputFormat>(db: &dyn IrDatabase, refr: &Reference) -> Dfa
             return Dfa::empty_exceeded();
         }
     }
-    Dfa::from_fallback_nfa(nfa, runs_exceeded)
+    nfa.to_dfa_capped(MAX_DFA_STATES, runs_exceeded)
 }
 
 pub fn create_single_ref_ir<O: OutputFormat>(db: &dyn IrDatabase, ctx: &RefContext) -> RefIR {
@@ -968,6 +971,7 @@ impl DirectNfaKey {
 pub struct StyleDirectDeps {
     pub pos_first_or_subsequent: bool,
     pub pos_any_fine: bool,
+    pub has_ibid: bool,
     pub uses_locator: bool,
     pub uses_locator_is_numeric: bool,
     pub uses_locator_is_multiple: bool,
@@ -1042,8 +1046,11 @@ pub fn compute_style_direct_deps(style: &csl::Style) -> (StyleDirectDeps, bool) 
                         Position::Ibid
                         | Position::IbidNear
                         | Position::IbidWithLocator
-                        | Position::IbidWithLocatorNear
-                        | Position::NearNote
+                        | Position::IbidWithLocatorNear => {
+                            deps.pos_any_fine = true;
+                            deps.has_ibid = true;
+                        }
+                        Position::NearNote
                         | Position::FarNote
                         | Position::ContainerSubsequent => {
                             deps.pos_any_fine = true;
@@ -1545,13 +1552,79 @@ fn create_ref_ir_pruned_inner<O: OutputFormat>(
 }
 
 pub fn compute_ref_first_edges(db: &dyn IrDatabase, refr: &Reference) -> FirstEdges {
+    let style = db.style();
+    let locale = db.default_locale();
+    let fmt = db.get_formatter();
+    let (names_delimiter, name_el) = db.name_info_citation();
+    let name_nfa_cache = std::cell::RefCell::new(NameNfaCache::default());
+    let mut ctx = RefContext::from_parts_with_disamb_flag(
+        &fmt,
+        &style,
+        &locale,
+        refr,
+        Position::First,
+        None,
+        false,
+        false,
+        false,
+        false,
+        names_delimiter,
+        name_el,
+        CiteOrBib::Citation,
+        false,
+    );
+    ctx.first_edge_only = true;
+    ctx.uses_explicit_year_suffix = Some(db.style_uses_explicit_year_suffix());
+    ctx.name_nfa_cache = Some(&name_nfa_cache);
+    ctx.observed_dyn.set(0);
+
+    let mut state = IrState::new();
+    let (mut ir, _gv) =
+        Disambiguation::<Markup>::ref_ir(&*style, db, &ctx, &mut state, Formatting::default());
+
+    if ctx.observed_dyn.get() == 0 {
+        let ysh_explicit_edge = EdgeData::YearSuffixExplicit;
+        let ysh_plain_edge = EdgeData::YearSuffixPlain;
+        let ysh_edge = EdgeData::YearSuffix;
+        ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
+        let mut fe = FirstEdges::default();
+        if extract_first_edges_from_ref_ir(&fmt, &ir, None, &mut fe) {
+            fe.set_always();
+        } else {
+            fe.canonicalize();
+        }
+        #[cfg(debug_assertions)]
+        {
+            let (runs, runs_exceeded) = create_ref_ir_pruned_inner::<Markup>(db, refr, true);
+            if !runs_exceeded {
+                let mut expected_fe = FirstEdges::default();
+                let mut always = false;
+                for (_fc, run_ir) in &runs {
+                    if extract_first_edges_from_ref_ir(&fmt, run_ir, None, &mut expected_fe) {
+                        expected_fe.set_always();
+                        always = true;
+                        break;
+                    }
+                }
+                if !always {
+                    expected_fe.canonicalize();
+                }
+                debug_assert_eq!(
+                    fe, expected_fe,
+                    "single-pass compute_ref_first_edges mismatch for ref={}",
+                    refr.id
+                );
+            }
+        }
+        return fe;
+    }
+
     let (runs, runs_exceeded) = create_ref_ir_pruned_inner::<Markup>(db, refr, true);
     let mut fe = FirstEdges::default();
     if runs_exceeded {
         fe.set_always();
         return fe;
     }
-    let fmt = db.get_formatter();
     for (_fc, ir) in &runs {
         if extract_first_edges_from_ref_ir(&fmt, ir, None, &mut fe) {
             fe.set_always();
@@ -1562,7 +1635,7 @@ pub fn compute_ref_first_edges(db: &dyn IrDatabase, refr: &Reference) -> FirstEd
     fe
 }
 
-fn nfa_can_match_empty(nfa: &Nfa) -> bool {
+pub(crate) fn nfa_can_match_empty(nfa: &Nfa) -> bool {
     use petgraph::visit::EdgeRef;
     use smallvec::SmallVec;
     if nfa.is_empty() {

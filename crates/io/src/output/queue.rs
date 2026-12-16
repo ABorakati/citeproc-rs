@@ -1014,6 +1014,11 @@ fn tree_has_numeric(blobs: &[Blob]) -> bool {
     false
 }
 
+#[inline]
+fn blob_has_numeric(b: &Blob) -> bool {
+    b.num.is_some() || matches!(&b.content, Content::Blobs(kids) if tree_has_numeric(kids))
+}
+
 /// `blob.status` bookkeeping of `CSL.NumericBlob.prototype.checkNext`. JS:18724-18755.
 fn check_next(this: &mut NumItem, next: Option<&mut Item>, start: bool) {
     let info = this.blob.num.as_mut().unwrap();
@@ -1151,9 +1156,25 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
     }
 
     fn render_legacy(&mut self, roots: &[Blob]) -> std::string::String {
+        #[cfg(debug_assertions)]
+        let initial_offset = self.offset;
         let mut anc: Vec<Ancestor> = Vec::new();
         let mut items = self.string(roots, None, &mut anc);
-        self.render_items(&mut items, "")
+        let out = self.render_items(&mut items, "");
+        #[cfg(debug_assertions)]
+        {
+            let mut oracle = Queue::new(self.renderer, self.base.clone(), self.in_citation);
+            oracle.offset = initial_offset;
+            let mut oracle_anc: Vec<Ancestor> = Vec::new();
+            let mut oracle_items = oracle.string_oracle(roots, None, &mut oracle_anc);
+            let expected = oracle.render_items(&mut oracle_items, "");
+            debug_assert_eq!(out, expected, "subtree-streaming Queue::render_legacy mismatch");
+            debug_assert_eq!(
+                self.offset, oracle.offset,
+                "subtree-streaming Queue::render_legacy offset mismatch"
+            );
+        }
+        out
     }
 
     fn stream_roots<'t>(
@@ -1504,6 +1525,183 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
             if blobjr_i.first_blob {
                 self.count_offset = true;
             }
+            if !blob_has_numeric(blobjr_i) {
+                let mut sub = std::string::String::with_capacity(64);
+                let wrote = self.stream_blob(blobjr_i, anc, &mut sub);
+                if wrote && !sub.is_empty() {
+                    ret.push(Item::Str(sub));
+                }
+            } else if blobjr_i.num.is_some() {
+                // `"number" === typeof blobjr.num`: kept as an object until `renderBlobs`
+                ret.push(Item::Num(Box::new(NumItem {
+                    blob: blobjr_i.clone(),
+                    ancestors: visible_decorations(anc).flat_map(|s| s.iter().cloned()).collect(),
+                })));
+            } else {
+                match &blobjr_i.content {
+                    Content::Blobs(children) if !children.is_empty() => {
+                        anc.push((&blobjr_i.decorations, blobjr_i.scope));
+                        let mut addtoret = self.string(children, Some(blobjr_i), anc);
+                        anc.pop();
+                        if blob.is_some() {
+                            // Patch up world-class weird bug in the ill-constructed code of mine.
+                            if addtoret.len() > 1 && !blobjr_i.delimiter.is_empty() {
+                                let mut number_seen = false;
+                                for item in addtoret.iter_mut() {
+                                    match item {
+                                        Item::Num(_) => number_seen = true,
+                                        Item::Str(s) => {
+                                            if number_seen {
+                                                s.insert_str(0, &blobjr_i.delimiter);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ret.append(&mut addtoret);
+                    }
+                    Content::Text(_) | Content::Blobs(_) => {}
+                }
+            }
+            if blobjr_i.first_blob {
+                self.offset = Some(self.offset_characters);
+                self.count_offset = false;
+            }
+        }
+
+        // Provide delimiters on adjacent numeric blobs
+        if ret.len() > 1 {
+            for i in 0..ret.len() - 1 {
+                let (a, b) = ret.split_at_mut(i + 1);
+                if let (Item::Num(x), Item::Num(y)) = (&mut a[i], &mut b[0]) {
+                    let yinfo = y.blob.num.as_mut().unwrap();
+                    if !yinfo.ugly_delimiter_suppress {
+                        x.blob.suffix.push_str(blob_delimiter);
+                        yinfo.successor_prefix = String::new();
+                        yinfo.ugly_delimiter_suppress = true;
+                    }
+                }
+            }
+        }
+
+        let mut span_split = 0;
+        for i in 0..ret.len() {
+            if matches!(ret[i], Item::Str(_)) {
+                span_split = i + 1;
+                if i + 1 < ret.len() {
+                    let (a, b) = ret.split_at_mut(i + 1);
+                    if let (Item::Str(s), Item::Num(next)) = (&mut a[i], &mut b[0]) {
+                        let ninfo = next.blob.num.as_mut().unwrap();
+                        if !blob_delimiter.is_empty() && !ninfo.ugly_delimiter_suppress {
+                            s.push_str(&self.renderer.escape(blob_delimiter));
+                        }
+                        // One bite of the apple
+                        ninfo.ugly_delimiter_suppress = true;
+                    }
+                }
+            }
+        }
+        if let Some(b) = blob {
+            if !b.decorations.is_empty() || !b.suffix.is_empty() {
+                span_split = ret.len();
+            } else if !b.prefix.is_empty() {
+                for i in 0..ret.len() {
+                    if let Item::Num(n) = &mut ret[i] {
+                        span_split = i;
+                        if i == 0 {
+                            let mut p = b.prefix.clone();
+                            p.push_str(&n.blob.prefix);
+                            n.blob.prefix = p;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let rest = ret.split_off(span_split);
+        let start_items = ret;
+        let mut blobs_start = self.render_blobs(start_items, blob_delimiter, blob);
+        if blobs_start.is_truthy()
+            && blob.map_or(false, |b| {
+                !b.decorations.is_empty() || !b.suffix.is_empty() || !b.prefix.is_empty()
+            })
+        {
+            let b = blob.unwrap();
+            if let Item::Str(s) = &mut blobs_start {
+                for d in &b.decorations {
+                    if matches!(d, Decor::Display(_)) {
+                        continue;
+                    }
+                    // JS:5549 checks the orphan with `blobjr`, the last child. (a numeric blob's
+                    // `alldecor` does not hold its own decorations)
+                    let own: &[Decor] = if blobjr.num.is_none() { &blobjr.decorations } else { &[] };
+                    if self.is_orphan(own, anc, &[], d) {
+                        continue;
+                    }
+                    let taken = std::mem::take(s);
+                    *s = self.renderer.decorate(d, taken);
+                }
+                if !s.is_empty() {
+                    *s = format!(
+                        "{}{}{}",
+                        self.renderer.escape(&b.prefix),
+                        s,
+                        self.renderer.escape(&b.suffix)
+                    );
+                    if self.count_offset {
+                        self.offset_characters += u16len(&b.prefix) + u16len(&b.suffix);
+                    }
+                }
+                for d in &b.decorations {
+                    if matches!(d, Decor::Display(_)) {
+                        let taken = std::mem::take(s);
+                        *s = self.renderer.decorate(d, taken);
+                    }
+                }
+            }
+        }
+
+        let blobs_end = rest;
+        if blobs_end.is_empty() && blobs_start.is_truthy() {
+            vec![blobs_start]
+        } else if !blobs_end.is_empty() && !blobs_start.is_truthy() {
+            blobs_end
+        } else if blobs_start.is_truthy() && !blobs_end.is_empty() {
+            let mut out = Vec::with_capacity(1 + blobs_end.len());
+            out.push(blobs_start);
+            out.extend(blobs_end);
+            out
+        } else {
+            // both empty: `Queue::string` never pushes empty `Item::Str("")` and any `Item::Num` is truthy.
+            Vec::new()
+        }
+    }
+
+    /// Untouched legacy oracle for `Queue::string`. JS:5388-5613.
+    #[cfg(debug_assertions)]
+    fn string_oracle<'t>(
+        &mut self,
+        blobs: &'t [Blob],
+        blob: Option<&'t Blob>,
+        anc: &mut Vec<Ancestor<'t>>,
+    ) -> Vec<Item> {
+        let mut ret: Vec<Item> = Vec::new();
+        if blobs.is_empty() {
+            return ret;
+        }
+        let blob_delimiter: &str = blob.map_or("", |b| b.delimiter.as_str());
+        if blob.is_none() {
+            self.count_offset = false;
+            self.offset_characters = 0;
+        }
+        // `var blobjr` is function-scoped: after the loop it holds the last child.
+        let blobjr = blobs.last().unwrap();
+        for blobjr_i in blobs.iter() {
+            if blobjr_i.first_blob {
+                self.count_offset = true;
+            }
             if blobjr_i.num.is_some() {
                 // `"number" === typeof blobjr.num`: kept as an object until `renderBlobs`
                 ret.push(Item::Num(Box::new(NumItem {
@@ -1546,7 +1744,7 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
                 }
                 Content::Blobs(children) if !children.is_empty() => {
                     anc.push((&blobjr_i.decorations, blobjr_i.scope));
-                    let mut addtoret = self.string(children, Some(blobjr_i), anc);
+                    let mut addtoret = self.string_oracle(children, Some(blobjr_i), anc);
                     anc.pop();
                     if blob.is_some() {
                         // Patch up world-class weird bug in the ill-constructed code of mine.
@@ -2071,5 +2269,98 @@ mod tests {
         assert_eq!(shape("it's"), (true, 1));
         assert_eq!(shape("a\u{2018}b"), (true, 1));
         assert_eq!(shape("</i>x"), (true, 1));
+    }
+
+    #[test]
+    fn subtree_streaming_mixed_numeric_and_first_blob_matches_oracle() {
+        let mut num1 = Blob::text("1");
+        num1.num = Some(Box::new(NumericInfo {
+            num: 1,
+            kind: "1".into(),
+            range_prefix: "\u{2013}".into(),
+            ..Default::default()
+        }));
+        let mut num2 = Blob::text("2");
+        num2.num = Some(Box::new(NumericInfo {
+            num: 2,
+            kind: "1".into(),
+            range_prefix: "\u{2013}".into(),
+            ..Default::default()
+        }));
+        let mut num3 = Blob::text("3");
+        num3.num = Some(Box::new(NumericInfo {
+            num: 3,
+            kind: "1".into(),
+            range_prefix: "\u{2013}".into(),
+            ..Default::default()
+        }));
+
+        // Non-numeric level marked as `first_blob` (e.g. csl-left-margin) before numeric blobs.
+        let mut leaf_a = Blob::text("a&b");
+        leaf_a.decorations.push(Decor::Format(FormatCmd::FontStyleNormal));
+        let leaf_b = Blob::text("\u{1f600}");
+        let mut first_level = Blob::level(vec![leaf_a, Blob::text(""), leaf_b]);
+        first_level.prefix = "[".into();
+        first_level.suffix = "]".into();
+        first_level.delimiter = ", ".into();
+        first_level.first_blob = true;
+        first_level
+            .decorations
+            .push(Decor::Display(DisplayMode::LeftMargin));
+        first_level
+            .decorations
+            .push(Decor::Format(FormatCmd::FontStyleNormal));
+
+        // Nested non-numeric level with its own child `first_blob`, mixed alongside numeric blobs.
+        let mut nested_first = Blob::text("p.");
+        nested_first.first_blob = true;
+        nested_first
+            .decorations
+            .push(Decor::Format(FormatCmd::FontStyleItalic));
+        let mut non_numeric_group = Blob::level(vec![nested_first, Blob::text("ed.")]);
+        non_numeric_group.delimiter = " ".into();
+        non_numeric_group.prefix = "(".into();
+        non_numeric_group.suffix = ")".into();
+        non_numeric_group.decorations.push(Decor::Quotes {
+            inner: false,
+            localized: Box::new(LocalizedQuotes::simple()),
+        });
+
+        let empty_group = Blob::level(vec![Blob::text("")]);
+
+        let mut mixed_group = Blob::level(vec![
+            empty_group.clone(),
+            non_numeric_group,
+            num1,
+            num2,
+            num3,
+            Blob::level(vec![Blob::text("end")]),
+        ]);
+        mixed_group.delimiter = ", ".into();
+        mixed_group
+            .decorations
+            .push(Decor::Format(FormatCmd::FontStyleItalic));
+
+        let roots = vec![first_level, mixed_group];
+
+        for fmt in [Markup::test_html(), Markup::rtf(), Markup::plain()] {
+            for in_citation in [false, true] {
+                let mut q = Queue::new(&fmt, vec![Decor::Format(FormatCmd::FontStyleItalic)], in_citation);
+                let out = q.render(&roots);
+                assert!(!out.is_empty());
+                assert!(q.offset.is_some());
+
+                #[cfg(debug_assertions)]
+                {
+                    let mut oracle =
+                        Queue::new(&fmt, vec![Decor::Format(FormatCmd::FontStyleItalic)], in_citation);
+                    let mut anc = Vec::new();
+                    let mut oracle_items = oracle.string_oracle(&roots, None, &mut anc);
+                    let expected = oracle.render_items(&mut oracle_items, "");
+                    assert_eq!(out, expected);
+                    assert_eq!(q.offset, oracle.offset);
+                }
+            }
+        }
     }
 }

@@ -39,12 +39,13 @@ fn ref_sequence_with_stack<'c>(
     for el in els {
         let (ch_ir, ch_gv) = el.ref_ir(db, ctx, state, child_stack);
         // keep this in sync with helpers::ref_sequence and helpers::sequence
+        overall_gv = overall_gv.neighbour(ch_gv);
         let mut break_first_edge = false;
         let rendered = match &ch_ir {
             RefIR::Edge(None) if !ch_gv.is_unresolved() => false,
             _ => {
                 if ctx.first_edge_only
-                    && !implicit_conditional
+                    && (!implicit_conditional || overall_gv == GroupVars::Important)
                     && !super::ref_ir_can_be_empty(ctx.format, &ch_ir, None, explicit_ys)
                 {
                     break_first_edge = true;
@@ -53,7 +54,6 @@ fn ref_sequence_with_stack<'c>(
                 true
             }
         };
-        overall_gv = overall_gv.neighbour(ch_gv);
         if break_first_edge || (rendered && stop_after_first) {
             break;
         }
@@ -157,6 +157,7 @@ impl Disambiguation<Markup> for Element {
             Element::Number(number) => {
                 let var = number.variable;
                 if var == NumberVariable::Locator {
+                    ctx.observe_dyn(super::OBS_LOCATOR);
                     let edge = state
                         .maybe_suppress_num(var, |_| ctx.locator_type.map(|_| EdgeData::Locator));
                     if edge.is_some() {
@@ -178,6 +179,7 @@ impl Disambiguation<Markup> for Element {
                 TextSource::Variable(var, form) => {
                     match var {
                         StandardVariable::Number(v @ NumberVariable::Locator) => {
+                            ctx.observe_dyn(super::OBS_LOCATOR);
                             if let Some(_loctype) = ctx.locator_type {
                                 let edge = state.maybe_suppress_num(v, |_| Some(EdgeData::Locator));
                                 if edge.is_some() {
@@ -188,6 +190,7 @@ impl Disambiguation<Markup> for Element {
                             }
                         }
                         StandardVariable::Number(v @ NumberVariable::FirstReferenceNoteNumber) => {
+                            ctx.observe_dyn(super::OBS_FRNN);
                             if ctx.has_frnn {
                                 let edge = state.maybe_suppress_num(v, |_| Some(EdgeData::Frnn));
                                 let gv = GroupVars::rendered_if(edge.is_some());
@@ -201,6 +204,9 @@ impl Disambiguation<Markup> for Element {
                             return (RefIR::Edge(edge), gv);
                         }
                         StandardVariable::Ordinary(v @ Variable::YearSuffix) => {
+                            if ctx.style.citation.disambiguate_add_year_suffix {
+                                ctx.observe_dyn(super::OBS_YEAR_SUFFIX);
+                            }
                             if ctx.year_suffix {
                                 let edge = state
                                     .maybe_suppress(v, |_state| Some(EdgeData::YearSuffixExplicit));
@@ -230,6 +236,9 @@ impl Disambiguation<Markup> for Element {
                                 .map(|x| fmt.output_in_context(x, child_stack, None))
                                 .map(EdgeData::Output)
                                 .map(|edge| {
+                                    if ctx.style.citation.disambiguate_add_year_suffix {
+                                        ctx.observe_dyn(super::OBS_YEAR_SUFFIX);
+                                    }
                                     let label = RefIR::Edge(Some(edge));
                                     let suffix_edge = RefIR::Edge(Some(EdgeData::YearSuffixPlain));
                                     let mut contents = Vec::new();
@@ -466,10 +475,13 @@ impl Disambiguation<Markup> for Element {
                     // `"page"` label even when `locator` is absent (implicit `<group>`
                     // conditionals still suppress it when paired with a missing `<text variable="locator"/>`).
                     NumberVariable::Locator => Some(EdgeData::LocatorLabel),
-                    NumberVariable::FirstReferenceNoteNumber
-                        if ctx.has_frnn && !state.is_suppressed_num(var) =>
-                    {
-                        Some(EdgeData::FrnnLabel)
+                    NumberVariable::FirstReferenceNoteNumber if !state.is_suppressed_num(var) => {
+                        ctx.observe_dyn(super::OBS_FRNN);
+                        if ctx.has_frnn {
+                            Some(EdgeData::FrnnLabel)
+                        } else {
+                            return (RefIR::Edge(None), GroupVars::new());
+                        }
                     }
                     NumberVariable::CitationNumber if !state.is_suppressed_num(var) => {
                         Some(EdgeData::CitationNumberLabel)

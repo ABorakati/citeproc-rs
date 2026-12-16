@@ -246,6 +246,8 @@ pub trait IrDatabase:
     fn bib_sort_key(&self, ref_id: Atom) -> Option<Arc<crate::sort::Demoting>>;
     #[salsa::invoke(crate::sort::style_bib_sort_uses_citation_number)]
     fn style_bib_sort_uses_citation_number(&self) -> bool;
+    #[salsa::invoke(crate::sort::style_cite_sort_uses_citation_number)]
+    fn style_cite_sort_uses_citation_number(&self) -> bool;
 
     #[salsa::invoke(crate::sort::sorted_refs)]
     fn sorted_refs(&self) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)>;
@@ -535,6 +537,11 @@ fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
 }
 
 fn ref_first_edges_of(db: &dyn IrDatabase, key: Atom) -> crate::disamb::FirstEdges {
+    if db.style_direct_deps().0.has_ibid {
+        return db
+            .ref_dfa(key)
+            .map_or_else(Default::default, |d| d.first_edges());
+    }
     db.reference(key)
         .map_or_else(Default::default, |r| crate::disamb::compute_ref_first_edges(db, &r))
 }

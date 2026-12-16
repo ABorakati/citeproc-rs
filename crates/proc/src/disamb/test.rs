@@ -1034,4 +1034,54 @@ fn test_compute_ref_first_edges_matches_dfa() {
             );
         }
     }
+
+    let mut db = MockProcessor::new();
+    db.set_style_text(note_ibid_csl);
+    assert!(db.style_direct_deps().0.has_ibid);
+    db.set_style_text(author_date_csl);
+    assert!(!db.style_direct_deps().0.has_ibid);
+
+    let eval_obs = |xml: &str, refr: &Reference| -> u8 {
+        let mut db = MockProcessor::new();
+        db.set_style_text(xml);
+        let style = db.style();
+        let locale = db.default_locale();
+        let fmt = db.get_formatter();
+        let (names_delimiter, name_el) = db.name_info_citation();
+        let name_nfa_cache = std::cell::RefCell::new(super::NameNfaCache::default());
+        let mut ctx = super::RefContext::from_parts_with_disamb_flag(
+            &fmt,
+            &style,
+            &locale,
+            refr,
+            csl::Position::First,
+            None,
+            false,
+            false,
+            false,
+            false,
+            names_delimiter,
+            name_el,
+            crate::CiteOrBib::Citation,
+            false,
+        );
+        ctx.first_edge_only = true;
+        ctx.uses_explicit_year_suffix = Some(db.style_uses_explicit_year_suffix());
+        ctx.name_nfa_cache = Some(&name_nfa_cache);
+        ctx.observed_dyn.set(0);
+        let mut state = crate::IrState::new();
+        let _ = <csl::Style as super::Disambiguation<Markup>>::ref_ir(
+            &*style,
+            &db,
+            &ctx,
+            &mut state,
+            Formatting::default(),
+        );
+        ctx.observed_dyn.get()
+    };
+    assert_eq!(eval_obs(author_date_csl, &r_single), 0);
+    assert_eq!(eval_obs(author_date_csl, &r_multi), 0);
+    assert_eq!(eval_obs(multi_author_csl, &r_single), 0);
+    assert_ne!(eval_obs(multi_author_csl, &r_multi) & super::OBS_POSITION, 0);
+    assert_ne!(eval_obs(note_ibid_csl, &r_single) & super::OBS_POSITION, 0);
 }

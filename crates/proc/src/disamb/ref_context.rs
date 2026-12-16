@@ -84,6 +84,12 @@ impl NameNfaCache {
     }
 }
 
+pub(crate) const OBS_POSITION: u8 = 1;
+pub(crate) const OBS_LOCATOR: u8 = 2;
+pub(crate) const OBS_YEAR_SUFFIX: u8 = 4;
+pub(crate) const OBS_FRNN: u8 = 8;
+pub(crate) const OBS_DISAMB: u8 = 16;
+
 #[derive(Clone)]
 pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub format: &'a O,
@@ -112,6 +118,7 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub is_english: bool,
     pub ref_var_masks: ([u64; 4], u64),
     pub first_edge_only: bool,
+    pub(crate) observed_dyn: std::cell::Cell<u8>,
 }
 
 impl From<FreeCond> for Position {
@@ -138,6 +145,11 @@ impl<'c, O> RefContext<'c, O>
 where
     O: OutputFormat,
 {
+    #[inline]
+    pub(crate) fn observe_dyn(&self, bit: u8) {
+        self.observed_dyn.set(self.observed_dyn.get() | bit);
+    }
+
     pub fn from_cite_context(refr: &'c Reference, ctx: &'c CiteContext<'c, O>) -> Self {
         use citeproc_io::{Locator, Locators};
         let and_term = ctx.locale.and_term(None).unwrap_or("and");
@@ -186,6 +198,7 @@ where
             is_english: ctx.is_english,
             ref_var_masks: ctx.ref_var_masks,
             first_edge_only: false,
+            observed_dyn: std::cell::Cell::new(0),
         };
         ref_ctx.count_disambiguate_branches(CiteOrBib::Citation);
         ref_ctx
@@ -266,6 +279,7 @@ where
             is_english: true,
             ref_var_masks,
             first_edge_only: false,
+            observed_dyn: std::cell::Cell::new(0),
         };
         let target_lang = ctx
             .cite_lang()
@@ -364,6 +378,9 @@ where
     O: OutputFormat,
 {
     fn fast_cond_state(&self) -> Option<([u64; 4], u64)> {
+        if self.first_edge_only {
+            return None;
+        }
         let (mut vars, _non_empty_ord) = self.ref_var_masks;
         let type_mask = if self.reference.custom_type.is_some() {
             0
@@ -438,9 +455,15 @@ where
     fn has_variable(&self, var: AnyVariable) -> bool {
         match var {
             AnyVariable::Number(v) => match v {
-                NumberVariable::Locator => self.locator_type.is_some(),
+                NumberVariable::Locator => {
+                    self.observe_dyn(OBS_LOCATOR);
+                    self.locator_type.is_some()
+                }
                 NumberVariable::PageFirst => self.get_number(NumberVariable::PageFirst).is_some(),
-                NumberVariable::FirstReferenceNoteNumber => self.has_frnn,
+                NumberVariable::FirstReferenceNoteNumber => {
+                    self.observe_dyn(OBS_FRNN);
+                    self.has_frnn
+                }
                 NumberVariable::CitationNumber => true,
                 _ => self.get_number(v).is_some(),
             },
@@ -454,7 +477,12 @@ where
                     .get(&Variable::CitationLabel)
                     .map_or(false, |s| !s.is_empty()),
                 Variable::Hereinafter => false,
-                Variable::YearSuffix => self.year_suffix,
+                Variable::YearSuffix => {
+                    if self.style.citation.disambiguate_add_year_suffix {
+                        self.observe_dyn(OBS_YEAR_SUFFIX);
+                    }
+                    self.year_suffix
+                }
                 _ => self.get_ordinary(v, VariableForm::Long).is_some(),
             },
             AnyVariable::Date(v) => self.reference.date.contains_key(&v),
@@ -466,11 +494,24 @@ where
     fn is_numeric(&self, var: AnyVariable) -> bool {
         match &var {
             AnyVariable::Number(NumberVariable::Locator) => {
+                self.observe_dyn(OBS_LOCATOR);
                 self.locator_type.is_some() && self.locator_is_numeric
             }
-            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => self.has_frnn,
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => {
+                self.observe_dyn(OBS_FRNN);
+                self.has_frnn
+            }
             AnyVariable::Number(NumberVariable::CitationNumber) => true,
             AnyVariable::Number(num) => self.get_number(*num).map_or(false, |r| r.is_numeric()),
+            AnyVariable::Ordinary(Variable::YearSuffix) => {
+                if self.style.citation.disambiguate_add_year_suffix {
+                    self.observe_dyn(OBS_YEAR_SUFFIX);
+                }
+                self.reference
+                    .ordinary
+                    .get(&Variable::YearSuffix)
+                    .map_or(false, |s| citeproc_parse::number::is_numeric(s))
+            }
             AnyVariable::Ordinary(v) => self
                 .reference
                 .ordinary
@@ -483,7 +524,12 @@ where
     fn is_multiple(&self, var: AnyVariable) -> bool {
         match var {
             AnyVariable::Number(NumberVariable::Locator) => {
+                self.observe_dyn(OBS_LOCATOR);
                 self.locator_type.is_some() && self.locator_is_multiple
+            }
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => {
+                self.observe_dyn(OBS_FRNN);
+                false
             }
             AnyVariable::Number(num) => self
                 .get_number(num)
@@ -566,15 +612,18 @@ where
         self.reference.custom(name)
     }
     fn locator_type(&self) -> Option<LocatorType> {
+        self.observe_dyn(OBS_LOCATOR);
         self.locator_type
     }
     fn get_date(&self, dvar: DateVariable) -> Option<&DateOrRange> {
         self.reference.date.get(&dvar)
     }
     fn position(&self) -> Option<Position> {
+        self.observe_dyn(OBS_POSITION);
         Some(self.position)
     }
     fn is_disambiguate(&self, current_count: u32) -> bool {
+        self.observe_dyn(OBS_DISAMB);
         // See docs on is_disambiguate
         // current_count is mutated as IR is rolled out;
         // so for

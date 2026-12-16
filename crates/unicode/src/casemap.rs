@@ -355,12 +355,23 @@ pub fn is_english_locale(locale: Option<&str>) -> bool {
     primary.eq_ignore_ascii_case("en")
 }
 
+#[inline]
+fn is_turkic(lang: &LanguageIdentifier) -> bool {
+    matches!(lang.language.as_str(), "tr" | "az")
+}
+
 /// Locale-aware uppercase conversion via ICU4X [`CaseMapper`].
 ///
 /// Handles locale-specific mappings such as Turkish `i -> İ`, `ı -> I`,
 /// Lithuanian soft-dotted `i`, and German `ß -> SS`.
 pub fn to_uppercase<'a>(s: &'a str, locale: Option<&str>) -> Cow<'a, str> {
     let lang = parse_lang_id(locale);
+    if s.is_ascii() && !is_turkic(&lang) {
+        if !s.as_bytes().iter().any(u8::is_ascii_lowercase) {
+            return Cow::Borrowed(s);
+        }
+        return Cow::Owned(s.to_ascii_uppercase());
+    }
     CASE_MAPPER.uppercase_to_string(s, &lang)
 }
 
@@ -370,6 +381,12 @@ pub fn to_uppercase<'a>(s: &'a str, locale: Option<&str>) -> Cow<'a, str> {
 /// Greek final sigma `ΟΣ -> ος`, and Lithuanian combining accents.
 pub fn to_lowercase<'a>(s: &'a str, locale: Option<&str>) -> Cow<'a, str> {
     let lang = parse_lang_id(locale);
+    if s.is_ascii() && !is_turkic(&lang) {
+        if !s.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            return Cow::Borrowed(s);
+        }
+        return Cow::Owned(s.to_ascii_lowercase());
+    }
     CASE_MAPPER.lowercase_to_string(s, &lang)
 }
 
@@ -419,7 +436,13 @@ pub fn transform_chunks(
             return chunks
                 .iter()
                 .map(|c| match c {
-                    CaseChunk::Text(s) => CASE_MAPPER.lowercase_to_string(s, &lang).into_owned(),
+                    CaseChunk::Text(s) => {
+                        if s.is_ascii() && !is_turkic(&lang) {
+                            s.to_ascii_lowercase()
+                        } else {
+                            CASE_MAPPER.lowercase_to_string(s, &lang).into_owned()
+                        }
+                    }
                     CaseChunk::Protected(s) => (*s).to_owned(),
                 })
                 .collect();
@@ -428,7 +451,13 @@ pub fn transform_chunks(
             return chunks
                 .iter()
                 .map(|c| match c {
-                    CaseChunk::Text(s) => CASE_MAPPER.uppercase_to_string(s, &lang).into_owned(),
+                    CaseChunk::Text(s) => {
+                        if s.is_ascii() && !is_turkic(&lang) {
+                            s.to_ascii_uppercase()
+                        } else {
+                            CASE_MAPPER.uppercase_to_string(s, &lang).into_owned()
+                        }
+                    }
                     CaseChunk::Protected(s) => (*s).to_owned(),
                 })
                 .collect();
@@ -610,12 +639,21 @@ pub fn transform_chunks(
             if let ChunkTokens::Text(d) = &mut tokenized[last_pos.chunk_idx] {
                 let mut words = split_words(&d.strings[last_pos.seg_idx]);
                 if let Some(last_word) = words.strings.get_mut(last_pos.word_idx) {
-                    let lower = CASE_MAPPER.lowercase_to_string(last_word, &lang);
-                    if grapheme_count(last_word) > 1
-                        && last_word.as_str() == lower.as_ref()
-                        && options.stop_words.contains(lower.as_ref())
-                    {
-                        *last_word = capitalise_word(last_word, &lang);
+                    if last_word.is_ascii() && !is_turkic(&lang) {
+                        if grapheme_count(last_word) > 1
+                            && !last_word.as_bytes().iter().any(u8::is_ascii_uppercase)
+                            && options.stop_words.contains(last_word)
+                        {
+                            capitalise_word_in_place(last_word, &lang);
+                        }
+                    } else {
+                        let lower = CASE_MAPPER.lowercase_to_string(last_word, &lang);
+                        if grapheme_count(last_word) > 1
+                            && last_word.as_str() == lower.as_ref()
+                            && options.stop_words.contains(lower.as_ref())
+                        {
+                            *last_word = capitalise_word(last_word, &lang);
+                        }
                     }
                 }
                 d.strings[last_pos.seg_idx] = words.join();
@@ -879,12 +917,18 @@ fn is_word_space(ch: char) -> bool {
 
 #[inline]
 fn grapheme_count(word: &str) -> usize {
+    if word.is_ascii() && !word.as_bytes().contains(&b'\r') {
+        return word.len();
+    }
     word.graphemes(true).count()
 }
 
 /// Returns `true` if the word is a single Greek letter (`U+0370..=U+03FF`),
 /// which `citeproc-js` leaves untouched in science titles (e.g. `β-Carotine`).
 fn is_lone_greek_letter(word: &str) -> bool {
+    if word.len() != 2 || word.is_ascii() {
+        return false;
+    }
     let mut graphemes = word.graphemes(true);
     let Some(first) = graphemes.next() else {
         return false;
@@ -900,6 +944,9 @@ fn is_lone_greek_letter(word: &str) -> bool {
 /// Unicode scalar (e.g. `iPhone`, `LaTeX`, `DNA`, `pH`), so it should be
 /// preserved in sentence case when the overall string is not all-caps.
 fn has_internal_uppercase(word: &str, lang: &LanguageIdentifier) -> bool {
+    if word.is_ascii() && !is_turkic(lang) {
+        return word.len() > 1 && word.as_bytes()[1..].iter().any(u8::is_ascii_uppercase);
+    }
     let mut chars = word.chars();
     let Some(_) = chars.next() else {
         return false;
@@ -915,6 +962,16 @@ fn has_internal_uppercase(word: &str, lang: &LanguageIdentifier) -> bool {
 /// Uppercases the first Unicode scalar of `word` (after any leading whitespace)
 /// using ICU4X locale-aware uppercase, EXCEPT for lone Greek letters.
 fn capitalise_word(word: &str, lang: &LanguageIdentifier) -> String {
+    if word.is_ascii() && !is_turkic(lang) {
+        let trimmed_start = word.trim_start();
+        if trimmed_start.is_empty() {
+            return word.to_owned();
+        }
+        let idx = word.len() - trimmed_start.len();
+        let mut out = word.to_owned();
+        out[idx..idx + 1].make_ascii_uppercase();
+        return out;
+    }
     let trimmed_start = word.trim_start();
     let leading_ws = &word[..word.len() - trimmed_start.len()];
     if trimmed_start.is_empty() || is_lone_greek_letter(trimmed_start) {
@@ -932,6 +989,19 @@ fn capitalise_word(word: &str, lang: &LanguageIdentifier) -> String {
     out.push_str(&upper);
     out.push_str(rest);
     out
+}
+
+#[inline]
+fn capitalise_word_in_place(word: &mut String, lang: &LanguageIdentifier) {
+    if word.is_ascii() && !is_turkic(lang) {
+        let trimmed_start = word.trim_start();
+        if !trimmed_start.is_empty() {
+            let idx = word.len() - trimmed_start.len();
+            word[idx..idx + 1].make_ascii_uppercase();
+        }
+        return;
+    }
+    *word = capitalise_word(word, lang);
 }
 
 fn process_segment(
@@ -955,22 +1025,40 @@ fn process_segment(
                 if word.is_empty() {
                     continue;
                 }
-                let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
-                let is_stopword = state.stop_words.contains(lower.as_ref());
-                let is_multi_char = grapheme_count(word) > 1;
-                let before_hyphen = j + 1 == words_len
-                    && following_tag == Some("-")
-                    && !(j == 0 && preceded_by_hyphen);
+                if word.is_ascii() && !is_turkic(state.lang) {
+                    // Preserve any word that already contains uppercase (e.g. iPhone,
+                    // LaTeX, DNA, pH, UK, IS).
+                    if !word.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                        let before_hyphen = j + 1 == words_len
+                            && following_tag == Some("-")
+                            && !(j == 0 && preceded_by_hyphen);
+                        let capitalize = state.is_first
+                            || state.after_punct
+                            || before_hyphen
+                            || (grapheme_count(word) > 1
+                                && !state.stop_words.contains(word.as_str()));
+                        if capitalize {
+                            capitalise_word_in_place(word, state.lang);
+                        }
+                    }
+                } else {
+                    let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
+                    let is_stopword = state.stop_words.contains(lower.as_ref());
+                    let is_multi_char = grapheme_count(word) > 1;
+                    let before_hyphen = j + 1 == words_len
+                        && following_tag == Some("-")
+                        && !(j == 0 && preceded_by_hyphen);
 
-                let capitalize = (is_multi_char && !is_stopword)
-                    || before_hyphen
-                    || state.is_first
-                    || state.after_punct;
+                    let capitalize = (is_multi_char && !is_stopword)
+                        || before_hyphen
+                        || state.is_first
+                        || state.after_punct;
 
-                // Preserve any word that already contains uppercase (e.g. iPhone,
-                // LaTeX, DNA, pH, UK, IS).
-                if capitalize && word.as_str() == lower.as_ref() {
-                    *word = capitalise_word(word, state.lang);
+                    // Preserve any word that already contains uppercase (e.g. iPhone,
+                    // LaTeX, DNA, pH, UK, IS).
+                    if capitalize && word.as_str() == lower.as_ref() {
+                        *word = capitalise_word(word, state.lang);
+                    }
                 }
 
                 state.after_punct = false;
@@ -992,7 +1080,12 @@ fn process_segment(
 
                 if state.is_first {
                     if !preserve_internal {
-                        if state.entire_is_uppercase {
+                        if word.is_ascii() && !is_turkic(state.lang) {
+                            if state.entire_is_uppercase {
+                                word.make_ascii_lowercase();
+                            }
+                            capitalise_word_in_place(word, state.lang);
+                        } else if state.entire_is_uppercase {
                             let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
                             *word = capitalise_word(&lower, state.lang);
                         } else {
@@ -1001,9 +1094,13 @@ fn process_segment(
                     }
                     state.is_first = false;
                 } else if !preserve_internal {
-                    *word = CASE_MAPPER
-                        .lowercase_to_string(word, state.lang)
-                        .into_owned();
+                    if word.is_ascii() && !is_turkic(state.lang) {
+                        word.make_ascii_lowercase();
+                    } else {
+                        *word = CASE_MAPPER
+                            .lowercase_to_string(word, state.lang)
+                            .into_owned();
+                    }
                 }
             }
         }
@@ -1013,9 +1110,15 @@ fn process_segment(
                     continue;
                 }
                 if state.is_first {
-                    let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
-                    if word.as_str() == lower.as_ref() {
-                        *word = capitalise_word(word, state.lang);
+                    if word.is_ascii() && !is_turkic(state.lang) {
+                        if !word.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                            capitalise_word_in_place(word, state.lang);
+                        }
+                    } else {
+                        let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
+                        if word.as_str() == lower.as_ref() {
+                            *word = capitalise_word(word, state.lang);
+                        }
                     }
                     state.is_first = false;
                     break;
@@ -1027,9 +1130,15 @@ fn process_segment(
                 if word.is_empty() {
                     continue;
                 }
-                let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
-                if word.as_str() == lower.as_ref() {
-                    *word = capitalise_word(word, state.lang);
+                if word.is_ascii() && !is_turkic(state.lang) {
+                    if !word.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                        capitalise_word_in_place(word, state.lang);
+                    }
+                } else {
+                    let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
+                    if word.as_str() == lower.as_ref() {
+                        *word = capitalise_word(word, state.lang);
+                    }
                 }
             }
         }
@@ -1455,5 +1564,260 @@ mod tests {
 
         // Lithuanian combining dot above preserved on lowercase I with accent
         assert_eq!(to_lowercase("Ì", Some("lt")), "i\u{0307}\u{0300}");
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_icu4x_and_turkic_exclusions() {
+        // grapheme_count parity (including CRLF fallback)
+        for sample in [
+            "",
+            "a",
+            "of",
+            "hello",
+            "a\r\nb",
+            "a\rb",
+            "\u{03b2}",
+            "\u{03b2}\u{0301}",
+            "supercalifragilisticexpialidocious",
+        ] {
+            assert_eq!(
+                grapheme_count(sample),
+                sample.graphemes(true).count(),
+                "grapheme_count mismatch for {:?}",
+                sample
+            );
+        }
+
+        // is_lone_greek_letter parity
+        for sample in [
+            "",
+            "a",
+            "ab",
+            "\u{03b2}",
+            "\u{03b1}",
+            "\u{03a9}",
+            "\u{03b2}\u{0301}",
+            "\u{03b1}\u{03b2}",
+            "\u{00e9}",
+        ] {
+            let mut graphemes = sample.graphemes(true);
+            let ref_lone_greek = match (graphemes.next(), graphemes.next()) {
+                (Some(first), None) => {
+                    let mut chars = first.chars();
+                    matches!(chars.next(), Some('\u{0370}'..='\u{03FF}')) && chars.next().is_none()
+                }
+                _ => false,
+            };
+            assert_eq!(
+                is_lone_greek_letter(sample),
+                ref_lone_greek,
+                "is_lone_greek_letter mismatch for {:?}",
+                sample
+            );
+        }
+
+        // Direct parity of ASCII fast paths vs ICU4X CaseMapper across locales and words
+        let locales = [
+            None,
+            Some("en-US"),
+            Some("de-DE"),
+            Some("lt"),
+            Some("nl"),
+            Some("el"),
+            Some("tr"),
+            Some("tr-TR"),
+            Some("az"),
+            Some("az_AZ"),
+        ];
+        let words = [
+            "",
+            "plain",
+            "PLAIN",
+            "iPhone",
+            "LaTeX",
+            "pH",
+            "istanbul",
+            "ISTANBUL",
+            "the",
+            "a",
+            "07-x",
+            "  indented",
+        ];
+        for loc in locales {
+            let lang = parse_lang_id(loc);
+            for w in words {
+                assert_eq!(
+                    to_uppercase(w, loc).as_ref(),
+                    CASE_MAPPER.uppercase_to_string(w, &lang).as_ref(),
+                    "to_uppercase mismatch for {:?} loc={:?}",
+                    w,
+                    loc
+                );
+                assert_eq!(
+                    to_lowercase(w, loc).as_ref(),
+                    CASE_MAPPER.lowercase_to_string(w, &lang).as_ref(),
+                    "to_lowercase mismatch for {:?} loc={:?}",
+                    w,
+                    loc
+                );
+
+                let ref_internal = {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        None => false,
+                        Some(_) => {
+                            let rest = chars.as_str();
+                            !rest.is_empty()
+                                && rest != CASE_MAPPER.lowercase_to_string(rest, &lang).as_ref()
+                        }
+                    }
+                };
+                assert_eq!(
+                    has_internal_uppercase(w, &lang),
+                    ref_internal,
+                    "has_internal_uppercase mismatch for {:?} loc={:?}",
+                    w,
+                    loc
+                );
+
+                let ref_cap = {
+                    let trimmed_start = w.trim_start();
+                    let leading_ws = &w[..w.len() - trimmed_start.len()];
+                    if trimmed_start.is_empty() || is_lone_greek_letter(trimmed_start) {
+                        w.to_owned()
+                    } else {
+                        let mut chars = trimmed_start.chars();
+                        let first = chars.next().unwrap();
+                        let upper = CASE_MAPPER
+                            .uppercase_to_string(&trimmed_start[..first.len_utf8()], &lang);
+                        format!("{}{}{}", leading_ws, upper, chars.as_str())
+                    }
+                };
+                assert_eq!(
+                    capitalise_word(w, &lang),
+                    ref_cap,
+                    "capitalise_word mismatch for {:?} loc={:?}",
+                    w,
+                    loc
+                );
+                let mut in_place = w.to_owned();
+                capitalise_word_in_place(&mut in_place, &lang);
+                assert_eq!(in_place, ref_cap);
+            }
+        }
+
+        // Turkic ("tr" / "az") exclusion preserves dotted/dotless I behavior
+        for turkic in ["tr", "tr-TR", "az", "az_AZ"] {
+            let title_opts = TextCaseOptions::new()
+                .with_locale(turkic)
+                .with_gate_non_english(false);
+            assert_eq!(
+                transform_str("in istanbul", TextCaseMode::Title, &title_opts),
+                "\u{0130}n \u{0130}stanbul"
+            );
+            assert_eq!(
+                transform_str("in the middle", TextCaseMode::Title, &title_opts),
+                "\u{0130}n the Middle"
+            );
+            assert_eq!(
+                transform_str("the end in", TextCaseMode::Title, &title_opts),
+                "The End \u{0130}n"
+            );
+
+            let opts = TextCaseOptions::new().with_locale(turkic);
+            assert_eq!(
+                transform_str("istanbul is nice", TextCaseMode::CapitalizeFirst, &opts),
+                "\u{0130}stanbul is nice"
+            );
+            assert_eq!(
+                transform_str("in istanbul", TextCaseMode::CapitalizeAll, &opts),
+                "\u{0130}n \u{0130}stanbul"
+            );
+            assert_eq!(
+                transform_str("istanbul is nice", TextCaseMode::Sentence, &opts),
+                "\u{0130}stanbul is nice"
+            );
+            assert_eq!(
+                transform_str("ISTANBUL IS NICE", TextCaseMode::Sentence, &opts),
+                "Istanbul \u{0131}s n\u{0131}ce"
+            );
+            assert_eq!(
+                transform_str(
+                    "Using iPhone and LaTeX for pH",
+                    TextCaseMode::Sentence,
+                    &opts
+                ),
+                "Using iPhone and LaTeX for pH"
+            );
+        }
+
+        // Non-Turkic English/German/Lithuanian/Dutch ASCII fast paths
+        for loc in ["en-US", "de-DE", "lt", "nl"] {
+            let title_opts = TextCaseOptions::new()
+                .with_locale(loc)
+                .with_gate_non_english(false);
+            assert_eq!(
+                transform_str(
+                    "using iPhone and LaTeX for DNA pH analysis",
+                    TextCaseMode::Title,
+                    &title_opts
+                ),
+                "Using iPhone and LaTeX for DNA pH Analysis"
+            );
+            assert_eq!(
+                transform_str("a song to die for", TextCaseMode::Title, &title_opts),
+                "A Song to Die For"
+            );
+            assert_eq!(
+                transform_str("foo and a", TextCaseMode::Title, &title_opts),
+                "Foo and a"
+            );
+            assert_eq!(
+                transform_str("the", TextCaseMode::Title, &title_opts),
+                "The"
+            );
+
+            let sent_opts = TextCaseOptions::new().with_locale(loc);
+            assert_eq!(
+                transform_str("THIS IS ALL UPPERCASE", TextCaseMode::Sentence, &sent_opts),
+                "This is all uppercase"
+            );
+            assert_eq!(
+                transform_str(
+                    "Using iPhone and LaTeX for pH",
+                    TextCaseMode::Sentence,
+                    &sent_opts
+                ),
+                "Using iPhone and LaTeX for pH"
+            );
+            assert_eq!(
+                transform_str("iPhone", TextCaseMode::Lowercase, &sent_opts),
+                "iphone"
+            );
+            assert_eq!(
+                transform_str("iPhone", TextCaseMode::Uppercase, &sent_opts),
+                "IPHONE"
+            );
+        }
+
+        // Long (>32 byte) stop-word handling in mid and final positions
+        let long_sw = StopWords::from_words(["supercalifragilisticexpialidociousword"]);
+        let long_opts = TextCaseOptions::new().with_stop_words(Cow::Borrowed(&long_sw));
+        assert_eq!(
+            transform_str(
+                "the supercalifragilisticexpialidociousword end",
+                TextCaseMode::Title,
+                &long_opts
+            ),
+            "The supercalifragilisticexpialidociousword End"
+        );
+        assert_eq!(
+            transform_str(
+                "the end supercalifragilisticexpialidociousword",
+                TextCaseMode::Title,
+                &long_opts
+            ),
+            "The End Supercalifragilisticexpialidociousword"
+        );
     }
 }

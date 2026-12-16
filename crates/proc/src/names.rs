@@ -937,7 +937,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     }
 
     #[inline]
-    fn et_al_enabled(&self, pos: Position) -> bool {
+    pub(crate) fn et_al_enabled(&self, pos: Position) -> bool {
         if pos == Position::First {
             self.name_el.enable_et_al()
         } else {
@@ -978,7 +978,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
     }
 
     #[inline]
-    fn ea_min(&self, pos: Position) -> usize {
+    pub(crate) fn ea_min(&self, pos: Position) -> usize {
         let first = self.name_el.et_al_min.unwrap_or(0);
         let min = if pos == Position::First {
             first as usize

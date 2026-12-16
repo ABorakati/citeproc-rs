@@ -169,7 +169,7 @@ impl BibNumber {
 pub fn bib_sort_key(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<Demoting>> {
     let style = db.style();
     let sort = style.bibliography.as_ref()?.sort.as_ref()?;
-    if sort.keys.is_empty() || sort_uses_citation_number(&style, sort) {
+    if sort.keys.is_empty() || db.style_bib_sort_uses_citation_number() {
         return None;
     }
     let refr_arc = db.reference(ref_id.clone());
@@ -209,6 +209,16 @@ pub fn style_bib_sort_uses_citation_number(db: &dyn IrDatabase) -> bool {
         Some(sort) if !sort.keys.is_empty() => sort_uses_citation_number(&style, sort),
         _ => true,
     }
+}
+
+pub fn style_cite_sort_uses_citation_number(db: &dyn IrDatabase) -> bool {
+    let style = db.style();
+    style
+        .citation
+        .sort
+        .as_ref()
+        .filter(|s| !s.keys.is_empty())
+        .map_or(false, |s| sort_uses_citation_number(&style, s))
 }
 
 pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)> {
@@ -251,7 +261,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
             .citation
             .sort
             .as_ref()
-            .filter(|s| !s.keys.is_empty() && !sort_uses_citation_number(&style, s))
+            .filter(|s| !s.keys.is_empty() && !db.style_cite_sort_uses_citation_number())
         {
             let dummy_cnum = BibNumber::Cited(0);
             for &cid in db.clusters_ordered().iter() {
@@ -366,7 +376,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
             present_cited.extend(missing);
             present_cited
         } else {
-            let uses_cnum = sort_uses_citation_number(&style, sort);
+            let uses_cnum = db.style_bib_sort_uses_citation_number();
             let mut keyed: Vec<(Atom, Option<Arc<Demoting>>)> = if !uses_cnum {
                 preordered
                     .into_iter()
