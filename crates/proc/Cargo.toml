@@ -16,24 +16,16 @@ citeproc-unicode = { path = "../unicode" }
 citeproc-parse = { path = "../parse" }
 serde = "1.0.116"
 serde_derive = "1.0.116"
-fnv = "1.0.7"
-petgraph = "0.5.1"
-cfg-if = "0.1.10"
-parking_lot = "0.11.0"
+parking_lot = "0.12"
 indexmap = { version = "1.6.2", features = ["std"] }
 citeproc-db = { path = "../db" }
 strum = "0.19.2"
 log = "0.4.11"
 bitflags = "1.2.1"
 lazy_static = "1.4.0"
-itertools = "0.9.0"
 smallvec = "1.4.2"
 # don't need lexical as it is only used to parse floats
 nom = { version = "7.1.3", default-features = false, features = ["std"] }
-unic-segment = "0.9.0"
-unic-ucd-category = "0.9.0"
-indextree = "4.3.1"
-string-interner = "0.12.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = { version = "1.4.1", optional = true }

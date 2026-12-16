@@ -25,7 +25,7 @@ use crate::ClusterProperties;
 use citeproc_io::{DateOrRange, Name, PersonName};
 use csl::variables::*;
 use csl::{CslType, LocatorType};
-use fnv::FnvHashMap;
+use csl::FnvHashMap;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------

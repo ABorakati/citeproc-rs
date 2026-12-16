@@ -4,7 +4,7 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-use fnv::FnvHashMap;
+use csl::FnvHashMap;
 use std::sync::Arc;
 
 use crate::cluster;
@@ -24,8 +24,6 @@ use citeproc_io::{Cite, Name, Reference};
 use csl::GivenNameDisambiguationRule as GNDR;
 use csl::{Atom, Bibliography, Position, SortKey};
 use smallvec::SmallVec;
-
-use indextree::NodeId;
 
 pub trait ImplementationDetails: Send + Sync {
     fn get_formatter(&self) -> Markup;
@@ -95,7 +93,7 @@ pub trait IrDatabase:
     fn has_multiple_disamb_participants(&self) -> bool;
     /// References that `citeproc-js` registers with `disambig.disambiguate` set, because a group
     /// of items sharing an ambiguity key reached `disExtraText`. See [`disamb_group_flagged`].
-    fn disamb_group_flagged(&self) -> Arc<fnv::FnvHashSet<Atom>>;
+    fn disamb_group_flagged(&self) -> Arc<csl::FnvHashSet<Atom>>;
     /// Per-reference wrapper over [`disamb_group_flagged`] so adding/editing one colliding ref
     /// does not invalidate `ir_fully_disambiguated` for unaffected references.
     fn ref_is_disamb_group_flagged(&self, ref_id: Atom) -> bool;
@@ -250,7 +248,7 @@ pub(crate) fn unique_name_configurations(
     db: &dyn IrDatabase,
 ) -> Arc<Vec<(csl::NameVariable, csl::Name)>> {
     use csl::{Element, Name as NameEl, NameVariable, Style, TextElement, TextSource};
-    use fnv::FnvHashSet;
+    use csl::FnvHashSet;
 
     fn collect(
         style: &Style,
@@ -772,9 +770,9 @@ pub(crate) fn ambiguity_key_for(
 /// JS:24523-24537) and whose `disambiguate` counter rises with every further `disExtraText`
 /// pass. Members of the group therefore also end with the group's given-name levels and with a
 /// `disambiguate` level above 1 when their list needed more passes.
-pub(crate) fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<fnv::FnvHashSet<Atom>> {
+pub(crate) fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<csl::FnvHashSet<Atom>> {
     let style = db.style();
-    let mut flagged = fnv::FnvHashSet::default();
+    let mut flagged = csl::FnvHashSet::default();
     if !db.style_has_disambiguate_cond() || style.citation.disambiguate_add_year_suffix {
         return Arc::new(flagged);
     }
@@ -812,7 +810,7 @@ pub(crate) fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<fnv::FnvHashSet<A
             (0..members.len() - 1).find(|&start| {
                 let matching = clashing(&members[start].1);
                 if matching.len() > 8 && members.len() - start > 8 {
-                    let set: fnv::FnvHashSet<&Atom> = matching.iter().collect();
+                    let set: csl::FnvHashSet<&Atom> = matching.iter().collect();
                     members[start + 1..].iter().any(|(_, other)| set.contains(other))
                 } else {
                     members[start + 1..]
@@ -2761,7 +2759,7 @@ pub fn test_preview_unicode_escape_issue_91() {
         .insert(NumberVariable::Page, NumberLike::Str("Čotar".into()));
     proc.insert_references(vec![r]);
 
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let cluster = interner.get_or_intern("cluster");
     proc.init_clusters(vec![(
         cluster,
@@ -2896,7 +2894,7 @@ fn elements_use_citation_number(style: &csl::Style, els: &[csl::Element]) -> boo
         AnyVariable, Choose, Cond, Conditions, Element, IfThen, NumberVariable, StandardVariable,
         Style, TextElement, TextSource,
     };
-    use fnv::FnvHashSet;
+    use csl::FnvHashSet;
 
     fn conds_use_cnum(conds: &Conditions) -> bool {
         conds.1.iter().any(|cs| {
@@ -3263,7 +3261,7 @@ fn build_bib_item_gen0(
 pub(crate) fn first_cite_by_ref(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, CiteId>> {
     let all_cites = db.all_cite_ids();
     let mut map =
-        FnvHashMap::with_capacity_and_hasher(all_cites.len(), fnv::FnvBuildHasher::default());
+        FnvHashMap::with_capacity_and_hasher(all_cites.len(), csl::FnvBuildHasher::default());
     for &cite_id in all_cites.iter() {
         let cite = cite_id.lookup(db);
         map.entry(cite.ref_id.clone()).or_insert(cite_id);
@@ -3313,9 +3311,9 @@ pub(crate) fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography
         .is_some();
 
     let n = sorted_refs.0.len();
-    let mut m = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
-    let mut offsets = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
-    let mut trailing = FnvHashMap::with_capacity_and_hasher(n, fnv::FnvBuildHasher::default());
+    let mut m = FnvHashMap::with_capacity_and_hasher(n, csl::FnvBuildHasher::default());
+    let mut offsets = FnvHashMap::with_capacity_and_hasher(n, csl::FnvBuildHasher::default());
+    let mut trailing = FnvHashMap::with_capacity_and_hasher(n, csl::FnvBuildHasher::default());
 
     if !has_sas {
         for key in sorted_refs.0.iter() {

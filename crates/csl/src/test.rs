@@ -595,7 +595,7 @@ fn deeply_nested_locale_is_rejected() {
 
 #[test]
 fn compiled_cond_set_and_bit_indices() {
-    use fnv::FnvHashSet;
+    use crate::FnvHashSet;
     use strum::IntoEnumIterator;
 
     // Every CslType has a unique single-bit mask.

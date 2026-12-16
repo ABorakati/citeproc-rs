@@ -1085,7 +1085,7 @@ mod phase3_choose_and_locale_tests {
         assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "JURIS-OK");
 
         // Direct CondSet check: disabled `condition_date_parts` must evaluate to false, not vacuously true
-        let mut conds = fnv::FnvHashSet::default();
+        let mut conds = csl::FnvHashSet::default();
         conds.insert(csl::Cond::HasYearOnly(csl::DateVariable::Issued));
         let cond_set = csl::CondSet::new(csl::Match::All, conds);
         assert!(!super::eval_condset(

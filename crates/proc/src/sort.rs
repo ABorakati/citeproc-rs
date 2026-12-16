@@ -3,7 +3,7 @@ use crate::prelude::*;
 use citeproc_db::{ClusterData, ClusterId, ClusterNumber};
 use citeproc_io::{ClusterMode, DateOrRange};
 use csl::{style::*, terms::*, variables::*, Atom};
-use fnv::FnvHashMap;
+use csl::FnvHashMap;
 use std::sync::Arc;
 
 use citeproc_unicode::{CollationOptions, CollationSortKey, LocaleCollator};
@@ -468,7 +468,7 @@ fn sort_uses_citation_number(style: &Style, sort: &Sort) -> bool {
     fn elements_use_citation_number<'a>(
         style: &'a Style,
         els: &'a [Element],
-        visited: &mut fnv::FnvHashSet<&'a str>,
+        visited: &mut csl::FnvHashSet<&'a str>,
     ) -> bool {
         for el in els {
             match el {
@@ -546,7 +546,7 @@ fn sort_uses_citation_number(style: &Style, sort: &Sort) -> bool {
         false
     }
 
-    let mut visited = fnv::FnvHashSet::default();
+    let mut visited = csl::FnvHashSet::default();
     sort.keys.iter().any(|k| match &k.sort_source {
         SortSource::Variable(AnyVariable::Number(NumberVariable::CitationNumber)) => true,
         SortSource::Macro(name) => {

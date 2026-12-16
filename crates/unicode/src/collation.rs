@@ -5,6 +5,7 @@
 //! Locale-aware Unicode Collation Algorithm (UCA) sorting via ICU4X 2.x, plus
 //! BCE/CE sort-year key encoding.
 
+use core::hash::{BuildHasherDefault, Hasher};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,9 +15,59 @@ use icu_collator::preferences::CollationNumericOrdering;
 use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 use icu_locale::Locale;
 
+#[derive(Default)]
+struct CollatorFxHasher(u64);
+
+impl Hasher for CollatorFxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = (self.0.rotate_left(5) ^ (bytes.len() as u64)).wrapping_mul(K);
+        let mut rest = bytes;
+        while rest.len() >= 8 {
+            let (chunk, next) = rest.split_at(8);
+            let w = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            rest = next;
+        }
+        for &b in rest {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^ (z >> 31)
+    }
+}
+
 const MAX_COLLATOR_CACHE_ENTRIES: usize = 128;
 
-type CollatorCache = HashMap<(String, CollationOptions), Arc<CollatorBorrowed<'static>>>;
+type CollatorCache = HashMap<
+    (String, CollationOptions),
+    Arc<CollatorBorrowed<'static>>,
+    BuildHasherDefault<CollatorFxHasher>,
+>;
 
 static COLLATOR_CACHE: OnceLock<Mutex<CollatorCache>> = OnceLock::new();
 
@@ -118,7 +169,7 @@ impl LocaleCollator {
     pub fn with_options(locale: &str, options: CollationOptions) -> Self {
         let parsed = parse_locale_fallback(locale);
         let cache_key = (parsed.to_string(), options);
-        let cache_lock = COLLATOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cache_lock = COLLATOR_CACHE.get_or_init(|| Mutex::new(CollatorCache::default()));
 
         {
             let guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());

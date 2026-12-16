@@ -47,19 +47,19 @@ job counts and `citeproc-js` line references in
 Measured with default features against npm `citeproc-js 2.5.0` across author-date, humanities note, alpha-label, and numeric styles (HTML and RTF outputs):
 
 - **In-process formatting & incremental editing (`N = 150` items/citations, 7 styles):**
-  - **Cold open + batch formatting:** **`17.0x` faster GeoMean** (`384.4 ms` vs `7,060.0 ms` aggregate across all 7 styles).
-  - **Warm incremental reference edit + bibliography refresh:** **`157.7x` faster GeoMean** (`21.1 ms` vs `1,825.4 ms` aggregate across all 7 styles; `4.0–5.0 ms` on author-date styles, `0.4–0.5 ms` on numeric styles).
+  - **Cold open + batch formatting:** **`17.9x` faster GeoMean** (`367.3 ms` vs `7,060.0 ms` aggregate across all 7 styles).
+  - **Warm incremental reference edit + bibliography refresh:** **`175.8x` faster GeoMean** (`19.4 ms` vs `1,825.4 ms` aggregate across all 7 styles; `3.4–4.6 ms` on author-date styles, `0.3–0.5 ms` on numeric styles).
 
 | Style (`N = 150`) | `citeproc-js` (Cold) | `citeproc-rs` (Cold) | Cold speedup | `citeproc-rs` (Warm refresh) |
 | --- | ---: | ---: | ---: | ---: |
-| `apa` (`en-US`, HTML) | 1,094.2 ms | 85.9 ms | **12.7x** | 5.0 ms |
-| `chicago-author-date` (`en-US`, HTML) | 1,209.8 ms | 100.1 ms | **12.1x** | 4.0 ms |
-| `mhra` (`en-GB`, HTML note) | 3,512.8 ms | 127.5 ms | **27.6x** | 9.2 ms |
-| `french-alpha-label` (`fr-FR`, HTML) | 310.0 ms | 17.0 ms | **18.3x** | 1.5 ms |
-| `vancouver` (`en-US`, HTML) | 352.1 ms | 21.2 ms | **16.6x** | 0.5 ms |
-| `ieee` (`en-US`, HTML) | 311.8 ms | 17.9 ms | **17.4x** | 0.5 ms |
-| `transplantation` (`en-US`, RTF) | 269.4 ms | 14.8 ms | **18.2x** | 0.4 ms |
-| **Sum / GeoMean (All 7)** | **7,060.0 ms** | **384.4 ms** | **17.0x** | **21.1 ms vs 1,825.4 ms (157.7x)** |
+| `apa` (`en-US`, HTML) | 1,094.2 ms | 83.5 ms | **13.1x** | 4.6 ms |
+| `chicago-author-date` (`en-US`, HTML) | 1,209.8 ms | 92.8 ms | **13.0x** | 3.4 ms |
+| `mhra` (`en-GB`, HTML note) | 3,512.8 ms | 124.5 ms | **28.2x** | 8.9 ms |
+| `french-alpha-label` (`fr-FR`, HTML) | 310.0 ms | 15.8 ms | **19.7x** | 1.4 ms |
+| `vancouver` (`en-US`, HTML) | 352.1 ms | 18.9 ms | **18.6x** | 0.4 ms |
+| `ieee` (`en-US`, HTML) | 311.8 ms | 17.7 ms | **17.6x** | 0.5 ms |
+| `transplantation` (`en-US`, RTF) | 269.4 ms | 14.0 ms | **19.2x** | 0.4 ms |
+| **Sum / GeoMean (All 7)** | **7,060.0 ms** | **367.3 ms** | **17.9x** | **19.4 ms vs 1,825.4 ms (175.8x)** |
 
 - **End-to-end CLI suite (72 workloads across 11 styles, `N ∈ {30, 100, 250}`):** **`8.8x` faster overall GeoMean** than `citeproc-js 2.5.0` (`10.3x` author-date, `9.9x` alpha-label, `6.9x` numeric — up to `16.1x` on `vancouver` bibliography at `N=30` and `15.8x` on `ieee` bibliography at `N=250`, and `27.8x` humanities note — up to **`49.1x`** on `mhra` citations at `N=250`, `221.4 ms` vs `10,869.1 ms`).
 

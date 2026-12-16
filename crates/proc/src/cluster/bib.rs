@@ -167,20 +167,23 @@ pub(crate) fn bib_entry_roots_owned(
     let mut layout_children: Vec<Blob> = Vec::new();
     let mut prefix_target_empty = false;
     let mut suffix_target_empty = false;
-    let child_ids: smallvec::SmallVec<[NodeId; 16]> = root.children(arena).collect();
-    let mut children = child_ids.into_iter();
+    let mut cur = arena.first_child(root);
     if sfa {
         let first = if layout_seq.first_field_empty {
             None
+        } else if let Some(c) = cur {
+            cur = arena.next_sibling(c);
+            IrTree::flatten_owned(c, arena, fmt, None)
         } else {
-            children
-                .next()
-                .and_then(|c| IrTree::flatten_owned(c, arena, fmt, None))
+            None
         };
-        let rest: MarkupBuild = children
-            .filter_map(|c| IrTree::flatten_owned(c, arena, fmt, None))
-            .flatten()
-            .collect();
+        let mut rest = MarkupBuild::new();
+        while let Some(c) = cur {
+            cur = arena.next_sibling(c);
+            if let Some(built) = IrTree::flatten_owned(c, arena, fmt, None) {
+                rest.extend(built);
+            }
+        }
         match first {
             Some(first) => {
                 let mut bib_first = fmt.with_display(first, Some(DisplayMode::LeftMargin), true);
@@ -212,7 +215,8 @@ pub(crate) fn bib_entry_roots_owned(
     } else {
         prefix_target_empty = layout_seq.layout_head_blob;
         suffix_target_empty = layout_seq.layout_tail_blob;
-        for child in children {
+        while let Some(child) = cur {
+            cur = arena.next_sibling(child);
             if let Some(built) = IrTree::flatten_owned(child, arena, fmt, None) {
                 layout_children.extend(built);
             }

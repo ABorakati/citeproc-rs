@@ -7,7 +7,8 @@
 //! Describes the `<style>` element and all its children, and parses it from an XML tree.
 
 pub use smartstring::alias::String as SmartString;
-pub use string_cache::DefaultAtom as Atom;
+pub mod atom;
+pub use atom::Atom;
 
 #[macro_use]
 extern crate strum_macros;
@@ -17,6 +18,11 @@ extern crate log;
 use std::sync::Arc;
 
 pub mod error;
+pub mod fast_hash;
+pub use fast_hash::{
+    FastBuildHasher, FastHashMap, FastHashSet, FastHasher, FnvBuildHasher, FnvHashMap, FnvHashSet,
+    FnvHasher,
+};
 
 macro_rules! append_invalid_err {
     ($res:expr, $errs:expr) => {
@@ -128,10 +134,8 @@ pub use self::xml_json::{
 };
 
 use self::attr::*;
-use fnv::FnvHashMap;
 use roxmltree::{Children, Node};
 use semver::VersionReq;
-use std::collections::HashMap;
 
 use roxmltree::Document;
 use std::str::FromStr;
@@ -1903,7 +1907,7 @@ fn check_macro_graph(
     }
     let mut names: Vec<&SmartString> = macros.keys().collect();
     names.sort();
-    let callees: HashMap<&SmartString, Vec<&SmartString>> = names
+    let callees: FnvHashMap<&SmartString, Vec<&SmartString>> = names
         .iter()
         .map(|&n| {
             let refs = macro_refs(&macros[n])
@@ -1914,7 +1918,8 @@ fn check_macro_graph(
         })
         .collect();
 
-    let mut marks: HashMap<&SmartString, Mark> = HashMap::with_capacity(names.len());
+    let mut marks: FnvHashMap<&SmartString, Mark> =
+        FnvHashMap::with_capacity_and_hasher(names.len(), Default::default());
     for &start in &names {
         if marks.contains_key(start) {
             continue;
@@ -2035,7 +2040,7 @@ impl Style {
         let bibliography = max_one_child::<Bibliography>(node, &parse_info, &mut errors);
         let intext = max_one_child::<InText>(node, &parse_info, &mut errors);
 
-        let mut macros = HashMap::default();
+        let mut macros = FnvHashMap::default();
         let mut locale_overrides = FnvHashMap::default();
 
         let locales_res = many_children::<Locale>(node, &parse_info, &mut errors);
@@ -2219,7 +2224,7 @@ impl Style {
         struct Walk<'a> {
             style: &'a Style,
             base: Name,
-            built: std::collections::HashSet<&'a SmartString>,
+            built: FnvHashSet<&'a SmartString>,
             mode: Mode,
             in_citation: bool,
         }
@@ -2304,7 +2309,7 @@ struct NamePartBuild {
     names_level: u32,
     family: Option<NamePart>,
     given: Option<NamePart>,
-    built_macros: std::collections::HashSet<SmartString>,
+    built_macros: FnvHashSet<SmartString>,
 }
 
 /// Mirror citeproc-js's build of `<names>` name-parts. `CSL.Node["name-part"]` stores the part

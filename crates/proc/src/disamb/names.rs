@@ -1,4 +1,4 @@
-use super::finite_automata::{Nfa, NfaEdge, SharedNfa};
+use super::finite_automata::{Nfa, NfaEdge, NodeIndex, SharedNfa};
 use super::ref_context::NameNfaCacheKey;
 use crate::names::{NameTokenBuilt, OneNameVar};
 use crate::prelude::*;
@@ -8,8 +8,7 @@ use csl::{
     Affixes, Atom, DemoteNonDroppingParticle, GivenNameDisambiguationRule as GNDR, Name as NameEl,
     NameForm, Names, Position, Style,
 };
-use fnv::FnvHashMap;
-use petgraph::graph::NodeIndex;
+use csl::FnvHashMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
 

@@ -617,9 +617,10 @@ impl<O: OutputFormat<Output = SmartString>> IrTree<O> {
         fmt: &O,
         override_delim: Option<&str>,
     ) -> Option<O::Build> {
-        let children: smallvec::SmallVec<[NodeId; 8]> = node.children(arena).collect();
-        let mut group = Vec::with_capacity(children.len());
-        for child in children {
+        let mut group = Vec::new();
+        let mut cur = arena.first_child(node);
+        while let Some(child) = cur {
+            cur = arena.next_sibling(child);
             if let Some(built) = Self::flatten_owned(child, arena, fmt, override_delim) {
                 group.push(built);
             }
@@ -762,9 +763,10 @@ impl IrSeq {
         let delim_opt = override_delim
             .filter(|_| should_inherit_delim)
             .or(delimiter.as_deref());
-        let children: smallvec::SmallVec<[NodeId; 8]> = node.children(arena).collect();
-        let mut xs = Vec::with_capacity(children.len());
-        for child in children {
+        let mut xs = Vec::new();
+        let mut cur = arena.first_child(node);
+        while let Some(child) = cur {
+            cur = arena.next_sibling(child);
             if let Some(built) = IrTree::flatten_owned(child, arena, fmt, delim_opt) {
                 xs.push(built);
             }

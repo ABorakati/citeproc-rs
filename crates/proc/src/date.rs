@@ -374,7 +374,7 @@ fn last_built_date(style: &csl::Style) -> Option<&BodyDate> {
     use csl::{Element, TextSource};
     struct Walk<'s> {
         style: &'s csl::Style,
-        built: fnv::FnvHashSet<&'s str>,
+        built: csl::FnvHashSet<&'s str>,
         stack: Vec<&'s str>,
         last: Option<&'s BodyDate>,
     }

@@ -12,9 +12,8 @@ use citeproc_io::output::markup::Markup;
 use csl::{
     locale::{Lang, Locale, LocaleSource, EN_US},
     style::{Name, Style, TextElement, TextSource},
-    SmartString,
+    FnvHashMap, FnvHashSet, SmartString,
 };
-use fnv::FnvHashSet;
 
 pub trait HasFetcher: Send + Sync {
     fn get_fetcher(&self) -> Arc<dyn LocaleFetcher>;
@@ -258,8 +257,8 @@ pub fn parse_locale_cached(xml: &str) -> Result<Arc<Locale>, csl::StyleError> {
         return Ok(cached_en_us_locale());
     }
 
-    static CACHE: OnceLock<Mutex<HashMap<u64, (String, Arc<Locale>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    static CACHE: OnceLock<Mutex<FnvHashMap<u64, (String, Arc<Locale>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(FnvHashMap::default()));
     let hash = fnv1a_64(xml.as_bytes());
 
     if let Ok(guard) = cache.lock() {

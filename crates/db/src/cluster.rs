@@ -4,11 +4,12 @@
 //
 // Copyright © 2020 Corporation for Digital Scholarship
 
+use csl::FnvHashMap;
 use serde_derive::Deserialize;
-use string_interner::symbol::Symbol;
+use std::sync::Arc;
 
 /// A symbol that identifies a cluster; a newtyped u32. This corresponds to an interned string
-/// identifier, but `citeproc_db` is not responsible for interning those ids.
+/// identifier, managed by [`ClusterInterner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct ClusterId(pub u32);
@@ -22,14 +23,47 @@ impl ClusterId {
     }
 }
 
-impl Symbol for ClusterId {
-    fn try_from_usize(index: usize) -> Option<Self> {
-        use core::convert::TryInto;
-        index.try_into().ok().map(Self)
+#[derive(Debug, Clone, Default)]
+pub struct ClusterInterner {
+    strings: Vec<Arc<str>>,
+    ids: FnvHashMap<Arc<str>, ClusterId>,
+}
+
+impl ClusterInterner {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn to_usize(self) -> usize {
-        self.0 as usize
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            strings: Vec::with_capacity(cap),
+            ids: FnvHashMap::with_capacity_and_hasher(cap, Default::default()),
+        }
+    }
+
+    #[inline]
+    pub fn get_or_intern(&mut self, s: impl AsRef<str>) -> ClusterId {
+        let s = s.as_ref();
+        if let Some(&id) = self.ids.get(s) {
+            return id;
+        }
+        let id = ClusterId(self.strings.len() as u32);
+        let interned: Arc<str> = Arc::from(s);
+        self.strings.push(Arc::clone(&interned));
+        self.ids.insert(interned, id);
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, s: impl AsRef<str>) -> Option<ClusterId> {
+        self.ids.get(s.as_ref()).copied()
+    }
+
+    #[inline]
+    pub fn resolve(&self, id: ClusterId) -> Option<&str> {
+        self.strings.get(id.0 as usize).map(|s| &**s)
     }
 }
 

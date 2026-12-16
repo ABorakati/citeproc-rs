@@ -9,7 +9,7 @@ use crate::disamb::SharedNfa;
 use crate::prelude::*;
 use citeproc_io::output::LocalizedQuotes;
 use csl::{Affixes, Formatting};
-use fnv::FnvHasher;
+use csl::FnvHasher;
 use std::hash::{Hash, Hasher};
 
 #[allow(dead_code)]

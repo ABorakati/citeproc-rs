@@ -671,7 +671,6 @@ fn roots_may_end_with_plain_space(blobs: &[Blob]) -> bool {
 
 /// Whether the text a `Build` ends with ends in a full stop, looking through levels.
 fn blobs_end_with_full_stop(blobs: &[Blob], top: bool) -> bool {
-    use unic_segment::Words;
     let blank = |b: &Blob| match &b.content {
         Content::Text(t) => t.trim().is_empty() && b.suffix.trim().is_empty(),
         Content::Blobs(_) => false,
@@ -693,9 +692,7 @@ fn blobs_end_with_full_stop(blobs: &[Blob], top: bool) -> bool {
     match &last.content {
         Content::Text(txt) if is_only => {
             // bugreports_CapsAfterOneWordPrefix
-            let mut words = Words::new(txt, |s| s.chars().any(|c| c.is_alphanumeric()));
-            words.next();
-            let is_single_word = words.next().is_none();
+            let is_single_word = citeproc_unicode::has_at_most_one_word(txt);
             (txt.is_empty() || txt.trim_end().ends_with('.')) && !is_single_word
         }
         Content::Text(txt) => txt.trim_end().ends_with('.'),

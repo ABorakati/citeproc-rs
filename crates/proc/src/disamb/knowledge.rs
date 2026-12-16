@@ -1,7 +1,7 @@
 use csl::Cond;
 use csl::{Context, CslType, Position};
 use csl::{AnyVariable, NumberVariable};
-use fnv::{FnvHashMap, FnvHashSet};
+use csl::{FnvHashMap, FnvHashSet};
 use generational_arena::{Arena, Index as ArenaIndex};
 
 type CondIndex = ArenaIndex;

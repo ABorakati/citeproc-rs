@@ -11,7 +11,7 @@ use citeproc_db::ClusterId;
 use citeproc_io::output::{markup::Markup, OutputFormat};
 use citeproc_io::{Cite, ClusterMode, SmartString};
 use csl::Atom;
-use fnv::FnvHashMap;
+use csl::FnvHashMap;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -204,7 +204,7 @@ pub mod string_id {
         output::{markup::Markup, OutputFormat},
         SmartString,
     };
-    use fnv::FnvHashMap;
+    use csl::FnvHashMap;
     use serde::{Deserialize, Serialize};
     use std::sync::Arc;
 

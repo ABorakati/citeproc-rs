@@ -13,7 +13,7 @@ use crate::terms::LocatorType;
 use crate::variables::*;
 use crate::version::{CslVersionReq, Features};
 use crate::{Atom, SmartString};
-use fnv::{FnvHashMap, FnvHashSet};
+use crate::{FnvHashMap, FnvHashSet};
 #[cfg(feature = "serde")]
 use serde::Serialize;
 use std::fmt;

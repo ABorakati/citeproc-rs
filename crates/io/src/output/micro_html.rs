@@ -23,11 +23,8 @@ pub enum MicroNode {
     NoDecor(Vec<MicroNode>),
 }
 
-/// Returns `true` when `fragment` can bypass `html5ever` completely with 100% identical output.
-///
-/// HTML5 fragment parsing in `<p>` context leaves text verbatim unless the input contains `<`
-/// (tag/comment), `&` (character reference), `\r` (CRLF/CR -> LF normalization), `\0`
-/// (NUL replacement/stripping), or a leading UTF-8 BOM (`\u{FEFF}`).
+/// Returns `true` when `fragment` needs no HTML tag stripping, entity decoding, or HTML5 input
+/// normalization and can pass directly through `options.plain`.
 #[inline]
 fn is_plain_html5_text(fragment: &str) -> bool {
     !fragment
@@ -138,36 +135,363 @@ impl MicroNode {
     }
 }
 
-pub trait HtmlReader<T> {
-    fn constructor(&self, tag: &Tag, children: Vec<T>) -> Vec<T>;
-    fn plain(&self, s: &str) -> Option<Vec<T>>;
-    fn filter(&self, tag: &mut Tag) {
-        if tag.name == "html" || tag.name == "body" {
-            // ignore <html> and <body> tags, but still parse their children
-            tag.ignore_self();
-        } else if tag.name == "i"
-            || tag.name == "b"
-            || tag.name == "sc"
-            || tag.name == "sup"
-            || tag.name == "sub"
-        {
-            // ok
-        } else if tag.name == "span" {
-            tag.allow_attribute("style");
-            tag.allow_attribute("class");
-        } else {
-            tag.ignore_self();
-        }
+/// HTML5 C1 control character replacement table (0x80..=0x9F).
+const HTML5_C1_TABLE: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+#[inline]
+fn html5_numeric_char(codepoint: u32) -> char {
+    if codepoint == 0 {
+        '\u{FFFD}'
+    } else if (0x80..=0x9F).contains(&codepoint) {
+        HTML5_C1_TABLE[(codepoint - 0x80) as usize]
+    } else if (0xD800..=0xDFFF).contains(&codepoint) || codepoint > 0x10_FFFF {
+        '\u{FFFD}'
+    } else {
+        char::from_u32(codepoint).unwrap_or('\u{FFFD}')
     }
 }
 
-fn is_small_caps_style(style: &str) -> bool {
-    let trimmed = style.trim().trim_end_matches(';').trim();
-    if let Some((prop, val)) = trimmed.split_once(':') {
-        prop.trim().eq_ignore_ascii_case("font-variant")
-            && val.trim().eq_ignore_ascii_case("small-caps")
-    } else {
-        false
+fn decode_named_entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00A0}",
+        "iexcl" => "\u{00A1}",
+        "cent" => "\u{00A2}",
+        "pound" => "\u{00A3}",
+        "curren" => "\u{00A4}",
+        "yen" => "\u{00A5}",
+        "brvbar" => "\u{00A6}",
+        "sect" => "\u{00A7}",
+        "uml" => "\u{00A8}",
+        "copy" => "\u{00A9}",
+        "ordf" => "\u{00AA}",
+        "laquo" => "\u{00AB}",
+        "not" => "\u{00AC}",
+        "shy" => "\u{00AD}",
+        "reg" => "\u{00AE}",
+        "macr" => "\u{00AF}",
+        "deg" => "\u{00B0}",
+        "plusmn" => "\u{00B1}",
+        "sup2" => "\u{00B2}",
+        "sup3" => "\u{00B3}",
+        "acute" => "\u{00B4}",
+        "micro" => "\u{00B5}",
+        "para" => "\u{00B6}",
+        "middot" => "\u{00B7}",
+        "cedil" => "\u{00B8}",
+        "sup1" => "\u{00B9}",
+        "ordm" => "\u{00BA}",
+        "raquo" => "\u{00BB}",
+        "frac14" => "\u{00BC}",
+        "frac12" => "\u{00BD}",
+        "frac34" => "\u{00BE}",
+        "iquest" => "\u{00BF}",
+        "Agrave" => "\u{00C0}",
+        "Aacute" => "\u{00C1}",
+        "Acirc" => "\u{00C2}",
+        "Atilde" => "\u{00C3}",
+        "Auml" => "\u{00C4}",
+        "Aring" => "\u{00C5}",
+        "AElig" => "\u{00C6}",
+        "Ccedil" => "\u{00C7}",
+        "Egrave" => "\u{00C8}",
+        "Eacute" => "\u{00C9}",
+        "Ecirc" => "\u{00CA}",
+        "Euml" => "\u{00CB}",
+        "Igrave" => "\u{00CC}",
+        "Iacute" => "\u{00CD}",
+        "Icirc" => "\u{00CE}",
+        "Iuml" => "\u{00CF}",
+        "ETH" => "\u{00D0}",
+        "Ntilde" => "\u{00D1}",
+        "Ograve" => "\u{00D2}",
+        "Oacute" => "\u{00D3}",
+        "Ocirc" => "\u{00D4}",
+        "Otilde" => "\u{00D5}",
+        "Ouml" => "\u{00D6}",
+        "times" => "\u{00D7}",
+        "Oslash" => "\u{00D8}",
+        "Ugrave" => "\u{00D9}",
+        "Uacute" => "\u{00DA}",
+        "Ucirc" => "\u{00DB}",
+        "Uuml" => "\u{00DC}",
+        "Yacute" => "\u{00DD}",
+        "THORN" => "\u{00DE}",
+        "szlig" => "\u{00DF}",
+        "agrave" => "\u{00E0}",
+        "aacute" => "\u{00E1}",
+        "acirc" => "\u{00E2}",
+        "atilde" => "\u{00E3}",
+        "auml" => "\u{00E4}",
+        "aring" => "\u{00E5}",
+        "aelig" => "\u{00E6}",
+        "ccedil" => "\u{00E7}",
+        "egrave" => "\u{00E8}",
+        "eacute" => "\u{00E9}",
+        "ecirc" => "\u{00EA}",
+        "euml" => "\u{00EB}",
+        "igrave" => "\u{00EC}",
+        "iacute" => "\u{00ED}",
+        "icirc" => "\u{00EE}",
+        "iuml" => "\u{00EF}",
+        "eth" => "\u{00F0}",
+        "ntilde" => "\u{00F1}",
+        "ograve" => "\u{00F2}",
+        "oacute" => "\u{00F3}",
+        "ocirc" => "\u{00F4}",
+        "otilde" => "\u{00F5}",
+        "ouml" => "\u{00F6}",
+        "divide" => "\u{00F7}",
+        "oslash" => "\u{00F8}",
+        "ugrave" => "\u{00F9}",
+        "uacute" => "\u{00FA}",
+        "ucirc" => "\u{00FB}",
+        "uuml" => "\u{00FC}",
+        "yacute" => "\u{00FD}",
+        "thorn" => "\u{00FE}",
+        "yuml" => "\u{00FF}",
+        "OElig" => "\u{0152}",
+        "oelig" => "\u{0153}",
+        "Scaron" => "\u{0160}",
+        "scaron" => "\u{0161}",
+        "Yuml" => "\u{0178}",
+        "fnof" => "\u{0192}",
+        "circ" => "\u{02C6}",
+        "tilde" => "\u{02DC}",
+        "Alpha" => "\u{0391}",
+        "Beta" => "\u{0392}",
+        "Gamma" => "\u{0393}",
+        "Delta" => "\u{0394}",
+        "Epsilon" => "\u{0395}",
+        "Zeta" => "\u{0396}",
+        "Eta" => "\u{0397}",
+        "Theta" => "\u{0398}",
+        "Iota" => "\u{0399}",
+        "Kappa" => "\u{039A}",
+        "Lambda" => "\u{039B}",
+        "Mu" => "\u{039C}",
+        "Nu" => "\u{039D}",
+        "Xi" => "\u{039E}",
+        "Omicron" => "\u{039F}",
+        "Pi" => "\u{03A0}",
+        "Rho" => "\u{03A1}",
+        "Sigma" => "\u{03A3}",
+        "Tau" => "\u{03A4}",
+        "Upsilon" => "\u{03A5}",
+        "Phi" => "\u{03A6}",
+        "Chi" => "\u{03A7}",
+        "Psi" => "\u{03A8}",
+        "Omega" => "\u{03A9}",
+        "alpha" => "\u{03B1}",
+        "beta" => "\u{03B2}",
+        "gamma" => "\u{03B3}",
+        "delta" => "\u{03B4}",
+        "epsilon" => "\u{03B5}",
+        "zeta" => "\u{03B6}",
+        "eta" => "\u{03B7}",
+        "theta" => "\u{03B8}",
+        "iota" => "\u{03B9}",
+        "kappa" => "\u{03BA}",
+        "lambda" => "\u{03BB}",
+        "mu" => "\u{03BC}",
+        "nu" => "\u{03BD}",
+        "xi" => "\u{03BE}",
+        "omicron" => "\u{03BF}",
+        "pi" => "\u{03C0}",
+        "rho" => "\u{03C1}",
+        "sigmaf" => "\u{03C2}",
+        "sigma" => "\u{03C3}",
+        "tau" => "\u{03C4}",
+        "upsilon" => "\u{03C5}",
+        "phi" => "\u{03C6}",
+        "chi" => "\u{03C7}",
+        "psi" => "\u{03C8}",
+        "omega" => "\u{03C9}",
+        "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}",
+        "thinsp" => "\u{2009}",
+        "zwnj" => "\u{200C}",
+        "zwj" => "\u{200D}",
+        "lrm" => "\u{200E}",
+        "rlm" => "\u{200F}",
+        "ndash" => "\u{2013}",
+        "mdash" => "\u{2014}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "sbquo" => "\u{201A}",
+        "ldquo" => "\u{201C}",
+        "rdquo" => "\u{201D}",
+        "bdquo" => "\u{201E}",
+        "dagger" => "\u{2020}",
+        "Dagger" => "\u{2021}",
+        "bull" => "\u{2022}",
+        "hellip" => "\u{2026}",
+        "permil" => "\u{2030}",
+        "prime" => "\u{2032}",
+        "Prime" => "\u{2033}",
+        "lsaquo" => "\u{2039}",
+        "rsaquo" => "\u{203A}",
+        "oline" => "\u{203E}",
+        "frasl" => "\u{2044}",
+        "euro" => "\u{20AC}",
+        "trade" => "\u{2122}",
+        "larr" => "\u{2190}",
+        "uarr" => "\u{2191}",
+        "rarr" => "\u{2192}",
+        "darr" => "\u{2193}",
+        "harr" => "\u{2194}",
+        "part" => "\u{2202}",
+        "empty" => "\u{2205}",
+        "nabla" => "\u{2207}",
+        "isin" => "\u{2208}",
+        "notin" => "\u{2209}",
+        "ni" => "\u{220B}",
+        "prod" => "\u{220F}",
+        "sum" => "\u{2211}",
+        "minus" => "\u{2212}",
+        "radic" => "\u{221A}",
+        "prop" => "\u{221D}",
+        "infin" => "\u{221E}",
+        "ang" => "\u{2220}",
+        "and" => "\u{2227}",
+        "or" => "\u{2228}",
+        "cap" => "\u{2229}",
+        "cup" => "\u{222A}",
+        "int" => "\u{222B}",
+        "there4" => "\u{2234}",
+        "sim" => "\u{223C}",
+        "cong" => "\u{2245}",
+        "asymp" => "\u{2248}",
+        "ne" => "\u{2260}",
+        "equiv" => "\u{2261}",
+        "le" => "\u{2264}",
+        "ge" => "\u{2265}",
+        "sub" => "\u{2282}",
+        "sup" => "\u{2283}",
+        "nsub" => "\u{2284}",
+        "sube" => "\u{2286}",
+        "supe" => "\u{2287}",
+        "oplus" => "\u{2295}",
+        "otimes" => "\u{2297}",
+        "perp" => "\u{22A5}",
+        "sdot" => "\u{22C5}",
+        "lceil" => "\u{2308}",
+        "rceil" => "\u{2309}",
+        "lfloor" => "\u{230A}",
+        "rfloor" => "\u{230B}",
+        "lang" => "\u{2329}",
+        "rang" => "\u{232A}",
+        "loz" => "\u{25CA}",
+        "spades" => "\u{2660}",
+        "clubs" => "\u{2663}",
+        "hearts" => "\u{2665}",
+        "diams" => "\u{2666}",
+        _ => return None,
+    })
+}
+
+fn try_decode_entity(bytes: &[u8], start: usize) -> Option<(usize, char, Option<&'static str>)> {
+    // `bytes[start] == b'&'`
+    let rest = &bytes[start + 1..];
+    if rest.starts_with(b"#") {
+        let (is_hex, dig_start) = match rest.get(1) {
+            Some(b'x' | b'X') => (true, 2),
+            _ => (false, 1),
+        };
+        let mut idx = dig_start;
+        let mut val: u32 = 0;
+        let mut any_digit = false;
+        while idx < rest.len() {
+            let b = rest[idx];
+            let digit = if is_hex {
+                match b {
+                    b'0'..=b'9' => Some((b - b'0') as u32),
+                    b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+                    b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+                    _ => None,
+                }
+            } else {
+                match b {
+                    b'0'..=b'9' => Some((b - b'0') as u32),
+                    _ => None,
+                }
+            };
+            let Some(d) = digit else { break };
+            any_digit = true;
+            let base = if is_hex { 16 } else { 10 };
+            if val <= 0x10_FFFF {
+                val = val.saturating_mul(base).saturating_add(d);
+            }
+            idx += 1;
+        }
+        if !any_digit {
+            return None;
+        }
+        if rest.get(idx) == Some(&b';') {
+            idx += 1;
+        }
+        return Some((start + 1 + idx, html5_numeric_char(val), None));
+    }
+
+    if !rest.first().map_or(false, u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let max_len = rest.len().min(32);
+    let mut name_end = 0;
+    while name_end < max_len && rest[name_end].is_ascii_alphanumeric() {
+        name_end += 1;
+    }
+    if rest.get(name_end) == Some(&b';') {
+        if let Ok(name) = core::str::from_utf8(&rest[..name_end]) {
+            if let Some(rep) = decode_named_entity(name) {
+                return Some((start + 1 + name_end + 1, '\0', Some(rep)));
+            }
+        }
+    } else if !rest.get(name_end).map_or(false, |&b| b == b'=') {
+        if let Ok(name) = core::str::from_utf8(&rest[..name_end]) {
+            if matches!(name, "amp" | "lt" | "gt" | "quot" | "copy" | "reg") {
+                if let Some(rep) = decode_named_entity(name) {
+                    return Some((start + 1 + name_end, '\0', Some(rep)));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn skip_tag_end(bytes: &[u8], mut pos: usize) -> usize {
+    let mut quote: u8 = 0;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        pos += 1;
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+        } else if b == b'>' {
+            break;
+        }
+    }
+    pos
+}
+
+#[inline]
+fn flush_text_run(buf: &mut String, out: &mut String, options: &IngestOptions) {
+    if !buf.is_empty() {
+        out.push_str(&options.plain(buf));
+        buf.clear();
     }
 }
 
@@ -178,45 +502,123 @@ pub fn micro_html_to_string(fragment: &str, options: &IngestOptions) -> String {
         }
         return options.plain(fragment).into_owned();
     }
-    let mut parser = TagParser::new(&fragment);
-    let reader = PlainHtmlReader {
-        options: options.clone(),
-    };
-    let result: Vec<String> = parser.walk(&reader);
-    let mut res: Option<String> = None;
-    for r in result {
-        res = match res {
-            Some(ref mut acc) => {
-                acc.push_str(&r);
-                continue;
+
+    let s = fragment.strip_prefix('\u{FEFF}').unwrap_or(fragment);
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut buf = String::new();
+    let mut i = 0;
+    let mut run_start = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                if run_start < i {
+                    buf.push_str(&s[run_start..i]);
+                }
+                let rest = &bytes[i..];
+                if rest.starts_with(b"<!--") {
+                    flush_text_run(&mut buf, &mut out, options);
+                    if rest.starts_with(b"<!-->") {
+                        i += 5;
+                    } else if rest.starts_with(b"<!--->") {
+                        i += 6;
+                    } else if let Some(rel_end) = rest[4..].windows(3).position(|w| w == b"-->") {
+                        i += 4 + rel_end + 3;
+                    } else {
+                        i = bytes.len();
+                    }
+                    run_start = i;
+                } else if rest.starts_with(b"<![CDATA[") {
+                    flush_text_run(&mut buf, &mut out, options);
+                    if let Some(rel_end) = rest[9..].windows(3).position(|w| w == b"]]>") {
+                        i += 9 + rel_end + 3;
+                    } else {
+                        i = bytes.len();
+                    }
+                    run_start = i;
+                } else if rest.starts_with(b"<!") || rest.starts_with(b"<?") {
+                    flush_text_run(&mut buf, &mut out, options);
+                    if let Some(rel_end) = rest[2..].iter().position(|&b| b == b'>') {
+                        i += 2 + rel_end + 1;
+                    } else {
+                        i = bytes.len();
+                    }
+                    run_start = i;
+                } else if rest.starts_with(b"</") {
+                    flush_text_run(&mut buf, &mut out, options);
+                    if let Some(&b) = rest.get(2) {
+                        if b.is_ascii_alphabetic() {
+                            i = skip_tag_end(bytes, i + 3);
+                        } else if b == b'>' {
+                            i += 3;
+                        } else if let Some(rel_end) = rest[2..].iter().position(|&ch| ch == b'>') {
+                            i += 2 + rel_end + 1;
+                        } else {
+                            i = bytes.len();
+                        }
+                    } else {
+                        buf.push_str("</");
+                        i = bytes.len();
+                    }
+                    run_start = i;
+                } else if rest.get(1).map_or(false, u8::is_ascii_alphabetic) {
+                    flush_text_run(&mut buf, &mut out, options);
+                    i = skip_tag_end(bytes, i + 2);
+                    run_start = i;
+                } else {
+                    buf.push('<');
+                    i += 1;
+                    run_start = i;
+                }
             }
-            None => Some(r),
+            b'&' => {
+                if run_start < i {
+                    buf.push_str(&s[run_start..i]);
+                }
+                if let Some((next_i, ch, rep)) = try_decode_entity(bytes, i) {
+                    match rep {
+                        Some(r) => buf.push_str(r),
+                        None => buf.push(ch),
+                    }
+                    i = next_i;
+                } else {
+                    buf.push('&');
+                    i += 1;
+                }
+                run_start = i;
+            }
+            b'\r' => {
+                if run_start < i {
+                    buf.push_str(&s[run_start..i]);
+                }
+                buf.push('\n');
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                run_start = i;
+            }
+            b'\0' => {
+                if run_start < i {
+                    buf.push_str(&s[run_start..i]);
+                }
+                buf.push('\u{FFFD}');
+                i += 1;
+                run_start = i;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
-    res.unwrap_or_default()
-}
 
-struct PlainHtmlReader {
-    options: IngestOptions,
-}
-
-impl HtmlReader<String> for PlainHtmlReader {
-    fn constructor(&self, tag: &Tag, children: Vec<String>) -> Vec<String> {
-        match tag.name {
-            "i" | "b" | "sc" | "sup" | "sub" => children,
-            "span" => match tag.attrs {
-                [("style", style)] if is_small_caps_style(style) => children,
-                [("class", "nocase")] | [("class", "nodecor")] => children,
-                _ => children,
-            },
-            _ => return vec![],
-        }
+    if run_start < bytes.len() {
+        buf.push_str(&s[run_start..]);
     }
-
-    fn plain(&self, s: &str) -> Option<Vec<String>> {
-        let plain = self.options.plain(s);
-        Some(vec![plain.as_ref().into()])
-    }
+    flush_text_run(&mut buf, &mut out, options);
+    out
 }
 
 #[cfg(test)]
@@ -227,189 +629,39 @@ mod plain_text_tests {
     fn micro_html_to_string_drops_tags() {
         let options = IngestOptions::default();
         assert_eq!(
-            micro_html_to_string(r#"<i>Italic</i> and <span class="nocase">DNA</span> <sc>Sc</sc>"#, &options),
+            micro_html_to_string(
+                r#"<i>Italic</i> and <span class="nocase">DNA</span> <sc>Sc</sc>"#,
+                &options
+            ),
             "Italic and DNA Sc"
         );
         assert_eq!(micro_html_to_string("Plain 'text'", &options), "Plain 'text'");
-        assert_eq!(micro_html_to_string("Smith &amp; Jones", &options), "Smith & Jones");
+        assert_eq!(
+            micro_html_to_string("Smith &amp; Jones", &options),
+            "Smith & Jones"
+        );
     }
-}
 
-// The following is based on the MIT-licensed html_sanitizer crate,
-// and adjusted to work on *inline* HTML, not entire documents.
-//
-// https://github.com/Trangar/html_sanitizer/blob/master/src/lib.rs
-
-use html5ever::driver::ParseOpts;
-use html5ever::interface::QualName;
-use html5ever::tendril::TendrilSink;
-use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::{local_name, parse_fragment, Namespace};
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
-
-struct TagParser {
-    dom: RcDom,
-}
-
-use stringreader::StringReader;
-
-impl<'input> TagParser {
-    fn new(input: &'input str) -> Self {
-        let opts = ParseOpts {
-            tree_builder: TreeBuilderOpts {
-                drop_doctype: true,
-                scripting_enabled: false,
-                ..Default::default()
-            },
+    #[test]
+    fn micro_html_to_string_handles_entities_comments_attrs_and_stray_lt() {
+        let options = IngestOptions::default();
+        assert_eq!(
+            micro_html_to_string(r#"<a href="a>b">x &ndash; y</a> <!-- hidden -->"#, &options),
+            "x \u{2013} y "
+        );
+        assert_eq!(
+            micro_html_to_string("a < b &amp;&lt;&gt;&quot;&#60;&#x3E;&#x2019;", &options),
+            "a < b &<>\"<>’"
+        );
+        assert_eq!(
+            micro_html_to_string("\u{FEFF}a\r\nb\rc\0d", &options),
+            "a\nb\nc\u{FFFD}d"
+        );
+        let strip = IngestOptions {
+            strip_periods: true,
             ..Default::default()
         };
-        let html_p = QualName::new(
-            None,
-            Namespace::from("http://www.w3.org/1999/xhtml"),
-            local_name!("p"),
-        );
-        let mut reader = StringReader::new(input);
-        let dom = parse_fragment(RcDom::default(), opts, html_p, vec![])
-            .from_utf8()
-            .read_from(&mut reader)
-            .unwrap();
-        // println!("Errors: {:?}", dom.errors);
-
-        TagParser { dom }
-    }
-
-    fn internal_walk_micro<T, R>(handle: &Handle, callbacks: &R) -> Vec<T>
-    where
-        R: HtmlReader<T>,
-    {
-        let mut output = Vec::new();
-
-        if let NodeData::Element { name, attrs, .. } = &handle.data {
-            let name = &name.local;
-            let attrs = attrs.borrow();
-            let mut attributes = Vec::<(&str, &str)>::new();
-            for attr in attrs.iter() {
-                attributes.push((&attr.name.local, &attr.value));
-            }
-            let mut tag = Tag::from_name_and_attrs(name, &attributes);
-            callbacks.filter(&mut tag);
-
-            if tag.ignore_self && tag.ignore_contents {
-                return output;
-            }
-            // if let Some(rewrite) = tag.rewrite {
-            //     return rewrite;
-            // }
-
-            let attrs: Vec<(&str, &str)> = tag
-                .attrs
-                .iter()
-                .filter(|a| tag.allowed_attributes.iter().any(|b| b == &a.0))
-                .cloned()
-                .collect();
-
-            if !tag.ignore_self && !tag.ignore_contents {
-                let proposed = Tag::from_name_and_attrs(tag.name, &attrs);
-                let mut children = Vec::new();
-                for child in handle.children.borrow().iter() {
-                    children.extend(TagParser::internal_walk_micro(child, callbacks));
-                }
-                output.extend(callbacks.constructor(&proposed, children));
-            } else if tag.ignore_self {
-                for child in handle.children.borrow().iter() {
-                    output.extend(TagParser::internal_walk_micro(child, callbacks));
-                }
-            } else if tag.ignore_contents {
-                let proposed = Tag::from_name_and_attrs(tag.name, &attrs);
-                output.extend(callbacks.constructor(&proposed, vec![]));
-            }
-        } else {
-            match &handle.data {
-                NodeData::Document => {}
-                NodeData::Doctype { .. } => {}
-                NodeData::Text { contents } => {
-                    let cont = &contents.borrow();
-                    if let Some(s) = callbacks.plain(cont) {
-                        output.extend(s.into_iter())
-                    }
-                }
-                NodeData::Comment { .. } => {}
-                NodeData::Element { .. } => unreachable!(),
-                NodeData::ProcessingInstruction { .. } => debug!(
-                    // "Unknown enum tag: NodeData::ProcessingInstruction {{ {:?} {:?} }}",
-                    // target, contents
-                    "Unknown enum tag: NodeData::ProcessingInstruction",
-                ),
-            }
-            for child in handle.children.borrow().iter() {
-                output.extend(TagParser::internal_walk_micro(child, callbacks));
-            }
-        }
-        output
-    }
-
-    /// Recursively walk through all the HTML nodes, calling `callback` for each tag.
-    fn walk<T, R>(&mut self, callbacks: &R) -> Vec<T>
-    where
-        R: HtmlReader<T>,
-    {
-        TagParser::internal_walk_micro(&self.dom.document, callbacks)
-    }
-}
-
-/// Represents a single HTML node. You can read the `name` and `attrs` properties to figure out what tag you're sanitizing.
-///
-/// By default all html nodes will be printed, but attributes will be stripped from a tag unless they are added with `allow_attribute` and `allow_attributes`.
-pub struct Tag<'a> {
-    /// The name of the HTML tag, e.g. 'div', 'img', etc.
-    pub name: &'a str,
-
-    /// The attributes of the HTML tag, e.g. ('style', 'width: 100%').
-    pub attrs: &'a [(&'a str, &'a str)],
-
-    allowed_attributes: Vec<&'static str>,
-    ignore_self: bool,
-    ignore_contents: bool,
-}
-
-impl<'a> Tag<'a> {
-    fn from_name_and_attrs(name: &'a str, attrs: &'a [(&'a str, &'a str)]) -> Tag<'a> {
-        Tag {
-            name,
-            attrs,
-            // rewrite: None,
-            allowed_attributes: Vec::new(),
-            ignore_self: false,
-            ignore_contents: false,
-        }
-    }
-
-    /// Allow the given attribute. This attribute does not have to exist in the `attrs` tag.
-    ///
-    /// When this HTML node gets printed, this attribute will also get printed.
-    pub fn allow_attribute(&mut self, attr: &'static str) {
-        self.allowed_attributes.push(attr);
-    }
-
-    /// Allow the given attributes. These attributes do not have to exist in the `attrs` tag.
-    ///
-    /// When this HTML node gets printed, these attributes will also get printed.
-    pub fn allow_attributes(&mut self, attrs: &[&'static str]) {
-        self.allowed_attributes.reserve(attrs.len());
-        for attr in attrs {
-            self.allowed_attributes.push(attr);
-        }
-    }
-
-    /// Ignore this tag. This means that the HTML Node will not be printed in the output. In addition, all the child nodes and text content will also not be printed.
-    pub fn ignore_self_and_contents(&mut self) {
-        self.ignore_self = true;
-        self.ignore_contents = true;
-    }
-
-    /// Ignore this tag. This means that the HTML Node will not be printed in the output. All child nodes and text content will be printed.
-    pub fn ignore_self(&mut self) {
-        self.ignore_self = true;
+        assert_eq!(micro_html_to_string("<i>Dr.</i> Smith", &strip), "Dr Smith");
     }
 }
 

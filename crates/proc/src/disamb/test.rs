@@ -118,7 +118,7 @@ fn test() {
 
     db.insert_references(vec![refr, refr2]);
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let id = interner.get_or_intern("1");
     db.init_clusters(vec![(
         id,
@@ -214,7 +214,7 @@ fn test_frnn_intext_subsequent_disambiguates() {
     db.insert_references(vec![r1, r2]);
 
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     let c2 = interner.get_or_intern("c2");
     db.init_clusters(vec![
@@ -277,7 +277,7 @@ fn test_unique_name_configurations_dedupes_macro_dag() {
     );
     db.insert_references(vec![r1, r2]);
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     db.init_clusters(vec![(
         c1,
@@ -326,7 +326,7 @@ fn test_chicago_and_large_styles_bounded_fast() {
             "style {} took too long in debug: {:?} (dfa_nodes={})",
             path,
             elapsed,
-            dfa.graph.node_count()
+            dfa.node_count()
         );
     }
 }
@@ -407,7 +407,7 @@ fn test_chicago_no_over_disambiguation_across_name_configs_and_secondary_authors
     ]);
 
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     let c2 = interner.get_or_intern("c2");
     let c3 = interner.get_or_intern("c3");
@@ -475,7 +475,7 @@ fn test_apa_no_initials_disambiguates_givenname_without_year_suffix() {
 
     db.insert_references(vec![mk_ref("r1", "Omar"), mk_ref("r2", "Sara")]);
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     db.init_clusters(vec![(
         c1,
@@ -533,7 +533,7 @@ fn test_name_element_formatting_does_not_break_year_suffix_dfa() {
 
     db.insert_references(vec![mk_ref("r1", "A"), mk_ref("r2", "B")]);
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     db.init_clusters(vec![(
         c1,
@@ -611,7 +611,7 @@ fn test_subsequent_author_substitute_substituted_names_and_anonymous() {
 
     db.insert_references(vec![r_ed, r_au, r_ed2, r_anon1, r_anon2]);
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     db.init_clusters(vec![(
         c1,
@@ -723,7 +723,7 @@ fn test_formatted_macro_with_choose_preserves_year_suffix_and_givenname_disamb()
     ]);
 
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     let c2 = interner.get_or_intern("c2");
     db.init_clusters(vec![
@@ -795,7 +795,7 @@ fn test_empty_delimiter_group_preserves_year_suffix_dfa() {
 
     db.insert_references(vec![mk_ref("r1", "A"), mk_ref("r2", "B")]);
     use citeproc_db::ClusterId;
-    let mut interner = string_interner::StringInterner::<ClusterId>::new();
+    let mut interner = citeproc_db::ClusterInterner::new();
     let c1 = interner.get_or_intern("c1");
     db.init_clusters(vec![(
         c1,

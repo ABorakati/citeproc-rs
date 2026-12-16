@@ -10,7 +10,7 @@ use crate::terms::*;
 use crate::variables::NumberVariable;
 use crate::{attr::*, Atom, CslError, Severity};
 use crate::{AttrChecker, FromNode, FromNodeResult, ParseInfo, SmartString};
-use fnv::FnvHashMap;
+use crate::FnvHashMap;
 use roxmltree::{Document, Node};
 use std::str::FromStr;
 
@@ -483,7 +483,7 @@ impl Locale {
         }
         if is_different_language {
             if !with.simple_terms.is_empty() {
-                use fnv::FnvHashSet;
+                use crate::FnvHashSet;
                 #[derive(Eq, PartialEq, Hash)]
                 enum SimpleBase {
                     Misc(MiscTerm),
@@ -501,7 +501,7 @@ impl Locale {
                 self.simple_terms.retain(|k, _| !defined.contains(&base_of(k)));
             }
             if !with.gendered_terms.is_empty() {
-                use fnv::FnvHashSet;
+                use crate::FnvHashSet;
                 #[derive(Eq, PartialEq, Hash)]
                 enum GenderedBase {
                     Number(NumberVariable),
@@ -519,12 +519,12 @@ impl Locale {
                 self.gendered_terms.retain(|k, _| !defined.contains(&base_of(k)));
             }
             if !with.role_terms.is_empty() {
-                use fnv::FnvHashSet;
+                use crate::FnvHashSet;
                 let defined: FnvHashSet<_> = with.role_terms.keys().map(|k| k.0).collect();
                 self.role_terms.retain(|k, _| !defined.contains(&k.0));
             }
             if !with.custom_terms.is_empty() {
-                use fnv::FnvHashSet;
+                use crate::FnvHashSet;
                 let defined: FnvHashSet<_> =
                     with.custom_terms.keys().map(|(name, _)| name.clone()).collect();
                 self.custom_terms

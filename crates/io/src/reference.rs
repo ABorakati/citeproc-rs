@@ -4,11 +4,8 @@
 //
 // Copyright © 2018 Corporation for Digital Scholarship
 
-// it's a tiny crate + type alias to use a faster algorithm (FNV, obviously) on short keys than
-// std::collections::HashMap does
-extern crate fnv;
-
-use fnv::FnvHashMap;
+// fast non-cryptographic hasher from csl
+use csl::FnvHashMap;
 
 use super::date::DateOrRange;
 use super::names::Name;

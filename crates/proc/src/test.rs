@@ -5,7 +5,7 @@ use citeproc_db::{
 use citeproc_io::{output::markup::Markup, Cite, Reference};
 
 use csl::Style;
-use fnv::FnvHashSet;
+use csl::FnvHashSet;
 use std::sync::Arc;
 
 #[allow(dead_code)]

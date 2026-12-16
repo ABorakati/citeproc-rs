@@ -11,7 +11,7 @@ extern crate log;
 extern crate citeproc_db;
 
 use citeproc_io::output::OutputFormat;
-use std::collections::HashSet;
+use csl::FnvHashSet as HashSet;
 
 macro_rules! smart_format {
     ($lit:literal, $($expr:expr),*) => {
@@ -66,7 +66,7 @@ pub(crate) mod prelude {
         }
     }
     pub use crate::ir::IrSum;
-    pub type IrArena<O = Markup> = indextree::Arena<IrSum<O>>;
+    pub type IrArena<O = Markup> = crate::tree::Arena<IrSum<O>>;
     pub use crate::cite_context::RenderContext;
     pub use crate::db::{ImplementationDetails, IrDatabase};
     pub use crate::renderer::GenericContext;
@@ -79,7 +79,7 @@ pub(crate) mod prelude {
     pub use citeproc_io::IngestOptions;
     pub use citeproc_io::SmartString;
     pub use csl::CiteOrBib;
-    pub use indextree::{Node, NodeId};
+    pub use crate::tree::{Node, NodeId};
 
     pub use csl::{Affixes, DisplayMode, Element, Formatting, TextCase};
 
@@ -242,7 +242,7 @@ impl NamesInheritance {
     }
 }
 
-use fnv::FnvHashSet;
+use csl::FnvHashSet;
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) struct VarBitSet([u64; 4]);

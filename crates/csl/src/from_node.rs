@@ -7,7 +7,7 @@
 use crate::error::{ChildGetterError, ChildGetterResult, CslError, InvalidCsl};
 use crate::version::Features;
 use crate::SmartString;
-use fnv::FnvHashSet;
+use crate::FnvHashSet;
 use roxmltree::{Attribute, Node};
 
 #[allow(dead_code)]

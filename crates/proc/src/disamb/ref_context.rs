@@ -11,7 +11,7 @@ use crate::disamb::names::RefNameIR;
 use crate::disamb::{FreeCond, RefFreeVars, SharedNfa};
 use crate::ref_ir::RefIR;
 use crate::GroupVars;
-use fnv::{FnvHashMap, FnvHashSet};
+use csl::{FnvHashMap, FnvHashSet};
 use smallvec::SmallVec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

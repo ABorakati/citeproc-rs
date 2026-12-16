@@ -238,9 +238,9 @@ pub fn ref_sequence<'c>(
     }
 }
 
-use fnv::FnvHashSet;
+use csl::{FnvBuildHasher, FnvHashSet};
 pub fn fnv_set_with_cap<T: std::hash::Hash + std::cmp::Eq>(cap: usize) -> FnvHashSet<T> {
-    FnvHashSet::with_capacity_and_hasher(cap, fnv::FnvBuildHasher::default())
+    FnvHashSet::with_capacity_and_hasher(cap, FnvBuildHasher::default())
 }
 
 use csl::{StandardVariable, TextCase, TextElement, TextSource, Variable, VariableForm};

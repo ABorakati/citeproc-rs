@@ -37,7 +37,7 @@ use citeproc_io::{Cite, ClusterMode, PersonName, Reference, SmartString};
 use csl::locale::{Lang, Locale, LocaleSource};
 use csl::style::{Name, Style};
 use csl::{Atom, Collapse, GivenNameDisambiguationRule as GNDR, NameVariable, Position};
-use fnv::{FnvHashMap, FnvHashSet, FnvHasher};
+use csl::{FnvHashMap, FnvHashSet, FnvHasher};
 use indexmap::set::IndexSet;
 use parking_lot::RwLock;
 use std::cell::RefCell;
@@ -63,58 +63,48 @@ const DENSE_CLUSTER_LIMIT: usize = 1_000_000;
 const DIRTY_PARALLEL_CUTOFF: usize = 24;
 
 #[derive(Clone, Copy)]
-struct Fnv64(u64);
+struct Fnv64(csl::FastHasher);
 
 impl Fnv64 {
     #[inline]
     const fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
+        Self(csl::FastHasher::new())
     }
 
     #[inline]
     fn write_u8(&mut self, v: u8) {
-        self.0 ^= v as u64;
-        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        std::hash::Hasher::write_u8(&mut self.0, v);
     }
 
     #[inline]
     fn write_u32(&mut self, v: u32) {
-        for b in v.to_le_bytes() {
-            self.write_u8(b);
-        }
+        std::hash::Hasher::write_u32(&mut self.0, v);
     }
 
     #[inline]
     fn write_u64(&mut self, v: u64) {
-        for b in v.to_le_bytes() {
-            self.write_u8(b);
-        }
+        std::hash::Hasher::write_u64(&mut self.0, v);
     }
 
     #[inline]
     fn write_bytes(&mut self, bytes: &[u8]) {
-        self.write_u64(bytes.len() as u64);
-        for &b in bytes {
-            self.write_u8(b);
-        }
+        std::hash::Hasher::write(&mut self.0, bytes);
     }
 
     #[inline]
     fn write_std_hash<T: Hash>(&mut self, v: &T) {
-        let mut h = FnvHasher::default();
-        v.hash(&mut h);
-        self.write_u64(h.finish());
+        v.hash(&mut self.0);
     }
 
     #[inline]
     fn finish(self) -> u64 {
-        self.0
+        std::hash::Hasher::finish(&self.0)
     }
 }
 
 #[inline]
 fn hash_atom_slice_item(h: &mut Fnv64, a: &Atom) {
-    h.write_bytes(a.as_bytes());
+    h.write_u64(a.raw_u64());
 }
 
 #[inline]
@@ -3435,12 +3425,12 @@ macro_rules! delegate_ir_database {
             fn set_locale_input_xml(&mut self, key: csl::locale::Lang, xml: std::sync::Arc<String>) {
                 self.$field.set_locale_input_xml(key, xml);
             }
-            fn locale_input_langs(&self) -> std::sync::Arc<fnv::FnvHashSet<csl::locale::Lang>> {
+            fn locale_input_langs(&self) -> std::sync::Arc<csl::FnvHashSet<csl::locale::Lang>> {
                 self.$field.locale_input_langs()
             }
             fn set_locale_input_langs(
                 &mut self,
-                langs: std::sync::Arc<fnv::FnvHashSet<csl::locale::Lang>>,
+                langs: std::sync::Arc<csl::FnvHashSet<csl::locale::Lang>>,
             ) {
                 self.$field.set_locale_input_langs(langs);
             }
@@ -3502,12 +3492,12 @@ macro_rules! delegate_ir_database {
             fn set_all_uncited(&mut self, uncited: std::sync::Arc<citeproc_db::Uncited>) {
                 self.$field.set_all_uncited(uncited);
             }
-            fn all_cluster_ids(&self) -> std::sync::Arc<fnv::FnvHashSet<citeproc_db::ClusterId>> {
+            fn all_cluster_ids(&self) -> std::sync::Arc<csl::FnvHashSet<citeproc_db::ClusterId>> {
                 self.$field.all_cluster_ids()
             }
             fn set_all_cluster_ids(
                 &mut self,
-                ids: std::sync::Arc<fnv::FnvHashSet<citeproc_db::ClusterId>>,
+                ids: std::sync::Arc<csl::FnvHashSet<citeproc_db::ClusterId>>,
             ) {
                 self.$field.set_all_cluster_ids(ids);
             }
@@ -3591,7 +3581,7 @@ macro_rules! delegate_ir_database {
             }
             fn all_ref_dfas(
                 &self,
-            ) -> std::sync::Arc<fnv::FnvHashMap<csl::Atom, std::sync::Arc<$crate::disamb::Dfa>>>
+            ) -> std::sync::Arc<csl::FnvHashMap<csl::Atom, std::sync::Arc<$crate::disamb::Dfa>>>
             {
                 self.$field.all_ref_dfas(self)
             }
@@ -3666,7 +3656,7 @@ macro_rules! delegate_ir_database {
             ) -> std::sync::Arc<Vec<csl::Atom>> {
                 self.$field.ir_gen2_matching_refs(self, id)
             }
-            fn year_suffixes(&self) -> std::sync::Arc<fnv::FnvHashMap<csl::Atom, u32>> {
+            fn year_suffixes(&self) -> std::sync::Arc<csl::FnvHashMap<csl::Atom, u32>> {
                 self.$field.year_suffixes(self)
             }
             fn ambiguity_key_for(
@@ -3678,7 +3668,7 @@ macro_rules! delegate_ir_database {
             fn has_multiple_disamb_participants(&self) -> bool {
                 self.$field.has_multiple_disamb_participants(self)
             }
-            fn disamb_group_flagged(&self) -> std::sync::Arc<fnv::FnvHashSet<csl::Atom>> {
+            fn disamb_group_flagged(&self) -> std::sync::Arc<csl::FnvHashSet<csl::Atom>> {
                 self.$field.disamb_group_flagged(self)
             }
             fn ref_is_disamb_group_flagged(&self, ref_id: csl::Atom) -> bool {
@@ -3686,7 +3676,7 @@ macro_rules! delegate_ir_database {
             }
             fn first_cite_by_ref(
                 &self,
-            ) -> std::sync::Arc<fnv::FnvHashMap<csl::Atom, citeproc_db::CiteId>> {
+            ) -> std::sync::Arc<csl::FnvHashMap<csl::Atom, citeproc_db::CiteId>> {
                 self.$field.first_cite_by_ref(self)
             }
             fn first_cite_for_ref(&self, ref_id: csl::Atom) -> Option<citeproc_db::CiteId> {
@@ -3769,7 +3759,7 @@ macro_rules! delegate_ir_database {
             fn get_bibliography_map(
                 &self,
             ) -> std::sync::Arc<
-                fnv::FnvHashMap<
+                csl::FnvHashMap<
                     csl::Atom,
                     std::sync::Arc<
                         <citeproc_io::output::markup::Markup as citeproc_io::output::OutputFormat>::Output,
@@ -3780,12 +3770,12 @@ macro_rules! delegate_ir_database {
             }
             fn get_bibliography_offsets(
                 &self,
-            ) -> std::sync::Arc<fnv::FnvHashMap<csl::Atom, usize>> {
+            ) -> std::sync::Arc<csl::FnvHashMap<csl::Atom, usize>> {
                 self.$field.get_bibliography_offsets(self)
             }
             fn get_bibliography_trailing(
                 &self,
-            ) -> std::sync::Arc<fnv::FnvHashMap<csl::Atom, usize>> {
+            ) -> std::sync::Arc<csl::FnvHashMap<csl::Atom, usize>> {
                 self.$field.get_bibliography_trailing(self)
             }
             fn bibliography_rendered(&self) -> $crate::db::RenderedBibliography {
@@ -3824,7 +3814,7 @@ macro_rules! delegate_ir_database {
             fn disambiguated_person_names(
                 &self,
             ) -> std::sync::Arc<
-                fnv::FnvHashMap<
+                csl::FnvHashMap<
                     $crate::disamb::DisambName,
                     $crate::store::NameDisambPass,
                 >,
@@ -3866,7 +3856,7 @@ macro_rules! delegate_ir_database {
             fn cite_positions(
                 &self,
             ) -> std::sync::Arc<
-                fnv::FnvHashMap<citeproc_db::CiteId, (csl::Position, Option<u32>)>,
+                csl::FnvHashMap<citeproc_db::CiteId, (csl::Position, Option<u32>)>,
             > {
                 self.$field.cite_positions(self)
             }
@@ -3875,7 +3865,7 @@ macro_rules! delegate_ir_database {
             }
             fn ref_first_note_numbers(
                 &self,
-            ) -> std::sync::Arc<fnv::FnvHashMap<csl::Atom, $crate::store::SmallVec<[u32; 2]>>> {
+            ) -> std::sync::Arc<csl::FnvHashMap<csl::Atom, $crate::store::SmallVec<[u32; 2]>>> {
                 self.$field.ref_first_note_numbers(self)
             }
             fn citation_givenname_levels(
@@ -3901,7 +3891,7 @@ macro_rules! delegate_ir_database {
             }
             fn sorted_refs(
                 &self,
-            ) -> std::sync::Arc<(Vec<csl::Atom>, fnv::FnvHashMap<csl::Atom, $crate::store::BibNumber>)>
+            ) -> std::sync::Arc<(Vec<csl::Atom>, csl::FnvHashMap<csl::Atom, $crate::store::BibNumber>)>
             {
                 self.$field.sorted_refs(self)
             }

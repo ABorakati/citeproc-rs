@@ -25,7 +25,7 @@ use csl::{AnyVariable, Atom, CslType, Features, GetAttribute, Lang, NumberVariab
 
 use super::date::{Date, DateOrRange};
 use super::reference::Reference;
-use fnv::FnvHashMap;
+use csl::FnvHashMap;
 
 struct LanguageVisitor;
 

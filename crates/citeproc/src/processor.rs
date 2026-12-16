@@ -18,7 +18,7 @@ use indexmap::set::IndexSet;
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 
 use csl::{Lang, Style, StyleError};
 
@@ -26,15 +26,13 @@ use citeproc_io::output::{markup::Markup, OutputFormat};
 use citeproc_io::{Cite, ClusterMode, Reference, SmartString};
 use csl::Atom;
 
-use string_interner::{backend::StringBackend, StringInterner};
-pub(crate) type Interner =
-    StringInterner<ClusterId, StringBackend<ClusterId>, std::collections::hash_map::RandomState>;
+pub(crate) type Interner = citeproc_db::ClusterInterner;
 
 #[allow(dead_code)]
 type MarkupBuild = <Markup as OutputFormat>::Build;
 #[allow(dead_code)]
 type MarkupOutput = <Markup as OutputFormat>::Output;
-use fnv::{FnvHashMap, FnvHashSet};
+use csl::{FnvHashMap, FnvHashSet};
 
 struct SavedBib {
     sorted_refs: Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)>,
@@ -86,7 +84,7 @@ impl ImplementationDetails for Processor {
         self.formatter()
     }
     fn lookup_cluster_id(&self, symbol: ClusterId) -> Option<SmartString> {
-        let reader = self.interner.read().unwrap();
+        let reader = self.interner.read();
         reader.resolve(symbol).map(SmartString::from)
     }
 }
@@ -272,7 +270,7 @@ impl Processor {
         }
 
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
-        let cold_or_bulk = self.last_clusters.lock().unwrap().is_empty()
+        let cold_or_bulk = self.last_clusters.lock().is_empty()
             || self.parallel_prewarm_clusters.swap(false, Ordering::AcqRel);
 
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
@@ -412,7 +410,7 @@ impl Processor {
                     .map(|cluster| (cluster.id, self.built_cluster(cluster.id)))
                     .collect()
             };
-            let mut into_hashmap = self.last_clusters.lock().unwrap();
+            let mut into_hashmap = self.last_clusters.lock();
             built_all
                 .into_iter()
                 .filter_map(|(id, built)| upsert_diff(&mut into_hashmap, id, built))
@@ -423,13 +421,13 @@ impl Processor {
                 .par_iter()
                 .map(|cluster| (cluster.id, self.built_cluster(cluster.id)))
                 .collect();
-            let mut into_hashmap = self.last_clusters.lock().unwrap();
+            let mut into_hashmap = self.last_clusters.lock();
             built_all
                 .into_iter()
                 .filter_map(|(id, built)| upsert_diff(&mut into_hashmap, id, built))
                 .collect()
         } else {
-            let mut into_hashmap = self.last_clusters.lock().unwrap();
+            let mut into_hashmap = self.last_clusters.lock();
             clusters
                 .iter()
                 .filter_map(|cluster| {
@@ -440,7 +438,7 @@ impl Processor {
         };
         #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
         let result = {
-            let mut into_hashmap = self.last_clusters.lock().unwrap();
+            let mut into_hashmap = self.last_clusters.lock();
             clusters
                 .iter()
                 .filter_map(|cluster| {
@@ -470,7 +468,7 @@ impl Processor {
         let delta = self.compute_inner();
         let bibliography = self.save_and_diff_bibliography();
         let mut delta_str = Vec::with_capacity(delta.len());
-        let interner = self.interner.read().unwrap();
+        let interner = self.interner.read();
         for (cid, neu) in delta {
             if let Some(resolved) = interner.resolve(cid) {
                 delta_str.push((SmartString::from(resolved), neu));
@@ -512,13 +510,13 @@ impl Processor {
     /// ]);
     /// ```
     pub fn cluster_id(&self, string: impl AsRef<str>) -> ClusterId {
-        let mut w = self.interner.write().unwrap();
+        let mut w = self.interner.write();
         w.get_or_intern(string)
     }
 
     /// Returns a random cluster id, with an extra guarantee that it isn't already in use.
     pub fn random_cluster_id_str(&self) -> SmartString {
-        let interner = self.interner.read().unwrap();
+        let interner = self.interner.read();
         loop {
             let smart_string = crate::random_cluster_id();
             if interner.get(&smart_string).is_none() {
@@ -530,7 +528,7 @@ impl Processor {
     /// Returns a random cluster id, with an extra guarantee that it isn't already in use.
     pub fn random_cluster_id(&self) -> ClusterId {
         let rand_id = self.random_cluster_id_str();
-        self.interner.write().unwrap().get_or_intern(rand_id)
+        self.interner.write().get_or_intern(rand_id)
     }
 
     pub fn reset_references(&mut self, refs: Vec<Reference>) {
@@ -622,7 +620,7 @@ impl Processor {
         let mut new_all = FnvHashSet::default();
         new_all.reserve(clusters.len());
         let interner_arc = self.interner.clone();
-        let mut interner = interner_arc.write().unwrap();
+        let mut interner = interner_arc.write();
         for cluster in clusters {
             let string_id::Cluster {
                 id: cluster_id,
@@ -795,7 +793,7 @@ impl Processor {
     #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     fn prewarm_bibliography(&self) {
         use rayon::prelude::*;
-        let cold_or_bulk = self.last_bibliography.lock().unwrap().bib_entries.is_empty()
+        let cold_or_bulk = self.last_bibliography.lock().bib_entries.is_empty()
             || self.parallel_prewarm_bib.swap(false, Ordering::AcqRel);
         let sorted_refs = self.sorted_refs();
         if sorted_refs.0.len() < 24 {
@@ -840,7 +838,7 @@ impl Processor {
         }
         #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         self.prewarm_bibliography();
-        let mut last_bibliography = self.last_bibliography.lock().unwrap();
+        let mut last_bibliography = self.last_bibliography.lock();
         let new = self.get_bibliography_map();
         let old = std::mem::replace(&mut *last_bibliography, SavedBib::new());
         let mut update = BibliographyUpdate::new();
@@ -867,10 +865,7 @@ impl Processor {
     }
 
     pub(crate) fn reset_last_clusters(&self) {
-        self.last_clusters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.last_clusters.lock().clear();
     }
 
     pub(crate) fn refresh_bibliography_baseline(&self) {
@@ -891,7 +886,7 @@ impl Processor {
 
     pub fn all_clusters_str(&self) -> FnvHashMap<SmartString, Arc<MarkupOutput>> {
         let all_cluster_ids = self.all_cluster_ids();
-        let interner = self.interner.read().unwrap();
+        let interner = self.interner.read();
         let mut mapping = FnvHashMap::default();
         mapping.reserve(all_cluster_ids.len());
         for &cid in all_cluster_ids.iter() {
@@ -1213,7 +1208,7 @@ impl Processor {
             // Move a clone of the arc into the iterator.
             let interner = self.interner.clone();
             move |pos| {
-                let mut interner = interner.write().unwrap();
+                let mut interner = interner.write();
                 let string_id::ClusterPosition { id, note } = pos;
                 let interned_id = id.as_ref().map(|id| interner.get_or_intern(id));
                 ClusterPosition {
@@ -1224,7 +1219,7 @@ impl Processor {
         });
         self.set_cluster_order_impl(positions, |_, _| {}, forgiving)
             .map_err(|e| {
-                let reader = self.interner.read().unwrap();
+                let reader = self.interner.read();
                 e.to_external(&reader)
             })
     }

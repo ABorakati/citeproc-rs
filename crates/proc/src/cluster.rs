@@ -4,12 +4,11 @@
 //
 // Copyright © 2021 Corporation for Digital Scholarship
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use citeproc_db::ClusterId;
 use citeproc_io::{Cite, ClusterMode};
-use csl::Collapse;
+use csl::{Collapse, FnvHashMap};
 
 use crate::helpers::slice_group_by::{group_by, group_by_mut};
 
@@ -1134,7 +1133,8 @@ pub(crate) fn group_by_name<O: OutputFormat<Output = SmartString>>(
     //   cite stays `Partial::Incomparable` so it never groups or collapses with another cite.
     // - When `collapse` is `None` (`cite-group-delimiter` only), `have_collapsed` is `false` and
     //   empty `<names>` never sets `use_cite_group_delimiter`, so authorless cites do not group.
-    let mut same_names: HashMap<Option<SmartString>, (usize, bool, Partial<u32>)> = HashMap::new();
+    let mut same_names: FnvHashMap<Option<SmartString>, (usize, bool, Partial<u32>)> =
+        FnvHashMap::default();
 
     // First, group cites with the same name
     if matches!(
@@ -1751,7 +1751,7 @@ fn render_composite_infix<O: OutputFormat>(
     if infix.starts_with('\'') {
         infix.replace_range(0..1, "’");
     }
-    let is_punc = |c| unic_ucd_category::GeneralCategory::of(c).is_punctuation();
+    let is_punc = citeproc_unicode::is_punctuation;
     if !infix
         .chars()
         .nth(0)

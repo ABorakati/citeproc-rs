@@ -1237,7 +1237,7 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                 // Preserve internal apostrophes (e.g. `d'Wander` vs `de' Frinkle` in
                 // `sort_LeadingApostropheOnNameParticle`), stripping only markup and
                 // leading punctuation (e.g. `'t Horvath` -> `t Horvath`).
-                let is_punc = |c| unic_ucd_category::GeneralCategory::of(c).is_punctuation();
+                let is_punc = citeproc_unicode::is_punctuation;
                 let options = IngestOptions {
                     not_serious: true,
                     ..Default::default()

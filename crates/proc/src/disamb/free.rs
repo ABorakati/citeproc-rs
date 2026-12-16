@@ -9,7 +9,7 @@ use csl::LocatorType;
 use csl::{AnyVariable, NumberVariable, Variable};
 use csl::{Cond, Position};
 use csl::{CondSet, Match};
-use fnv::FnvHashSet;
+use csl::FnvHashSet;
 
 bitflags::bitflags! {
     /// A convenient enum of the only conds that can actually change between cites

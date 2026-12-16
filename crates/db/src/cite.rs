@@ -13,7 +13,7 @@ use citeproc_io::output::markup::Markup;
 use citeproc_io::{Cite, ClusterMode, Reference};
 use csl::Atom;
 
-use fnv::FnvHashSet;
+use csl::FnvHashSet;
 
 use indexmap::set::IndexSet;
 
@@ -155,7 +155,7 @@ pub fn compute_cited_keys(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
 pub fn compute_cited_keys_ordered(db: &dyn CiteDatabase) -> Arc<Vec<Atom>> {
     let all = db.all_keys();
     let all_cite_ids = db.all_cite_ids();
-    let mut seen = fnv::FnvHashSet::default();
+    let mut seen = csl::FnvHashSet::default();
     let mut keys = Vec::new();
     for &id in all_cite_ids.iter() {
         let ref_id = &id.lookup(db).ref_id;

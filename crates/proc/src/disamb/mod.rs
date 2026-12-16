@@ -59,7 +59,7 @@
 use crate::prelude::*;
 use citeproc_io::output::markup::Markup;
 use citeproc_io::Reference;
-use fnv::FnvHashMap;
+use csl::FnvHashMap;
 
 // first so the macros are defined before the other modules
 #[cfg(test)]
@@ -226,7 +226,7 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
         use std::borrow::Cow;
         use std::iter;
         let Choose(ifthen, elseifs, else_) = choose;
-        fn flatten_conditions(conds: &Conditions) -> (&Match, Cow<'_, fnv::FnvHashSet<Cond>>) {
+        fn flatten_conditions(conds: &Conditions) -> (&Match, Cow<'_, csl::FnvHashSet<Cond>>) {
             let Conditions(ifc_match, ifc_cond_sets) = conds;
             if ifc_cond_sets.len() == 1 && *ifc_match == Match::All {
                 (
@@ -243,7 +243,7 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
                 (ifc_match, Cow::Owned(merged))
             }
         }
-        let branches: Vec<((&Match, Cow<'_, fnv::FnvHashSet<Cond>>), FreeCondSets)> =
+        let branches: Vec<((&Match, Cow<'_, csl::FnvHashSet<Cond>>), FreeCondSets)> =
             iter::once(ifthen)
                 .chain(elseifs.iter())
                 .map(|IfThen(if_conditions, if_els)| {
@@ -1023,7 +1023,7 @@ impl StyleDirectDeps {
 /// `has_disambiguate_cond` is true if any `disambiguate="true"` / `disambiguate="false"`
 /// condition is reachable from `<citation>` or `<bibliography>`.
 pub fn compute_style_direct_deps(style: &csl::Style) -> (StyleDirectDeps, bool) {
-    use fnv::FnvHashSet;
+    use csl::FnvHashSet;
 
     fn scan_conds(
         conds: &Conditions,
@@ -1634,7 +1634,6 @@ pub fn compute_ref_first_edges(db: &dyn IrDatabase, refr: &Reference) -> FirstEd
 }
 
 pub(crate) fn nfa_can_match_empty(nfa: &Nfa) -> bool {
-    use petgraph::visit::EdgeRef;
     use smallvec::SmallVec;
     if nfa.is_empty() {
         return true;
@@ -1746,7 +1745,6 @@ fn extract_first_edges_from_ref_ir(
     override_delim: Option<&str>,
     fe: &mut FirstEdges,
 ) -> bool {
-    use petgraph::visit::EdgeRef;
     use smallvec::SmallVec;
     match ir {
         RefIR::Edge(None) => true,
@@ -1862,7 +1860,7 @@ pub fn create_ref_ir<O: OutputFormat>(
     create_ref_ir_pruned::<O>(db, refr).0
 }
 
-use petgraph::graph::NodeIndex;
+use self::finite_automata::NodeIndex;
 
 pub fn graph_with_stack(
     fmt: &Markup,
