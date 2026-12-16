@@ -21,7 +21,7 @@ across desktop and WebAssembly targets.
   punctuation, flip-flop formatting, and RTF escaping.
 - **Three API layers** — a `citeproc-js`-compatible [`Engine`](#high-level-engine-api), a panic-safe
   [`zinc`](#zinc-embedding-facade-and-incremental-sessions) facade with incremental document
-  sessions, and the underlying Salsa-backed `Processor`.
+  sessions, and the underlying concurrent flat-slot `Processor` (`IrStore`).
 
 ## Parity with `citeproc-js`
 
@@ -44,24 +44,24 @@ job counts and `citeproc-js` line references in
 
 ### Engine benchmarks (vs. `citeproc-js 2.5.0`)
 
-Measured single-threaded against npm `citeproc-js 2.5.0` across author-date, humanities note, alpha-label, and numeric styles (HTML and RTF outputs):
+Measured with default features against npm `citeproc-js 2.5.0` across author-date, humanities note, alpha-label, and numeric styles (HTML and RTF outputs):
 
 - **In-process formatting & incremental editing (`N = 150` items/citations, 7 styles):**
-  - **Cold open + batch formatting:** **`9.1x` faster GeoMean** (`709.5 ms` vs `7,060.0 ms` aggregate across all 7 styles).
-  - **Warm incremental reference edit + bibliography refresh:** **`49.7x` faster GeoMean** (`78.5 ms` vs `1,825.4 ms` aggregate across all 7 styles).
+  - **Cold open + batch formatting:** **`15.5x` faster GeoMean** (`419.3 ms` vs `7,060.0 ms` aggregate across all 7 styles).
+  - **Warm incremental reference edit + bibliography refresh:** **`73.8x` faster GeoMean** (`88.6 ms` vs `1,825.4 ms` aggregate across all 7 styles; `0.4–0.7 ms` on numeric styles).
 
 | Style (`N = 150`) | `citeproc-rs` (Cold) | `citeproc-js` (Cold) | Cold speedup | `citeproc-rs` (Warm refresh) |
 | --- | ---: | ---: | ---: | ---: |
-| `apa` (`en-US`, HTML) | 142.6 ms | 1,094.2 ms | **7.7x** | 29.5 ms |
-| `chicago-author-date` (`en-US`, HTML) | 177.4 ms | 1,209.8 ms | **6.8x** | 18.6 ms |
-| `mhra` (`en-GB`, HTML note) | 254.3 ms | 3,512.8 ms | **13.8x** | 22.8 ms |
-| `french-alpha-label` (`fr-FR`, HTML) | 33.5 ms | 310.0 ms | **9.3x** | 4.1 ms |
-| `vancouver` (`en-US`, HTML) | 40.6 ms | 352.1 ms | **8.7x** | 1.3 ms |
-| `ieee` (`en-US`, HTML) | 33.0 ms | 311.8 ms | **9.5x** | 1.1 ms |
-| `transplantation` (`en-US`, RTF) | 28.1 ms | 269.4 ms | **9.6x** | 1.1 ms |
-| **Sum / GeoMean (All 7)** | **709.5 ms** | **7,060.0 ms** | **9.1x** | **78.5 ms vs 1,825.4 ms (49.7x)** |
+| `apa` (`en-US`, HTML) | 97.7 ms | 1,094.2 ms | **11.2x** | 39.7 ms |
+| `chicago-author-date` (`en-US`, HTML) | 108.4 ms | 1,209.8 ms | **11.2x** | 30.0 ms |
+| `mhra` (`en-GB`, HTML note) | 135.8 ms | 3,512.8 ms | **25.9x** | 15.6 ms |
+| `french-alpha-label` (`fr-FR`, HTML) | 18.8 ms | 310.0 ms | **16.5x** | 1.6 ms |
+| `vancouver` (`en-US`, HTML) | 22.9 ms | 352.1 ms | **15.4x** | 0.7 ms |
+| `ieee` (`en-US`, HTML) | 18.9 ms | 311.8 ms | **16.5x** | 0.6 ms |
+| `transplantation` (`en-US`, RTF) | 16.9 ms | 269.4 ms | **16.0x** | 0.4 ms |
+| **Sum / GeoMean (All 7)** | **419.3 ms** | **7,060.0 ms** | **15.5x** | **88.6 ms vs 1,825.4 ms (73.8x)** |
 
-- **End-to-end CLI suite (72 workloads across 11 styles, `N ∈ {30, 100, 250}`):** **`7.4x` faster overall GeoMean** than `citeproc-js 2.5.0` (`9.5x` author-date, `9.2x` alpha-label, `5.5x` numeric — up to `14.2x` on `ieee` bibliography at `N=250`, and `23.8x` humanities note — up to **`45.3x`** on `mhra` citations at `N=250`, `235.7 ms` vs `10,677.8 ms`).
+- **End-to-end CLI suite (72 workloads across 11 styles, `N ∈ {30, 100, 250}`):** **`8.8x` faster overall GeoMean** than `citeproc-js 2.5.0` (`10.3x` author-date, `9.9x` alpha-label, `6.9x` numeric — up to `16.1x` on `vancouver` bibliography at `N=30` and `15.8x` on `ieee` bibliography at `N=250`, and `27.8x` humanities note — up to **`49.1x`** on `mhra` citations at `N=250`, `221.4 ms` vs `10,869.1 ms`).
 
 ### End-to-end in Microsoft Word (via Zinc)
 
@@ -99,8 +99,10 @@ citeproc-locales = { git = "https://github.com/ABorakati/citeproc-rs", branch = 
 Cargo features on `citeproc`:
 
 - `bundled-locales` (enabled by default) — embeds all 63 official CSL locales via `citeproc-locales`.
-- `parallel` (optional) — enables Rayon multi-threading in `citeproc-db` and `citeproc-proc` for
-  large native documents. Leave disabled for single-threaded `wasm32-unknown-unknown`.
+- `parallel` (enabled by default on non-`wasm32` targets) — uses Rayon multi-threading in
+  `citeproc` and `citeproc-proc` gated by adaptive dirty/size thresholds so small documents and
+  single-cite warm edits stay sequential. Automatically excluded on `wasm32-unknown-unknown`, and
+  native callers can opt out with `default-features = false, features = ["bundled-locales"]`.
 
 ### High-level `Engine` API
 
@@ -234,9 +236,9 @@ fn session_example(style_xml: String) -> Result<(), citeproc::ZincError> {
 | `citeproc-locales` | `crates/locales` | 63 bundled official CSL locale XML files and primary-dialect resolution |
 | `citeproc-unicode` | `crates/unicode` | Pure-Rust ICU4X collation (with cached `CollationSortKey`), locale-aware case folding, title/sentence case (with non-Turkic ASCII fast paths), and Roman numerals |
 | `citeproc-parse` | `crates/parse` | Pure-Rust ports of `citeproc-js` page-range, numeric/locator, raw date/EDTF, and name-particle parsers |
-| `citeproc-io` | `crates/io` | CSL-JSON types (`Reference`, `Cite`, `Name`, `DateOrRange`) and streaming `citeproc-js`-compatible output queue & zero-alloc flip-flopper (HTML, Plain, RTF) |
-| `citeproc-db` | `crates/db` | Salsa incremental query definitions and locale/style caching |
-| `citeproc-proc` | `crates/proc` | Core CSL evaluation, O(1) `citation-number` & pre-tokenized `NaturalCmp` sorting, collapsing, move-flattened bibliography IR, and lazy `FirstEdges`-gated bounded DFA / CSR NFA disambiguation |
+| `citeproc-io` | `crates/io` | CSL-JSON types (`Reference`, `Cite`, `Name`, `DateOrRange`), isolated SIMD escaping/UTF-16/orthography kernels (`crates/io/src/simd.rs`), `SmallVec` `MarkupBuild`, `O(1)` subtree `has_numeric`, and streaming output queue & zero-alloc flip-flopper (HTML, Plain, RTF) |
+| `citeproc-db` | `crates/db` | `Send + Sync` incremental database traits (`StyleDatabase`, `LocaleDatabase`, `CiteDatabase`) and locale/style resolution |
+| `citeproc-proc` | `crates/proc` | Core CSL evaluation, 4-stage flat-slot concurrent & incremental memoization engine (`IrStore`), O(1) `citation-number` & pre-tokenized `NaturalCmp` sorting, collapsing, move-flattened bibliography IR, and zero-alloc `tree_first_edge` + `FirstEdges`-gated bounded DFA / CSR NFA disambiguation |
 | `citeproc-parity` | `crates/parity` | JSONL parity CLI runner comparing `citeproc-rs` against `citeproc-js` |
 
 Upstream crates not part of the active workspace (`crates/wasm`, `crates/cli`, `crates/tools`,
@@ -247,13 +249,13 @@ Upstream crates not part of the active workspace (`crates/wasm`, `crates/cli`, `
 All active workspace crates build and test on **stable Rust** (CI runs with [Forge](https://github.com/0xtlt/forge) `v0.2.2` via `forge test --fast` and `forge check`):
 
 ```sh
-# Run unit and integration tests across all workspace crates
+# Run unit and integration tests across all workspace crates (parallel enabled by default)
 cargo test --workspace
 
-# Run multi-threaded evaluation/disambiguation tests
-cargo test -p citeproc -p citeproc-proc --features parallel --lib
+# Verify single-threaded opt-out build cleanly without Rayon
+cargo test -p citeproc --no-default-features --features bundled-locales --lib
 
-# Check WebAssembly compilation
+# Check WebAssembly compilation (Rayon automatically excluded on wasm32)
 cargo check -p citeproc --target wasm32-unknown-unknown
 ```
 
@@ -282,7 +284,7 @@ Run `bun scripts/diff_fuzz.ts --help` for the full list of options (`--binary`, 
 
 ## Architecture & documentation
 
-- [`docs/design.md`](docs/design.md) — 3-pass Salsa architecture, streaming `Queue` / `flip_flop` output pipeline, and optimization passes (`CompiledCondSet`, `FirstEdges`, move-flattened bibliography IR).
+- [`docs/design.md`](docs/design.md) — 3-pass compiler + 4-stage flat-slot `IrStore` memoization architecture, SIMD-accelerated streaming `Queue` / `flip_flop` output pipeline, and optimization passes (`CompiledCondSet`, `tree_first_edge` / `FirstEdges`, move-flattened bibliography IR).
 - [`docs/disambiguation.md`](docs/disambiguation.md) — Disambiguation model and production lazy `FirstEdges` + bounded DFA / CSR `CachedNfa` implementation.
 - [`docs/citeproc-js-differences.md`](docs/citeproc-js-differences.md) — Complete, audited list of intentional differences vs. `citeproc-js`.
 
