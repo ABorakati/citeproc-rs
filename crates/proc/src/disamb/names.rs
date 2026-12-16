@@ -283,7 +283,7 @@ impl Disambiguation<Markup> for Names {
                     match ntb {
                         NameTokenBuilt::Built(b, _lat_cy) => {
                             if !fmt.is_empty(&b) {
-                                let out = fmt.output_in_context(b.to_vec(), name_stack, None);
+                                let out = fmt.output_in_context(b, name_stack, None);
                                 steps.push(NameNfaStep::Edge(EdgeData::Output(out)));
                             }
                         }

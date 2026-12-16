@@ -35,8 +35,6 @@ cfg_if! {
                 .level(LevelFilter::Warn)
                 .level_for("citeproc_proc::db", LevelFilter::Info)
                 // .level_for("citeproc_proc::ir", LevelFilter::Info)
-                .level_for("salsa", LevelFilter::Warn)
-                .level_for("salsa::derived", LevelFilter::Warn)
                 .level_for("html5ever", LevelFilter::Off)
                 .level_for("citeproc::processor", LevelFilter::Info)
                 .format(|out, message, record| {

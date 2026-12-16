@@ -233,12 +233,14 @@ fn escape_rtf_into(s: &str, sink: &mut impl RtfSink) -> fmt::Result {
     Ok(())
 }
 
+#[inline]
 pub(crate) fn escape_rtf_std_into(s: &str, out: &mut std::string::String) {
-    let _ = escape_rtf_into(s, out);
+    crate::simd::escape_rtf_std_into(s, out);
 }
 
+#[inline]
 pub(crate) fn escape_rtf_smart_into(s: &str, out: &mut String) {
-    let _ = escape_rtf_into(s, out);
+    crate::simd::escape_rtf_into(s, out);
 }
 
 struct RtfEscaper<'a>(&'a str);
@@ -399,7 +401,7 @@ mod test {
         use crate::output::links::try_link_doi_wrapped;
         use crate::output::markup::Markup;
         use crate::output::OutputFormat;
-        use csl::{FontWeight, Formatting, Variable};
+        use csl::{FontWeight, Formatting};
 
         let fmt = Markup::rtf();
 

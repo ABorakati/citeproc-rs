@@ -17,36 +17,34 @@ use fnv::FnvHashSet;
 
 use indexmap::set::IndexSet;
 
-#[salsa::query_group(CiteDatabaseStorage)]
-pub trait CiteDatabase: LocaleDatabase + StyleDatabase {
-    #[salsa::input]
+pub trait CiteDatabase: LocaleDatabase + StyleDatabase + Send + Sync {
     fn reference_input(&self, key: Atom) -> Arc<Reference>;
+    fn set_reference_input(&mut self, key: Atom, refr: Arc<Reference>);
     fn reference(&self, key: Atom) -> Option<Arc<Reference>>;
 
-    #[salsa::input]
     fn all_keys(&self) -> Arc<IndexSet<Atom>>;
+    fn set_all_keys(&mut self, keys: Arc<IndexSet<Atom>>);
 
-    #[salsa::input]
     fn all_uncited(&self) -> Arc<Uncited>;
-    // fn uncited_ordered(&self) -> Arc<IndexSet<Atom>>;
+    fn set_all_uncited(&mut self, uncited: Arc<Uncited>);
 
-    #[salsa::input]
     fn all_cluster_ids(&self) -> Arc<FnvHashSet<ClusterId>>;
+    fn set_all_cluster_ids(&mut self, ids: Arc<FnvHashSet<ClusterId>>);
 
-    #[salsa::input]
     fn clusters_ordered(&self) -> Arc<Vec<ClusterId>>;
+    fn set_clusters_ordered(&mut self, ordered: Arc<Vec<ClusterId>>);
 
-    #[salsa::input]
     fn cluster_note_number(&self, key: ClusterId) -> Option<ClusterNumber>;
+    fn set_cluster_note_number(&mut self, key: ClusterId, num: Option<ClusterNumber>);
 
-    #[salsa::input]
     fn cluster_mode(&self, key: ClusterId) -> Option<ClusterMode>;
+    fn set_cluster_mode(&mut self, key: ClusterId, mode: Option<ClusterMode>);
 
-    #[salsa::input]
     fn cluster_cites(&self, key: ClusterId) -> Arc<Vec<CiteId>>;
+    fn set_cluster_cites(&mut self, key: ClusterId, cites: Arc<Vec<CiteId>>);
 
-    #[salsa::interned]
     fn cite(&self, data: CiteData) -> CiteId;
+    fn lookup_cite(&self, id: CiteId) -> CiteData;
 
     /// Create ghost cites for disambiguation only as needed.
     /// These are subsequently interned into CiteIds.
@@ -56,11 +54,6 @@ pub trait CiteDatabase: LocaleDatabase + StyleDatabase {
     fn cited_keys(&self) -> Arc<IndexSet<Atom>>;
 
     /// Cited reference IDs in first-appearance document order.
-    ///
-    /// Unlike `IndexSet<Atom>` (whose `PartialEq` is order-insensitive, causing Salsa to
-    /// backdate `cited_keys` when an existing reference is newly cited earlier in the document),
-    /// `Vec<Atom>` has order-sensitive equality so appearance-order numeric styles renumber
-    /// accurately on incremental edits.
     fn cited_keys_ordered(&self) -> Arc<Vec<Atom>>;
 
     /// Equal to `all.intersection(cited U uncited)`
@@ -76,13 +69,16 @@ pub trait CiteDatabase: LocaleDatabase + StyleDatabase {
 #[macro_export]
 macro_rules! intern_key {
     ($vis:vis $name:ident) => {
-        #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-        $vis struct $name(salsa::InternId);
-        impl ::salsa::InternKey for $name {
-            fn from_intern_id(v: ::salsa::InternId) -> Self {
-                $name(v)
+        #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+        #[repr(transparent)]
+        $vis struct $name(pub u32);
+        impl $name {
+            #[inline]
+            pub const fn from_raw(v: u32) -> Self {
+                Self(v)
             }
-            fn as_intern_id(&self) -> ::salsa::InternId {
+            #[inline]
+            pub const fn as_u32(self) -> u32 {
                 self.0
             }
         }
@@ -114,7 +110,7 @@ pub enum CiteData {
     BibliographyGhost { cite: Arc<Cite<Markup>> },
 }
 
-fn ghost_cite(_db: &dyn CiteDatabase, ref_id: Atom) -> Arc<Cite<Markup>> {
+pub fn compute_ghost_cite(_db: &dyn CiteDatabase, ref_id: Atom) -> Arc<Cite<Markup>> {
     Arc::new(Cite::basic(ref_id))
 }
 
@@ -125,7 +121,7 @@ pub struct ClusterData {
     pub cites: Arc<Vec<CiteId>>,
 }
 
-fn reference(db: &dyn CiteDatabase, key: Atom) -> Option<Arc<Reference>> {
+pub fn compute_reference(db: &dyn CiteDatabase, key: Atom) -> Option<Arc<Reference>> {
     if db.all_keys().contains(&key) {
         Some(db.reference_input(key))
     } else {
@@ -151,12 +147,12 @@ impl Default for Uncited {
     }
 }
 
-fn cited_keys(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
+pub fn compute_cited_keys(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
     let ordered = db.cited_keys_ordered();
     Arc::new(ordered.iter().cloned().collect())
 }
 
-fn cited_keys_ordered(db: &dyn CiteDatabase) -> Arc<Vec<Atom>> {
+pub fn compute_cited_keys_ordered(db: &dyn CiteDatabase) -> Arc<Vec<Atom>> {
     let all = db.all_keys();
     let all_cite_ids = db.all_cite_ids();
     let mut seen = fnv::FnvHashSet::default();
@@ -171,7 +167,7 @@ fn cited_keys_ordered(db: &dyn CiteDatabase) -> Arc<Vec<Atom>> {
     Arc::new(keys)
 }
 
-fn disamb_participants(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
+pub fn compute_disamb_participants(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
     let cited = db.cited_keys();
     let all = db.all_keys();
     let uncited = db.all_uncited();
@@ -187,16 +183,16 @@ fn disamb_participants(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
     }
 }
 
-fn all_cite_ids(db: &dyn CiteDatabase) -> Arc<Vec<CiteId>> {
+pub fn compute_all_cite_ids(db: &dyn CiteDatabase) -> Arc<Vec<CiteId>> {
     let clusters = db.clusters_sorted();
-    let mut ids = Vec::with_capacity(clusters.len());
+    let mut ids = Vec::with_capacity(clusters.iter().map(|c| c.cites.len()).sum());
     for cluster in clusters.iter() {
         ids.extend(cluster.cites.iter().cloned());
     }
     Arc::new(ids)
 }
 
-fn clusters_sorted(db: &dyn CiteDatabase) -> Arc<Vec<ClusterData>> {
+pub fn compute_clusters_sorted(db: &dyn CiteDatabase) -> Arc<Vec<ClusterData>> {
     let cluster_ids = db.clusters_ordered();
     let clusters: Vec<_> = cluster_ids
         .iter()

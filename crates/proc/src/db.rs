@@ -4,9 +4,6 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-// For the query group macro expansion
-#![allow(clippy::large_enum_variant)]
-
 use fnv::FnvHashMap;
 use std::sync::Arc;
 
@@ -30,7 +27,7 @@ use smallvec::SmallVec;
 
 use indextree::NodeId;
 
-pub trait ImplementationDetails {
+pub trait ImplementationDetails: Send + Sync {
     fn get_formatter(&self) -> Markup;
     fn lookup_cluster_id(&self, symbol: ClusterId) -> Option<SmartString>;
 }
@@ -43,16 +40,10 @@ pub struct RenderedBibliography {
     pub trailing: Arc<FnvHashMap<Atom, usize>>,
 }
 
-// trait ParallelIrDatabase {
-//     fn snapshot(&self) -> salsa::Snapshot<&(dyn IrDatabase + 'static)>;
-// }
-
-#[salsa::query_group(IrDatabaseStorage)]
 pub trait IrDatabase:
-    CiteDatabase + LocaleDatabase + StyleDatabase + ImplementationDetails
+    CiteDatabase + LocaleDatabase + StyleDatabase + ImplementationDetails + Send + Sync
 {
     fn ref_dfa(&self, key: Atom) -> Option<Arc<Dfa>>;
-    #[salsa::transparent]
     fn all_ref_dfas(&self) -> Arc<FnvHashMap<Atom, Arc<Dfa>>>;
     fn ref_first_edges_of(&self, key: Atom) -> crate::disamb::FirstEdges;
     /// For every disambiguation participant, what a cite's first edge must be for its DFA to
@@ -60,7 +51,7 @@ pub trait IrDatabase:
     /// `refs_accepting_cite`) skips the references that fail this test, which is most of them, so
     /// a document of N references no longer runs N full matches per cite.
     fn ref_first_edges(&self) -> Arc<FirstEdgeIndex>;
-    /// Per-first-edge candidate list wrapper over [`ref_first_edges`]. Salsa backdating isolates
+    /// Per-first-edge candidate list wrapper over [`ref_first_edges`]. Bucket invalidation isolates
     /// author edits to only the affected surname buckets instead of invalidating all N cites.
     fn ref_candidates_for_first_edge(&self, first: Option<EdgeData>) -> Arc<Vec<Atom>>;
     /// Whether any participant's DFA exceeded its budget (asked once per cite otherwise).
@@ -86,10 +77,6 @@ pub trait IrDatabase:
     /// Memoized name variants of one interned name (`NameVariantMatcher::from_disamb_name`).
     fn name_variant_matcher(&self, id: DisambName) -> Arc<NameVariantMatcher>;
 
-    // TODO: cache this
-    // #[salsa::invoke(crate::disamb::create_ref_ir)]
-    // fn ref_ir(&self, key: Atom) -> Arc<Vec<(FreeCond, RefIR)>>;
-
     // Cache the most expensive thing, dfa.accepts_data() on the same edge streams over and over
     fn edge_stream_matches_ref(&self, edges: Vec<EdgeData>, ref_id: Atom) -> bool;
 
@@ -103,7 +90,7 @@ pub trait IrDatabase:
     /// [`disamb_group_flagged`], memoized so incremental edits and parallel pre-warming avoid
     /// recomputing unchanged references.
     fn ambiguity_key_for(&self, ref_id: Atom) -> Option<Arc<(SmartString, String)>>;
-    /// True when at least two references participate in disambiguation. Salsa backdating prevents
+    /// True when at least two references participate in disambiguation. Prevents
     /// adding/removing a reference in an already-populated document from invalidating every cite.
     fn has_multiple_disamb_participants(&self) -> bool;
     /// References that `citeproc-js` registers with `disambig.disambiguate` set, because a group
@@ -114,10 +101,10 @@ pub trait IrDatabase:
     fn ref_is_disamb_group_flagged(&self, ref_id: Atom) -> bool;
     /// Map from each cited `ref_id` to its first `CiteId` in document order (single O(N) pass).
     fn first_cite_by_ref(&self) -> Arc<FnvHashMap<Atom, CiteId>>;
-    /// Per-reference first `CiteId` wrapper so Salsa backdating isolates edits to other refs.
+    /// Per-reference first `CiteId` wrapper so edits to other refs remain isolated.
     fn first_cite_for_ref(&self, ref_id: Atom) -> Option<CiteId>;
     /// Whether the reference's first cite (or bibliography ghost cite) triggered
-    /// `disambiguate="true"`. Salsa backdating keeps `bib_item_gen0` cached when unchanged.
+    /// `disambiguate="true"`. Keeps `bib_item_gen0` cached when unchanged.
     fn ref_used_disambiguate_true(&self, ref_id: Atom) -> bool;
     fn year_suffix_for(&self, ref_id: Atom) -> Option<u32>;
     fn ir_fully_disambiguated(&self, key: CiteId) -> Arc<IrGen>;
@@ -162,8 +149,8 @@ pub trait IrDatabase:
     /// computed with macro memoization so large styles with deep macro DAGs do not blow up.
     fn unique_name_configurations(&self) -> Arc<Vec<(csl::NameVariable, csl::Name)>>;
 
-    /// Per-reference extracted person names for global name disambiguation. Salsa backdating
-    /// ensures non-author edits (e.g. title/page/DOI) never invalidate `all_person_names` or
+    /// Per-reference extracted person names for global name disambiguation. Keeps
+    /// non-author edits (e.g. title/page/DOI) from invalidating `all_person_names` or
     /// `disambiguated_person_names`.
     fn ref_person_names(&self, ref_id: Atom) -> Arc<Vec<DisambNameData>>;
 
@@ -172,7 +159,6 @@ pub trait IrDatabase:
 
     /// Per-`(NameEl, PersonName, primary)` rendered disambiguation variants, memoized so editing
     /// one author or adding one reference reuses N-1 cached name renderings in O(1).
-    #[salsa::invoke(crate::disamb::names::rendered_name_variants)]
     fn rendered_name_variants(
         &self,
         el: csl::Name,
@@ -181,12 +167,10 @@ pub trait IrDatabase:
     ) -> Arc<SmallVec<[EdgeData; 3]>>;
 
     /// Compact global name disambiguation table keyed by `(NameEl, PersonName, primary)`.
-    #[salsa::invoke(crate::disamb::names::global_name_disamb_passes)]
     fn global_name_disamb_passes(&self) -> Arc<crate::disamb::names::GlobalNameDisamb>;
 
     /// The *Data indexed here are ratcheted as far as was required to do global name
     /// disambiguation.
-    #[salsa::invoke(crate::disamb::names::disambiguated_person_names)]
     fn disambiguated_person_names(&self) -> Arc<FnvHashMap<DisambName, NameDisambPass>>;
 
     /// Per-name lookup wrapper over [`global_name_disamb_passes`] so editing one author only
@@ -199,16 +183,14 @@ pub trait IrDatabase:
     /// disambiguation done.
     ///
     /// After global disambiguation, any modifications to DisambNameData are stored within the IR.
-    #[salsa::interned]
     fn disamb_name(&self, e: DisambNameData) -> DisambName;
+    fn lookup_disamb_name(&self, id: DisambName) -> DisambNameData;
 
     // Sorting
 
     // Includes intra-cluster sorting
-    #[salsa::invoke(crate::sort::clusters_cites_sorted)]
     fn clusters_cites_sorted(&self) -> Arc<Vec<ClusterData>>;
 
-    #[salsa::invoke(crate::sort::cluster_data_sorted)]
     fn cluster_data_sorted(&self, id: ClusterId) -> Option<ClusterData>;
 
     /// Masks changes in note number
@@ -242,34 +224,31 @@ pub trait IrDatabase:
     /// `util_names_constraints.js:55-76`).
     fn citation_add_names_counts(&self, ref_id: Atom) -> Arc<Vec<(csl::NameVariable, Option<usize>)>>;
 
-    #[salsa::invoke(crate::sort::bib_sort_key)]
     fn bib_sort_key(&self, ref_id: Atom) -> Option<Arc<crate::sort::Demoting>>;
-    #[salsa::invoke(crate::sort::style_bib_sort_uses_citation_number)]
     fn style_bib_sort_uses_citation_number(&self) -> bool;
-    #[salsa::invoke(crate::sort::style_cite_sort_uses_citation_number)]
     fn style_cite_sort_uses_citation_number(&self) -> bool;
 
-    #[salsa::invoke(crate::sort::sorted_refs)]
     fn sorted_refs(&self) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)>;
-    #[salsa::input]
     fn bibliography_no_sort(&self) -> bool;
+    fn set_bibliography_no_sort(&mut self, val: bool);
 
     /// `citeproc-js` `setSuppressTrailingPunctuation`: when set, citation clusters are built
     /// without the `<citation><layout suffix>` (`CSL.getCitationCluster`, citeproc_commonjs.js
     /// 8045-8053 and 8238).
-    #[salsa::input]
     fn suppress_trailing_punctuation(&self) -> bool;
+    fn set_suppress_trailing_punctuation(&mut self, val: bool);
 
-    #[salsa::invoke(crate::sort::bib_number)]
     fn bib_number(&self, id: CiteId) -> Option<BibNumber>;
 }
 
 pub fn safe_default(db: &mut dyn IrDatabase) {
-    db.set_bibliography_no_sort_with_durability(false, salsa::Durability::HIGH);
-    db.set_suppress_trailing_punctuation_with_durability(false, salsa::Durability::LOW);
+    db.set_bibliography_no_sort(false);
+    db.set_suppress_trailing_punctuation(false);
 }
 
-fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable, csl::Name)>> {
+pub(crate) fn unique_name_configurations(
+    db: &dyn IrDatabase,
+) -> Arc<Vec<(csl::NameVariable, csl::Name)>> {
     use csl::{Element, Name as NameEl, NameVariable, Style, TextElement, TextSource};
     use fnv::FnvHashSet;
 
@@ -426,7 +405,7 @@ fn unique_name_configurations(db: &dyn IrDatabase) -> Arc<Vec<(csl::NameVariable
     Arc::new(out)
 }
 
-fn ref_person_names(db: &dyn IrDatabase, ref_id: Atom) -> Arc<Vec<DisambNameData>> {
+pub(crate) fn ref_person_names(db: &dyn IrDatabase, ref_id: Atom) -> Arc<Vec<DisambNameData>> {
     let style = db.style();
     let rule = style.citation.givenname_disambiguation_rule;
     let name_configurations = db.unique_name_configurations();
@@ -464,7 +443,7 @@ fn ref_person_names(db: &dyn IrDatabase, ref_id: Atom) -> Arc<Vec<DisambNameData
     Arc::new(collector)
 }
 
-fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
+pub(crate) fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
     let refs = db.disamb_participants();
     let mut collector = Vec::with_capacity(refs.len() * 2);
     for ref_id in refs.iter() {
@@ -474,43 +453,48 @@ fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> {
     Arc::new(collector)
 }
 
-fn disambiguated_person_name(db: &dyn IrDatabase, id: DisambName) -> Option<NameDisambPass> {
+pub(crate) fn disambiguated_person_name(
+    db: &dyn IrDatabase,
+    id: DisambName,
+) -> Option<NameDisambPass> {
     let data = id.lookup(db);
     db.global_name_disamb_passes().get(&data)
 }
 
-fn has_multiple_disamb_participants(db: &dyn IrDatabase) -> bool {
+pub(crate) fn has_multiple_disamb_participants(db: &dyn IrDatabase) -> bool {
     db.disamb_participants().len() > 1
 }
 
-fn ref_is_disamb_group_flagged(db: &dyn IrDatabase, ref_id: Atom) -> bool {
+pub(crate) fn ref_is_disamb_group_flagged(db: &dyn IrDatabase, ref_id: Atom) -> bool {
     db.disamb_group_flagged().contains(&ref_id)
 }
 
 use crate::disamb::{compute_style_direct_deps, create_dfa, create_direct_ref_nfa};
 
-fn style_direct_deps(db: &dyn IrDatabase) -> (StyleDirectDeps, bool) {
+pub(crate) fn style_direct_deps(db: &dyn IrDatabase) -> (StyleDirectDeps, bool) {
     compute_style_direct_deps(&db.style())
 }
 
-fn style_has_disambiguate_cond(db: &dyn IrDatabase) -> bool {
+pub(crate) fn style_has_disambiguate_cond(db: &dyn IrDatabase) -> bool {
     db.style_direct_deps().1
 }
 
-fn style_uses_explicit_year_suffix(db: &dyn IrDatabase) -> bool {
+pub(crate) fn style_uses_explicit_year_suffix(db: &dyn IrDatabase) -> bool {
     crate::helpers::style_uses_explicit_year_suffix(&db.style())
 }
 
-fn direct_ref_nfa(db: &dyn IrDatabase, key: DirectNfaKey) -> Option<Arc<CachedNfa>> {
+pub(crate) fn direct_ref_nfa(db: &dyn IrDatabase, key: DirectNfaKey) -> Option<Arc<CachedNfa>> {
     db.reference(key.ref_id.clone())
         .map(|refr| Arc::new(create_direct_ref_nfa(db, &refr, &key)))
 }
 
-fn default_localized_quotes(db: &dyn IrDatabase) -> citeproc_io::output::LocalizedQuotes {
+pub(crate) fn default_localized_quotes(
+    db: &dyn IrDatabase,
+) -> citeproc_io::output::LocalizedQuotes {
     citeproc_io::output::LocalizedQuotes::from_locale(&db.default_locale())
 }
 
-fn default_effective_locale(db: &dyn IrDatabase) -> Option<Atom> {
+pub(crate) fn default_effective_locale(db: &dyn IrDatabase) -> Option<Atom> {
     let style = db.style();
     let locale = db.default_locale();
     style
@@ -520,7 +504,7 @@ fn default_effective_locale(db: &dyn IrDatabase) -> Option<Atom> {
         .map(|l| Atom::from(l.to_string()))
 }
 
-fn effective_locale_for(db: &dyn IrDatabase, refr: &Reference) -> Option<Atom> {
+pub(crate) fn effective_locale_for(db: &dyn IrDatabase, refr: &Reference) -> Option<Atom> {
     if let Some(ref lang) = refr.language {
         Some(Atom::from(lang.to_string()))
     } else {
@@ -528,7 +512,7 @@ fn effective_locale_for(db: &dyn IrDatabase, refr: &Reference) -> Option<Atom> {
     }
 }
 
-fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
+pub(crate) fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     if let Some(refr) = db.reference(key) {
         Some(Arc::new(create_dfa::<Markup>(db, &refr)))
     } else {
@@ -536,7 +520,7 @@ fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     }
 }
 
-fn ref_first_edges_of(db: &dyn IrDatabase, key: Atom) -> crate::disamb::FirstEdges {
+pub(crate) fn ref_first_edges_of(db: &dyn IrDatabase, key: Atom) -> crate::disamb::FirstEdges {
     if db.style_direct_deps().0.has_ibid {
         return db
             .ref_dfa(key)
@@ -546,7 +530,7 @@ fn ref_first_edges_of(db: &dyn IrDatabase, key: Atom) -> crate::disamb::FirstEdg
         .map_or_else(Default::default, |r| crate::disamb::compute_ref_first_edges(db, &r))
 }
 
-fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FirstEdgeIndex> {
+pub(crate) fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FirstEdgeIndex> {
     let entries = db
         .disamb_participants()
         .iter()
@@ -555,7 +539,10 @@ fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FirstEdgeIndex> {
     Arc::new(FirstEdgeIndex::build(entries))
 }
 
-fn ref_candidates_for_first_edge(db: &dyn IrDatabase, first: Option<EdgeData>) -> Arc<Vec<Atom>> {
+pub(crate) fn ref_candidates_for_first_edge(
+    db: &dyn IrDatabase,
+    first: Option<EdgeData>,
+) -> Arc<Vec<Atom>> {
     let first_edges = db.ref_first_edges();
     Arc::new(
         first_edges
@@ -566,13 +553,13 @@ fn ref_candidates_for_first_edge(db: &dyn IrDatabase, first: Option<EdgeData>) -
     )
 }
 
-fn any_ref_dfa_exceeded(db: &dyn IrDatabase) -> bool {
+pub(crate) fn any_ref_dfa_exceeded(db: &dyn IrDatabase) -> bool {
     db.disamb_participants()
         .iter()
         .any(|k| db.ref_dfa(k.clone()).map_or(false, |d| d.exceeded_budget))
 }
 
-fn all_ref_dfas(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<Dfa>>> {
+pub(crate) fn all_ref_dfas(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<Dfa>>> {
     let map = db
         .disamb_participants()
         .iter()
@@ -581,12 +568,12 @@ fn all_ref_dfas(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<Dfa>>> {
     Arc::new(map)
 }
 
-fn branch_runs(db: &dyn IrDatabase) -> Arc<FreeCondSets> {
+pub(crate) fn branch_runs(db: &dyn IrDatabase) -> Arc<FreeCondSets> {
     use crate::disamb::get_free_conds;
     Arc::new(get_free_conds(db))
 }
 
-fn year_suffix_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
+pub(crate) fn year_suffix_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
     let ys = db.year_suffixes();
     ys.get(&ref_id).cloned()
 }
@@ -606,7 +593,7 @@ fn year_suffix_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
 ///    a. Groups = {}
 ///    b. For each cite A with more than its own, find, if any, a Group whose total refs intersects A.refs
 ///    c. If found G, add A to that group, and G.total_refs = G.total_refs UNION A.refs
-fn year_suffixes(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, u32>> {
+pub(crate) fn year_suffixes(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, u32>> {
     let style = db.style();
     if !style.citation.disambiguate_add_year_suffix {
         return Arc::new(FnvHashMap::default());
@@ -699,7 +686,10 @@ fn year_suffixes(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, u32>> {
 /// adds it only for scan renders of by-cite styles), as a string. Also returns the number of
 /// names of every `<names>` block evaluated (`CSL.getMaxVals`, JS:12991-13007), which
 /// `CSL.Disambiguation.prototype.initVars` (JS:24345-24432) sorts a group by.
-fn ambiguity_key_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<(SmartString, String)>> {
+pub(crate) fn ambiguity_key_for(
+    db: &dyn IrDatabase,
+    ref_id: Atom,
+) -> Option<Arc<(SmartString, String)>> {
     let style = db.style();
     let locale = db.default_locale();
     let fmt = db.get_formatter();
@@ -782,7 +772,7 @@ fn ambiguity_key_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<(SmartStri
 /// JS:24523-24537) and whose `disambiguate` counter rises with every further `disExtraText`
 /// pass. Members of the group therefore also end with the group's given-name levels and with a
 /// `disambiguate` level above 1 when their list needed more passes.
-fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<fnv::FnvHashSet<Atom>> {
+pub(crate) fn disamb_group_flagged(db: &dyn IrDatabase) -> Arc<fnv::FnvHashSet<Atom>> {
     let style = db.style();
     let mut flagged = fnv::FnvHashSet::default();
     if !db.style_has_disambiguate_cond() || style.citation.disambiguate_add_year_suffix {
@@ -944,7 +934,11 @@ macro_rules! preamble {
             disamb_pass: $pass,
             style: &$style,
             locale: &$locale,
-            bib_number: $db.bib_number($id).map(|x| x.get()),
+            bib_number: if $db.style_cite_uses_citation_number() {
+                $db.bib_number($id).map(|x| x.get())
+            } else {
+                None
+            },
             in_bibliography: false,
             names_delimiter,
             name_citation: name_el,
@@ -962,7 +956,7 @@ macro_rules! preamble {
 
 /// Checks whether `ref_id` could have produced `edges` at `cite_ctx` (or at
 /// `Position::First`/`Position::Subsequent` for cross-position clashes when the style
-/// distinguishes positions) using the canonicalized, Salsa-memoized `direct_ref_nfa` query.
+/// distinguishes positions) using the canonicalized, memoized `direct_ref_nfa` query.
 fn direct_ref_matches_cite(
     db: &dyn IrDatabase,
     ref_id: &Atom,
@@ -1023,7 +1017,7 @@ fn cite_frnn_for_disamb(
 
 /// Checks whether reference `ref_id` could have produced `edges`.
 /// Uses the cached bounded DFA in the fast path; when the DFA exceeded budget, falls back
-/// cleanly to the Salsa-cached single-context NFA against `cite_ctx`.
+/// cleanly to the cached single-context NFA against `cite_ctx`.
 fn ref_matches_cite_edges(
     db: &dyn IrDatabase,
     ref_id: &Atom,
@@ -1062,7 +1056,11 @@ fn ref_matches_cite_edges(
                     disamb_pass,
                     style: &style,
                     locale: &locale,
-                    bib_number: db.bib_number(id).map(|x| x.get()),
+                    bib_number: if db.style_cite_uses_citation_number() {
+                        db.bib_number(id).map(|x| x.get())
+                    } else {
+                        None
+                    },
                     in_bibliography: false,
                     names_delimiter,
                     name_citation: name_el,
@@ -1123,7 +1121,8 @@ fn tree_to_edge_stream(tree: IrTreeRef<Markup>, fmt: &Markup) -> Vec<EdgeData> {
                 if !gv.should_render_tree(seq.is_implicit_conditional()) {
                     return;
                 }
-                if node.children(arena).next().is_none() {
+                let mut children = node.children(arena).peekable();
+                if children.peek().is_none() {
                     return;
                 }
                 let delimiter = inherit_delim
@@ -1135,8 +1134,26 @@ fn tree_to_edge_stream(tree: IrTreeRef<Markup>, fmt: &Markup) -> Vec<EdgeData> {
                     .unwrap_or(formatting);
 
                 let start_len = edges.len();
+                if let Some(affixes) = seq.affixes.as_ref() {
+                    if !affixes.prefix.is_empty() {
+                        edges.push(EdgeData::Output(affixes.prefix.as_str().into()));
+                    }
+                }
+                let tag_stack = if seq.formatting.is_some() || seq.display.is_some() {
+                    let stack = fmt.tag_stack(seq.formatting.unwrap_or_default(), seq.display);
+                    let mut open_tags = SmartString::new();
+                    fmt.stack_preorder(&mut open_tags, &stack);
+                    if !open_tags.is_empty() {
+                        edges.push(EdgeData::Output(open_tags));
+                    }
+                    Some(stack)
+                } else {
+                    None
+                };
+
+                let body_start = edges.len();
                 let mut seen = false;
-                for child in node.children(arena) {
+                for child in children {
                     let delim_pos = edges.len();
                     let pushed_delim = if seen {
                         if let Some(delim) = delimiter {
@@ -1160,48 +1177,21 @@ fn tree_to_edge_stream(tree: IrTreeRef<Markup>, fmt: &Markup) -> Vec<EdgeData> {
                         edges.truncate(delim_pos);
                     }
                 }
-                if edges.len() == start_len {
+                if edges.len() == body_start {
+                    edges.truncate(start_len);
                     return;
                 }
 
-                let has_prefix = seq
-                    .affixes
-                    .as_ref()
-                    .map_or(false, |a| !a.prefix.is_empty());
-                let has_suffix = seq
-                    .affixes
-                    .as_ref()
-                    .map_or(false, |a| !a.suffix.is_empty());
-                let has_tags = seq.formatting.is_some() || seq.display.is_some();
-
-                let mut open_tags = SmartString::new();
-                let mut close_tags = SmartString::new();
-                if has_tags {
-                    let stack = fmt.tag_stack(seq.formatting.unwrap_or_default(), seq.display);
-                    fmt.stack_preorder(&mut open_tags, &stack);
+                if let Some(stack) = tag_stack {
+                    let mut close_tags = SmartString::new();
                     fmt.stack_postorder(&mut close_tags, &stack);
-                }
-
-                if has_prefix || !open_tags.is_empty() {
-                    let mut insert_at = start_len;
-                    if let Some(affixes) = seq.affixes.as_ref() {
-                        if !affixes.prefix.is_empty() {
-                            edges.insert(insert_at, EdgeData::Output(affixes.prefix.as_str().into()));
-                            insert_at += 1;
-                        }
-                    }
-                    if !open_tags.is_empty() {
-                        edges.insert(insert_at, EdgeData::Output(open_tags));
+                    if !close_tags.is_empty() {
+                        edges.push(EdgeData::Output(close_tags));
                     }
                 }
-                if !close_tags.is_empty() {
-                    edges.push(EdgeData::Output(close_tags));
-                }
-                if has_suffix {
-                    if let Some(affixes) = seq.affixes.as_ref() {
-                        if !affixes.suffix.is_empty() {
-                            edges.push(EdgeData::Output(affixes.suffix.as_str().into()));
-                        }
+                if let Some(affixes) = seq.affixes.as_ref() {
+                    if !affixes.suffix.is_empty() {
+                        edges.push(EdgeData::Output(affixes.suffix.as_str().into()));
                     }
                 }
             }
@@ -1211,6 +1201,134 @@ fn tree_to_edge_stream(tree: IrTreeRef<Markup>, fmt: &Markup) -> Vec<EdgeData> {
     let mut edges = Vec::new();
     append_node_edges(tree.node, tree.arena, &mut edges, fmt, Formatting::default(), None);
     edges
+}
+
+/// Returns the first `EdgeData` that `tree_to_edge_stream(tree, fmt)` would emit without
+/// allocating a `Vec<EdgeData>` or scanning subsequent nodes once the first active edge is known.
+fn tree_first_edge(tree: IrTreeRef<Markup>, fmt: &Markup) -> Option<EdgeData> {
+    enum Pending<'a> {
+        None,
+        Str(&'a str),
+        Tag(SmartString),
+    }
+
+    fn find_first<'a>(
+        node: NodeId,
+        arena: &'a IrArena<Markup>,
+        fmt: &Markup,
+        formatting: Formatting,
+        inherit_delim: Option<&str>,
+        pending: &Pending<'a>,
+    ) -> Option<EdgeData> {
+        let (me, gv) = arena.get(node)?.get();
+        let tree = IrTreeRef { node, arena };
+        match me {
+            IR::Rendered(None) => None,
+            IR::Rendered(Some(ed)) => Some(match pending {
+                Pending::None => ed.to_edge_data(fmt, formatting),
+                Pending::Str(s) => EdgeData::Output((*s).into()),
+                Pending::Tag(t) => EdgeData::Output(t.clone()),
+            }),
+            IR::YearSuffix(_) => {
+                if !tree.is_empty() {
+                    Some(match pending {
+                        Pending::None => EdgeData::YearSuffix,
+                        Pending::Str(s) => EdgeData::Output((*s).into()),
+                        Pending::Tag(t) => EdgeData::Output(t.clone()),
+                    })
+                } else {
+                    None
+                }
+            }
+            IR::Name(_) | IR::NameCounter(_) | IR::Substitute => {
+                for child in node.children(arena) {
+                    if let Some(edge) = find_first(child, arena, fmt, formatting, None, pending) {
+                        return Some(edge);
+                    }
+                }
+                None
+            }
+            IR::ConditionalDisamb(_) => {
+                for child in node.children(arena) {
+                    if let Some(edge) =
+                        find_first(child, arena, fmt, formatting, inherit_delim, pending)
+                    {
+                        return Some(edge);
+                    }
+                }
+                None
+            }
+            IR::Seq(seq) => {
+                if !gv.should_render_tree(seq.is_implicit_conditional()) {
+                    return None;
+                }
+                let mut children = node.children(arena).peekable();
+                if children.peek().is_none() {
+                    return None;
+                }
+                let delimiter = inherit_delim
+                    .filter(|_| seq.should_inherit_delim)
+                    .or(seq.delimiter.as_opt_str());
+                let sub_formatting = seq
+                    .formatting
+                    .map(|mine| formatting.override_with(mine))
+                    .unwrap_or(formatting);
+
+                let local_pending;
+                let active_pending = if matches!(pending, Pending::None) {
+                    if let Some(prefix) = seq
+                        .affixes
+                        .as_ref()
+                        .map(|a| a.prefix.as_str())
+                        .filter(|p| !p.is_empty())
+                    {
+                        local_pending = Pending::Str(prefix);
+                        &local_pending
+                    } else if seq.formatting.is_some() || seq.display.is_some() {
+                        let stack =
+                            fmt.tag_stack(seq.formatting.unwrap_or_default(), seq.display);
+                        let mut open_tags = SmartString::new();
+                        fmt.stack_preorder(&mut open_tags, &stack);
+                        if !open_tags.is_empty() {
+                            local_pending = Pending::Tag(open_tags);
+                            &local_pending
+                        } else {
+                            pending
+                        }
+                    } else {
+                        pending
+                    }
+                } else {
+                    pending
+                };
+
+                for child in children {
+                    if let Some(edge) =
+                        find_first(child, arena, fmt, sub_formatting, delimiter, active_pending)
+                    {
+                        return Some(edge);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    let first = find_first(
+        tree.node,
+        tree.arena,
+        fmt,
+        Formatting::default(),
+        None,
+        &Pending::None,
+    );
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        first,
+        tree_to_edge_stream(tree, fmt).into_iter().next(),
+        "tree_first_edge mismatch"
+    );
+    first
 }
 
 fn is_unambiguous(
@@ -1223,13 +1341,17 @@ fn is_unambiguous(
         return true;
     }
     let fmt = db.get_formatter();
+    let first = tree_first_edge(tree, &fmt);
+    let candidates = db.ref_candidates_for_first_edge(first);
+    if !candidates.iter().any(|k| k != self_id) {
+        return true;
+    }
     let edges = tree_to_edge_stream(tree, &fmt);
     let frnn_filter = if edges.contains(&EdgeData::Frnn) {
         cite_frnn_for_disamb(db, None, cite_ctx).map(|n| (n, db.ref_first_note_numbers()))
     } else {
         None
     };
-    let candidates = db.ref_candidates_for_first_edge(edges.first().cloned());
 
     for k in candidates.iter() {
         if k == self_id {
@@ -1254,7 +1376,11 @@ fn is_unambiguous(
     true
 }
 
-fn edge_stream_matches_ref(db: &dyn IrDatabase, edges: Vec<EdgeData>, ref_id: Atom) -> bool {
+pub(crate) fn edge_stream_matches_ref(
+    db: &dyn IrDatabase,
+    edges: Vec<EdgeData>,
+    ref_id: Atom,
+) -> bool {
     if let Some(dfa) = db.ref_dfa(ref_id) {
         dfa.accepts_data(&edges)
     } else {
@@ -1271,13 +1397,18 @@ fn refs_accepting_cite(
     disamb_pass: Option<DisambPass>,
     cite_ctx: Option<&CiteContext<'_, Markup>>,
 ) -> Vec<Atom> {
-    let edges = tree_to_edge_stream(tree, &db.get_formatter());
+    let fmt = db.get_formatter();
+    let first = tree_first_edge(tree, &fmt);
+    let candidates = db.ref_candidates_for_first_edge(first);
+    if !candidates.iter().any(|k| k != ref_id) {
+        return vec![ref_id.clone()];
+    }
+    let edges = tree_to_edge_stream(tree, &fmt);
     let frnn_filter = if edges.contains(&EdgeData::Frnn) {
         cite_frnn_for_disamb(db, cite_id, cite_ctx).map(|n| (n, db.ref_first_note_numbers()))
     } else {
         None
     };
-    let candidates = db.ref_candidates_for_first_edge(edges.first().cloned());
 
     let has_other_candidate = candidates.iter().any(|k| {
         k != ref_id
@@ -1376,7 +1507,7 @@ fn make_identical_name_formatter<'a>(
 
 /// Memoized [`make_identical_name_formatter`] for citation contexts using the style's own
 /// citation name settings: the same `RefContext` that `RefContext::from_cite_context` builds.
-fn identical_name_formatter(
+pub(crate) fn identical_name_formatter(
     db: &dyn IrDatabase,
     key: DirectNfaKey,
     index: u32,
@@ -1408,7 +1539,7 @@ fn identical_name_formatter(
     nth_name_block(db, &ref_ctx, index).map(Arc::new)
 }
 
-fn name_variant_matcher(db: &dyn IrDatabase, id: DisambName) -> Arc<NameVariantMatcher> {
+pub(crate) fn name_variant_matcher(db: &dyn IrDatabase, id: DisambName) -> Arc<NameVariantMatcher> {
     Arc::new(NameVariantMatcher::from_disamb_name(db, id.lookup(db)))
 }
 
@@ -2091,7 +2222,7 @@ fn expanded_names_probe_is_unambiguous(
     is_unambiguous(db, probe.tree_ref(), &ctx.reference.id, Some(ctx))
 }
 
-fn ir_gen0(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
+pub(crate) fn ir_gen0(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     let style;
     let locale;
     let cite;
@@ -2108,7 +2239,7 @@ fn ir_gen0(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     Arc::new(irgen)
 }
 
-fn ir_gen2_matching_refs(db: &dyn IrDatabase, id: CiteId) -> Arc<Vec<Atom>> {
+pub(crate) fn ir_gen2_matching_refs(db: &dyn IrDatabase, id: CiteId) -> Arc<Vec<Atom>> {
     let style = db.style();
     let gndr = style.citation.givenname_disambiguation_rule;
     let cite = id.lookup(db);
@@ -2301,7 +2432,7 @@ fn apply_givenname_levels_to_tree(
     changed_any
 }
 
-fn citation_givenname_levels(
+pub(crate) fn citation_givenname_levels(
     db: &dyn IrDatabase,
     ref_id: Atom,
 ) -> Arc<Vec<(csl::NameVariable, Vec<u8>)>> {
@@ -2331,7 +2462,7 @@ fn citation_givenname_levels(
     Arc::new(out)
 }
 
-fn citation_add_names_counts(
+pub(crate) fn citation_add_names_counts(
     db: &dyn IrDatabase,
     ref_id: Atom,
 ) -> Arc<Vec<(csl::NameVariable, Option<usize>)>> {
@@ -2442,7 +2573,7 @@ fn apply_add_names_counts_to_tree(
 }
 
 /// Starts with ir_gen0, and disambiguates through add_names and add_givenname
-fn ir_gen2_add_given_name(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
+pub(crate) fn ir_gen2_add_given_name(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     let style_check = db.style();
     let has_disamb_cond = db.style_has_disambiguate_cond();
     if !style_check.citation.disambiguate_add_names
@@ -2485,7 +2616,7 @@ fn ir_gen2_add_given_name(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     irgen.into_arc()
 }
 
-fn ir_fully_disambiguated(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
+pub(crate) fn ir_fully_disambiguated(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     let style_check = db.style();
     let has_disamb_cond = db.style_has_disambiguate_cond();
     if !style_check.citation.disambiguate_add_year_suffix && !has_disamb_cond {
@@ -2510,7 +2641,7 @@ fn ir_fully_disambiguated(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     irgen.into_arc()
 }
 
-fn get_piq(db: &dyn IrDatabase) -> bool {
+pub(crate) fn get_piq(db: &dyn IrDatabase) -> bool {
     // We pant PIQ to be global in a document, not change within a cluster because one cite
     // decided to use a different language. Use the default locale to get it.
     let default_locale = db.default_locale();
@@ -2520,7 +2651,7 @@ fn get_piq(db: &dyn IrDatabase) -> bool {
         .unwrap_or(false)
 }
 
-fn built_cluster(
+pub(crate) fn built_cluster(
     db: &dyn IrDatabase,
     cluster_id: ClusterId,
 ) -> Arc<<Markup as OutputFormat>::Output> {
@@ -2594,7 +2725,10 @@ pub fn test_preview_unicode_escape_issue_91() {
     assert_eq!(preview.as_str(), "text: Čotar, name: Čotar, number: Čotar");
 }
 
-fn cluster_cites_sorted(db: &dyn IrDatabase, cluster_id: ClusterId) -> Option<Arc<Vec<CiteId>>> {
+pub(crate) fn cluster_cites_sorted(
+    db: &dyn IrDatabase,
+    cluster_id: ClusterId,
+) -> Option<Arc<Vec<CiteId>>> {
     db.cluster_data_sorted(cluster_id)
         .map(|data| data.cites.clone())
 }
@@ -2694,7 +2828,7 @@ pub fn with_bib_context<T>(
     }
 }
 
-fn ref_bib_number_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
+pub(crate) fn ref_bib_number_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<u32> {
     let sorted_refs_arc = db.sorted_refs();
     sorted_refs_arc.1.get(&ref_id).map(|bn| bn.get())
 }
@@ -2773,7 +2907,7 @@ fn elements_use_citation_number(style: &csl::Style, els: &[csl::Element]) -> boo
     walk(style, els, &mut visited)
 }
 
-fn style_bib_uses_citation_number(db: &dyn IrDatabase) -> bool {
+pub(crate) fn style_bib_uses_citation_number(db: &dyn IrDatabase) -> bool {
     let style = db.style();
     let Some(bib) = style.bibliography.as_ref() else {
         return false;
@@ -2781,12 +2915,16 @@ fn style_bib_uses_citation_number(db: &dyn IrDatabase) -> bool {
     elements_use_citation_number(&style, &bib.layout.elements)
 }
 
-fn style_cite_uses_citation_number(db: &dyn IrDatabase) -> bool {
+pub(crate) fn style_cite_uses_citation_number(db: &dyn IrDatabase) -> bool {
     let style = db.style();
     elements_use_citation_number(&style, &style.citation.layout.elements)
+        || style
+            .intext
+            .as_ref()
+            .map_or(false, |it| elements_use_citation_number(&style, &it.layout.elements))
 }
 
-fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
+pub(crate) fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
     let bib_number = if db.style_bib_uses_citation_number() {
         db.ref_bib_number_for(ref_id.clone())
     } else {
@@ -2800,7 +2938,10 @@ fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
     bib_item_gen0_acontextual(db, ref_id, refr_arc.as_deref(), bib_number)
 }
 
-fn bib_item_rendered(db: &dyn IrDatabase, ref_id: Atom) -> Option<(Arc<MarkupOutput>, usize, usize)> {
+pub(crate) fn bib_item_rendered(
+    db: &dyn IrDatabase,
+    ref_id: Atom,
+) -> Option<(Arc<MarkupOutput>, usize, usize)> {
     let fmt = db.get_formatter();
     let style = db.style();
     let piq = get_piq(db);
@@ -2835,7 +2976,7 @@ fn bib_item_rendered(db: &dyn IrDatabase, ref_id: Atom) -> Option<(Arc<MarkupOut
     }
 }
 
-fn bib_item_rendered_sas(
+pub(crate) fn bib_item_rendered_sas(
     db: &dyn IrDatabase,
     ref_id: Atom,
     prev_ref_id: Option<Atom>,
@@ -2914,7 +3055,7 @@ fn format_single_bib_item(
         .unwrap_or_else(|| CSL_STYLE_ERROR.into())
 }
 
-fn bib_item(db: &dyn IrDatabase, ref_id: Atom) -> Arc<MarkupOutput> {
+pub(crate) fn bib_item(db: &dyn IrDatabase, ref_id: Atom) -> Arc<MarkupOutput> {
     let fmt = db.get_formatter();
     let gen0_arc = db.bib_item_gen0(ref_id);
     let style = db.style();
@@ -3061,7 +3202,7 @@ fn build_bib_item_gen0(
     )
 }
 
-fn first_cite_by_ref(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, CiteId>> {
+pub(crate) fn first_cite_by_ref(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, CiteId>> {
     let all_cites = db.all_cite_ids();
     let mut map =
         FnvHashMap::with_capacity_and_hasher(all_cites.len(), fnv::FnvBuildHasher::default());
@@ -3072,14 +3213,14 @@ fn first_cite_by_ref(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, CiteId>> {
     Arc::new(map)
 }
 
-fn first_cite_for_ref(db: &dyn IrDatabase, ref_id: Atom) -> Option<CiteId> {
+pub(crate) fn first_cite_for_ref(db: &dyn IrDatabase, ref_id: Atom) -> Option<CiteId> {
     db.first_cite_by_ref().get(&ref_id).copied()
 }
 
 /// citeproc-js (`@disambiguate="true"`, JS:15822-15825) reads the registry's per-item
 /// `disambig.disambiguate` in the bibliography, which exists for uncited items too:
 /// an item without a real cite uses its bibliography ghost cite.
-fn ref_used_disambiguate_true(db: &dyn IrDatabase, ref_id: Atom) -> bool {
+pub(crate) fn ref_used_disambiguate_true(db: &dyn IrDatabase, ref_id: Atom) -> bool {
     let id = match db.first_cite_for_ref(ref_id.clone()) {
         Some(id) => id,
         None => {
@@ -3090,19 +3231,21 @@ fn ref_used_disambiguate_true(db: &dyn IrDatabase, ref_id: Atom) -> bool {
     db.ir_fully_disambiguated(id).used_disambiguate_true
 }
 
-fn get_bibliography_map(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, Arc<MarkupOutput>>> {
+pub(crate) fn get_bibliography_map(
+    db: &dyn IrDatabase,
+) -> Arc<FnvHashMap<Atom, Arc<MarkupOutput>>> {
     db.bibliography_rendered().entries
 }
 
-fn get_bibliography_offsets(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>> {
+pub(crate) fn get_bibliography_offsets(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>> {
     db.bibliography_rendered().offsets
 }
 
-fn get_bibliography_trailing(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>> {
+pub(crate) fn get_bibliography_trailing(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, usize>> {
     db.bibliography_rendered().trailing
 }
 
-fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
+pub(crate) fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
     let style = db.style();
     let sorted_refs = db.sorted_refs();
     let has_sas = style
@@ -3152,7 +3295,9 @@ fn bibliography_rendered(db: &dyn IrDatabase) -> RenderedBibliography {
 }
 
 // See https://github.com/jgm/pandoc-citeproc/blob/e36c73ac45c54dec381920e92b199787601713d1/src/Text/CSL/Reference.hs#L910
-fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Option<u32>)>> {
+pub(crate) fn cite_positions(
+    db: &dyn IrDatabase,
+) -> Arc<FnvHashMap<CiteId, (Position, Option<u32>)>> {
     let clusters = db.clusters_cites_sorted();
 
     let mut map = FnvHashMap::default();
@@ -3427,7 +3572,7 @@ fn cite_positions(db: &dyn IrDatabase) -> Arc<FnvHashMap<CiteId, (Position, Opti
     Arc::new(map)
 }
 
-fn cite_position(db: &dyn IrDatabase, key: CiteId) -> (Position, Option<u32>) {
+pub(crate) fn cite_position(db: &dyn IrDatabase, key: CiteId) -> (Position, Option<u32>) {
     if let Some(x) = db.cite_positions().get(&key) {
         *x
     } else {
@@ -3436,7 +3581,9 @@ fn cite_position(db: &dyn IrDatabase, key: CiteId) -> (Position, Option<u32>) {
     }
 }
 
-fn ref_first_note_numbers(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, SmallVec<[u32; 2]>>> {
+pub(crate) fn ref_first_note_numbers(
+    db: &dyn IrDatabase,
+) -> Arc<FnvHashMap<Atom, SmallVec<[u32; 2]>>> {
     let clusters = db.clusters_cites_sorted();
     let positions = db.cite_positions();
     let mut map: FnvHashMap<Atom, SmallVec<[u32; 2]>> = FnvHashMap::default();
@@ -3457,7 +3604,7 @@ fn ref_first_note_numbers(db: &dyn IrDatabase) -> Arc<FnvHashMap<Atom, SmallVec<
     Arc::new(map)
 }
 
-fn intext(db: &dyn IrDatabase, id: CiteId) -> Option<Arc<IrGen>> {
+pub(crate) fn intext(db: &dyn IrDatabase, id: CiteId) -> Option<Arc<IrGen>> {
     let style = db.style();
     style.intext.as_ref().map(|intext| {
         let style;

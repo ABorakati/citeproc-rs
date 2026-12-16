@@ -593,16 +593,19 @@ impl CiteInCluster<Markup> {
 // Cite Grouping & Collapsing //
 ////////////////////////////////
 
-fn strip_author_only_decorations(mut blobs: MarkupBuild) -> MarkupBuild {
+fn strip_author_only_decorations_slice(blobs: &mut [citeproc_io::output::markup::Blob]) {
     use citeproc_io::output::markup::{Content, Decor};
     for blob in blobs.iter_mut() {
         blob.decorations
             .retain(|d| !matches!(d, Decor::Format(_) | Decor::Quotes { .. }));
         if let Content::Blobs(kids) = &mut blob.content {
-            let taken = std::mem::take(kids);
-            *kids = strip_author_only_decorations(taken);
+            strip_author_only_decorations_slice(kids);
         }
     }
+}
+
+fn strip_author_only_decorations(mut blobs: MarkupBuild) -> MarkupBuild {
+    strip_author_only_decorations_slice(&mut blobs);
     blobs
 }
 
@@ -1341,7 +1344,7 @@ fn trailing_formatted_flattens_blob(
     }
     if decorated {
         let plain_fmt = Markup::plain();
-        let inner_str = plain_fmt.output(vec![last.clone()], false);
+        let inner_str = plain_fmt.output(smallvec::smallvec![last.clone()], false);
         return !is_single_blob_text(inner_str.trim());
     }
     match &last.content {

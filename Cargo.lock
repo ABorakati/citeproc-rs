@@ -163,7 +163,6 @@ dependencies = [
  "rayon",
  "regex",
  "rusty_alloc-api",
- "salsa",
  "serde",
  "serde_derive",
  "serde_json",
@@ -182,7 +181,6 @@ dependencies = [
  "fnv",
  "indexmap",
  "log",
- "salsa",
  "serde",
  "serde_derive",
  "string-interner",
@@ -253,15 +251,16 @@ dependencies = [
  "csl",
  "env_logger",
  "fnv",
+ "indexmap",
  "indextree",
  "itertools 0.9.0",
  "lazy_static",
  "log",
  "nom",
+ "parking_lot 0.11.2",
  "petgraph",
  "pretty_assertions",
  "rayon",
- "salsa",
  "serde",
  "serde_derive",
  "smallvec",
@@ -1454,12 +1453,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustc-hash"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
-
-[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1490,35 +1483,6 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
-name = "salsa"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b84d9f96071f3f3be0dc818eae3327625d8ebc95b58da37d6850724f31d3403"
-dependencies = [
- "crossbeam-utils",
- "indexmap",
- "lock_api",
- "log",
- "oorandom",
- "parking_lot 0.11.2",
- "rustc-hash",
- "salsa-macros",
- "smallvec",
-]
-
-[[package]]
-name = "salsa-macros"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd3904a4ba0a9d0211816177fd34b04c7095443f8cdacd11175064fe541c8fe2"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
 
 [[package]]
 name = "same-file"

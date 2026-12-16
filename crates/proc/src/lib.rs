@@ -41,6 +41,7 @@ mod page_range;
 mod ref_ir;
 mod renderer;
 mod sort;
+pub mod store;
 mod tree;
 mod walker;
 
@@ -48,6 +49,7 @@ pub use crate::cluster::built_cluster_before_output;
 pub use crate::db::bib_item_preview;
 pub use crate::db::safe_default;
 pub use crate::sort::BibNumber;
+pub use crate::store::IrStore;
 
 pub(crate) mod prelude {
     pub(crate) trait AsRefOptStr {

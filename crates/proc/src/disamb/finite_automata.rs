@@ -629,6 +629,25 @@ impl FirstEdgeIndex {
             .map(|id| &self.participants[id as usize])
             .collect()
     }
+
+    /// Returns all participant `Atom`s matching `first` plus a deterministic 64-bit hash over
+    /// the candidate sequence for incremental cache invalidation.
+    pub fn candidates_vec_and_hash(&self, first: Option<&EdgeData>) -> (Arc<Vec<csl::Atom>>, u64) {
+        let slice = self.candidates(first);
+        let mut h: u64 =
+            0xcbf2_9ce4_8422_2325 ^ (slice.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut vec = Vec::with_capacity(slice.len());
+        for &atom in &slice {
+            h ^= atom.len() as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            for &b in atom.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            vec.push(atom.clone());
+        }
+        (Arc::new(vec), h)
+    }
 }
 
 impl Dfa {
@@ -666,8 +685,7 @@ impl Dfa {
     }
 }
 
-/// We have to have an Eq impl so Dfa can be returned from a salsa query.
-/// this compares each graph bit-for-bit.
+/// Bit-for-bit graph equality for DFA caching.
 impl std::cmp::Eq for Dfa {}
 impl std::cmp::PartialEq for Dfa {
     fn eq(&self, other: &Self) -> bool {

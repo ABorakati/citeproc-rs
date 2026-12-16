@@ -340,17 +340,12 @@ fn apostrophe_force(tag: &str, s: &str) -> Option<&'static str> {
 /// the tag's own command, `Quoted::is_inner` the value `outer` of `_nestingData` (after
 /// `_setOuterQuoteForm`) that the tag takes outside of any other quote.
 fn may_contain_tag_or_quote(blob: &str, quotes: &LocalizedQuotes) -> bool {
-    // Fast byte scan for `<`, `"`, `'`, or any non-ASCII byte (covers `\u{2019}` and non-ASCII
-    // localized quotes like “ ” ‘ ’ « » „). Only falls through to full `Registry::new` +
-    // tokenization when at least one trigger character or localized delimiter is actually present.
-    let mut has_non_ascii = false;
-    for &b in blob.as_bytes() {
-        if b == b'<' || b == b'"' || b == b'\'' {
-            return true;
-        }
-        if b >= 0x80 {
-            has_non_ascii = true;
-        }
+    // Fast SIMD byte scan for `<`, `"`, `'`, or any non-ASCII byte (covers `\u{2019}` and
+    // non-ASCII localized quotes like “ ” ‘ ’ « » „). Only falls through to full `Registry::new`
+    // + tokenization when at least one trigger character or localized delimiter is actually present.
+    let (has_trigger, has_non_ascii) = crate::simd::scan_tag_or_quote_flags(blob.as_bytes());
+    if has_trigger {
+        return true;
     }
     if has_non_ascii {
         if blob.contains('\u{2019}') {

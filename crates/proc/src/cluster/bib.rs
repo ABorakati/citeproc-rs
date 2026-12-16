@@ -74,7 +74,11 @@ pub(crate) fn bib_entry_roots(
         if rest.is_empty() {
             suffix_target_empty = true;
         } else {
-            let other = fmt.with_display(rest, Some(DisplayMode::RightInline), true);
+            let other = fmt.with_display(
+                smallvec::SmallVec::from_vec(rest),
+                Some(DisplayMode::RightInline),
+                true,
+            );
             layout_children.extend(other);
         }
         if let Some(first) = layout_children.first_mut() {
@@ -120,7 +124,7 @@ pub(crate) fn bib_entry_roots(
         // JS:11390-11391: `topblob.strings.suffix = suffix` on the layout level
         layout.suffix = layout_suffix.into();
     }
-    let entry = vec![Blob::level(vec![layout])];
+    let entry: MarkupBuild = smallvec::smallvec![Blob::level(vec![layout])];
     // The decorations of the layout sit on `bib_entry` (JS:8880-8882): inside them go the layout
     // prefix and suffix.
     Some(fmt.with_format(entry, layout_seq.formatting))
@@ -173,7 +177,7 @@ pub(crate) fn bib_entry_roots_owned(
                 .next()
                 .and_then(|c| IrTree::flatten_owned(c, arena, fmt, None))
         };
-        let rest: Vec<Blob> = children
+        let rest: MarkupBuild = children
             .filter_map(|c| IrTree::flatten_owned(c, arena, fmt, None))
             .flatten()
             .collect();
@@ -233,6 +237,6 @@ pub(crate) fn bib_entry_roots_owned(
     if !sfa && !using_display {
         layout.suffix = layout_suffix.into();
     }
-    let entry = vec![Blob::level(vec![layout])];
+    let entry: MarkupBuild = smallvec::smallvec![Blob::level(vec![layout])];
     Some(fmt.with_format(entry, layout_seq.formatting))
 }

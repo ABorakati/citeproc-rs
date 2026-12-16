@@ -266,12 +266,14 @@ fn escape_html_into(s: &str, sink: &mut impl HtmlSink) -> fmt::Result {
     Ok(())
 }
 
+#[inline]
 pub(crate) fn escape_html_std_into(s: &str, out: &mut std::string::String) {
-    let _ = escape_html_into(s, out);
+    crate::simd::escape_html_std_into(s, out);
 }
 
+#[inline]
 pub(crate) fn escape_html_smart_into(s: &str, out: &mut String) {
-    let _ = escape_html_into(s, out);
+    crate::simd::escape_html_into(s, out);
 }
 
 /// Escapes text exactly as citeproc-js's HTML `text_escape` does: `&`, `<` and `>` become
