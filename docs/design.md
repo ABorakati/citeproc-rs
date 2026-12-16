@@ -185,5 +185,18 @@ having a `group delimiter="..."` from interfering with what was originally a
 unitary `<choose>` block.
 
 
-### Modular output formats
+### Modular output formats and streaming queue (`crates/io`)
 
+* Output generation is abstracted behind `OutputFormat` (`Markup` for HTML, Plain text, and RTF; `Pandoc` for structured AST output) in [`crates/io/src/output`](../crates/io/src/output).
+* `Blob` nodes store formatting attributes inline via `SmallVec<[Decor; 2]>` to avoid heap allocations for common styles, while `Markup::ingest` takes a clean-ASCII fast path when no entities or markup splitting are required.
+* Flip-flop resolution (`flip_flop::resolve`) uses pass-by-value `Copy` environments (`DecorEnv` / `LayoutEnv` with 3-byte MRU `NoDecor` tracking) and borrowed `first_byte_mask` state in `flip_flopper`, avoiding intermediate `String` allocations.
+* `Queue::render` and `render_cites` stream directly into a single `SmartString` output buffer; `Queue::string` also streams non-numeric subtrees directly without cloning queue items whenever numeric blob disambiguation is unnecessary.
+
+### Implemented pipeline & Salsa optimisations (`crates/csl`, `crates/proc`, `crates/unicode`)
+
+Several architectural optimizations build on the 3-pass Salsa pipeline without introducing `unsafe` code:
+
+* **Precompiled `<choose>` condition masks:** `csl` precompiles `<if>` / `<else-if>` variable and type checks into 256-bit `CompiledCondSet` bitmasks paired with `VarBitSet`, gating expensive contextual checks (such as `NumberVariable::PageFirst`) behind slow-path flags.
+* **Salsa-memoized style metadata & parallel pre-warming:** Queries such as `StyleDirectDeps::has_ibid`, `style_cite_sort_uses_citation_number`, and `style_bib_sort_uses_citation_number` are cached per style in Salsa, and `--features parallel` enables Rayon pre-warming in `Processor::compute_inner`.
+* **Lazy ambiguity gating & indexed DFAs:** On non-ibid styles, `compute_ref_first_edges` computes leading candidate edges in a single dynamic-read-tracked `RefIR` pass (`observed_dyn`) with early group/name termination so unambiguous cites skip full DFA construction; when disambiguation is needed, `to_dfa_capped(MAX_DFA_STATES)` produces flat `DfaStateMeta` / `DfaEdgeIndex` lookup tables with a compressed-sparse-row `CachedNfa` fallback.
+* **Fast sorting, collation & move-flattened bibliography IR:** Numeric styles hit an O(1) `citation-number` sort fast path; string sorts cache ICU4X collation keys (`CollationSortKey`) and pre-tokenized `NaturalCmp` keys; Unicode casemapping avoids grapheme/ICU overhead on non-Turkic ASCII words; and bibliography entries without `subsequent-author-substitute` flatten via `bib_entry_roots_owned` / `IrTree::flatten_owned` by move instead of deep cloning.

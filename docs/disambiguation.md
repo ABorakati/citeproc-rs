@@ -350,3 +350,9 @@ fn ir3(db: &impl CiteDatabase, cite_id: CiteId) -> Arc<(IrSum<Pandoc>, bool)> {
 }
 ```
 
+### Current DFA/NFA and lazy gating implementation (`crates/proc/src/disamb`)
+
+The production engine in [`crates/proc/src/disamb`](../crates/proc/src/disamb) implements `reverse(cite)` in safe Rust using two cooperating layers:
+
+* **Lazy `FirstEdges` pre-filtering:** For styles where `ibid` is not active (`!StyleDirectDeps::has_ibid`), `compute_ref_first_edges` walks each reference's `RefIR` in a single pass while tracking dynamic reads (`observed_dyn` for locator, position, frnn, and year-suffix). As soon as a group or `<names>` element emits leading candidate tokens without hitting an unguarded dynamic branch, traversal stops early, and `refs_accepting_cite` short-circuits immediately when zero competing references share the cite's leading tokens — avoiding eager DFA construction for unambiguous cites.
+* **Bounded indexed DFA + CSR NFA fallback:** When disambiguation is needed, `create_dfa` builds the reference NFA and converts it via `to_dfa_capped(MAX_DFA_STATES)` into a compact DFA backed by flat `DfaStateMeta` / `DfaEdgeIndex` transition lookup tables. References that exceed the DFA state cap fall back cleanly to a compressed-sparse-row `CachedNfa` without exponential state blowup.
