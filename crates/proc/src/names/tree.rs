@@ -635,20 +635,32 @@ impl<O: OutputFormat> NameIR<O> {
         piece
     }
 
-    /// `institution.and` (JS:10946-11011): a `cs:institution` that does not set `and` takes the
-    /// term of `cs:name`. Its delimiter is the name delimiter, and it does not inherit the
-    /// `delimiter-precedes-last` of `cs:name`.
+    /// `institution.and.single` / `institution.and.multiple` (`addInstitutionNodes` JS:2020-2026,
+    /// `CSL.Node.institution` JS:11006-11059): an implicit `cs:institution` inherits `and`,
+    /// `delimiter`, and `delimiter-precedes-last` from `cs:name`, applying `Always` and `Never`
+    /// while leaving `AfterInvertedName` to `with_inverted_prefix`.
     fn institution_and(&self, fmt: &O, multiple: bool, delimiter: &str) -> Piece<O> {
         let el = &self.names_inheritance.name;
         if el.and.is_none() {
             return Piece::kept(fmt.text_node(SmartString::from(delimiter), None));
         }
         let text = self.and_text();
-        let (single, many, suffix) = if starts_with_romanesque(text) {
+        let (mut single, mut many, suffix) = if starts_with_romanesque(text) {
             (" ", delimiter, " ")
         } else {
             ("", "", "")
         };
+        match el.delimiter_precedes_last {
+            Some(DelimiterPrecedes::Always) => single = delimiter,
+            Some(DelimiterPrecedes::Never) => {
+                if !many.is_empty() {
+                    many = " ";
+                }
+            }
+            Some(DelimiterPrecedes::AfterInvertedName)
+            | Some(DelimiterPrecedes::Contextual)
+            | None => {}
+        }
         let mut piece = Piece::kept(fmt.text_node(appended(SmartString::from(text)), None));
         piece.prefix = if multiple { many } else { single }.into();
         piece.suffix = suffix.into();
@@ -710,3 +722,107 @@ impl<O: OutputFormat<Output = SmartString>> NameIR<O> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+    use crate::test::MockProcessor;
+    use citeproc_db::{ClusterId, ClusterNumber};
+    use citeproc_io::{Cite, Name, PersonName, Reference};
+    use csl::{CslType, NameVariable};
+    use std::sync::Arc;
+
+    fn literal_name(lit: &str) -> Name {
+        Name::Person(PersonName {
+            family: Some(lit.into()),
+            is_latin_cyrillic: true,
+            is_literal: true,
+            ..Default::default()
+        })
+    }
+
+    fn person(family: &str, given: &str) -> Name {
+        Name::Person(PersonName {
+            family: Some(family.into()),
+            given: Some(given.into()),
+            is_latin_cyrillic: true,
+            ..Default::default()
+        })
+    }
+
+    fn render_names(dpl: &str, and_mode: &str, authors: Vec<Name>) -> String {
+        let mut db = MockProcessor::new();
+        let mut r = Reference::empty("r1".into(), CslType::Report);
+        r.name.insert(NameVariable::Author, authors);
+        db.insert_references(vec![r]);
+        db.set_style_text(&format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <names variable="author">
+                    <name name-as-sort-order="all" and="{and_mode}" sort-separator=", "
+                          initialize-with=". " delimiter=", " delimiter-precedes-last="{dpl}"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#
+        ));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("r1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        db.built_cluster(ClusterId::new(1)).as_str().to_owned()
+    }
+
+    #[test]
+    fn institution_and_respects_delimiter_precedes_last() {
+        let two_insts = || vec![literal_name("Humboldt"), literal_name("ECDC")];
+        let three_insts = || {
+            vec![
+                literal_name("Humboldt"),
+                literal_name("WHO"),
+                literal_name("ECDC"),
+            ]
+        };
+
+        assert_eq!(render_names("always", "symbol", two_insts()), "Humboldt, &#38; ECDC");
+        assert_eq!(render_names("always", "text", two_insts()), "Humboldt, and ECDC");
+        assert_eq!(
+            render_names("always", "symbol", three_insts()),
+            "Humboldt, WHO, &#38; ECDC"
+        );
+
+        assert_eq!(render_names("never", "symbol", two_insts()), "Humboldt &#38; ECDC");
+        assert_eq!(
+            render_names("never", "symbol", three_insts()),
+            "Humboldt, WHO &#38; ECDC"
+        );
+
+        assert_eq!(render_names("contextual", "symbol", two_insts()), "Humboldt &#38; ECDC");
+        assert_eq!(
+            render_names("contextual", "symbol", three_insts()),
+            "Humboldt, WHO, &#38; ECDC"
+        );
+
+        assert_eq!(
+            render_names("after-inverted-name", "symbol", two_insts()),
+            "Humboldt &#38; ECDC"
+        );
+        assert_eq!(
+            render_names("after-inverted-name", "symbol", three_insts()),
+            "Humboldt, WHO, &#38; ECDC"
+        );
+        assert_eq!(
+            render_names(
+                "after-inverted-name",
+                "symbol",
+                vec![person("Doe", "Jane"), literal_name("ECDC")]
+            ),
+            "Doe, J., &#38; ECDC"
+        );
+    }
+}
+

@@ -7,14 +7,14 @@
 use std::borrow::Cow;
 /// use GivenNameToken::*;
 /// "John R L" == &[Name("John"), Initial("R"), Initial("L")]
-/// "Jean-Luc K" = &[Name("Jean"), HyphenSegment("Luc"), Initial("K")]
+/// "Jean-Luc K" = &[Name("Jean"), HyphenSegment("Luc", false), Initial("K")]
 /// "R. L." = &[Initial("R"), Initial("L")]
 ///
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GivenNameToken<'n> {
     Name(&'n str),
     Initial(&'n str),
-    HyphenSegment(&'n str),
+    HyphenSegment(&'n str, bool),
     Other(&'n str),
 }
 
@@ -130,7 +130,7 @@ pub fn initialize<'n>(
                     );
                     State::AfterInitial
                 }
-                HyphenSegment(ref n) => {
+                HyphenSegment(ref n, had_dot) => {
                     let first_char = n.chars().next();
                     let starts_lowercase = first_char.map_or(true, |c| c.is_lowercase());
                     let starts_initial =
@@ -183,6 +183,9 @@ pub fn initialize<'n>(
                             // J. -L., you want J.-L.
                             build.truncate(build.trim_end().len());
                             build.push('-');
+                        } else if state == State::AfterName {
+                            build.truncate(build.trim_end().len());
+                            build.push(' ');
                         }
                         push_initialized_with_tags(
                             &mut build,
@@ -197,16 +200,39 @@ pub fn initialize<'n>(
                         );
                         State::AfterInitial
                     } else {
-                        if initialize_with_hyphens {
-                            build.push('-');
-                        } else if state != State::Start {
-                            build.truncate(build.trim_end().len());
-                            build.push(' ');
+                        let char_count = n.chars().count();
+                        let is_abbrev = had_dot || char_count == 1;
+                        if is_abbrev {
+                            if initialize_with_hyphens {
+                                if state != State::AfterInitial || char_count != 1 {
+                                    build.truncate(build.trim_end().len());
+                                    build.push('-');
+                                }
+                            } else if state == State::AfterName {
+                                build.truncate(build.trim_end().len());
+                                build.push(' ');
+                            }
+                            push_initialized_with_tags(
+                                &mut build,
+                                open,
+                                |build| build.push_str(n),
+                                close,
+                                with,
+                            );
+                            State::AfterInitial
+                        } else {
+                            if initialize_with_hyphens {
+                                build.truncate(build.trim_end().len());
+                                build.push('-');
+                            } else if state != State::Start {
+                                build.truncate(build.trim_end().len());
+                                build.push(' ');
+                            }
+                            build.push_str(open);
+                            build.push_str(n);
+                            build.push_str(close);
+                            State::AfterName
                         }
-                        build.push_str(open);
-                        build.push_str(n);
-                        build.push_str(close);
-                        State::AfterName
                     }
                 }
                 Other(ref n) => {
@@ -360,13 +386,15 @@ fn hyphen(inp: &str) -> Option<(&str, TaggedToken<'_>)> {
     let after_dash = inp.strip_prefix('-')?;
     let (open, after_open) = leading_html_tags(after_dash);
     let (after_seg, seg) = take_while1_normal(after_open)?;
-    let after_dot = after_seg.strip_prefix('.').unwrap_or(after_seg);
+    let after_dot_opt = after_seg.strip_prefix('.');
+    let had_dot = after_dot_opt.is_some();
+    let after_dot = after_dot_opt.unwrap_or(after_seg);
     let (close, rem) = trailing_close_tags(after_dot);
     Some((
         rem,
         TaggedToken {
             open,
-            token: GivenNameToken::HyphenSegment(seg),
+            token: GivenNameToken::HyphenSegment(seg, had_dot),
             close,
         },
     ))
@@ -719,5 +747,64 @@ fn test_multilingual_script_initialization() {
     assert_eq!(initialize("太郎", true, Some(". "), true), "太郎");
     assert_eq!(initialize("철수", true, Some(". "), true), "철수");
     assert_eq!(initialize("小明", true, Some(""), true), "小明");
+}
+
+#[test]
+fn test_hyphenated_given_names_and_initial_normalization() {
+    let cases = [
+        // (input, init, hyphen, ". ", ".", " ")
+        ("J-H", true, true, "J.-H.", "J.-H.", "J-H"),
+        ("J-H", true, false, "J. H.", "J.H.", "J H"),
+        ("J-H", false, true, "J. H.", "J.H.", "J H"),
+        ("J-H", false, false, "J. H.", "J.H.", "J H"),
+        ("J.-H.", true, true, "J.-H.", "J.-H.", "J-H"),
+        ("J.-H.", true, false, "J. H.", "J.H.", "J H"),
+        ("J.-H.", false, true, "J. H.", "J.H.", "J H"),
+        ("J.-H.", false, false, "J. H.", "J.H.", "J H"),
+        ("J-P", true, true, "J.-P.", "J.-P.", "J-P"),
+        ("J-P", true, false, "J. P.", "J.P.", "J P"),
+        ("J-P", false, true, "J. P.", "J.P.", "J P"),
+        ("J-P", false, false, "J. P.", "J.P.", "J P"),
+        ("J-Pierre", true, true, "J.-P.", "J.-P.", "J-P"),
+        ("J-Pierre", true, false, "J. P.", "J.P.", "J P"),
+        ("J-Pierre", false, true, "J.-Pierre", "J.-Pierre", "J-Pierre"),
+        ("J-Pierre", false, false, "J. Pierre", "J. Pierre", "J Pierre"),
+        ("Jean-H", true, true, "J.-H.", "J.-H.", "J-H"),
+        ("Jean-H", true, false, "J. H.", "J.H.", "J H"),
+        ("Jean-H", false, true, "Jean-H.", "Jean-H.", "Jean-H"),
+        ("Jean-H", false, false, "Jean H.", "Jean H.", "Jean H"),
+        ("Jean-Luc", true, true, "J.-L.", "J.-L.", "J-L"),
+        ("Jean-Luc", true, false, "J. L.", "J.L.", "J L"),
+        ("Jean-Luc", false, true, "Jean-Luc", "Jean-Luc", "Jean-Luc"),
+        ("Jean-Luc", false, false, "Jean Luc", "Jean Luc", "Jean Luc"),
+        ("Jean-le-Rond", true, true, "J.-R.", "J.-R.", "J-R"),
+        ("Jean-le-Rond", true, false, "J. le R.", "J. le R.", "J le R"),
+        ("Jean-le-Rond", false, true, "Jean-le-Rond", "Jean-le-Rond", "Jean-le-Rond"),
+        ("Jean-le-Rond", false, false, "Jean le Rond", "Jean le Rond", "Jean le Rond"),
+    ];
+
+    for (input, init, hyphen, exp_dot_sp, exp_dot, exp_sp) in cases {
+        assert_eq!(
+            initialize(input, init, Some(". "), hyphen),
+            exp_dot_sp,
+            "input={input:?} init={init} hyphen={hyphen} with=\". \""
+        );
+        assert_eq!(
+            initialize(input, init, Some("."), hyphen),
+            exp_dot,
+            "input={input:?} init={init} hyphen={hyphen} with=\".\""
+        );
+        assert_eq!(
+            initialize(input, init, Some(" "), hyphen),
+            exp_sp,
+            "input={input:?} init={init} hyphen={hyphen} with=\" \""
+        );
+    }
+
+    assert_eq!(initialize("Jean-le-Rond", true, Some(""), false), "J le R");
+    assert_eq!(initialize("Jean-Luc", true, Some(""), false), "JL");
+    assert_eq!(initialize("J.-Ph.", false, Some(". "), true), "J.-Ph.");
+    assert_eq!(initialize("J.-Ph.", false, Some("."), true), "J.-Ph.");
+    assert_eq!(initialize("J.-Ph.", false, Some(" "), true), "J-Ph");
 }
 
