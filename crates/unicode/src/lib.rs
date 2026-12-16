@@ -17,7 +17,9 @@ pub use casemap::{
     is_english_locale, to_lowercase, to_titlecase, to_uppercase, transform_chunks, transform_str,
     CaseChunk, StopWords, TextCaseMode, TextCaseOptions, DEFAULT_STOP_WORDS,
 };
-pub use collation::{encode_sort_year, CollationOptions, CollationStrength, LocaleCollator};
+pub use collation::{
+    encode_sort_year, CollationOptions, CollationSortKey, CollationStrength, LocaleCollator,
+};
 pub use roman::{parse_roman, to_roman_lower, to_roman_upper};
 pub use romanesque::{
     ends_with_romanesque, has_romanesque_char, is_caseless_romanesque_initial,

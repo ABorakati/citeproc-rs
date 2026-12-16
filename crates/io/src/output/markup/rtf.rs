@@ -29,7 +29,7 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
     }
 
     fn write_escaped(&mut self, text: &str) {
-        write!(self.dest, "{}", rtf_escape(text)).unwrap()
+        escape_rtf_smart_into(text, self.dest);
     }
 
     fn write_url(&mut self, url: &url::Url, trailing_slash: bool, in_attr: bool) {
@@ -39,7 +39,10 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
             trailing_slash,
             in_attr,
             |b, s| write!(b, "{}", rtf_escape_url_in_attr(s)),
-            |b, s| write!(b, "{}", rtf_escape(s)),
+            |b, s| {
+                escape_rtf_smart_into(s, b);
+                Ok(())
+            },
         )
         .unwrap();
     }
@@ -62,58 +65,180 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
 /// The decorations of `CSL.Output.Formats.prototype.rtf` (citeproc_commonjs.js:22376-22443), each as
 /// the text before and after `%%STRING%%`. A `false` entry of citeproc-js (`@font-weight/light`,
 /// `@text-decoration/none`, `@vertical-align/baseline`) is an empty pair: no decoration at all.
-impl FormatCmd {
-    fn rtf_tags(self) -> (&'static str, &'static str) {
-        use super::FormatCmd::*;
-        match self {
-            // JS:22428 `@display/block`
-            DisplayBlock => ("\\line{}", "\\line\r\n"),
-            // JS:22443-22445 `@display/indent`
-            DisplayIndent => ("\n\\tab ", "\\line\r\n"),
-            // JS:22437-22439 `@display/left-margin`
-            DisplayLeftMargin => ("", "\\tab "),
-            // JS:22440-22442 `@display/right-inline`
-            DisplayRightInline => ("", "\r\n"),
+pub(crate) fn rtf_tags(cmd: FormatCmd) -> (&'static str, &'static str) {
+    use super::FormatCmd::*;
+    match cmd {
+        // JS:22428 `@display/block`
+        DisplayBlock => ("\\line{}", "\\line\r\n"),
+        // JS:22443-22445 `@display/indent`
+        DisplayIndent => ("\n\\tab ", "\\line\r\n"),
+        // JS:22437-22439 `@display/left-margin`
+        DisplayLeftMargin => ("", "\\tab "),
+        // JS:22440-22442 `@display/right-inline`
+        DisplayRightInline => ("", "\r\n"),
 
-            // JS:22398, :22400 `@font-style/italic`, `@font-style/oblique`
-            FontStyleItalic => ("{\\i{}", "}"),
-            FontStyleOblique => ("{\\i{}", "}"),
-            // JS:22399
-            FontStyleNormal => ("{\\i0{}", "}"),
+        // JS:22398, :22400 `@font-style/italic`, `@font-style/oblique`
+        FontStyleItalic => ("{\\i{}", "}"),
+        FontStyleOblique => ("{\\i{}", "}"),
+        // JS:22399
+        FontStyleNormal => ("{\\i0{}", "}"),
 
-            // JS:22403-22404
-            FontWeightBold => ("{\\b{}", "}"),
-            FontWeightNormal => ("{\\b0{}", "}"),
-            // JS:22405 `"@font-weight/light": false`
-            FontWeightLight => ("", ""),
+        // JS:22403-22404
+        FontWeightBold => ("{\\b{}", "}"),
+        FontWeightNormal => ("{\\b0{}", "}"),
+        // JS:22405 `"@font-weight/light": false`
+        FontWeightLight => ("", ""),
 
-            // JS:22401-22402: small-caps has a space where the other control words have `{}`
-            FontVariantSmallCaps => ("{\\scaps ", "}"),
-            FontVariantNormal => ("{\\scaps0{}", "}"),
+        // JS:22401-22402: small-caps has a space where the other control words have `{}`
+        FontVariantSmallCaps => ("{\\scaps ", "}"),
+        FontVariantNormal => ("{\\scaps0{}", "}"),
 
-            // JS:22406-22407 `"@text-decoration/none": false`
-            TextDecorationUnderline => ("{\\ul{}", "}"),
-            TextDecorationNone => ("", ""),
+        // JS:22406-22407 `"@text-decoration/none": false`
+        TextDecorationUnderline => ("{\\ul{}", "}"),
+        TextDecorationNone => ("", ""),
 
-            // JS:22409-22410: a control word and `\nosupersub{}`, no group
-            VerticalAlignmentSuperscript => ("\\super ", "\\nosupersub{}"),
-            VerticalAlignmentSubscript => ("\\sub ", "\\nosupersub{}"),
-            // JS:22408 `"@vertical-align/baseline": false`
-            VerticalAlignmentBaseline => ("", ""),
-        }
+        // JS:22409-22410: a control word and `\nosupersub{}`, no group
+        VerticalAlignmentSuperscript => ("\\super ", "\\nosupersub{}"),
+        VerticalAlignmentSubscript => ("\\sub ", "\\nosupersub{}"),
+        // JS:22408 `"@vertical-align/baseline": false`
+        VerticalAlignmentBaseline => ("", ""),
     }
 }
 
+impl FormatCmd {
+    fn rtf_tags(self) -> (&'static str, &'static str) {
+        rtf_tags(self)
+    }
+}
+
+trait RtfSink {
+    fn write_chunk(&mut self, s: &str) -> fmt::Result;
+    fn write_char_chunk(&mut self, c: char) -> fmt::Result;
+}
+
+impl RtfSink for std::string::String {
+    #[inline]
+    fn write_chunk(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+    #[inline]
+    fn write_char_chunk(&mut self, c: char) -> fmt::Result {
+        self.push(c);
+        Ok(())
+    }
+}
+
+impl RtfSink for String {
+    #[inline]
+    fn write_chunk(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+    #[inline]
+    fn write_char_chunk(&mut self, c: char) -> fmt::Result {
+        self.push(c);
+        Ok(())
+    }
+}
+
+impl RtfSink for fmt::Formatter<'_> {
+    #[inline]
+    fn write_chunk(&mut self, s: &str) -> fmt::Result {
+        self.write_str(s)
+    }
+    #[inline]
+    fn write_char_chunk(&mut self, c: char) -> fmt::Result {
+        self.write_char(c)
+    }
+}
+
+#[inline]
+fn write_u16_decimal(sink: &mut impl RtfSink, mut n: u16) -> fmt::Result {
+    let mut buf = [0u8; 5];
+    let mut pos = 5;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let s = core::str::from_utf8(&buf[pos..]).unwrap();
+    sink.write_chunk(s)
+}
+
 /// `\uc0\uN{}` for each UTF-16 code unit of `c` (JS:22393-22394, a regexp over code units).
-fn write_unicode_escape(f: &mut fmt::Formatter, c: char) -> fmt::Result {
+fn write_unicode_escape(sink: &mut impl RtfSink, c: char) -> fmt::Result {
     let mut utf16_buffer = [0; 2];
     // The spec says 'most control words' accept signed 16-bit, but Word and TextEdit both produce
     // unsigned 16-bit, and even convert signed to unsigned when saving. citeproc-js does this too
     // (`charCodeAt`).
     for &unit in c.encode_utf16(&mut utf16_buffer).iter() {
-        write!(f, "\\uc0\\u{}{{}}", unit)?;
+        sink.write_chunk("\\uc0\\u")?;
+        write_u16_decimal(sink, unit)?;
+        sink.write_chunk("{}")?;
     }
     Ok(())
+}
+
+fn escape_rtf_into(s: &str, sink: &mut impl RtfSink) -> fmt::Result {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut plain_from = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        // `0x7f` is the first code point of `[\u007F-\uFFFF]`.
+        if b < 0x7f && !matches!(b, b'\\' | b'{' | b'}' | b'\t') {
+            i += 1;
+            continue;
+        }
+        if plain_from < i {
+            sink.write_chunk(&s[plain_from..i])?;
+        }
+        if b < 0x7f {
+            match b {
+                b'\\' => sink.write_chunk("\\\\")?,
+                b'{' => sink.write_chunk("\\{")?,
+                b'}' => sink.write_chunk("\\}")?,
+                b'\t' => sink.write_chunk("\\tab{}")?,
+                _ => unreachable!(),
+            }
+            i += 1;
+            plain_from = i;
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            plain_from = i;
+            match citeproc_js_superscript(c) {
+                Some(sup) => {
+                    sink.write_chunk("\\super ")?;
+                    for sc in sup.chars() {
+                        write_char_escaped(sink, sc)?;
+                    }
+                    sink.write_chunk("\\nosupersub{}")?;
+                }
+                None => write_unicode_escape(sink, c)?,
+            }
+        }
+    }
+    if plain_from < len {
+        sink.write_chunk(&s[plain_from..])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn escape_rtf_std_into(s: &str, out: &mut std::string::String) {
+    let _ = escape_rtf_into(s, out);
+}
+
+pub(crate) fn escape_rtf_smart_into(s: &str, out: &mut String) {
+    let _ = escape_rtf_into(s, out);
 }
 
 struct RtfEscaper<'a>(&'a str);
@@ -130,64 +255,21 @@ struct RtfEscaper<'a>(&'a str);
 /// Newlines and the other ASCII control characters are left alone.
 impl fmt::Display for RtfEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let s = self.0;
-        let bytes = s.as_bytes();
-        let len = bytes.len();
-        let mut plain_from = 0usize;
-        let mut i = 0usize;
-        while i < len {
-            let b = bytes[i];
-            // `0x7f` is the first code point of `[\u007F-\uFFFF]`.
-            if b < 0x7f && !matches!(b, b'\\' | b'{' | b'}' | b'\t') {
-                i += 1;
-                continue;
-            }
-            if plain_from < i {
-                f.write_str(&s[plain_from..i])?;
-            }
-            if b < 0x7f {
-                match b {
-                    b'\\' => f.write_str("\\\\")?,
-                    b'{' => f.write_str("\\{")?,
-                    b'}' => f.write_str("\\}")?,
-                    b'\t' => f.write_str("\\tab{}")?,
-                    _ => unreachable!(),
-                }
-                i += 1;
-                plain_from = i;
-            } else {
-                let c = s[i..].chars().next().unwrap();
-                i += c.len_utf8();
-                plain_from = i;
-                match citeproc_js_superscript(c) {
-                    Some(sup) => {
-                        f.write_str("\\super ")?;
-                        for sc in sup.chars() {
-                            write_char_escaped(f, sc)?;
-                        }
-                        f.write_str("\\nosupersub{}")?;
-                    }
-                    None => write_unicode_escape(f, c)?,
-                }
-            }
-        }
-        if plain_from < len {
-            f.write_str(&s[plain_from..])?;
-        }
-        Ok(())
+        escape_rtf_into(self.0, f)
     }
 }
 
 /// Step 3 of `text_escape` for a character that is not backslash, brace or tab (the text inside a
 /// superscript).
-fn write_char_escaped(f: &mut fmt::Formatter, c: char) -> fmt::Result {
+fn write_char_escaped(sink: &mut impl RtfSink, c: char) -> fmt::Result {
     if (c as u32) >= 0x7f {
-        write_unicode_escape(f, c)
+        write_unicode_escape(sink, c)
     } else {
-        f.write_char(c)
+        sink.write_char_chunk(c)
     }
 }
 
+#[allow(dead_code)]
 fn rtf_escape(s: &str) -> RtfEscaper<'_> {
     RtfEscaper(s)
 }
@@ -224,6 +306,13 @@ impl fmt::Display for RtfUrlEscaper<'_> {
 
 fn rtf_escape_url_in_attr(s: &str) -> RtfUrlEscaper<'_> {
     RtfUrlEscaper(s)
+}
+
+pub(crate) fn write_escaped_rtf_url_in_attr(
+    out: &mut std::string::String,
+    s: &str,
+) -> fmt::Result {
+    write!(out, "{}", rtf_escape_url_in_attr(s))
 }
 
 #[cfg(test)]
@@ -342,6 +431,21 @@ mod test {
     impl<'a> fmt::Debug for PrettyString<'a> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str(self.0)
+        }
+    }
+
+    #[test]
+    fn test_escape_rtf_std_into_matches_display() {
+        for sample in [
+            "",
+            "Plain ASCII text 123, (2024).",
+            "Hello \t \\{world\\}",
+            "Hello \u{2764} 💩 x\u{aa}y\u{2122}z\u{2e0} \u{7f}",
+        ] {
+            let mut std_out = std::string::String::new();
+            super::escape_rtf_std_into(sample, &mut std_out);
+            let display_out = rtf_escape(sample);
+            assert_eq!(std_out.as_str(), display_out.as_str());
         }
     }
 }

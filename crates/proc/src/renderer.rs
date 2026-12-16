@@ -72,6 +72,7 @@ impl<'a, O: OutputFormat, I: OutputFormat> CondChecker for GenericContext<'a, O,
         fn has_day(&self, dvar: DateVariable) -> bool;
         fn custom_type(&self) -> Option<&str>;
         fn get_custom_variable(&self, name: &str) -> Option<&str>;
+        fn fast_cond_state(&self) -> Option<([u64; 4], u64)>;
     }
 }
 
@@ -84,22 +85,22 @@ impl<'a, O: OutputFormat, I: OutputFormat> GenericContext<'a, O, I> {
     }
 
     /// https://docs.citationstyles.org/en/stable/specification.html#non-english-items
+    #[inline]
     pub fn is_english(&self) -> bool {
-        let sty = self.style();
-        let cite = self.cite_lang();
-        // Bit messy but matches the spec wording
-        // If a style doesn't have a default, it's en-US, which is English.
-        let default_is_english = sty.default_locale.as_ref().map_or(true, |x| x.is_english());
-        cite.map_or(default_is_english, |l| l.is_english())
+        match self {
+            GenericContext::Cit(c) => c.is_english,
+            GenericContext::Ref(r) => r.is_english,
+        }
     }
 
     /// Effective BCP-47 locale tag for locale-aware Unicode case conversion:
     /// item `language` if present, else style `default-locale`, else active locale tag.
+    #[inline]
     pub fn effective_locale(&self) -> Option<csl::Atom> {
-        self.cite_lang()
-            .or_else(|| self.style().default_locale.as_ref())
-            .or_else(|| self.locale().lang.as_ref())
-            .map(|l| csl::Atom::from(l.to_string()))
+        match self {
+            GenericContext::Cit(c) => c.effective_locale.clone(),
+            GenericContext::Ref(r) => r.effective_locale.clone(),
+        }
     }
 
     /// For setting display="X" on elements, where this should only take effect in the
@@ -126,7 +127,12 @@ impl<'a, O: OutputFormat, I: OutputFormat> GenericContext<'a, O, I> {
                 ctx.style.citation.disambiguate_add_year_suffix,
                 ctx.uses_explicit_year_suffix,
             ),
-            GenericContext::Ref(ctx) => (ctx.year_suffix, ctx.uses_explicit_year_suffix),
+            GenericContext::Ref(ctx) => {
+                if ctx.style.citation.disambiguate_add_year_suffix {
+                    ctx.observe_dyn(crate::disamb::OBS_YEAR_SUFFIX);
+                }
+                (ctx.year_suffix, ctx.uses_explicit_year_suffix)
+            }
         };
         if !enabled {
             return false;
@@ -442,8 +448,12 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             (self.ctx.is_english(), self.ctx.effective_locale())
         }
     }
+    #[inline]
     pub fn quotes(&self) -> LocalizedQuotes {
-        LocalizedQuotes::from_locale(self.ctx.locale())
+        match &self.ctx {
+            GenericContext::Cit(c) => c.quotes.clone(),
+            GenericContext::Ref(r) => r.quotes.clone(),
+        }
     }
     pub fn quotes_if(&self, quo: bool) -> Option<LocalizedQuotes> {
         if quo {

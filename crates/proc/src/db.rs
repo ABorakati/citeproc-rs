@@ -54,6 +54,7 @@ pub trait IrDatabase:
     fn ref_dfa(&self, key: Atom) -> Option<Arc<Dfa>>;
     #[salsa::transparent]
     fn all_ref_dfas(&self) -> Arc<FnvHashMap<Atom, Arc<Dfa>>>;
+    fn ref_first_edges_of(&self, key: Atom) -> crate::disamb::FirstEdges;
     /// For every disambiguation participant, what a cite's first edge must be for its DFA to
     /// accept the cite. Matching a cite against every reference (`is_unambiguous`,
     /// `refs_accepting_cite`) skips the references that fail this test, which is most of them, so
@@ -64,6 +65,11 @@ pub trait IrDatabase:
     fn ref_candidates_for_first_edge(&self, first: Option<EdgeData>) -> Arc<Vec<Atom>>;
     /// Whether any participant's DFA exceeded its budget (asked once per cite otherwise).
     fn any_ref_dfa_exceeded(&self) -> bool;
+
+    /// Precomputed quote localization tables for `default_locale`.
+    fn default_localized_quotes(&self) -> citeproc_io::output::LocalizedQuotes;
+    /// Precomputed effective locale atom when a reference does not override `language`.
+    fn default_effective_locale(&self) -> Option<Atom>;
 
     /// Static summary of dynamic citation-context dependencies and whether any
     /// `disambiguate="true"`/`"false"` condition exists in `<citation>` or `<bibliography>`.
@@ -240,6 +246,8 @@ pub trait IrDatabase:
     fn bib_sort_key(&self, ref_id: Atom) -> Option<Arc<crate::sort::Demoting>>;
     #[salsa::invoke(crate::sort::style_bib_sort_uses_citation_number)]
     fn style_bib_sort_uses_citation_number(&self) -> bool;
+    #[salsa::invoke(crate::sort::style_cite_sort_uses_citation_number)]
+    fn style_cite_sort_uses_citation_number(&self) -> bool;
 
     #[salsa::invoke(crate::sort::sorted_refs)]
     fn sorted_refs(&self) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibNumber>)>;
@@ -498,6 +506,28 @@ fn direct_ref_nfa(db: &dyn IrDatabase, key: DirectNfaKey) -> Option<Arc<CachedNf
         .map(|refr| Arc::new(create_direct_ref_nfa(db, &refr, &key)))
 }
 
+fn default_localized_quotes(db: &dyn IrDatabase) -> citeproc_io::output::LocalizedQuotes {
+    citeproc_io::output::LocalizedQuotes::from_locale(&db.default_locale())
+}
+
+fn default_effective_locale(db: &dyn IrDatabase) -> Option<Atom> {
+    let style = db.style();
+    let locale = db.default_locale();
+    style
+        .default_locale
+        .as_ref()
+        .or_else(|| locale.lang.as_ref())
+        .map(|l| Atom::from(l.to_string()))
+}
+
+fn effective_locale_for(db: &dyn IrDatabase, refr: &Reference) -> Option<Atom> {
+    if let Some(ref lang) = refr.language {
+        Some(Atom::from(lang.to_string()))
+    } else {
+        db.default_effective_locale()
+    }
+}
+
 fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     if let Some(refr) = db.reference(key) {
         Some(Arc::new(create_dfa::<Markup>(db, &refr)))
@@ -506,11 +536,21 @@ fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     }
 }
 
+fn ref_first_edges_of(db: &dyn IrDatabase, key: Atom) -> crate::disamb::FirstEdges {
+    if db.style_direct_deps().0.has_ibid {
+        return db
+            .ref_dfa(key)
+            .map_or_else(Default::default, |d| d.first_edges());
+    }
+    db.reference(key)
+        .map_or_else(Default::default, |r| crate::disamb::compute_ref_first_edges(db, &r))
+}
+
 fn ref_first_edges(db: &dyn IrDatabase) -> Arc<FirstEdgeIndex> {
     let entries = db
         .disamb_participants()
         .iter()
-        .filter_map(|key| db.ref_dfa(key.clone()).map(|d| (key.clone(), d.first_edges())))
+        .map(|key| (key.clone(), db.ref_first_edges_of(key.clone())))
         .collect::<Vec<_>>();
     Arc::new(FirstEdgeIndex::build(entries))
 }
@@ -689,9 +729,13 @@ fn ambiguity_key_for(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<(SmartStri
         sort_key: None,
         year_suffix: None,
         uses_explicit_year_suffix: Some(uses_explicit_ys),
+        quotes: db.default_localized_quotes(),
+        effective_locale: effective_locale_for(db, &refr),
+        is_english: crate::cite_context::compute_is_english(&style, &refr),
+        ref_var_masks: refr.present_var_masks(),
     };
     let mut state = IrState::new();
-    let mut arena = IrArena::new();
+    let mut arena = IrArena::with_capacity(32);
     let root = style
         .citation
         .intermediate(db, &mut state, &ctx, &mut arena);
@@ -907,6 +951,10 @@ macro_rules! preamble {
             sort_key: None,
             year_suffix: None,
             uses_explicit_year_suffix: Some($db.style_uses_explicit_year_suffix()),
+            quotes: $db.default_localized_quotes(),
+            effective_locale: effective_locale_for($db, &$refr),
+            is_english: crate::cite_context::compute_is_english(&$style, &$refr),
+            ref_var_masks: $refr.present_var_masks(),
         };
     }};
 }
@@ -980,6 +1028,8 @@ fn ref_matches_cite_edges(
     db: &dyn IrDatabase,
     ref_id: &Atom,
     edges: &[EdgeData],
+    cite_id: Option<CiteId>,
+    disamb_pass: Option<DisambPass>,
     cite_ctx: Option<&CiteContext<'_, Markup>>,
 ) -> bool {
     let Some(dfa) = db.ref_dfa(ref_id.clone()) else {
@@ -992,6 +1042,41 @@ fn ref_matches_cite_edges(
         if let Some(ctx) = cite_ctx {
             if direct_ref_matches_cite(db, ref_id, ctx, edges) {
                 return true;
+            }
+        } else if let Some(id) = cite_id {
+            let style = db.style();
+            let locale = db.default_locale();
+            let cite = id.lookup(db);
+            if let Some(refr) = db.reference(cite.ref_id.clone()) {
+                let position = match db.lookup_cite(id) {
+                    CiteData::RealCite { .. } => db.cite_position(id),
+                    CiteData::BibliographyGhost { .. } => (Position::Subsequent, Some(1)),
+                };
+                let (names_delimiter, name_el) = db.name_info_citation();
+                let ctx = CiteContext {
+                    reference: &refr,
+                    format: db.get_formatter(),
+                    cite_id: Some(id),
+                    cite: &cite,
+                    position,
+                    disamb_pass,
+                    style: &style,
+                    locale: &locale,
+                    bib_number: db.bib_number(id).map(|x| x.get()),
+                    in_bibliography: false,
+                    names_delimiter,
+                    name_citation: name_el,
+                    sort_key: None,
+                    year_suffix: None,
+                    uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
+                    quotes: db.default_localized_quotes(),
+                    effective_locale: effective_locale_for(db, &refr),
+                    is_english: crate::cite_context::compute_is_english(&style, &refr),
+                    ref_var_masks: refr.present_var_masks(),
+                };
+                if direct_ref_matches_cite(db, ref_id, &ctx, edges) {
+                    return true;
+                }
             }
         }
     }
@@ -1155,7 +1240,14 @@ fn is_unambiguous(
                 continue;
             }
         }
-        if ref_matches_cite_edges(db, k, &edges, cite_ctx) {
+        if ref_matches_cite_edges(
+            db,
+            k,
+            &edges,
+            cite_ctx.and_then(|c| c.cite_id),
+            cite_ctx.and_then(|c| c.disamb_pass),
+            cite_ctx,
+        ) {
             return false;
         }
     }
@@ -1187,6 +1279,18 @@ fn refs_accepting_cite(
     };
     let candidates = db.ref_candidates_for_first_edge(edges.first().cloned());
 
+    let has_other_candidate = candidates.iter().any(|k| {
+        k != ref_id
+            && frnn_filter
+                .as_ref()
+                .map_or(true, |(frnn, first_notes)| {
+                    first_notes.get(k).map_or(false, |ns| ns.contains(frnn))
+                })
+    });
+    if !has_other_candidate {
+        return vec![ref_id.clone()];
+    }
+
     let ret: Vec<Atom> = candidates
         .iter()
         .filter_map(|k| {
@@ -1197,7 +1301,7 @@ fn refs_accepting_cite(
                     }
                 }
             }
-            let acc = ref_matches_cite_edges(db, k, &edges, cite_ctx);
+            let acc = ref_matches_cite_edges(db, k, &edges, cite_id, disamb_pass, cite_ctx);
             if log_enabled!(log::Level::Trace) && k != ref_id && acc {
                 trace!(
                     "{:?}: matched other reference {} during pass {:?}",
@@ -1995,7 +2099,7 @@ fn ir_gen0(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     let ctx;
     preamble!(style, locale, cite, refr, ctx, db, id, None);
     let mut state = IrState::new();
-    let mut arena = IrArena::new();
+    let mut arena = IrArena::with_capacity(32);
     let root = style
         .citation
         .intermediate(db, &mut state, &ctx, &mut arena);
@@ -2012,60 +2116,14 @@ fn ir_gen2_matching_refs(db: &dyn IrDatabase, id: CiteId) -> Arc<Vec<Atom>> {
     if gen2.disambiguation_finished {
         return Arc::new(vec![cite.ref_id.clone()]);
     }
-    let any_exceeded = db.any_ref_dfa_exceeded();
-    let refs = if any_exceeded {
-        let locale = db.default_locale();
-        let position = match db.lookup_cite(id) {
-            CiteData::RealCite { .. } => db.cite_position(id),
-            CiteData::BibliographyGhost { .. } => (Position::Subsequent, Some(1)),
-        };
-        if let Some(refr) = db.reference(cite.ref_id.clone()) {
-            let (names_delimiter, name_el) = db.name_info_citation();
-            let ctx = CiteContext {
-                reference: &refr,
-                format: db.get_formatter(),
-                cite_id: Some(id),
-                cite: &cite,
-                position,
-                disamb_pass: Some(DisambPass::AddGivenName(gndr)),
-                style: &style,
-                locale: &locale,
-                bib_number: db.bib_number(id).map(|x| x.get()),
-                in_bibliography: false,
-                names_delimiter,
-                name_citation: name_el,
-                sort_key: None,
-                year_suffix: None,
-                uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
-            };
-            refs_accepting_cite(
-                db,
-                gen2.tree_ref(),
-                Some(id),
-                &cite.ref_id,
-                Some(DisambPass::AddGivenName(gndr)),
-                Some(&ctx),
-            )
-        } else {
-            refs_accepting_cite(
-                db,
-                gen2.tree_ref(),
-                Some(id),
-                &cite.ref_id,
-                Some(DisambPass::AddGivenName(gndr)),
-                None,
-            )
-        }
-    } else {
-        refs_accepting_cite(
-            db,
-            gen2.tree_ref(),
-            Some(id),
-            &cite.ref_id,
-            Some(DisambPass::AddGivenName(gndr)),
-            None,
-        )
-    };
+    let refs = refs_accepting_cite(
+        db,
+        gen2.tree_ref(),
+        Some(id),
+        &cite.ref_id,
+        Some(DisambPass::AddGivenName(gndr)),
+        None,
+    );
     Arc::new(refs)
 }
 
@@ -2576,6 +2634,10 @@ pub fn with_cite_context<T>(
         sort_key,
         year_suffix,
         uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
+        quotes: db.default_localized_quotes(),
+        effective_locale: effective_locale_for(db, &refr),
+        is_english: crate::cite_context::compute_is_english(&style, &refr),
+        ref_var_masks: refr.present_var_masks(),
     };
     Some(f(ctx))
 }
@@ -2620,6 +2682,10 @@ pub fn with_bib_context<T>(
         sort_key,
         year_suffix,
         uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
+        quotes: db.default_localized_quotes(),
+        effective_locale: effective_locale_for(db, &refr),
+        is_english: crate::cite_context::compute_is_english(&style, &refr),
+        ref_var_masks: refr.present_var_masks(),
     };
     if is_ref_missing {
         ref_missing(bib, ctx, false)
@@ -2735,12 +2801,32 @@ fn bib_item_gen0(db: &dyn IrDatabase, ref_id: Atom) -> Option<Arc<IrGen>> {
 }
 
 fn bib_item_rendered(db: &dyn IrDatabase, ref_id: Atom) -> Option<(Arc<MarkupOutput>, usize, usize)> {
-    let gen0 = db.bib_item_gen0(ref_id)?;
     let fmt = db.get_formatter();
     let style = db.style();
     let piq = get_piq(db);
-    let flat = cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), style.bibliography.as_ref())
-        .unwrap_or_else(|| fmt.plain(""));
+    let has_sas = style
+        .bibliography
+        .as_ref()
+        .and_then(|b| b.subsequent_author_substitute.as_ref())
+        .is_some();
+    let flat = if !has_sas {
+        let bib_number = if db.style_bib_uses_citation_number() {
+            db.ref_bib_number_for(ref_id.clone())
+        } else {
+            // Style's `<bibliography>` never reads `citation-number`; avoid depending on
+            // `sorted_refs` so inserting/removing/reordering other references never invalidates
+            // this entry.
+            Some(1)
+        };
+        let refr_arc = db.reference(ref_id.clone());
+        let mut gen0 = build_bib_item_gen0(db, ref_id, refr_arc.as_deref(), bib_number)?;
+        cluster::bib::bib_entry_roots_owned(&fmt, gen0.tree_mut(), style.bibliography.as_ref())
+            .unwrap_or_else(|| fmt.plain(""))
+    } else {
+        let gen0 = db.bib_item_gen0(ref_id)?;
+        cluster::bib::bib_entry_roots(&fmt, gen0.tree_ref(), style.bibliography.as_ref())
+            .unwrap_or_else(|| fmt.plain(""))
+    };
     let (string, offset, spaces) = fmt.output_bib_entry(flat, piq);
     if string.is_empty() {
         None
@@ -2849,14 +2935,22 @@ pub fn bib_item_preview(
     fmt: &Markup,
 ) -> SmartString {
     // Pretend it's the first item in the bibliography
-    let gen0_arc = bib_item_gen0_acontextual(db, ref_id, Some(refr), Some(1));
     let style = db.style();
-    format_single_bib_item(
-        gen0_arc.as_deref(),
-        fmt,
-        style.bibliography.as_ref(),
-        get_piq(db),
-    )
+    build_bib_item_gen0(db, ref_id, Some(refr), Some(1))
+        .and_then(|mut gen0| {
+            let flat = cluster::bib::bib_entry_roots_owned(
+                fmt,
+                gen0.tree_mut(),
+                style.bibliography.as_ref(),
+            )?;
+            let string = fmt.output(flat, get_piq(db));
+            if string.is_empty() {
+                None
+            } else {
+                Some(string)
+            }
+        })
+        .unwrap_or_else(|| CSL_STYLE_ERROR.into())
 }
 
 fn bib_item_gen0_acontextual(
@@ -2865,6 +2959,15 @@ fn bib_item_gen0_acontextual(
     refr: Option<&Reference>,
     bib_number: Option<u32>,
 ) -> Option<Arc<IrGen>> {
+    build_bib_item_gen0(db, ref_id, refr, bib_number).map(Arc::new)
+}
+
+fn build_bib_item_gen0(
+    db: &dyn IrDatabase,
+    ref_id: Atom,
+    refr: Option<&Reference>,
+    bib_number: Option<u32>,
+) -> Option<IrGen> {
     with_bib_context(
         db,
         ref_id.clone(),
@@ -2879,7 +2982,7 @@ fn bib_item_gen0_acontextual(
                 ctx.disamb_pass = Some(DisambPass::Conditionals);
             }
             let mut state = IrState::new();
-            let mut arena = IrArena::new();
+            let mut arena = IrArena::with_capacity(64);
             let root = bib.intermediate(db, &mut state, &ctx, &mut arena);
             let mut tree = IrTree { root, arena };
 
@@ -2920,7 +3023,7 @@ fn bib_item_gen0_acontextual(
                 None
             } else {
                 // Disambiguation is over already
-                Some(Arc::new(IrGen::new(tree, state, true)))
+                Some(IrGen::new(tree, state, true))
             }
         },
         |_bib, ctx, _just_empty_output| {
@@ -2953,7 +3056,7 @@ fn bib_item_gen0_acontextual(
             };
 
             // Disambiguation is over already
-            Some(Arc::new(IrGen::new(tree, state, true)))
+            Some(IrGen::new(tree, state, true))
         },
     )
 }

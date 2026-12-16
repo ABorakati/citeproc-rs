@@ -84,6 +84,12 @@ impl NameNfaCache {
     }
 }
 
+pub(crate) const OBS_POSITION: u8 = 1;
+pub(crate) const OBS_LOCATOR: u8 = 2;
+pub(crate) const OBS_YEAR_SUFFIX: u8 = 4;
+pub(crate) const OBS_FRNN: u8 = 8;
+pub(crate) const OBS_DISAMB: u8 = 16;
+
 #[derive(Clone)]
 pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub format: &'a O,
@@ -107,6 +113,12 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
     pub skip_name_nfa: bool,
     /// Precomputed `style_uses_explicit_year_suffix(style)` from Salsa (`None` falls back to walk).
     pub uses_explicit_year_suffix: Option<bool>,
+    pub quotes: citeproc_io::output::LocalizedQuotes,
+    pub effective_locale: Option<csl::Atom>,
+    pub is_english: bool,
+    pub ref_var_masks: ([u64; 4], u64),
+    pub first_edge_only: bool,
+    pub(crate) observed_dyn: std::cell::Cell<u8>,
 }
 
 impl From<FreeCond> for Position {
@@ -133,6 +145,11 @@ impl<'c, O> RefContext<'c, O>
 where
     O: OutputFormat,
 {
+    #[inline]
+    pub(crate) fn observe_dyn(&self, bit: u8) {
+        self.observed_dyn.set(self.observed_dyn.get() | bit);
+    }
+
     pub fn from_cite_context(refr: &'c Reference, ctx: &'c CiteContext<'c, O>) -> Self {
         use citeproc_io::{Locator, Locators};
         let and_term = ctx.locale.and_term(None).unwrap_or("and");
@@ -176,6 +193,12 @@ where
             name_nfa_cache: None,
             skip_name_nfa: false,
             uses_explicit_year_suffix: ctx.uses_explicit_year_suffix,
+            quotes: ctx.quotes.clone(),
+            effective_locale: ctx.effective_locale.clone(),
+            is_english: ctx.is_english,
+            ref_var_masks: ctx.ref_var_masks,
+            first_edge_only: false,
+            observed_dyn: std::cell::Cell::new(0),
         };
         ref_ctx.count_disambiguate_branches(CiteOrBib::Citation);
         ref_ctx
@@ -231,6 +254,8 @@ where
         location: CiteOrBib,
         count_disamb_branches: bool,
     ) -> Self {
+        let quotes = citeproc_io::output::LocalizedQuotes::from_locale(locale);
+        let ref_var_masks = reference.present_var_masks();
         let mut ctx = RefContext {
             format,
             style,
@@ -249,7 +274,24 @@ where
             name_nfa_cache: None,
             skip_name_nfa: false,
             uses_explicit_year_suffix: None,
+            quotes,
+            effective_locale: None,
+            is_english: true,
+            ref_var_masks,
+            first_edge_only: false,
+            observed_dyn: std::cell::Cell::new(0),
         };
+        let target_lang = ctx
+            .cite_lang()
+            .or_else(|| locale.lang.as_ref())
+            .or_else(|| style.default_locale.as_ref());
+        if let Some(lang) = target_lang {
+            let s = lang.to_string();
+            let b = s.as_bytes();
+            ctx.is_english = b.eq_ignore_ascii_case(b"en")
+                || (b.len() > 2 && b[..2].eq_ignore_ascii_case(b"en") && matches!(b[2], b'-' | b'_'));
+            ctx.effective_locale = Some(csl::Atom::from(s.as_str()));
+        }
         if count_disamb_branches {
             ctx.count_disambiguate_branches(location);
         }
@@ -335,12 +377,93 @@ impl<'c, O> CondChecker for RefContext<'c, O>
 where
     O: OutputFormat,
 {
+    fn fast_cond_state(&self) -> Option<([u64; 4], u64)> {
+        if self.first_edge_only {
+            return None;
+        }
+        let (mut vars, _non_empty_ord) = self.ref_var_masks;
+        let type_mask = if self.reference.custom_type.is_some() {
+            0
+        } else {
+            self.reference.csl_type.bit_mask()
+        };
+        #[inline]
+        fn set_bit(vars: &mut [u64; 4], var: AnyVariable, present: bool) {
+            let (word, mask) = var.bit_index();
+            if word < vars.len() {
+                if present {
+                    vars[word] |= mask;
+                } else {
+                    vars[word] &= !mask;
+                }
+            }
+        }
+        set_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::Locator),
+            self.locator_type.is_some(),
+        );
+        set_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber),
+            self.has_frnn,
+        );
+        set_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::CitationNumber),
+            true,
+        );
+        set_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::FirstContainerReferenceNoteNumber),
+            false,
+        );
+        set_bit(
+            &mut vars,
+            AnyVariable::Number(NumberVariable::LocatorExtra),
+            false,
+        );
+        set_bit(
+            &mut vars,
+            AnyVariable::Ordinary(Variable::CitationLabel),
+            self.reference
+                .ordinary
+                .get(&Variable::CitationLabel)
+                .map_or(false, |s| !s.is_empty()),
+        );
+        set_bit(
+            &mut vars,
+            AnyVariable::Ordinary(Variable::Hereinafter),
+            false,
+        );
+        set_bit(
+            &mut vars,
+            AnyVariable::Ordinary(Variable::YearSuffix),
+            self.year_suffix,
+        );
+        let (ja_w, ja_b) = AnyVariable::Ordinary(Variable::JournalAbbreviation).bit_index();
+        if ja_w < vars.len() && (vars[ja_w] & ja_b) != 0 {
+            let (cts_w, cts_b) = AnyVariable::Ordinary(Variable::ContainerTitleShort).bit_index();
+            if cts_w < vars.len() {
+                vars[cts_w] |= cts_b;
+            }
+        }
+        set_bit(&mut vars, AnyVariable::Name(NameVariable::Dummy), false);
+        Some((vars, type_mask))
+    }
+
     fn has_variable(&self, var: AnyVariable) -> bool {
         match var {
             AnyVariable::Number(v) => match v {
-                NumberVariable::Locator => self.locator_type.is_some(),
+                NumberVariable::Locator => {
+                    self.observe_dyn(OBS_LOCATOR);
+                    self.locator_type.is_some()
+                }
                 NumberVariable::PageFirst => self.get_number(NumberVariable::PageFirst).is_some(),
-                NumberVariable::FirstReferenceNoteNumber => self.has_frnn,
+                NumberVariable::FirstReferenceNoteNumber => {
+                    self.observe_dyn(OBS_FRNN);
+                    self.has_frnn
+                }
                 NumberVariable::CitationNumber => true,
                 _ => self.get_number(v).is_some(),
             },
@@ -354,7 +477,12 @@ where
                     .get(&Variable::CitationLabel)
                     .map_or(false, |s| !s.is_empty()),
                 Variable::Hereinafter => false,
-                Variable::YearSuffix => self.year_suffix,
+                Variable::YearSuffix => {
+                    if self.style.citation.disambiguate_add_year_suffix {
+                        self.observe_dyn(OBS_YEAR_SUFFIX);
+                    }
+                    self.year_suffix
+                }
                 _ => self.get_ordinary(v, VariableForm::Long).is_some(),
             },
             AnyVariable::Date(v) => self.reference.date.contains_key(&v),
@@ -366,11 +494,24 @@ where
     fn is_numeric(&self, var: AnyVariable) -> bool {
         match &var {
             AnyVariable::Number(NumberVariable::Locator) => {
+                self.observe_dyn(OBS_LOCATOR);
                 self.locator_type.is_some() && self.locator_is_numeric
             }
-            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => self.has_frnn,
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => {
+                self.observe_dyn(OBS_FRNN);
+                self.has_frnn
+            }
             AnyVariable::Number(NumberVariable::CitationNumber) => true,
             AnyVariable::Number(num) => self.get_number(*num).map_or(false, |r| r.is_numeric()),
+            AnyVariable::Ordinary(Variable::YearSuffix) => {
+                if self.style.citation.disambiguate_add_year_suffix {
+                    self.observe_dyn(OBS_YEAR_SUFFIX);
+                }
+                self.reference
+                    .ordinary
+                    .get(&Variable::YearSuffix)
+                    .map_or(false, |s| citeproc_parse::number::is_numeric(s))
+            }
             AnyVariable::Ordinary(v) => self
                 .reference
                 .ordinary
@@ -383,7 +524,12 @@ where
     fn is_multiple(&self, var: AnyVariable) -> bool {
         match var {
             AnyVariable::Number(NumberVariable::Locator) => {
+                self.observe_dyn(OBS_LOCATOR);
                 self.locator_type.is_some() && self.locator_is_multiple
+            }
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber) => {
+                self.observe_dyn(OBS_FRNN);
+                false
             }
             AnyVariable::Number(num) => self
                 .get_number(num)
@@ -436,16 +582,13 @@ where
     }
 
     fn matches_locale(&self, loc: &str) -> bool {
-        let target = self
-            .cite_lang()
-            .or_else(|| self.locale.lang.as_ref())
-            .or_else(|| self.style.default_locale.as_ref());
-        target.map_or(false, |lang| {
-            let s = lang.to_string();
-            s.eq_ignore_ascii_case(loc)
-                || (s.len() > loc.len()
-                    && s[..loc.len()].eq_ignore_ascii_case(loc)
-                    && matches!(s.as_bytes()[loc.len()], b'-' | b'_'))
+        self.effective_locale.as_ref().map_or(false, |lang| {
+            let b = lang.as_bytes();
+            let lb = loc.as_bytes();
+            b.eq_ignore_ascii_case(lb)
+                || (b.len() > lb.len()
+                    && b[..lb.len()].eq_ignore_ascii_case(lb)
+                    && matches!(b[lb.len()], b'-' | b'_'))
         })
     }
 
@@ -469,15 +612,18 @@ where
         self.reference.custom(name)
     }
     fn locator_type(&self) -> Option<LocatorType> {
+        self.observe_dyn(OBS_LOCATOR);
         self.locator_type
     }
     fn get_date(&self, dvar: DateVariable) -> Option<&DateOrRange> {
         self.reference.date.get(&dvar)
     }
     fn position(&self) -> Option<Position> {
+        self.observe_dyn(OBS_POSITION);
         Some(self.position)
     }
     fn is_disambiguate(&self, current_count: u32) -> bool {
+        self.observe_dyn(OBS_DISAMB);
         // See docs on is_disambiguate
         // current_count is mutated as IR is rolled out;
         // so for
@@ -721,6 +867,89 @@ mod test {
         assert!(ctx.is_numeric(AnyVariable::Number(NumberVariable::CitationNumber)));
         assert!(ctx.is_multiple(AnyVariable::Number(NumberVariable::Locator)));
         assert_eq!(ctx.locator_type(), Some(LocatorType::Appendix));
+    }
+
+    #[test]
+    fn test_ref_context_fast_cond_state() {
+        let format = Markup::default();
+        let locale = citeproc_db::PredefinedLocales::bundled_en_us()
+            .fetch_locale(&Lang::en_us())
+            .unwrap();
+        let style = Style::default();
+        let mut refr = Reference::empty(Atom::from("id"), CslType::ArticleJournal);
+        refr.ordinary.insert(Variable::Title, "Title".into());
+        refr.ordinary
+            .insert(Variable::JournalAbbreviation, "J. Test".into());
+        refr.ordinary.insert(Variable::CitationLabel, "".into());
+        refr.ordinary
+            .insert(Variable::Hereinafter, "ignored".into());
+        refr.number
+            .insert(NumberVariable::Volume, citeproc_io::NumberLike::Num(12));
+        refr.date.insert(
+            DateVariable::Issued,
+            citeproc_io::DateOrRange::Single(citeproc_io::Date::new(2024, 0, 0)),
+        );
+        refr.name.insert(
+            NameVariable::Author,
+            vec![citeproc_io::Name::Person(citeproc_io::PersonName {
+                family: Some("Doe".into()),
+                ..Default::default()
+            })],
+        );
+
+        let (names_delimiter, name_el) = style.name_info_citation();
+        let ctx = RefContext::from_parts_with_disamb_flag(
+            &format,
+            &style,
+            &locale,
+            &refr,
+            Position::Subsequent,
+            Some(LocatorType::Page),
+            true,
+            false,
+            true,
+            true,
+            names_delimiter,
+            name_el,
+            CiteOrBib::Citation,
+            false,
+        );
+
+        assert!(ctx.is_english);
+        assert!(ctx.effective_locale.is_some());
+        let (vars, type_mask) = ctx.fast_cond_state().expect("fast_cond_state");
+        assert_eq!(type_mask, CslType::ArticleJournal.bit_mask());
+
+        let has_bit = |var: AnyVariable| -> bool {
+            let (w, b) = var.bit_index();
+            (vars[w] & b) != 0
+        };
+
+        for var in [
+            AnyVariable::Ordinary(Variable::Title),
+            AnyVariable::Ordinary(Variable::ContainerTitle),
+            AnyVariable::Ordinary(Variable::ContainerTitleShort),
+            AnyVariable::Ordinary(Variable::CitationLabel),
+            AnyVariable::Ordinary(Variable::Hereinafter),
+            AnyVariable::Ordinary(Variable::YearSuffix),
+            AnyVariable::Number(NumberVariable::Locator),
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber),
+            AnyVariable::Number(NumberVariable::CitationNumber),
+            AnyVariable::Number(NumberVariable::Volume),
+            AnyVariable::Number(NumberVariable::Issue),
+            AnyVariable::Date(DateVariable::Issued),
+            AnyVariable::Date(DateVariable::Accessed),
+            AnyVariable::Name(NameVariable::Author),
+            AnyVariable::Name(NameVariable::Editor),
+            AnyVariable::Name(NameVariable::Dummy),
+        ] {
+            assert_eq!(
+                has_bit(var),
+                ctx.has_variable(var),
+                "fast_cond_state mismatch for {:?}",
+                var
+            );
+        }
     }
 }
 

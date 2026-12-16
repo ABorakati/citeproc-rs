@@ -14,6 +14,7 @@
 
 use crate::output::micro_html::MicroNode;
 use crate::output::{FormatCmd, LocalizedQuotes};
+use smallvec::{smallvec, SmallVec};
 use std::borrow::Cow;
 
 /// `CSL.ROMANESQUE_REGEXP` (JS:705), one character.
@@ -180,29 +181,27 @@ enum Kind {
 }
 
 /// An entry of `_nestingData`.
-struct Opener {
-    key: std::string::String,
+struct Opener<'a> {
+    key: &'a str,
     kind: Kind,
-    closer: std::string::String,
+    closer: &'a str,
 }
 
 /// `_nestingData`, `_tagRex` and the quote form (`_setOuterQuoteForm`) of one `processTags` run.
-struct Registry {
-    openers: Vec<Opener>,
+struct Registry<'a> {
+    openers: SmallVec<[Opener<'a>; 14]>,
     /// The alternatives of `_tagRex.matchAll`: openers, then closers (JS:21343-21369).
-    alts: Vec<std::string::String>,
+    alts: SmallVec<[&'a str; 24]>,
+    /// 256-bit bitmap of the first byte of every non-empty `alt`.
+    first_byte_mask: [u64; 4],
 }
 
-impl Registry {
+impl<'a> Registry<'a> {
     /// JS:21173-21369.
-    fn new(quotes: &LocalizedQuotes) -> Registry {
-        let mut openers: Vec<Opener> = Vec::new();
-        let mut add = |key: &str, kind: Kind, closer: &str| {
-            let opener = Opener {
-                key: key.into(),
-                kind,
-                closer: closer.into(),
-            };
+    fn new(quotes: &'a LocalizedQuotes) -> Registry<'a> {
+        let mut openers: SmallVec<[Opener<'a>; 14]> = SmallVec::new();
+        let mut add = |key: &'a str, kind: Kind, closer: &'a str| {
+            let opener = Opener { key, kind, closer };
             // an object property: a repeated key replaces the entry
             match openers.iter_mut().find(|o| o.key == key) {
                 Some(slot) => *slot = opener,
@@ -235,41 +234,75 @@ impl Registry {
         if !open.is_empty() && !close.is_empty() && !straight(open) {
             add(open, Kind::LocaleInner, close);
         }
-        let mut alts: Vec<std::string::String> = openers.iter().map(|o| o.key.clone()).collect();
-        let mut closers: Vec<&str> = Vec::new();
+        let mut alts: SmallVec<[&'a str; 24]> = SmallVec::with_capacity(openers.len() + 8);
+        let mut first_byte_mask = [0u64; 4];
         for o in &openers {
-            if !closers.contains(&o.closer.as_str()) {
-                closers.push(&o.closer);
+            alts.push(o.key);
+            if let Some(&b) = o.key.as_bytes().first() {
+                first_byte_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
         }
-        alts.extend(closers.into_iter().map(Into::into));
-        Registry { openers, alts }
+        let openers_len = openers.len();
+        for o in &openers {
+            let closer = o.closer;
+            if !alts[openers_len..].contains(&closer) {
+                alts.push(closer);
+                if let Some(&b) = closer.as_bytes().first() {
+                    first_byte_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+        }
+        Registry {
+            openers,
+            alts,
+            first_byte_mask,
+        }
     }
 
-    fn opener(&self, tag: &str) -> Option<&Opener> {
+    #[inline]
+    fn opener(&self, tag: &str) -> Option<&Opener<'a>> {
         self.openers.iter().find(|o| o.key == tag)
     }
 }
 
 /// `_tagRex.matchAll` and `_tagRex.splitAll`: the strings between the tags, and the tags.
-fn tokenize(s: &str, alts: &[std::string::String]) -> (Vec<std::string::String>, Vec<std::string::String>) {
-    let mut strings = Vec::new();
-    let mut tags = Vec::new();
+/// Note: when `tags` is empty, `strings` is left empty since `process_tags` returns `None` immediately.
+fn tokenize(
+    s: &str,
+    reg: &Registry<'_>,
+) -> (
+    SmallVec<[std::string::String; 8]>,
+    SmallVec<[std::string::String; 8]>,
+) {
+    let mut strings: SmallVec<[std::string::String; 8]> = SmallVec::new();
+    let mut tags: SmallVec<[std::string::String; 8]> = SmallVec::new();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut start = 0;
     let mut i = 0;
-    'scan: while i < s.len() {
-        for alt in alts {
-            if !alt.is_empty() && s[i..].starts_with(alt.as_str()) {
-                strings.push(s[start..i].to_string());
-                tags.push(alt.clone());
-                i += alt.len();
-                start = i;
-                continue 'scan;
+    'scan: while i < len {
+        let b = bytes[i];
+        if (reg.first_byte_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0 {
+            let tail = &s[i..];
+            for &alt in &reg.alts {
+                if !alt.is_empty() && tail.starts_with(alt) {
+                    strings.push(s[start..i].to_string());
+                    tags.push(alt.to_string());
+                    i += alt.len();
+                    start = i;
+                    continue 'scan;
+                }
             }
         }
-        i += s[i..].chars().next().map_or(1, char::len_utf8);
+        if b < 0x80 {
+            i += 1;
+        } else {
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
     }
-    strings.push(s[start..].to_string());
+    if !tags.is_empty() {
+        strings.push(s[start..].to_string());
+    }
     (strings, tags)
 }
 
@@ -282,9 +315,9 @@ enum Info {
 }
 
 /// An entry of `_nestingState`.
-struct State {
+struct State<'a> {
     kind: Kind,
-    closer: std::string::String,
+    closer: &'a str,
     pos: usize,
 }
 
@@ -360,19 +393,21 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
         !(rest.len() < blob.len() && rest.starts_with(|c| c == '\'' || c == '"'))
     };
     // JS:21634-21635
-    let mut src = std::string::String::from(" ");
-    src.push_str(&straighten_apostrophes(blob));
+    let straightened = straighten_apostrophes(blob);
+    let mut src = std::string::String::with_capacity(1 + straightened.len());
+    src.push(' ');
+    src.push_str(&straightened);
     let src = normalize_spans(&src);
-    let (mut strings, mut tags) = tokenize(&src, &reg.alts);
+    let (mut strings, mut tags) = tokenize(&src, &reg);
     if tags.is_empty() {
         return None;
     }
     // _doppelString: a quote that follows an opener directly gets a forced space (JS:21446-21455)
-    let mut forced: Vec<bool> = Vec::new();
+    let mut forced: SmallVec<[bool; 8]> = SmallVec::new();
     for i in 0..tags.len() - 1 {
         if reg.opener(&tags[i]).is_some() {
             if strings[i + 1].is_empty() && (tags[i + 1] == "\"" || tags[i + 1] == "'") {
-                tags[i + 1] = format!(" {}", tags[i + 1]);
+                tags[i + 1].insert(0, ' ');
                 forced.push(true);
             } else {
                 forced.push(false);
@@ -384,13 +419,12 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
 
     // The tags of a `nocase` pair that closed: citeproc-js blanks them (JS:21677-21680); here they
     // stay, as the `NoCase` nodes the text-case code needs, and no longer count as tags.
-    let mut nocase = vec![false; tags.len()];
-    let mut nesting: Vec<State> = Vec::new();
+    let mut nocase: SmallVec<[bool; 8]> = smallvec![false; tags.len()];
+    let mut nesting: SmallVec<[State<'_>; 8]> = SmallVec::new();
     for i in 0..tags.len() {
         let tag = tags[i].clone();
-        let following = strings[i + 1].clone();
-        if let Some(apostrophe) = apostrophe_force(&tag, &following) {
-            strings[i + 1] = format!("{}{}", apostrophe, strings[i + 1]);
+        if let Some(apostrophe) = apostrophe_force(&tag, &strings[i + 1]) {
+            strings[i + 1].insert_str(0, apostrophe);
             tags[i].clear();
             continue;
         }
@@ -402,7 +436,7 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
                 // tag; the one of any other tag matches every opener.
                 nesting.push(State {
                     kind: op.kind,
-                    closer: op.closer.clone(),
+                    closer: op.closer,
                     pos: i,
                 });
                 None
@@ -424,14 +458,14 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
             match info {
                 Some(Info::Fix(fixtag)) => {
                     if reg.opener(&tag).is_none() && tag == "'" {
-                        strings[i + 1] = format!("\u{2019}{}", strings[i + 1]);
+                        strings[i + 1].insert_str(0, "\u{2019}");
                         tags[i].clear();
                     } else {
                         let mut failed = tags[fixtag].clone();
                         if forced_at(fixtag as isize - 1) {
                             failed.remove(0);
                         }
-                        strings[fixtag + 1] = format!("{}{}", failed, strings[fixtag + 1]);
+                        strings[fixtag + 1].insert_str(0, &failed);
                         tags[fixtag].clear();
                     }
                     if !nesting.is_empty() {
@@ -453,7 +487,7 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
             }
         }
         if let Some(Info::Fix(_)) = info {
-            strings[i + 1] = format!("{}{}", tags[i], strings[i + 1]);
+            strings[i + 1].insert_str(0, &tags[i]);
             tags[i].clear();
         }
     }
@@ -461,9 +495,9 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
     while let Some(state) = nesting.pop() {
         let pos = state.pos;
         if tags[pos] == " '" || tags[pos] == "'" {
-            strings[pos + 1] = format!(" \u{2019}{}", strings[pos + 1]);
+            strings[pos + 1].insert_str(0, " \u{2019}");
         } else {
-            strings[pos + 1] = format!("{}{}", tags[pos], strings[pos + 1]);
+            strings[pos + 1].insert_str(0, &tags[pos]);
         }
         tags[pos].clear();
     }
@@ -497,8 +531,9 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
                 quote_form_seen = true;
             }
             if !forced_at(this_index - 1) {
-                let first: std::string::String = tag.chars().take(1).collect();
-                strings[i].push_str(&first);
+                if let Some(ch) = tag.chars().next() {
+                    strings[i].push(ch);
+                }
             }
         }
     }
@@ -507,7 +542,7 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
         open: Option<Kind>,
         children: Vec<MicroNode>,
     }
-    let mut stack: Vec<Frame> = vec![Frame {
+    let mut stack: SmallVec<[Frame; 8]> = smallvec![Frame {
         open: None,
         children: Vec::new(),
     }];
@@ -515,7 +550,7 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
     // one `leadingSpace` gave back. The first string runs up to the first tag citeproc-js sees,
     // so it goes on across the `nocase` tags that are kept here.
     let strip_budget = std::cell::Cell::new(2u8);
-    let mut add_styling = |stack: &mut Vec<Frame>, text: &str, decor: Option<Kind>| {
+    let add_styling = |stack: &mut SmallVec<[Frame; 8]>, text: &str, decor: Option<Kind>| {
         let mut text = text;
         while strip_budget.get() > 0 {
             match text.strip_prefix(' ') {
@@ -539,12 +574,14 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
             stack.last_mut().unwrap().children.push(MicroNode::Text(text.into()));
         }
     };
-    let mut head = std::string::String::new();
     if leading_space {
+        let mut head = std::string::String::with_capacity(1 + strings[0].len());
         head.push(' ');
+        head.push_str(&strings[0]);
+        add_styling(&mut stack, &head, None);
+    } else {
+        add_styling(&mut stack, &strings[0], None);
     }
-    head.push_str(&strings[0]);
-    add_styling(&mut stack, &head, None);
     for i in 0..tags.len() {
         let text = strings[i + 1].as_str();
         if !nocase[i] {
@@ -618,5 +655,39 @@ mod tests {
         assert_eq!(render("rock 'n' roll"), "rock \u{201c}n\u{201d} roll");
         assert_eq!(render("O'Brien"), "O\u{2019}Brien");
         assert_eq!(render("d\u{2019}\"q\""), "d\u{2019}\"q\"");
+    }
+
+    #[test]
+    fn tokenize_first_byte_mask_handles_multibyte_and_unmatched() {
+        let quotes = LocalizedQuotes::simple();
+        assert!(process_tags("a < b", &quotes).is_none());
+        // Euro sign (0xE2 0x82 0xAC) shares first UTF-8 byte with curly quotes (0xE2 0x80 0x9C).
+        assert_eq!(render("\u{20ac} \u{201c}hello\u{201d}"), "\u{20ac} \u{201c}hello\u{201d}");
+
+        let fr_quotes = LocalizedQuotes {
+            outer: ("\u{ab}".into(), "\u{bb}".into()),
+            inner: ("\u{201c}".into(), "\u{201d}".into()),
+            ..LocalizedQuotes::simple()
+        };
+        let nodes = process_tags("\u{ab}bonjour \u{201c}monde\u{201d}\u{bb}", &fr_quotes).unwrap();
+        assert_eq!(
+            nodes,
+            vec![MicroNode::Quoted {
+                is_inner: false,
+                localized: fr_quotes,
+                children: vec![
+                    MicroNode::Text("bonjour ".into()),
+                    MicroNode::Quoted {
+                        is_inner: true,
+                        localized: LocalizedQuotes {
+                            outer: ("\u{ab}".into(), "\u{bb}".into()),
+                            inner: ("\u{201c}".into(), "\u{201d}".into()),
+                            ..LocalizedQuotes::simple()
+                        },
+                        children: vec![MicroNode::Text("monde".into())],
+                    },
+                ],
+            }]
+        );
     }
 }

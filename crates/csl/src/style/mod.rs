@@ -426,10 +426,109 @@ pub enum Cond {
     CustomCondition(Atom, Atom),
 }
 
-#[derive(Debug, Eq, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompiledCondSet {
+    pub type_mask: u64,
+    pub var_mask: [u64; 4],
+    pub var_cond_count: u16,
+    pub has_type_cond: bool,
+    pub has_slow_conds: bool,
+    pub has_disambiguate: bool,
+}
+
+impl CompiledCondSet {
+    pub fn from_conds<'a>(conds: impl IntoIterator<Item = &'a Cond>) -> Self {
+        let mut compiled = Self::default();
+        for cond in conds {
+            match cond {
+                Cond::Type(ty) => {
+                    compiled.has_type_cond = true;
+                    compiled.type_mask |= ty.bit_mask();
+                }
+                Cond::Variable(var) => {
+                    let is_slow = matches!(
+                        var,
+                        AnyVariable::Ordinary(Variable::Hereinafter | Variable::Language)
+                            | AnyVariable::Number(
+                                NumberVariable::PageFirst
+                                    | NumberVariable::Locator
+                                    | NumberVariable::LocatorExtra
+                                    | NumberVariable::FirstReferenceNoteNumber
+                                    | NumberVariable::FirstContainerReferenceNoteNumber
+                                    | NumberVariable::CitationNumber
+                            )
+                            | AnyVariable::Name(NameVariable::Dummy)
+                    );
+                    if is_slow {
+                        compiled.has_slow_conds = true;
+                    } else {
+                        let (word, bit) = var.bit_index();
+                        if (compiled.var_mask[word] & bit) == 0 {
+                            compiled.var_mask[word] |= bit;
+                            compiled.var_cond_count += 1;
+                        }
+                    }
+                }
+                Cond::Disambiguate(_) => {
+                    compiled.has_disambiguate = true;
+                    compiled.has_slow_conds = true;
+                }
+                Cond::IsNumeric(_)
+                | Cond::Position(_)
+                | Cond::Locator(_)
+                | Cond::IsUncertainDate(_)
+                | Cond::HasYearOnly(_)
+                | Cond::HasMonthOrSeason(_)
+                | Cond::HasDay(_)
+                | Cond::Context(_)
+                | Cond::IsPlural(_)
+                | Cond::Jurisdiction(_)
+                | Cond::SubJurisdiction(_)
+                | Cond::ContainerMultiple(_)
+                | Cond::ContainerSubsequent(_)
+                | Cond::Country(_)
+                | Cond::CourtClass(_)
+                | Cond::Locale(_)
+                | Cond::Number(_)
+                | Cond::Page(_)
+                | Cond::IsMultiple(_)
+                | Cond::HasSubunit(_)
+                | Cond::CiteForm(_)
+                | Cond::CustomType(_)
+                | Cond::CustomVariable(_)
+                | Cond::CustomIsNumeric(_)
+                | Cond::CustomLocator(_)
+                | Cond::CustomPosition(_)
+                | Cond::CustomIsPlural(_)
+                | Cond::CustomCondition(_, _) => {
+                    compiled.has_slow_conds = true;
+                }
+            }
+        }
+        compiled
+    }
+}
+
+#[derive(Debug, Eq, Clone, PartialEq, Default)]
 pub struct CondSet {
     pub match_type: Match,
     pub conds: FnvHashSet<Cond>,
+    pub compiled: CompiledCondSet,
+}
+
+impl CondSet {
+    pub fn new(match_type: Match, conds: FnvHashSet<Cond>) -> Self {
+        let compiled = Self::compile_conds(&conds);
+        CondSet {
+            match_type,
+            conds,
+            compiled,
+        }
+    }
+
+    pub fn compile_conds(conds: &FnvHashSet<Cond>) -> CompiledCondSet {
+        CompiledCondSet::from_conds(conds)
+    }
 }
 
 impl From<ConditionParser> for CondSet {
@@ -533,10 +632,7 @@ impl From<ConditionParser> for CondSet {
             conds.insert(Cond::CustomCondition(k, v));
         }
 
-        CondSet {
-            match_type: cp.match_type,
-            conds,
-        }
+        CondSet::new(cp.match_type, conds)
     }
 }
 
@@ -1680,3 +1776,59 @@ pub enum CslType {
     LegalCommentary,
 }
 impl EnumGetAttribute for CslType {}
+
+impl CslType {
+    pub const fn bit_mask(self) -> u64 {
+        let bit = match self {
+            CslType::Article => 0,
+            CslType::ArticleMagazine => 1,
+            CslType::ArticleNewspaper => 2,
+            CslType::ArticleJournal => 3,
+            CslType::Bill => 4,
+            CslType::Book => 5,
+            CslType::Broadcast => 6,
+            CslType::Chapter => 7,
+            CslType::Classic => 8,
+            CslType::Collection => 9,
+            CslType::Dataset => 10,
+            CslType::Document => 11,
+            CslType::Entry => 12,
+            CslType::EntryDictionary => 13,
+            CslType::EntryEncyclopedia => 14,
+            CslType::Event => 15,
+            CslType::Figure => 16,
+            CslType::Graphic => 17,
+            CslType::Hearing => 18,
+            CslType::Interview => 19,
+            CslType::Legislation => 20,
+            CslType::LegalCase => 21,
+            CslType::Manuscript => 22,
+            CslType::Map => 23,
+            CslType::MotionPicture => 24,
+            CslType::MusicalScore => 25,
+            CslType::Pamphlet => 26,
+            CslType::PaperConference => 27,
+            CslType::Patent => 28,
+            CslType::Performance => 29,
+            CslType::Periodical => 30,
+            CslType::Post => 31,
+            CslType::PostWeblog => 32,
+            CslType::PersonalCommunication => 33,
+            CslType::Regulation => 34,
+            CslType::Report => 35,
+            CslType::Review => 36,
+            CslType::ReviewBook => 37,
+            CslType::Software => 38,
+            CslType::Song => 39,
+            CslType::Speech => 40,
+            CslType::Standard => 41,
+            CslType::Thesis => 42,
+            CslType::Treaty => 43,
+            CslType::Webpage => 44,
+            CslType::Video => 45,
+            CslType::Gazette => 46,
+            CslType::LegalCommentary => 47,
+        };
+        1u64 << bit
+    }
+}

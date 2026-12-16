@@ -27,16 +27,60 @@ const CITEPROC_JS_SUPERSCRIPTS: &[(char, char)] = &[
     ('\u{3192}', '\u{319F}'),
 ];
 
+const MAX_SUPERSCRIPT_CP: u32 = 0x319F;
+const PAGE_COUNT: usize = (MAX_SUPERSCRIPT_CP as usize >> 8) + 1;
+
+const fn build_superscript_bitset() -> ([u8; PAGE_COUNT], [[u64; 4]; 8]) {
+    let mut slots = [0u8; PAGE_COUNT];
+    let mut pages = [[0u64; 4]; 8];
+    let mut next_slot: u8 = 1;
+
+    let mut i = 0;
+    while i < CITEPROC_JS_SUPERSCRIPTS.len() {
+        let (from, upto) = CITEPROC_JS_SUPERSCRIPTS[i];
+        let mut cp = from as u32;
+        let end = upto as u32;
+        while cp <= end {
+            let page = (cp >> 8) as usize;
+            let low = (cp & 0xFF) as usize;
+            let mut slot = slots[page];
+            if slot == 0 {
+                slot = next_slot;
+                slots[page] = slot;
+                next_slot += 1;
+            }
+            pages[slot as usize][low >> 6] |= 1u64 << (low & 63);
+            cp += 1;
+        }
+        i += 1;
+    }
+    (slots, pages)
+}
+
+const SUPERSCRIPT_TABLES: ([u8; 50], [[u64; 4]; 8]) = build_superscript_bitset();
+const SUPERSCRIPT_PAGE_SLOT: [u8; 50] = SUPERSCRIPT_TABLES.0;
+const SUPERSCRIPT_PAGES: [[u64; 4]; 8] = SUPERSCRIPT_TABLES.1;
+
 /// If citeproc-js writes `c` as a superscript, the text it puts inside the superscript
 /// (`'ʳ'` gives `"r"`, `'™'` gives `"TM"`).
+#[inline]
 pub fn citeproc_js_superscript(c: char) -> Option<&'static str> {
-    if (c as u32) < 0xAA {
+    let cp = c as u32;
+    if cp < 0xAA || cp > MAX_SUPERSCRIPT_CP {
         return None;
     }
-    CITEPROC_JS_SUPERSCRIPTS
-        .iter()
-        .any(|&(from, upto)| c >= from && c <= upto)
-        .then(|| lookup_decomposition(c))
+    let page = (cp >> 8) as usize;
+    let slot = SUPERSCRIPT_PAGE_SLOT[page];
+    if slot == 0 {
+        return None;
+    }
+    let low = (cp & 0xFF) as usize;
+    let is_sup = ((SUPERSCRIPT_PAGES[slot as usize][low >> 6] >> (low & 63)) & 1) != 0;
+    if is_sup {
+        Some(lookup_decomposition(c))
+    } else {
+        None
+    }
 }
 
 #[test]
@@ -54,4 +98,16 @@ fn superscripts_match_citeproc_js() {
         .map(|&(a, b)| b as u32 - a as u32 + 1)
         .sum();
     assert_eq!(count, 104);
+
+    // Exhaustive equivalence over all Unicode scalar values.
+    for cp in 0..=0x10FFFFu32 {
+        if let Some(c) = char::from_u32(cp) {
+            let expected = CITEPROC_JS_SUPERSCRIPTS
+                .iter()
+                .any(|&(from, upto)| c >= from && c <= upto)
+                .then(|| lookup_decomposition(c));
+            assert_eq!(citeproc_js_superscript(c), expected, "U+{:04X}", cp);
+        }
+    }
 }
+

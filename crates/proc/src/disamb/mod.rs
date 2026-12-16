@@ -76,6 +76,7 @@ mod ref_context;
 pub use free::{FreeCond, FreeCondSets, MAX_BRANCH_RUNS};
 pub use names::{DisambName, DisambNameData};
 pub use ref_context::{NameNfaCache, NameNfaCacheKey, RefContext, MAX_DISAMB_COUNT};
+pub(crate) use ref_context::{OBS_FRNN, OBS_LOCATOR, OBS_POSITION, OBS_YEAR_SUFFIX};
 
 pub use finite_automata::{
     CachedNfa, Dfa, EdgeData, FirstEdgeIndex, FirstEdges, Nfa, NfaEdge, SharedNfa, MAX_DFA_STATES,
@@ -222,12 +223,16 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
     }
 
     fn choose(&mut self, choose: &Choose) -> Self::Output {
+        use std::borrow::Cow;
         use std::iter;
         let Choose(ifthen, elseifs, else_) = choose;
-        let flatten_conditions = |conds: &Conditions| -> csl::CondSet {
+        fn flatten_conditions(conds: &Conditions) -> (&Match, Cow<'_, fnv::FnvHashSet<Cond>>) {
             let Conditions(ifc_match, ifc_cond_sets) = conds;
             if ifc_cond_sets.len() == 1 && *ifc_match == Match::All {
-                ifc_cond_sets[0].clone()
+                (
+                    &ifc_cond_sets[0].match_type,
+                    Cow::Borrowed(&ifc_cond_sets[0].conds),
+                )
             } else {
                 // CSL-M multi-condition <conditions> or non-All outer matcher:
                 // flatten conservatively without panicking.
@@ -235,23 +240,23 @@ impl<'a> StyleWalker for FreeCondWalker<'a> {
                 for cs in ifc_cond_sets {
                     merged.extend(cs.conds.iter().cloned());
                 }
-                csl::CondSet {
-                    match_type: ifc_match.clone(),
-                    conds: merged,
-                }
+                (ifc_match, Cow::Owned(merged))
             }
-        };
-        let branches: Vec<(csl::CondSet, FreeCondSets)> = iter::once(ifthen)
-            .chain(elseifs.iter())
-            .map(|IfThen(if_conditions, if_els)| {
-                (
-                    flatten_conditions(if_conditions),
-                    self.fold(if_els, WalkerFoldType::IfThen),
-                )
-            })
-            .collect();
-        FreeCondSets::all_branches(
-            branches.iter().map(|(cs, inner)| (cs, inner.clone())),
+        }
+        let branches: Vec<((&Match, Cow<'_, fnv::FnvHashSet<Cond>>), FreeCondSets)> =
+            iter::once(ifthen)
+                .chain(elseifs.iter())
+                .map(|IfThen(if_conditions, if_els)| {
+                    (
+                        flatten_conditions(if_conditions),
+                        self.fold(if_els, WalkerFoldType::IfThen),
+                    )
+                })
+                .collect();
+        FreeCondSets::all_branches_raw(
+            branches
+                .iter()
+                .map(|((m, conds), inner)| (*m, conds.as_ref(), inner.clone())),
             if !else_.0.is_empty() {
                 Some(self.fold(&else_.0, WalkerFoldType::Else))
             } else {
@@ -964,6 +969,7 @@ impl DirectNfaKey {
 pub struct StyleDirectDeps {
     pub pos_first_or_subsequent: bool,
     pub pos_any_fine: bool,
+    pub has_ibid: bool,
     pub uses_locator: bool,
     pub uses_locator_is_numeric: bool,
     pub uses_locator_is_multiple: bool,
@@ -1038,8 +1044,11 @@ pub fn compute_style_direct_deps(style: &csl::Style) -> (StyleDirectDeps, bool) 
                         Position::Ibid
                         | Position::IbidNear
                         | Position::IbidWithLocator
-                        | Position::IbidWithLocatorNear
-                        | Position::NearNote
+                        | Position::IbidWithLocatorNear => {
+                            deps.pos_any_fine = true;
+                            deps.has_ibid = true;
+                        }
+                        Position::NearNote
                         | Position::FarNote
                         | Position::ContainerSubsequent => {
                             deps.pos_any_fine = true;
@@ -1235,6 +1244,7 @@ pub fn create_direct_ref_nfa(
     };
 
     let mut unique_irs: Vec<RefIR> = Vec::new();
+    let mut unique_hashes: Vec<u64> = Vec::new();
     for &ys in year_suffix_opts {
         let mut ctx = base_ctx.clone();
         ctx.year_suffix = ys;
@@ -1249,12 +1259,14 @@ pub fn create_direct_ref_nfa(
                 &mut state,
                 Formatting::default(),
             );
-            ir.keep_first_ysh(
-                ysh_explicit_edge.clone(),
-                ysh_plain_edge.clone(),
-                ysh_edge.clone(),
-            );
-            if !unique_irs.iter().any(|existing| existing == &ir) {
+            ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
+            let h = ir.structural_hash();
+            if !unique_hashes
+                .iter()
+                .enumerate()
+                .any(|(i, &eh)| eh == h && unique_irs[i] == ir)
+            {
+                unique_hashes.push(h);
                 unique_irs.push(ir);
             }
         }
@@ -1294,6 +1306,14 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     db: &dyn IrDatabase,
     refr: &Reference,
 ) -> (Vec<(FreeCond, RefIR)>, bool) {
+    create_ref_ir_pruned_inner::<O>(db, refr, false)
+}
+
+fn create_ref_ir_pruned_inner<O: OutputFormat>(
+    db: &dyn IrDatabase,
+    refr: &Reference,
+    first_edge_only: bool,
+) -> (Vec<(FreeCond, RefIR)>, bool) {
     let style = db.style();
     let locale = db.default_locale();
     let fmt = db.get_formatter();
@@ -1303,25 +1323,22 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     let ysh_edge = EdgeData::YearSuffix;
 
     // Static checker context for 3-valued partial evaluation of `<choose>` branches.
-    let static_ctx = RefContext {
-        format: &fmt,
-        style: &style,
-        locale: &locale,
-        reference: refr,
-        locator_type: None,
-        locator_is_numeric: false,
-        locator_is_multiple: false,
-        position: Position::First,
-        has_frnn: false,
-        year_suffix: false,
-        names_delimiter: names_delimiter.clone(),
-        name_el: name_el.clone(),
-        disamb_count: 0,
-        macro_cache: None,
-        name_nfa_cache: None,
-        skip_name_nfa: false,
-        uses_explicit_year_suffix: None,
-    };
+    let static_ctx = RefContext::from_parts_with_disamb_flag(
+        &fmt,
+        &style,
+        &locale,
+        refr,
+        Position::First,
+        None,
+        false,
+        false,
+        false,
+        false,
+        names_delimiter,
+        name_el,
+        CiteOrBib::Citation,
+        false,
+    );
 
     // Stage 1: discover which citation positions are actually reachable for this reference.
     let stage1 = {
@@ -1463,7 +1480,9 @@ fn create_ref_ir_pruned<O: OutputFormat>(
     // evaluations to keep huge styles bounded and fast.
     const MAX_RAW_EVALS: usize = MAX_BRANCH_RUNS * 4;
     let has_disamb_cond = db.style_has_disambiguate_cond();
-    let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(MAX_BRANCH_RUNS.min(tier1_specs.len() + tier2_specs.len()));
+    let cap = MAX_BRANCH_RUNS.min(tier1_specs.len() + tier2_specs.len());
+    let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(cap);
+    let mut seen_hashes: Vec<u64> = Vec::with_capacity(cap);
     let mut runs_exceeded = false;
     let mut raw_evals = 0usize;
 
@@ -1482,25 +1501,20 @@ fn create_ref_ir_pruned<O: OutputFormat>(
             break 'specs;
         }
         let fc = run_spec_to_free_cond(pos, loc, ys);
-        let mut ctx = RefContext::from_parts_with_disamb_flag(
-            &fmt,
-            &style,
-            &locale,
-            refr,
-            pos,
-            loc,
-            loc_num,
-            loc_mult,
-            has_frnn,
-            ys,
-            names_delimiter.clone(),
-            name_el.clone(),
-            CiteOrBib::Citation,
-            has_disamb_cond && pos_uses_disamb,
-        );
+        let mut ctx = static_ctx.clone();
+        ctx.position = pos;
+        ctx.locator_type = loc;
+        ctx.locator_is_numeric = loc_num;
+        ctx.locator_is_multiple = loc_mult;
+        ctx.has_frnn = has_frnn;
+        ctx.year_suffix = ys;
         ctx.macro_cache = Some(&macro_cache);
         ctx.name_nfa_cache = Some(&name_nfa_cache);
         ctx.uses_explicit_year_suffix = Some(uses_explicit_ys);
+        ctx.first_edge_only = first_edge_only;
+        if has_disamb_cond && pos_uses_disamb {
+            ctx.count_disambiguate_branches(CiteOrBib::Citation);
+        }
         let count = ctx.disamb_count;
         for c in 0..=count {
             if vec.len() >= MAX_BRANCH_RUNS || raw_evals >= MAX_RAW_EVALS {
@@ -1518,12 +1532,14 @@ fn create_ref_ir_pruned<O: OutputFormat>(
                 &mut state,
                 Formatting::default(),
             );
-            ir.keep_first_ysh(
-                ysh_explicit_edge.clone(),
-                ysh_plain_edge.clone(),
-                ysh_edge.clone(),
-            );
-            if !vec.iter().any(|(_, existing)| existing == &ir) {
+            ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
+            let h = ir.structural_hash();
+            if !seen_hashes
+                .iter()
+                .enumerate()
+                .any(|(i, &eh)| eh == h && vec[i].1 == ir)
+            {
+                seen_hashes.push(h);
                 vec.push((fc, ir));
             }
         }
@@ -1531,6 +1547,310 @@ fn create_ref_ir_pruned<O: OutputFormat>(
 
     vec.sort_by_key(|(fc, _)| fc.bits());
     (vec, runs_exceeded)
+}
+
+pub fn compute_ref_first_edges(db: &dyn IrDatabase, refr: &Reference) -> FirstEdges {
+    let style = db.style();
+    let locale = db.default_locale();
+    let fmt = db.get_formatter();
+    let (names_delimiter, name_el) = db.name_info_citation();
+    let name_nfa_cache = std::cell::RefCell::new(NameNfaCache::default());
+    let mut ctx = RefContext::from_parts_with_disamb_flag(
+        &fmt,
+        &style,
+        &locale,
+        refr,
+        Position::First,
+        None,
+        false,
+        false,
+        false,
+        false,
+        names_delimiter,
+        name_el,
+        CiteOrBib::Citation,
+        false,
+    );
+    ctx.first_edge_only = true;
+    ctx.uses_explicit_year_suffix = Some(db.style_uses_explicit_year_suffix());
+    ctx.name_nfa_cache = Some(&name_nfa_cache);
+    ctx.observed_dyn.set(0);
+
+    let mut state = IrState::new();
+    let (mut ir, _gv) =
+        Disambiguation::<Markup>::ref_ir(&*style, db, &ctx, &mut state, Formatting::default());
+
+    if ctx.observed_dyn.get() == 0 {
+        let ysh_explicit_edge = EdgeData::YearSuffixExplicit;
+        let ysh_plain_edge = EdgeData::YearSuffixPlain;
+        let ysh_edge = EdgeData::YearSuffix;
+        ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
+        let mut fe = FirstEdges::default();
+        if extract_first_edges_from_ref_ir(&fmt, &ir, None, &mut fe) {
+            fe.set_always();
+        } else {
+            fe.canonicalize();
+        }
+        #[cfg(debug_assertions)]
+        {
+            let (runs, runs_exceeded) = create_ref_ir_pruned_inner::<Markup>(db, refr, true);
+            if !runs_exceeded {
+                let mut expected_fe = FirstEdges::default();
+                let mut always = false;
+                for (_fc, run_ir) in &runs {
+                    if extract_first_edges_from_ref_ir(&fmt, run_ir, None, &mut expected_fe) {
+                        expected_fe.set_always();
+                        always = true;
+                        break;
+                    }
+                }
+                if !always {
+                    expected_fe.canonicalize();
+                }
+                debug_assert_eq!(
+                    fe, expected_fe,
+                    "single-pass compute_ref_first_edges mismatch for ref={}",
+                    refr.id
+                );
+            }
+        }
+        return fe;
+    }
+
+    let (runs, runs_exceeded) = create_ref_ir_pruned_inner::<Markup>(db, refr, true);
+    let mut fe = FirstEdges::default();
+    if runs_exceeded {
+        fe.set_always();
+        return fe;
+    }
+    for (_fc, ir) in &runs {
+        if extract_first_edges_from_ref_ir(&fmt, ir, None, &mut fe) {
+            fe.set_always();
+            return fe;
+        }
+    }
+    fe.canonicalize();
+    fe
+}
+
+pub(crate) fn nfa_can_match_empty(nfa: &Nfa) -> bool {
+    use petgraph::visit::EdgeRef;
+    use smallvec::SmallVec;
+    if nfa.is_empty() {
+        return true;
+    }
+    if nfa.start.is_empty() || nfa.accepting.is_empty() {
+        return false;
+    }
+    let mut has_eps = false;
+    for &s in &nfa.start {
+        if nfa.accepting.contains(&s) {
+            return true;
+        }
+        if !has_eps && nfa.graph.edges(s).any(|e| *e.weight() == NfaEdge::Epsilon) {
+            has_eps = true;
+        }
+    }
+    if !has_eps {
+        return false;
+    }
+    let n = nfa.graph.node_count();
+    let mut visited = vec![false; n];
+    let mut stack: SmallVec<[NodeIndex; 8]> = SmallVec::new();
+    for &s in &nfa.start {
+        let idx = s.index();
+        if idx < n && !visited[idx] {
+            visited[idx] = true;
+            stack.push(s);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        for edge in nfa.graph.edges(u) {
+            if *edge.weight() == NfaEdge::Epsilon {
+                let v = edge.target();
+                if nfa.accepting.contains(&v) {
+                    return true;
+                }
+                let idx = v.index();
+                if idx < n && !visited[idx] {
+                    visited[idx] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn ref_ir_can_be_empty(
+    fmt: &Markup,
+    ir: &RefIR,
+    override_delim: Option<&str>,
+    explicit_ys: bool,
+) -> bool {
+    match ir {
+        RefIR::Edge(None) => true,
+        RefIR::Edge(Some(e)) => explicit_ys && matches!(e, EdgeData::YearSuffixPlain),
+        RefIR::Name(_, nfa) => nfa_can_match_empty(nfa),
+        RefIR::Seq(seq) => {
+            if !seq.contents.iter().any(ref_ir_has_edges) {
+                return true;
+            }
+            if let Some(a) = seq.affixes.as_ref() {
+                if !a.prefix.is_empty() || !a.suffix.is_empty() {
+                    return false;
+                }
+            }
+            let effective_delim = override_delim
+                .filter(|_| seq.should_inherit_delim)
+                .or(seq.delimiter.as_opt_str());
+            let own_formatting = if seq.should_inherit_delim {
+                None
+            } else {
+                seq.formatting
+            };
+            if let Some(f) = own_formatting {
+                let stack = fmt.tag_stack(f, None);
+                let mut tags = SmartString::new();
+                fmt.stack_preorder(&mut tags, &stack);
+                if !tags.is_empty() {
+                    return false;
+                }
+                tags.clear();
+                fmt.stack_postorder(&mut tags, &stack);
+                if !tags.is_empty() {
+                    return false;
+                }
+            }
+            let mut seen = false;
+            for x in &seq.contents {
+                if !ref_ir_has_edges(x) {
+                    continue;
+                }
+                if seen && effective_delim.is_some() {
+                    return false;
+                }
+                seen = true;
+                if !ref_ir_can_be_empty(fmt, x, effective_delim, explicit_ys) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn extract_first_edges_from_ref_ir(
+    fmt: &Markup,
+    ir: &RefIR,
+    override_delim: Option<&str>,
+    fe: &mut FirstEdges,
+) -> bool {
+    use petgraph::visit::EdgeRef;
+    use smallvec::SmallVec;
+    match ir {
+        RefIR::Edge(None) => true,
+        RefIR::Edge(Some(e)) => {
+            fe.push_edge(e);
+            false
+        }
+        RefIR::Seq(seq) => {
+            if !seq.contents.iter().any(ref_ir_has_edges) {
+                return true;
+            }
+            let effective_delim = override_delim
+                .filter(|_| seq.should_inherit_delim)
+                .or(seq.delimiter.as_opt_str());
+            let own_formatting = if seq.should_inherit_delim {
+                None
+            } else {
+                seq.formatting
+            };
+            if let Some(a) = seq.affixes.as_ref() {
+                if !a.prefix.is_empty() {
+                    let edge = EdgeData::Output(a.prefix.as_str().into());
+                    fe.push_edge(&edge);
+                    return false;
+                }
+            }
+            let stack = fmt.tag_stack(own_formatting.unwrap_or_default(), None);
+            let mut open_tags = SmartString::new();
+            fmt.stack_preorder(&mut open_tags, &stack);
+            if !open_tags.is_empty() {
+                let edge = EdgeData::Output(open_tags);
+                fe.push_edge(&edge);
+                return false;
+            }
+            let mut seen = false;
+            for x in &seq.contents {
+                if !ref_ir_has_edges(x) {
+                    continue;
+                }
+                if seen {
+                    if let Some(d) = effective_delim {
+                        let out =
+                            fmt.output_in_context(fmt.plain(d), Default::default(), None);
+                        let edge = EdgeData::Output(out);
+                        fe.push_edge(&edge);
+                        return false;
+                    }
+                }
+                seen = true;
+                if !extract_first_edges_from_ref_ir(fmt, x, effective_delim, fe) {
+                    return false;
+                }
+            }
+            let mut close_tags = SmartString::new();
+            fmt.stack_postorder(&mut close_tags, &stack);
+            if !close_tags.is_empty() {
+                let edge = EdgeData::Output(close_tags);
+                fe.push_edge(&edge);
+                return false;
+            }
+            if let Some(a) = seq.affixes.as_ref() {
+                if !a.suffix.is_empty() {
+                    let edge = EdgeData::Output(a.suffix.as_str().into());
+                    fe.push_edge(&edge);
+                    return false;
+                }
+            }
+            true
+        }
+        RefIR::Name(_, name_nfa) => {
+            let n = name_nfa.graph.node_count();
+            let mut visited = vec![false; n];
+            let mut stack: SmallVec<[NodeIndex; 8]> = SmallVec::new();
+            for &s in &name_nfa.start {
+                let idx = s.index();
+                if idx < n && !visited[idx] {
+                    visited[idx] = true;
+                    stack.push(s);
+                }
+            }
+            let mut can_accept_empty = false;
+            while let Some(u) = stack.pop() {
+                if name_nfa.accepting.contains(&u) {
+                    can_accept_empty = true;
+                }
+                for edge in name_nfa.graph.edges(u) {
+                    match edge.weight() {
+                        NfaEdge::Epsilon => {
+                            let v = edge.target();
+                            let idx = v.index();
+                            if idx < n && !visited[idx] {
+                                visited[idx] = true;
+                                stack.push(v);
+                            }
+                        }
+                        NfaEdge::Token(weight) => {
+                            fe.push_edge(weight);
+                        }
+                    }
+                }
+            }
+            can_accept_empty
+        }
+    }
 }
 
 /// Sorts the list so that it can be determined not to have changed by Salsa. Also emits a FreeCond

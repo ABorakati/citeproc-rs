@@ -6,12 +6,13 @@
 
 use crate::db::IrDatabase;
 use citeproc_io::output::{markup::Markup, OutputFormat};
-use fnv::{FnvHashMap, FnvHashSet};
+use fnv::{FnvHashMap, FnvHashSet, FnvHasher};
 use petgraph::dot::Dot;
 use petgraph::graph::{Graph, NodeIndex};
 use petgraph::visit::EdgeRef;
 use smallvec::SmallVec;
 use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Maximum number of DFA states allowed during NFA->DFA powerset construction.
@@ -50,6 +51,37 @@ pub enum EdgeData<O = <Markup as OutputFormat>::Output> {
     Accessed,
 }
 
+impl EdgeData {
+    #[inline]
+    pub(crate) fn match_output_str<'d>(w: &str, t: &'d str) -> Option<Option<&'d str>> {
+        let wb = w.as_bytes();
+        let tb = t.as_bytes();
+        if wb.len() == tb.len() {
+            if wb == tb {
+                Some(None)
+            } else {
+                None
+            }
+        } else if !wb.is_empty() && tb.len() > wb.len() && tb[..wb.len()] == *wb {
+            // Since `wb` is valid UTF-8 and matches `tb[..wb.len()]`, `wb.len()` is a UTF-8 boundary in `t`.
+            Some(Some(&t[wb.len()..]))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn match_edge_token<'d>(&self, token: &'d EdgeData) -> Option<Option<&'d str>> {
+        match (self, token) {
+            (EdgeData::Output(w), EdgeData::Output(t)) => {
+                Self::match_output_str(w.as_str(), t.as_str())
+            }
+            (w, t) if w == t => Some(None),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NfaEdge {
     Epsilon,
@@ -64,21 +96,6 @@ impl From<EdgeData> for NfaEdge {
 
 pub type NfaGraph = Graph<(), NfaEdge>;
 pub type DfaGraph = Graph<(), EdgeData>;
-
-fn epsilon_closure(nfa: &NfaGraph, closure: &mut BTreeSet<NodeIndex>) {
-    let mut work: Vec<_> = closure.iter().cloned().collect();
-    while !work.is_empty() {
-        let s = work.pop().unwrap();
-        for edge in nfa.edges(s) {
-            let is_epsilon = *edge.weight() == NfaEdge::Epsilon;
-            let target = edge.target();
-            if is_epsilon && !closure.contains(&target) {
-                work.push(target);
-                closure.insert(target);
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Nfa {
@@ -162,37 +179,266 @@ impl PartialEq for SharedNfa {
 
 impl Eq for SharedNfa {}
 
-/// Pre-closed NFA wrapper suitable for Salsa memoization and fast repeated `accepts_data` checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Pre-closed flat CSR NFA wrapper suitable for Salsa memoization and fast repeated `accepts_data` checks.
+#[derive(Debug, Clone)]
 pub struct CachedNfa {
-    pub(crate) nfa: Nfa,
-    pub(crate) initial_states: Vec<NodeIndex>,
+    pub(crate) eps_closures: Box<[NodeBitSet]>,
+    pub(crate) state_offsets: Box<[u32]>,
+    pub(crate) edges: Box<[(EdgeData, u32)]>,
+    pub(crate) initial_bits: NodeBitSet,
+    pub(crate) accepting_bits: NodeBitSet,
     pub(crate) initial_is_accepting: bool,
+    pub(crate) structural_hash: u64,
 }
 
+impl PartialEq for CachedNfa {
+    fn eq(&self, other: &Self) -> bool {
+        self.structural_hash == other.structural_hash
+            && self.state_offsets == other.state_offsets
+            && self.initial_is_accepting == other.initial_is_accepting
+            && self.initial_bits == other.initial_bits
+            && self.accepting_bits == other.accepting_bits
+            && self.edges == other.edges
+            && self.eps_closures == other.eps_closures
+    }
+}
+
+impl Eq for CachedNfa {}
+
 impl CachedNfa {
-    pub fn from_nfa(mut nfa: Nfa) -> Self {
-        epsilon_closure(&nfa.graph, &mut nfa.start);
-        let initial_states: Vec<NodeIndex> = nfa.start.iter().copied().collect();
-        let initial_is_accepting = initial_states.iter().any(|s| nfa.accepting.contains(s));
+    pub fn from_nfa(nfa: Nfa) -> Self {
+        let n_nodes = nfa.graph.node_count();
+        let num_words = (n_nodes + 63) >> 6;
+        let eps_closures = precompute_epsilon_closures(&nfa.graph, num_words).into_boxed_slice();
+
+        let mut accepting_bits = NodeBitSet::with_words(num_words);
+        for &s in &nfa.accepting {
+            let idx = s.index();
+            if idx < n_nodes {
+                accepting_bits.insert(idx);
+            }
+        }
+
+        let mut initial_bits = NodeBitSet::with_words(num_words);
+        for &s in &nfa.start {
+            let idx = s.index();
+            if idx < n_nodes {
+                initial_bits.or_assign(&eps_closures[idx]);
+            }
+        }
+
+        let initial_is_accepting = initial_bits.intersects(&accepting_bits);
+
+        let mut offsets = vec![0u32; n_nodes + 1];
+        for edge in nfa.graph.raw_edges() {
+            if matches!(edge.weight, NfaEdge::Token(_)) {
+                offsets[edge.source().index() + 1] += 1;
+            }
+        }
+        for i in 1..=n_nodes {
+            offsets[i] += offsets[i - 1];
+        }
+        let total_edges = offsets[n_nodes] as usize;
+        let mut edges_vec = vec![(EdgeData::NotUsed, 0u32); total_edges];
+        let mut write_pos = offsets[..n_nodes].to_vec();
+        for edge in nfa.graph.raw_edges() {
+            if let NfaEdge::Token(ref tok) = edge.weight {
+                let src = edge.source().index();
+                let pos = write_pos[src] as usize;
+                write_pos[src] += 1;
+                edges_vec[pos] = (tok.clone(), edge.target().index() as u32);
+            }
+        }
+
+        let state_offsets = offsets.into_boxed_slice();
+        let edges = edges_vec.into_boxed_slice();
+
+        let mut hasher = FnvHasher::default();
+        state_offsets.hash(&mut hasher);
+        initial_is_accepting.hash(&mut hasher);
+        initial_bits.hash(&mut hasher);
+        accepting_bits.hash(&mut hasher);
+        edges.hash(&mut hasher);
+        eps_closures.hash(&mut hasher);
+        let structural_hash = hasher.finish();
+
         CachedNfa {
-            nfa,
-            initial_states,
+            eps_closures,
+            state_offsets,
+            edges,
+            initial_bits,
+            accepting_bits,
             initial_is_accepting,
+            structural_hash,
         }
     }
 
     pub fn node_count(&self) -> usize {
-        self.nfa.graph.node_count()
+        self.eps_closures.len()
     }
 
     pub fn accepts_data(&self, data: &[EdgeData]) -> bool {
-        accepts_data_from_initial(
-            &self.nfa,
-            &self.initial_states,
-            self.initial_is_accepting,
-            data,
-        )
+        let Some(first_token) = data.first() else {
+            return self.initial_is_accepting;
+        };
+
+        // Fast path: check first-token transitions before allocating `visited` so non-matching
+        // references reject with zero heap allocations.
+        let mut cursors: SmallVec<[(u32, Option<&str>, usize); 16]> = SmallVec::new();
+        let mut visited: Option<FnvHashSet<(u32, usize, usize)>> = None;
+
+        for s in self.initial_bits.iter_ones() {
+            let start = self.state_offsets[s] as usize;
+            let end = self.state_offsets[s + 1] as usize;
+            for (weight, target) in &self.edges[start..end] {
+                if let Some(next_rem) = weight.match_edge_token(first_token) {
+                    let target_idx = *target as usize;
+                    let closure = &self.eps_closures[target_idx];
+                    if next_rem.is_none()
+                        && data.len() == 1
+                        && closure.intersects(&self.accepting_bits)
+                    {
+                        return true;
+                    }
+                    let rem_len = next_rem.map_or(0, str::len);
+                    let vis = visited.get_or_insert_with(FnvHashSet::default);
+                    for next_node in closure.iter_ones() {
+                        if vis.insert((next_node as u32, 1, rem_len)) {
+                            cursors.push((next_node as u32, next_rem, 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(mut visited) = visited else {
+            return false;
+        };
+
+        let mut steps = 0usize;
+        while let Some((cursor, rem, idx)) = cursors.pop() {
+            steps += 1;
+            if steps > MAX_MATCH_STEPS {
+                break;
+            }
+            if let Some(rem_str) = rem {
+                let s = cursor as usize;
+                let start = self.state_offsets[s] as usize;
+                let end = self.state_offsets[s + 1] as usize;
+                for (weight, target) in &self.edges[start..end] {
+                    if let EdgeData::Output(w) = weight {
+                        if let Some(next_rem) = EdgeData::match_output_str(w.as_str(), rem_str) {
+                            let target_idx = *target as usize;
+                            let closure = &self.eps_closures[target_idx];
+                            if next_rem.is_none()
+                                && idx == data.len()
+                                && closure.intersects(&self.accepting_bits)
+                            {
+                                return true;
+                            }
+                            let rem_len = next_rem.map_or(0, str::len);
+                            for next_node in closure.iter_ones() {
+                                if visited.insert((next_node as u32, idx, rem_len)) {
+                                    cursors.push((next_node as u32, next_rem, idx));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(token) = data.get(idx) {
+                let next_idx = idx + 1;
+                let s = cursor as usize;
+                let start = self.state_offsets[s] as usize;
+                let end = self.state_offsets[s + 1] as usize;
+                for (weight, target) in &self.edges[start..end] {
+                    if let Some(next_rem) = weight.match_edge_token(token) {
+                        let target_idx = *target as usize;
+                        let closure = &self.eps_closures[target_idx];
+                        if next_rem.is_none()
+                            && next_idx == data.len()
+                            && closure.intersects(&self.accepting_bits)
+                        {
+                            return true;
+                        }
+                        let rem_len = next_rem.map_or(0, str::len);
+                        for next_node in closure.iter_ones() {
+                            if visited.insert((next_node as u32, next_idx, rem_len)) {
+                                cursors.push((next_node as u32, next_rem, next_idx));
+                            }
+                        }
+                    }
+                }
+            } else if self.accepting_bits.contains(cursor as usize) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Default)]
+struct DfaStateMeta {
+    is_accepting: bool,
+    empty_output_target: Option<NodeIndex>,
+    out_start: u32,
+    out_end: u32,
+    tok_start: u32,
+    tok_end: u32,
+}
+
+#[derive(Clone, Default)]
+struct DfaEdgeIndex {
+    states: Vec<DfaStateMeta>,
+    first_bytes: Vec<u8>,
+    output_edges: Vec<(petgraph::graph::EdgeIndex, NodeIndex)>,
+    token_edges: Vec<(petgraph::graph::EdgeIndex, NodeIndex)>,
+}
+
+impl DfaEdgeIndex {
+    fn build(graph: &DfaGraph, accepting: &BTreeSet<NodeIndex>) -> Self {
+        let n_states = graph.node_count();
+        let mut states = Vec::with_capacity(n_states);
+        let mut first_bytes = Vec::with_capacity(graph.edge_count());
+        let mut output_edges = Vec::with_capacity(graph.edge_count());
+        let mut token_edges = Vec::new();
+        for s in 0..n_states {
+            let node = NodeIndex::new(s);
+            let out_start = output_edges.len() as u32;
+            let tok_start = token_edges.len() as u32;
+            let mut empty_output_target = None;
+            for edge in graph.edges(node) {
+                let eid = edge.id();
+                let target = edge.target();
+                match edge.weight() {
+                    EdgeData::Output(w) => {
+                        let bytes = w.as_bytes();
+                        if bytes.is_empty() {
+                            empty_output_target = Some(target);
+                        } else {
+                            first_bytes.push(bytes[0]);
+                            output_edges.push((eid, target));
+                        }
+                    }
+                    _ => {
+                        token_edges.push((eid, target));
+                    }
+                }
+            }
+            states.push(DfaStateMeta {
+                is_accepting: accepting.contains(&node),
+                empty_output_target,
+                out_start,
+                out_end: output_edges.len() as u32,
+                tok_start,
+                tok_end: token_edges.len() as u32,
+            });
+        }
+        Self {
+            states,
+            first_bytes,
+            output_edges,
+            token_edges,
+        }
     }
 }
 
@@ -207,6 +453,7 @@ pub struct Dfa {
     /// True if branch runs or automaton construction exceeded the DFA budget, signaling callers
     /// to supplement or replace DFA matching with direct rendered-IR pairwise cite comparison.
     pub exceeded_budget: bool,
+    edge_index: DfaEdgeIndex,
 }
 
 /// What a cite's first edge must look like for [`Dfa::accepts_data`] to accept it: a cheap test
@@ -229,7 +476,59 @@ pub struct FirstEdges {
     always: bool,
 }
 
+#[inline]
+fn edge_data_rank(e: &EdgeData) -> (u8, &str) {
+    match e {
+        EdgeData::Output(s) => (0, s.as_str()),
+        EdgeData::Locator => (1, ""),
+        EdgeData::NotUsed => (2, ""),
+        EdgeData::LocatorLabel => (3, ""),
+        EdgeData::YearSuffix => (4, ""),
+        EdgeData::YearSuffixExplicit => (5, ""),
+        EdgeData::YearSuffixPlain => (6, ""),
+        EdgeData::CitationNumber => (7, ""),
+        EdgeData::CitationNumberLabel => (8, ""),
+        EdgeData::Frnn => (9, ""),
+        EdgeData::FrnnLabel => (10, ""),
+        EdgeData::Accessed => (11, ""),
+    }
+}
+
 impl FirstEdges {
+    pub(crate) fn push_edge(&mut self, edge: &EdgeData) {
+        match edge {
+            EdgeData::Output(w) => {
+                if !self.outputs.iter().any(|o| o == w.as_str()) {
+                    self.outputs.push(w.as_str().to_owned());
+                }
+            }
+            other => {
+                if !self.tokens.contains(other) {
+                    self.tokens.push(other.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_always(&mut self) {
+        self.always = true;
+        self.outputs.clear();
+        self.tokens.clear();
+    }
+
+    pub(crate) fn canonicalize(&mut self) {
+        if self.always {
+            self.outputs.clear();
+            self.tokens.clear();
+            return;
+        }
+        self.outputs.sort_unstable();
+        self.outputs.dedup();
+        self.tokens
+            .sort_unstable_by(|a, b| edge_data_rank(a).cmp(&edge_data_rank(b)));
+        self.tokens.dedup();
+    }
+
     /// False only when no stream starting with `first` can be accepted: exactly the first step of
     /// [`Dfa::accepts_data`].
     pub fn may_start(&self, first: Option<&EdgeData>) -> bool {
@@ -243,7 +542,7 @@ impl FirstEdges {
                 let t = t.as_str();
                 self.outputs
                     .iter()
-                    .any(|w| w == t || (!w.is_empty() && t.starts_with(w.as_str())))
+                    .any(|w| EdgeData::match_output_str(w.as_str(), t).is_some())
             }
             Some(other) => self.tokens.contains(other),
         }
@@ -310,7 +609,7 @@ impl FirstEdgeIndex {
                     if bytes.len() >= 2 {
                         if let Some(v) = self.by_prefix2.get(&[bytes[0], bytes[1]]) {
                             for (w, id) in v {
-                                if w == t_str || t_str.starts_with(w.as_str()) {
+                                if EdgeData::match_output_str(w.as_str(), t_str).is_some() {
                                     ids.push(*id);
                                 }
                             }
@@ -337,53 +636,32 @@ impl Dfa {
     pub fn first_edges(&self) -> FirstEdges {
         let mut fe = FirstEdges::default();
         if self.exceeded_budget {
-            fe.always = true;
+            fe.set_always();
             return fe;
         }
         if let Some(ref cnfa) = self.fallback_nfa {
             if cnfa.initial_is_accepting {
-                fe.always = true;
+                fe.set_always();
                 return fe;
             }
-            for &s in &cnfa.initial_states {
-                for edge in cnfa.nfa.graph.edges(s) {
-                    let NfaEdge::Token(weight) = edge.weight() else {
-                        continue;
-                    };
-                    match weight {
-                        EdgeData::Output(w) => {
-                            if !fe.outputs.iter().any(|o| o == w.as_str()) {
-                                fe.outputs.push(w.as_str().to_owned());
-                            }
-                        }
-                        other => {
-                            if !fe.tokens.contains(other) {
-                                fe.tokens.push(other.clone());
-                            }
-                        }
-                    }
+            for s in cnfa.initial_bits.iter_ones() {
+                let start = cnfa.state_offsets[s] as usize;
+                let end = cnfa.state_offsets[s + 1] as usize;
+                for (weight, _target) in &cnfa.edges[start..end] {
+                    fe.push_edge(weight);
                 }
             }
+            fe.canonicalize();
             return fe;
         }
         if self.accepting.contains(&self.start) {
-            fe.always = true;
+            fe.set_always();
             return fe;
         }
         for edge in self.graph.edges(self.start) {
-            match edge.weight() {
-                EdgeData::Output(w) => {
-                    if !fe.outputs.iter().any(|o| o == w.as_str()) {
-                        fe.outputs.push(w.as_str().to_owned());
-                    }
-                }
-                other => {
-                    if !fe.tokens.contains(other) {
-                        fe.tokens.push(other.clone());
-                    }
-                }
-            }
+            fe.push_edge(edge.weight());
         }
+        fe.canonicalize();
         fe
     }
 }
@@ -411,6 +689,7 @@ impl Dfa {
             start,
             fallback_nfa: Some(Box::new(CachedNfa::from_nfa(nfa))),
             exceeded_budget,
+            edge_index: DfaEdgeIndex::default(),
         }
     }
 
@@ -423,6 +702,7 @@ impl Dfa {
             start,
             fallback_nfa: None,
             exceeded_budget: true,
+            edge_index: DfaEdgeIndex::default(),
         }
     }
 }
@@ -572,7 +852,7 @@ impl Nfa {
         // Reverse 1 in place
         self.graph.reverse();
         mem::swap(&mut self.start, &mut self.accepting);
-        let dfa1 = match try_to_dfa(&self, max_states) {
+        let dfa1 = match try_to_dfa_inner(&self, max_states, false) {
             Some(d) => d,
             None => {
                 // Reversed subset construction exploded (e.g. note styles with shared trailing
@@ -612,140 +892,23 @@ impl Nfa {
         }
     }
 
+    pub(crate) fn structural_hash<H: Hasher>(&self, state: &mut H) {
+        self.graph.node_count().hash(state);
+        self.start.hash(state);
+        self.accepting.hash(state);
+        self.graph.edge_count().hash(state);
+        for e in self.graph.raw_edges() {
+            e.source().index().hash(state);
+            e.target().index().hash(state);
+            e.weight.hash(state);
+        }
+    }
+
     /// Simulates this NFA directly against a token stream (handling Output prefix splits just like
     /// `Dfa::accepts_data`), without running powerset construction.
     pub fn accepts_data(&self, data: &[EdgeData]) -> bool {
-        let mut initial = self.start.clone();
-        epsilon_closure(&self.graph, &mut initial);
-        let initial_vec: Vec<NodeIndex> = initial.into_iter().collect();
-        let initial_is_accepting = initial_vec.iter().any(|s| self.accepting.contains(s));
-        accepts_data_from_initial(self, &initial_vec, initial_is_accepting, data)
+        CachedNfa::from_nfa(self.clone()).accepts_data(data)
     }
-}
-
-#[inline]
-fn match_nfa_token(
-    weight: &EdgeData,
-    token: &EdgeData,
-    next_idx_if_consumed: usize,
-) -> Option<(Option<EdgeData>, usize)> {
-    match (weight, token) {
-        (w, t) if w == t => Some((None, next_idx_if_consumed)),
-        (EdgeData::Output(w), EdgeData::Output(t)) => {
-            if w == t {
-                Some((None, next_idx_if_consumed))
-            } else if !w.is_empty() && t.starts_with(w.as_str()) {
-                let t_rest = &t[w.len()..];
-                if t_rest.is_empty() {
-                    Some((None, next_idx_if_consumed))
-                } else {
-                    Some((Some(EdgeData::Output(t_rest.into())), next_idx_if_consumed))
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn accepts_data_from_initial(
-    nfa: &Nfa,
-    initial: &[NodeIndex],
-    initial_is_accepting: bool,
-    data: &[EdgeData],
-) -> bool {
-    use std::cmp::min;
-    let Some(first_token) = data.first() else {
-        return initial_is_accepting;
-    };
-
-    // Fast path: check first-token transitions before allocating worklists/sets so non-matching
-    // references reject with zero heap allocations.
-    let mut cursors: Vec<(NodeIndex, Option<EdgeData>, usize)> = Vec::new();
-    let mut visited: FnvHashSet<(NodeIndex, usize, usize)> = FnvHashSet::default();
-    let mut eps_buf: BTreeSet<NodeIndex> = BTreeSet::new();
-
-    for &s in initial {
-        for edge in nfa.graph.edges(s) {
-            let NfaEdge::Token(weight) = edge.weight() else {
-                continue;
-            };
-            if let Some((next_prep, next_idx)) = match_nfa_token(weight, first_token, 1) {
-                let prep_len = match &next_prep {
-                    Some(EdgeData::Output(rem)) => rem.len(),
-                    _ => 0,
-                };
-                eps_buf.clear();
-                eps_buf.insert(edge.target());
-                epsilon_closure(&nfa.graph, &mut eps_buf);
-                for &next_node in &eps_buf {
-                    if next_prep.is_none()
-                        && next_idx == data.len()
-                        && nfa.accepting.contains(&next_node)
-                    {
-                        return true;
-                    }
-                    if visited.insert((next_node, next_idx, prep_len)) {
-                        cursors.push((next_node, next_prep.clone(), next_idx));
-                    }
-                }
-            }
-        }
-    }
-
-    if cursors.is_empty() {
-        return false;
-    }
-
-    let mut steps = 0usize;
-    while let Some((cursor, prepended, idx)) = cursors.pop() {
-        steps += 1;
-        if steps > MAX_MATCH_STEPS {
-            break;
-        }
-        let first = prepended.as_ref().or_else(|| data.get(idx));
-        if first.is_none() && nfa.accepting.contains(&cursor) {
-            return true;
-        }
-        let Some(token) = first else {
-            continue;
-        };
-        let next_idx_if_consumed = if prepended.is_some() {
-            idx
-        } else {
-            min(idx + 1, data.len())
-        };
-        for edge in nfa.graph.edges(cursor) {
-            let target = edge.target();
-            let NfaEdge::Token(weight) = edge.weight() else {
-                continue;
-            };
-            if let Some((next_prep, next_idx)) =
-                match_nfa_token(weight, token, next_idx_if_consumed)
-            {
-                let prep_len = match &next_prep {
-                    Some(EdgeData::Output(s)) => s.len(),
-                    _ => 0,
-                };
-                eps_buf.clear();
-                eps_buf.insert(target);
-                epsilon_closure(&nfa.graph, &mut eps_buf);
-                for &next_node in &eps_buf {
-                    if next_prep.is_none()
-                        && next_idx == data.len()
-                        && nfa.accepting.contains(&next_node)
-                    {
-                        return true;
-                    }
-                    if visited.insert((next_node, next_idx, prep_len)) {
-                        cursors.push((next_node, next_prep.clone(), next_idx));
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 use std::fmt::{self, Formatter};
@@ -764,8 +927,8 @@ impl fmt::Debug for Dfa {
 
 /// Compact inline-backed bitset of `NodeIndex` values for fast, allocation-free NFA->DFA powerset
 /// construction. Up to 256 NFA nodes stay inline on the stack (`4 * 64` bits).
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct NodeBitSet {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NodeBitSet {
     words: SmallVec<[u64; 4]>,
 }
 
@@ -775,6 +938,12 @@ impl NodeBitSet {
         let mut words = SmallVec::with_capacity(num_words);
         words.resize(num_words, 0);
         Self { words }
+    }
+
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        let w = idx >> 6;
+        w < self.words.len() && (self.words[w] & (1u64 << (idx & 63))) != 0
     }
 
     #[inline]
@@ -858,11 +1027,16 @@ fn precompute_epsilon_closures(nfa: &NfaGraph, num_words: usize) -> Vec<NodeBitS
     closures
 }
 
+#[allow(dead_code)]
 pub fn to_dfa(nfa: &Nfa) -> Dfa {
     try_to_dfa(nfa, usize::MAX).expect("unbounded to_dfa should not fail")
 }
 
 pub fn try_to_dfa(nfa: &Nfa, max_states: usize) -> Option<Dfa> {
+    try_to_dfa_inner(nfa, max_states, true)
+}
+
+fn try_to_dfa_inner(nfa: &Nfa, max_states: usize, build_index: bool) -> Option<Dfa> {
     let n_nodes = nfa.graph.node_count();
     let num_words = (n_nodes + 63) >> 6;
     let init_nodes = n_nodes.min(max_states);
@@ -937,12 +1111,18 @@ pub fn try_to_dfa(nfa: &Nfa, max_states: usize) -> Option<Dfa> {
             }
         }
     }
+    let edge_index = if build_index {
+        DfaEdgeIndex::build(&dfa, &dfa_accepting)
+    } else {
+        DfaEdgeIndex::default()
+    };
     Some(Dfa {
         graph: dfa,
         start: dfa_start_node,
         accepting: dfa_accepting,
         fallback_nfa: None,
         exceeded_budget: false,
+        edge_index,
     })
 }
 
@@ -961,38 +1141,70 @@ impl Dfa {
             if steps > MAX_MATCH_STEPS {
                 break;
             }
+            let Some(meta) = self.edge_index.states.get(cursor.index()) else {
+                continue;
+            };
             if let Some(rem) = prepended {
-                for edge in self.graph.edges(cursor) {
-                    if let EdgeData::Output(w) = edge.weight() {
+                let first_bytes =
+                    &self.edge_index.first_bytes[meta.out_start as usize..meta.out_end as usize];
+                let out_edges =
+                    &self.edge_index.output_edges[meta.out_start as usize..meta.out_end as usize];
+                let first_byte = rem.as_bytes()[0];
+                for (i, &b) in first_bytes.iter().enumerate() {
+                    if b != first_byte {
+                        continue;
+                    }
+                    let (eid, target) = out_edges[i];
+                    if let EdgeData::Output(w) = &self.graph[eid] {
                         let w_str = w.as_str();
                         if w_str == rem {
-                            cursors.push((edge.target(), None, chunk));
-                        } else if !w_str.is_empty() && rem.starts_with(w_str) {
-                            cursors.push((edge.target(), Some(&rem[w_str.len()..]), chunk));
+                            cursors.push((target, None, chunk));
+                        } else if rem.starts_with(w_str) {
+                            cursors.push((target, Some(&rem[w_str.len()..]), chunk));
                         }
                     }
                 }
             } else if let Some((token, rest)) = chunk.split_first() {
-                for edge in self.graph.edges(cursor) {
-                    let weight = edge.weight();
-                    let target = edge.target();
-                    match (weight, token) {
-                        (EdgeData::Output(w), EdgeData::Output(t)) => {
-                            let w_str = w.as_str();
-                            let t_str = t.as_str();
-                            if w_str == t_str {
+                match token {
+                    EdgeData::Output(t) => {
+                        let t_str = t.as_str();
+                        if t_str.is_empty() {
+                            if let Some(target) = meta.empty_output_target {
                                 cursors.push((target, None, rest));
-                            } else if !w_str.is_empty() && t_str.starts_with(w_str) {
-                                cursors.push((target, Some(&t_str[w_str.len()..]), rest));
+                            }
+                        } else {
+                            let first_bytes = &self.edge_index.first_bytes
+                                [meta.out_start as usize..meta.out_end as usize];
+                            let out_edges = &self.edge_index.output_edges
+                                [meta.out_start as usize..meta.out_end as usize];
+                            let first_byte = t_str.as_bytes()[0];
+                            for (i, &b) in first_bytes.iter().enumerate() {
+                                if b != first_byte {
+                                    continue;
+                                }
+                                let (eid, target) = out_edges[i];
+                                if let EdgeData::Output(w) = &self.graph[eid] {
+                                    let w_str = w.as_str();
+                                    if w_str == t_str {
+                                        cursors.push((target, None, rest));
+                                    } else if t_str.starts_with(w_str) {
+                                        cursors.push((target, Some(&t_str[w_str.len()..]), rest));
+                                    }
+                                }
                             }
                         }
-                        (w, t) if w == t => {
-                            cursors.push((target, None, rest));
+                    }
+                    other => {
+                        let tok_edges = &self.edge_index.token_edges
+                            [meta.tok_start as usize..meta.tok_end as usize];
+                        for &(eid, target) in tok_edges {
+                            if &self.graph[eid] == other {
+                                cursors.push((target, None, rest));
+                            }
                         }
-                        _ => {}
                     }
                 }
-            } else if self.accepting.contains(&cursor) {
+            } else if meta.is_accepting {
                 return true;
             }
         }
@@ -1157,3 +1369,86 @@ fn test_cached_nfa_accepts_data() {
     assert!(!cached.accepts_data(&[]));
     assert_eq!(cached, CachedNfa::from_nfa(nfa));
 }
+
+#[test]
+fn test_cached_nfa_epsilon_and_utf8_split() {
+    let mut nfa = Nfa::new();
+    let s0 = nfa.graph.add_node(());
+    let s1 = nfa.graph.add_node(());
+    let s2 = nfa.graph.add_node(());
+    let s3 = nfa.graph.add_node(());
+    nfa.start.insert(s0);
+    nfa.graph.add_edge(s0, s1, NfaEdge::Epsilon);
+    nfa.graph
+        .add_edge(s1, s2, NfaEdge::Token(EdgeData::Output("Müller".into())));
+    nfa.graph.add_edge(s2, s3, NfaEdge::Epsilon);
+    nfa.graph
+        .add_edge(s3, s3, NfaEdge::Token(EdgeData::Locator));
+    nfa.accepting.insert(s2);
+    nfa.accepting.insert(s3);
+
+    let dfa = Dfa::from_fallback_nfa(nfa, false);
+    assert!(dfa.accepts_data(&[EdgeData::Output("Müller".into())]));
+    assert!(dfa.accepts_data(&[EdgeData::Output("Müller".into()), EdgeData::Locator]));
+    assert!(!dfa.accepts_data(&[EdgeData::Output("Müller".into()), EdgeData::YearSuffix]));
+    assert!(!dfa.accepts_data(&[]));
+
+    // Multi-byte UTF-8 boundary split in Output prefix matching:
+    let mut split_nfa = Nfa::new();
+    split_nfa.add_complete_sequence(vec![
+        EdgeData::Output("Müller".into()),
+        EdgeData::Output(" 2020".into()),
+    ]);
+    let split_dfa = Dfa::from_fallback_nfa(split_nfa, false);
+    assert!(split_dfa.accepts_data(&[EdgeData::Output("Müller 2020".into())]));
+    assert!(!split_dfa.accepts_data(&[EdgeData::Output("Muller 2020".into())]));
+    let fe = split_dfa.first_edges();
+    assert!(fe.may_start(Some(&EdgeData::Output("Müller 2020".into()))));
+    assert!(!fe.may_start(Some(&EdgeData::Output("Muller 2020".into()))));
+}
+
+#[test]
+fn test_dfa_wide_out_edges() {
+    let mut nfa = Nfa::new();
+    for i in 0..45u8 {
+        let ch = (b'A' + (i % 26)) as char;
+        let label = format!("{}{:02}", ch, i);
+        nfa.add_complete_sequence(vec![
+            EdgeData::Output(label.into()),
+            EdgeData::Locator,
+            EdgeData::Output("2020".into()),
+        ]);
+    }
+    nfa.add_complete_sequence(vec![EdgeData::Output("".into()), EdgeData::YearSuffix]);
+    nfa.add_complete_sequence(vec![
+        EdgeData::Output("B".into()),
+        EdgeData::Output("99".into()),
+        EdgeData::Locator,
+        EdgeData::Output("20".into()),
+        EdgeData::Output("20".into()),
+    ]);
+    let dfa = nfa.to_dfa_capped(MAX_DFA_STATES, false);
+    assert!(dfa.accepts_data(&[
+        EdgeData::Output("A00".into()),
+        EdgeData::Locator,
+        EdgeData::Output("2020".into()),
+    ]));
+    assert!(dfa.accepts_data(&[
+        EdgeData::Output("S44".into()),
+        EdgeData::Locator,
+        EdgeData::Output("2020".into()),
+    ]));
+    // Multi-edge DFA ("B" + "99", "20" + "20") accepts merged data ("B99", "2020"):
+    assert!(dfa.accepts_data(&[
+        EdgeData::Output("B99".into()),
+        EdgeData::Locator,
+        EdgeData::Output("2020".into()),
+    ]));
+    assert!(dfa.accepts_data(&[EdgeData::Output("".into()), EdgeData::YearSuffix]));
+    assert!(!dfa.accepts_data(&[
+        EdgeData::Output("Z99".into()),
+        EdgeData::Locator,
+        EdgeData::Output("2020".into()),
+    ]));
+}
+

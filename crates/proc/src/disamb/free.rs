@@ -503,10 +503,20 @@ impl FreeCondSets {
         cond_results: impl Iterator<Item = (&'a CondSet, Self)>,
         else_result: Option<Self>,
     ) -> Self {
+        Self::all_branches_raw(
+            cond_results.map(|(cs, inner)| (&cs.match_type, &cs.conds, inner)),
+            else_result,
+        )
+    }
+
+    pub(crate) fn all_branches_raw<'a>(
+        cond_results: impl Iterator<Item = (&'a Match, &'a FnvHashSet<Cond>, Self)>,
+        else_result: Option<Self>,
+    ) -> Self {
         let mut all = FreeCondSets::empty();
         let mut accumulator = FreeCondSets::default();
-        for (cond_set, inner) in cond_results {
-            let (mut outer, negation) = condset_to_frees(cond_set, inner);
+        for (match_type, conds, inner) in cond_results {
+            let (mut outer, negation) = condset_to_frees(match_type, conds, inner);
             // outer.0.extend(accumulator.0.clone().drain());
             for x in &accumulator.0 {
                 outer = outer.scalar_multiply(*x);
@@ -536,9 +546,12 @@ impl FreeCondSets {
 }
 
 /// The second one is the negation
-fn condset_to_frees(c: &CondSet, inner: FreeCondSets) -> (FreeCondSets, FreeCondSets) {
-    let conds = &c.conds;
-    match c.match_type {
+fn condset_to_frees(
+    match_type: &Match,
+    conds: &FnvHashSet<Cond>,
+    inner: FreeCondSets,
+) -> (FreeCondSets, FreeCondSets) {
+    match match_type {
         Match::None => {
             // Any of these being true would kill the None matcher and cause no output from
             // this branch. Each must be false.
@@ -740,13 +753,8 @@ fn free_all_branches_match_all() {
     if_inner.scalar_multiply_cond(ibid, true);
     let mut if_branch_conds = FnvHashSet::default();
     if_branch_conds.insert(Cond::Position(Position::First));
-    let if_branch = CondSet {
-        match_type: Match::All,
-        // should not end up in the output
-        conds: if_branch_conds,
-    };
-    let cs = vec![(&if_branch, if_inner)];
-    let all = FreeCondSets::all_branches(cs.into_iter(), None);
+    let cs = vec![(&Match::All, &if_branch_conds, if_inner)];
+    let all = FreeCondSets::all_branches_raw(cs.into_iter(), None);
     let mut result = FnvHashSet::default();
     // the one where the branch is taken excludes IBID (true) because it is incompatible with FIRST
     result.insert(FreeCond::IBID_FALSE | FreeCond::FIRST);
@@ -763,13 +771,8 @@ fn free_all_branches_match_none() {
     if_inner.scalar_multiply_cond(ibid, true);
     let mut if_branch_conds = FnvHashSet::default();
     if_branch_conds.insert(Cond::Variable(AnyVariable::Number(NumberVariable::Locator)));
-    let if_branch = CondSet {
-        match_type: Match::None,
-        // should not end up in the output
-        conds: if_branch_conds,
-    };
-    let cs = vec![(&if_branch, if_inner)];
-    let all = FreeCondSets::all_branches(cs.into_iter(), None);
+    let cs = vec![(&Match::None, &if_branch_conds, if_inner)];
+    let all = FreeCondSets::all_branches_raw(cs.into_iter(), None);
     let mut result = FnvHashSet::default();
     // the one where the branch is taken excludes IBID (true) because it is incompatible with FIRST
     result.insert(FreeCond::LOCATOR_FALSE | FreeCond::IBID_FALSE);
@@ -791,13 +794,8 @@ fn free_all_branches_match_any() {
     if_branch_conds.insert(Cond::Variable(AnyVariable::Number(NumberVariable::Locator)));
     if_branch_conds.insert(Cond::Locator(LocatorType::Page));
 
-    let if_branch = CondSet {
-        match_type: Match::Any,
-        // should not end up in the output
-        conds: if_branch_conds,
-    };
-    let cs = vec![(&if_branch, if_inner)];
-    let all = FreeCondSets::all_branches(cs.into_iter(), None);
+    let cs = vec![(&Match::Any, &if_branch_conds, if_inner)];
+    let all = FreeCondSets::all_branches_raw(cs.into_iter(), None);
     let mut result = FnvHashSet::default();
     // the one where the branch is taken excludes IBID (true) because it is incompatible with FIRST
     result.insert(FreeCond::LOCATOR | FreeCond::LT_PAGE | FreeCond::IBID_FALSE);

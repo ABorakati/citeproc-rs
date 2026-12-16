@@ -104,20 +104,61 @@ pub struct MarkupBibMeta {
 
 /// The decorations of a CSL `Formatting`, in the order of a citeproc-js token
 /// (`CSL.FORMAT_KEY_SEQUENCE`, citeproc_commonjs.js:1078-1086): font-style first.
-fn decorations_from_formatting(f: Formatting) -> Vec<Decor> {
-    let mut stack = tag_stack(f, None);
-    stack.reverse();
-    stack.into_iter().map(Decor::Format).collect()
+fn decorations_from_formatting(f: Formatting) -> smallvec::SmallVec<[Decor; 2]> {
+    let mut decs = smallvec::SmallVec::new();
+    match f.font_style {
+        Some(FontStyle::Italic) => decs.push(Decor::Format(FormatCmd::FontStyleItalic)),
+        Some(FontStyle::Oblique) => decs.push(Decor::Format(FormatCmd::FontStyleOblique)),
+        Some(FontStyle::Normal) => decs.push(Decor::Format(FormatCmd::FontStyleNormal)),
+        None => {}
+    }
+    match f.font_variant {
+        Some(FontVariant::SmallCaps) => {
+            decs.push(Decor::Format(FormatCmd::FontVariantSmallCaps))
+        }
+        Some(FontVariant::Normal) => decs.push(Decor::Format(FormatCmd::FontVariantNormal)),
+        None => {}
+    }
+    match f.font_weight {
+        Some(FontWeight::Bold) => decs.push(Decor::Format(FormatCmd::FontWeightBold)),
+        Some(FontWeight::Light) => decs.push(Decor::Format(FormatCmd::FontWeightLight)),
+        Some(FontWeight::Normal) => decs.push(Decor::Format(FormatCmd::FontWeightNormal)),
+        None => {}
+    }
+    match f.text_decoration {
+        Some(TextDecoration::Underline) => {
+            decs.push(Decor::Format(FormatCmd::TextDecorationUnderline))
+        }
+        Some(TextDecoration::None) => decs.push(Decor::Format(FormatCmd::TextDecorationNone)),
+        None => {}
+    }
+    match f.vertical_alignment {
+        Some(VerticalAlignment::Superscript) => {
+            decs.push(Decor::Format(FormatCmd::VerticalAlignmentSuperscript))
+        }
+        Some(VerticalAlignment::Subscript) => {
+            decs.push(Decor::Format(FormatCmd::VerticalAlignmentSubscript))
+        }
+        Some(VerticalAlignment::Baseline) => {
+            decs.push(Decor::Format(FormatCmd::VerticalAlignmentBaseline))
+        }
+        None => {}
+    }
+    decs
 }
 
-fn add_decors(blob: &mut Blob, decs: Vec<Decor>) {
+fn add_decors(blob: &mut Blob, decs: impl IntoIterator<Item = Decor>) {
     blob.decorations.extend(decs);
     blob.decorations.sort_by_key(Decor::sequence);
 }
 
 /// Puts `decs` on the blob when `build` is a single blob that does not carry a decoration of the
 /// same name yet (one citeproc-js token carries them all), and on a new level otherwise.
-fn decorate_build(build: Vec<Blob>, decs: Vec<Decor>, first_blob: bool) -> Vec<Blob> {
+fn decorate_build(
+    build: Vec<Blob>,
+    decs: smallvec::SmallVec<[Decor; 2]>,
+    first_blob: bool,
+) -> Vec<Blob> {
     if build.is_empty() || (decs.is_empty() && !first_blob) {
         return build;
     }
@@ -215,6 +256,100 @@ fn micro_blobs(nodes: Vec<MicroNode>, out: &mut Vec<Blob>) {
     flush(&mut text, out);
 }
 
+#[inline]
+fn bytes_ascii_no_tag_or_quote(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b < 0x80 && !matches!(b, b'<' | b'\'' | b'"'))
+}
+
+#[inline]
+fn is_clean_ascii_for_ingest(input: &str, options: &IngestOptions) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || matches!(bytes[0], b':' | b'.' | b';' | b'!' | b'?') {
+        return false;
+    }
+    let check_french = !options.is_number;
+    let mut prev_space = false;
+    for &b in bytes {
+        if b >= 0x80 || matches!(b, b'<' | b'\'' | b'"') {
+            return false;
+        }
+        if check_french && prev_space && matches!(b, b':' | b';' | b'?' | b'!') {
+            return false;
+        }
+        prev_space = b == b' ';
+    }
+    let straight = |s: &str| matches!(s, " \"" | " '" | "\"" | "'");
+    for (open, close) in [
+        (options.quotes.outer.0.as_ref(), options.quotes.outer.1.as_ref()),
+        (options.quotes.inner.0.as_ref(), options.quotes.inner.1.as_ref()),
+    ] {
+        if !open.is_empty() && !close.is_empty() && !straight(open) {
+            if (bytes_ascii_no_tag_or_quote(open.as_bytes())
+                && (input.contains(open)
+                    || open
+                        .strip_prefix(' ')
+                        .map_or(false, |tail| input.starts_with(tail))))
+                || (bytes_ascii_no_tag_or_quote(close.as_bytes()) && input.contains(close))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn ingest_slow(input: &str, options: &IngestOptions) -> Vec<Blob> {
+    // citeproc-js applies the French-orthography spacing to the strings it appends
+    // (`Queue.append`). Affixes are attributes of a node, and numbers are rendered as
+    // blobs; neither goes through it.
+    if options.is_attribute {
+        let nodes = MicroNode::parse(input, options);
+        let mut kids = Vec::new();
+        micro_blobs(nodes, &mut kids);
+        return match kids.len() {
+            0 => Vec::new(),
+            _ if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() => kids,
+            _ => {
+                let mut level = Blob::level(kids);
+                level.rich_leaf = true;
+                vec![level]
+            }
+        };
+    }
+    let input = if options.is_number {
+        std::borrow::Cow::Borrowed(input)
+    } else {
+        super::micro_html::french_orthography(input)
+    };
+    let spaced = super::flip_flopper::space_before_apostrophes(&input, options.not_serious);
+    let (lead, rest) = super::flip_flopper::split_leading_punctuation(&spaced);
+    let (mut nodes, tagged) = MicroNode::tagged(rest, options);
+    options.apply_text_case_micro(&mut nodes);
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let lead = String::from(lead);
+    let mut kids = Vec::new();
+    micro_blobs(nodes, &mut kids);
+    // `processTags` turns the leaf into a list of children whenever the string holds a tag
+    // or a quote mark, even if every one of them is neutralized and a single text child is
+    // left (`d’`): JS:21635-21640, `doppel.tags.length === 0` is the only way out.
+    let mut blob = if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() && !tagged
+    {
+        kids.pop().unwrap()
+    } else if kids.is_empty() {
+        return Vec::new();
+    } else {
+        let mut level = Blob::level(kids);
+        level.rich_leaf = true;
+        level
+    };
+    blob.lead = lead;
+    vec![blob]
+}
+
 impl OutputFormat for Markup {
     type Input = String;
     type Build = Vec<Blob>;
@@ -239,53 +374,22 @@ impl OutputFormat for Markup {
     /// string.
     #[inline]
     fn ingest(&self, input: &str, options: &IngestOptions) -> Self::Build {
-        // citeproc-js applies the French-orthography spacing to the strings it appends
-        // (`Queue.append`). Affixes are attributes of a node, and numbers are rendered as
-        // blobs; neither goes through it.
-        if options.is_attribute {
-            let nodes = MicroNode::parse(input, options);
-            let mut kids = Vec::new();
-            micro_blobs(nodes, &mut kids);
-            return match kids.len() {
-                0 => Vec::new(),
-                _ if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() => kids,
-                _ => {
-                    let mut level = Blob::level(kids);
-                    level.rich_leaf = true;
-                    vec![level]
-                }
-            };
-        }
-        let input = if options.is_number {
-            std::borrow::Cow::Borrowed(input)
-        } else {
-            super::micro_html::french_orthography(input)
-        };
-        let spaced = super::flip_flopper::space_before_apostrophes(&input, options.not_serious);
-        let (lead, rest) = super::flip_flopper::split_leading_punctuation(&spaced);
-        let (mut nodes, tagged) = MicroNode::tagged(rest, options);
-        options.apply_text_case_micro(&mut nodes);
-        if nodes.is_empty() {
-            return Vec::new();
-        }
-        let lead = String::from(lead);
-        let mut kids = Vec::new();
-        micro_blobs(nodes, &mut kids);
-        // `processTags` turns the leaf into a list of children whenever the string holds a tag
-        // or a quote mark, even if every one of them is neutralized and a single text child is
-        // left (`d’`): JS:21635-21640, `doppel.tags.length === 0` is the only way out.
-        let mut blob = if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() && !tagged
+        if !options.is_attribute
+            && options.text_case == csl::TextCase::None
+            && !options.strip_periods
+            && !options.replace_hyphens
         {
-            kids.pop().unwrap()
-        } else if kids.is_empty() {
-            return Vec::new();
-        } else {
-            let mut level = Blob::level(kids);
-            level.rich_leaf = true;
-            level
-        };
-        blob.lead = lead;
-        vec![blob]
+            if input.is_empty() {
+                return Vec::new();
+            }
+            if is_clean_ascii_for_ingest(input, options) {
+                let out = vec![Blob::text(input)];
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(out, ingest_slow(input, options));
+                return out;
+            }
+        }
+        ingest_slow(input, options)
     }
 
     #[inline]
@@ -373,7 +477,7 @@ impl OutputFormat for Markup {
     fn quoted(&self, b: Self::Build, quotes: LocalizedQuotes) -> Self::Build {
         decorate_build(
             b,
-            vec![Decor::Quotes {
+            smallvec::smallvec![Decor::Quotes {
                 inner: false,
                 localized: Box::new(quotes),
             }],
@@ -586,50 +690,181 @@ fn blobs_end_with_full_stop(blobs: &[Blob], top: bool) -> bool {
     }
 }
 
+#[inline]
+fn display_format_cmd(mode: DisplayMode) -> FormatCmd {
+    match mode {
+        DisplayMode::Block => FormatCmd::DisplayBlock,
+        DisplayMode::Indent => FormatCmd::DisplayIndent,
+        DisplayMode::LeftMargin => FormatCmd::DisplayLeftMargin,
+        DisplayMode::RightInline => FormatCmd::DisplayRightInline,
+    }
+}
+
 impl BlobRenderer for Markup {
     fn escape(&self, s: &str) -> std::string::String {
+        let mut dest = std::string::String::new();
+        self.escape_into(s, &mut dest);
+        dest
+    }
+
+    #[inline]
+    fn escape_into(&self, s: &str, out: &mut std::string::String) {
         if s.is_empty() {
-            return std::string::String::new();
+            return;
         }
         match *self {
-            Markup::Plain(_) => s.to_string(),
-            Markup::Html(options) => {
-                let mut dest = String::new();
-                HtmlWriter::new(&mut dest, options).write_escaped(s);
-                dest.into()
-            }
-            Markup::Rtf(options) => {
-                let mut dest = String::new();
-                RtfWriter::new(&mut dest, options).write_escaped(s);
-                dest.into()
-            }
+            Markup::Plain(_) => out.push_str(s),
+            Markup::Html(_) => self::html::escape_html_std_into(s, out),
+            Markup::Rtf(_) => self::rtf::escape_rtf_std_into(s, out),
         }
     }
 
     fn decorate(&self, d: &Decor, s: std::string::String) -> std::string::String {
         match d {
             Decor::Format(cmd) | Decor::Tag(cmd) => self.wrap_cmd(*cmd, &s),
-            Decor::Display(mode) => {
-                let cmd = match mode {
-                    DisplayMode::Block => FormatCmd::DisplayBlock,
-                    DisplayMode::Indent => FormatCmd::DisplayIndent,
-                    DisplayMode::LeftMargin => FormatCmd::DisplayLeftMargin,
-                    DisplayMode::RightInline => FormatCmd::DisplayRightInline,
-                };
-                self.wrap_cmd(cmd, &s)
-            }
+            Decor::Display(mode) => self.wrap_cmd(display_format_cmd(*mode), &s),
             Decor::Quotes { inner, localized } => {
                 // `LocalizedQuotes::opening(true)` is the outer pair (citeproc-js `@quotes/true`).
                 let (open, close) = (localized.opening(!*inner), localized.closing(!*inner));
-                format!("{}{}{}", self.escape(open), s, self.escape(close))
+                let mut out = std::string::String::with_capacity(open.len() + s.len() + close.len() + 4);
+                self.escape_into(open, &mut out);
+                out.push_str(&s);
+                self.escape_into(close, &mut out);
+                out
             }
             Decor::Link(link) => self.link_wrap(link, s),
             Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase => s,
         }
     }
+
+    #[inline]
+    fn write_decor_open(&self, d: &Decor, out: &mut std::string::String) -> bool {
+        match d {
+            Decor::Format(cmd) | Decor::Tag(cmd) => self.write_cmd_open(*cmd, out),
+            Decor::Display(mode) => self.write_cmd_open(display_format_cmd(*mode), out),
+            Decor::Quotes { inner, localized } => {
+                let open = localized.opening(!*inner);
+                let close = localized.closing(!*inner);
+                if open.is_empty() && close.is_empty() {
+                    return false;
+                }
+                self.escape_into(open, out);
+                true
+            }
+            Decor::Link(link) => {
+                let (a_href, href_close, is_html) = match self {
+                    Markup::Html(_) => (r#"<a href=""#, r#"">"#, true),
+                    Markup::Rtf(_) => (
+                        r#"{\field{\*\fldinst{HYPERLINK ""#,
+                        r#""}}{\fldrslt "#,
+                        false,
+                    ),
+                    Markup::Plain(_) => return false,
+                };
+                if !self.options().link_anchors {
+                    return false;
+                }
+                let url = match link.as_ref() {
+                    Link::Url { url, .. } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
+                };
+                if !allow_url_scheme(url.scheme()) {
+                    warn!(
+                        "refusing to render url anchor for scheme {} on url {}",
+                        url.scheme(),
+                        url
+                    );
+                    return false;
+                }
+                out.push_str(a_href);
+                write_url_in_attr_std(out, url, is_html);
+                out.push_str(href_close);
+                true
+            }
+            Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase => false,
+        }
+    }
+
+    #[inline]
+    fn write_decor_close(&self, d: &Decor, opened: bool, out: &mut std::string::String) {
+        if !opened {
+            return;
+        }
+        match d {
+            Decor::Format(cmd) | Decor::Tag(cmd) => self.write_cmd_close(*cmd, out),
+            Decor::Display(mode) => self.write_cmd_close(display_format_cmd(*mode), out),
+            Decor::Quotes { inner, localized } => {
+                self.escape_into(localized.closing(!*inner), out);
+            }
+            Decor::Link(_) => match self {
+                Markup::Html(_) => out.push_str("</a>"),
+                Markup::Rtf(_) => out.push_str("}}"),
+                Markup::Plain(_) => {}
+            },
+            Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase => {}
+        }
+    }
 }
 
 impl Markup {
+    #[inline]
+    fn write_cmd_open(&self, cmd: FormatCmd, out: &mut std::string::String) -> bool {
+        match self {
+            Markup::Html(_) => {
+                let ws = self::html::html_display_whitespace(cmd);
+                let tag = self::html::html_tag_parts(cmd);
+                out.push_str(ws.0);
+                out.push('<');
+                out.push_str(tag.0);
+                out.push_str(tag.1);
+                out.push('>');
+                true
+            }
+            Markup::Rtf(_) => {
+                let (pre, post) = self::rtf::rtf_tags(cmd);
+                if pre.is_empty() && post.is_empty() {
+                    return false;
+                }
+                out.push_str(pre);
+                true
+            }
+            Markup::Plain(_) => match cmd {
+                FormatCmd::DisplayBlock => {
+                    out.push('\n');
+                    true
+                }
+                FormatCmd::DisplayIndent => {
+                    out.push_str("\n    ");
+                    true
+                }
+                FormatCmd::DisplayLeftMargin => true,
+                _ => false,
+            },
+        }
+    }
+
+    #[inline]
+    fn write_cmd_close(&self, cmd: FormatCmd, out: &mut std::string::String) {
+        match self {
+            Markup::Html(_) => {
+                let ws = self::html::html_display_whitespace(cmd);
+                let tag = self::html::html_tag_parts(cmd);
+                out.push_str("</");
+                out.push_str(tag.0);
+                out.push('>');
+                out.push_str(ws.1);
+            }
+            Markup::Rtf(_) => {
+                let (_, post) = self::rtf::rtf_tags(cmd);
+                out.push_str(post);
+            }
+            Markup::Plain(_) => {
+                if cmd == FormatCmd::DisplayLeftMargin {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+
     fn wrap_cmd(&self, cmd: FormatCmd, s: &str) -> std::string::String {
         let mut dest = String::new();
         let stack = [cmd];
@@ -706,14 +941,14 @@ impl Markup {
         }
         match *self {
             Markup::Plain(_) => String::from(s),
-            Markup::Html(options) => {
+            Markup::Html(_) => {
                 let mut dest = String::new();
-                HtmlWriter::new(&mut dest, options).write_escaped(s);
+                self::html::escape_html_smart_into(s, &mut dest);
                 dest
             }
-            Markup::Rtf(options) => {
+            Markup::Rtf(_) => {
                 let mut dest = String::new();
-                RtfWriter::new(&mut dest, options).write_escaped(s);
+                self::rtf::escape_rtf_smart_into(s, &mut dest);
                 dest
             }
         }
@@ -807,7 +1042,7 @@ impl Markup {
         for root in roots.iter_mut() {
             adjust.run(root);
         }
-        let mut queue = Queue::new(self, base.clone(), in_citation);
+        let mut queue = Queue::new(self, base.to_vec(), in_citation);
         let out = queue.render(&roots);
         if dumping {
             Self::dump(&pre, &roots, &out);
@@ -817,7 +1052,7 @@ impl Markup {
                 out.len() - out.trim_end_matches(' ').len()
             } else if roots_may_end_with_plain_space(&roots) {
                 let plain = Markup::Plain(self.options());
-                let mut q = Queue::new(&plain, base, in_citation);
+                let mut q = Queue::new(&plain, base.into_vec(), in_citation);
                 let text = q.render(&roots);
                 text.len() - text.trim_end_matches(' ').len()
             } else {
@@ -873,7 +1108,7 @@ impl Markup {
             }
             prepared.push((roots, cite.splice.to_string()));
         }
-        let mut queue = Queue::new(self, layout, true);
+        let mut queue = Queue::new(self, layout.into_vec(), true);
         let out = queue.render_cites(&prepared);
         for (pre, post) in dumps {
             Self::dump(&pre, &post, &out);
@@ -967,6 +1202,21 @@ use core::fmt::{self, Write};
 
 thread_local! {
     static ESC_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+    static STD_ESC_BUF: std::cell::RefCell<std::string::String> =
+        std::cell::RefCell::new(std::string::String::new());
+}
+
+fn write_url_in_attr_std(out: &mut std::string::String, url: &Url, is_html: bool) {
+    STD_ESC_BUF.with(|tls_buf| {
+        let mut tls_buf = tls_buf.borrow_mut();
+        tls_buf.clear();
+        let _ = write!(tls_buf, "{}", url);
+        if is_html {
+            let _ = self::html::write_escaped_html_attribute(out, &tls_buf);
+        } else {
+            let _ = self::rtf::write_escaped_rtf_url_in_attr(out, &tls_buf);
+        }
+    });
 }
 
 /// Write a url; if outside an `href` attribute, modify the output slightly (remove trailing slash
@@ -1003,4 +1253,222 @@ fn write_url(
 
 fn allow_url_scheme(scheme: &str) -> bool {
     super::links::is_safe_url_scheme(scheme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::links::{try_link_affixed_opt, try_link_doi_wrapped};
+    use csl::Variable;
+
+    #[test]
+    fn ingest_ascii_fast_path_matches_slow_path() {
+        let fmt = Markup::test_html();
+        let bracket_quotes = LocalizedQuotes {
+            outer: ("[".into(), "]".into()),
+            inner: ("{".into(), "}".into()),
+            ..LocalizedQuotes::simple()
+        };
+        let asymmetric_empty = LocalizedQuotes {
+            outer: ("(".into(), "".into()),
+            inner: ("".into(), ")".into()),
+            ..LocalizedQuotes::simple()
+        };
+        let dot_and_space_quotes = LocalizedQuotes {
+            outer: (".".into(), ".".into()),
+            inner: (" END".into(), "Z".into()),
+            ..LocalizedQuotes::simple()
+        };
+        let number_opts = IngestOptions {
+            is_number: true,
+            ..Default::default()
+        };
+        let option_sets = [
+            IngestOptions::default(),
+            IngestOptions {
+                not_serious: true,
+                ..Default::default()
+            },
+            number_opts.clone(),
+            IngestOptions {
+                is_english: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                quotes: bracket_quotes,
+                ..Default::default()
+            },
+            IngestOptions {
+                quotes: asymmetric_empty,
+                ..Default::default()
+            },
+            IngestOptions {
+                quotes: dot_and_space_quotes,
+                ..Default::default()
+            },
+            IngestOptions {
+                is_attribute: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                strip_periods: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                replace_hyphens: true,
+                ..Default::default()
+            },
+            IngestOptions {
+                text_case: TextCase::Title,
+                is_english: true,
+                ..Default::default()
+            },
+        ];
+        let samples = [
+            "",
+            "Plain ASCII Title",
+            "Smith & Jones (2024), Vol 1",
+            "foo-bar / baz",
+            "   leading space and trailing space  ",
+            "[bracketed] {curly} (parens)",
+            "'leading apostrophe",
+            ": leading colon",
+            ".leading period",
+            ";leading semicolon",
+            "!leading bang",
+            "?leading question",
+            " .leading dot after space",
+            " : leading colon after space",
+            "..",
+            ". .",
+            "p. 12",
+            "Title: Subtitle.",
+            "Vol. 1: pp. 10-20; What? Really!",
+            "https://example.com/a.html?x=1;y=2!",
+            "END of sentence",
+            "a : b",
+            "a ; b",
+            "a ! b",
+            "a ? b",
+            "<i>italic</i>",
+            "1\u{02b3}\u{1d49} \u{e9}dition",
+        ];
+        assert!(is_clean_ascii_for_ingest("p. 12", &IngestOptions::default()));
+        assert!(is_clean_ascii_for_ingest(
+            "Title: Subtitle.",
+            &IngestOptions::default()
+        ));
+        assert!(is_clean_ascii_for_ingest(
+            "https://example.com/a.html?x=1;y=2!",
+            &IngestOptions::default()
+        ));
+        assert!(is_clean_ascii_for_ingest(
+            " .leading dot after space",
+            &IngestOptions::default()
+        ));
+        assert!(!is_clean_ascii_for_ingest("a : b", &IngestOptions::default()));
+        assert!(is_clean_ascii_for_ingest("a : b", &number_opts));
+        for opts in &option_sets {
+            for &s in &samples {
+                assert_eq!(
+                    fmt.ingest(s, opts),
+                    ingest_slow(s, opts),
+                    "mismatch for {:?} with {:?}",
+                    s,
+                    opts
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blob_renderer_streaming_matches_decorate() {
+        let formats = [
+            Markup::html(),
+            Markup::test_html(),
+            Markup::rtf(),
+            Markup::plain(),
+        ];
+        let cmds = [
+            FormatCmd::DisplayBlock,
+            FormatCmd::DisplayIndent,
+            FormatCmd::DisplayLeftMargin,
+            FormatCmd::DisplayRightInline,
+            FormatCmd::FontStyleItalic,
+            FormatCmd::FontStyleOblique,
+            FormatCmd::FontStyleNormal,
+            FormatCmd::FontWeightBold,
+            FormatCmd::FontWeightNormal,
+            FormatCmd::FontWeightLight,
+            FormatCmd::FontVariantSmallCaps,
+            FormatCmd::FontVariantNormal,
+            FormatCmd::TextDecorationUnderline,
+            FormatCmd::TextDecorationNone,
+            FormatCmd::VerticalAlignmentSuperscript,
+            FormatCmd::VerticalAlignmentSubscript,
+            FormatCmd::VerticalAlignmentBaseline,
+        ];
+        let mut decors: Vec<Decor> = cmds.iter().copied().map(Decor::Format).collect();
+        decors.extend(cmds.iter().copied().map(Decor::Tag));
+        for mode in [
+            DisplayMode::Block,
+            DisplayMode::Indent,
+            DisplayMode::LeftMargin,
+            DisplayMode::RightInline,
+        ] {
+            decors.push(Decor::Display(mode));
+        }
+        decors.push(Decor::Quotes {
+            inner: false,
+            localized: Box::new(LocalizedQuotes::simple()),
+        });
+        decors.push(Decor::Quotes {
+            inner: true,
+            localized: Box::new(LocalizedQuotes::simple()),
+        });
+        decors.push(Decor::Quotes {
+            inner: false,
+            localized: Box::new(LocalizedQuotes {
+                outer: ("".into(), "\"".into()),
+                inner: ("'".into(), "".into()),
+                ..LocalizedQuotes::simple()
+            }),
+        });
+        decors.push(Decor::Quotes {
+            inner: false,
+            localized: Box::new(LocalizedQuotes {
+                outer: ("".into(), "".into()),
+                inner: ("".into(), "".into()),
+                ..LocalizedQuotes::simple()
+            }),
+        });
+        let (url_link, _) =
+            try_link_affixed_opt(Variable::URL, "https://example.com/?a=1&b=2", None).unwrap();
+        decors.push(Decor::Link(Box::new(url_link)));
+        let (doi_link, _) = try_link_doi_wrapped("10.1000/a&b[1]", None).unwrap();
+        decors.push(Decor::Link(Box::new(doi_link)));
+        decors.push(Decor::Link(Box::new(Link::Url {
+            url: Url::parse("javascript:alert(1)").unwrap(),
+            trailing_slash: false,
+        })));
+        decors.push(Decor::NoDecor);
+        decors.push(Decor::NoCase);
+        decors.push(Decor::TextQuote {
+            inner: false,
+            localized: Box::new(LocalizedQuotes::simple()),
+        });
+
+        let body = "Hello & {world} 2\u{00b2}";
+        for fmt in &formats {
+            for d in &decors {
+                let mut streamed = std::string::String::new();
+                let opened = fmt.write_decor_open(d, &mut streamed);
+                fmt.escape_into(body, &mut streamed);
+                fmt.write_decor_close(d, opened, &mut streamed);
+
+                let expected = fmt.decorate(d, fmt.escape(body));
+                assert_eq!(streamed, expected, "fmt={:?} decor={:?}", fmt, d);
+            }
+        }
+    }
 }

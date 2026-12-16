@@ -388,15 +388,21 @@ impl Processor {
         let result = if use_parallel {
             use rayon::prelude::*;
 
-            // Pre-warm per-reference DFAs in parallel so `ref_first_edges()` does not serialize
-            // all worker threads on the first `ir_gen2_add_given_name` call.
+            // Pre-warm `ref_first_edges()` (or `ref_dfa()` directly for ibid styles, which share
+            // DFA construction with `ref_first_edges_of`) before parallel `ir_gen2_add_given_name`.
             let participants = self.disamb_participants();
             if participants.len() >= 32 {
                 let keys: Vec<Atom> = participants.iter().cloned().collect();
-                keys.par_iter()
-                    .for_each_with(self.snap(), |snap, key| {
+                if self.style_direct_deps().0.has_ibid {
+                    keys.par_iter().for_each_with(self.snap(), |snap, key| {
                         let _ = snap.0.ref_dfa(key.clone());
                     });
+                } else {
+                    keys.par_iter().for_each_with(self.snap(), |snap, key| {
+                        let _ = snap.0.ref_first_edges_of(key.clone());
+                    });
+                }
+                let _ = self.ref_first_edges();
             }
 
             let cite_ids = self.all_cite_ids();

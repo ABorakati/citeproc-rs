@@ -592,3 +592,72 @@ fn deeply_nested_locale_is_rejected() {
     );
     assert!(Locale::parse(&xml).is_err());
 }
+
+#[test]
+fn compiled_cond_set_and_bit_indices() {
+    use fnv::FnvHashSet;
+    use strum::IntoEnumIterator;
+
+    // Every CslType has a unique single-bit mask.
+    let mut seen_types = 0u64;
+    for ty in CslType::iter() {
+        let m = ty.bit_mask();
+        assert_eq!(m.count_ones(), 1);
+        assert_eq!(seen_types & m, 0, "duplicate CslType bit for {:?}", ty);
+        seen_types |= m;
+    }
+
+    // Representative variable bit_index layout check across words 0, 1 (0..32, 32..64), 2.
+    let (w_ord, b_ord) = AnyVariable::Ordinary(Variable::Title).bit_index();
+    assert_eq!(w_ord, 0);
+    assert_eq!(b_ord.count_ones(), 1);
+
+    let (w_num, b_num) = AnyVariable::Number(NumberVariable::Volume).bit_index();
+    assert_eq!(w_num, 1);
+    assert_eq!(b_num.count_ones(), 1);
+    assert!(b_num.trailing_zeros() < 32);
+
+    let (w_name, b_name) = AnyVariable::Name(NameVariable::Author).bit_index();
+    assert_eq!(w_name, 1);
+    assert_eq!(b_name.count_ones(), 1);
+    assert!(b_name.trailing_zeros() >= 32);
+
+    let (w_date, b_date) = AnyVariable::Date(DateVariable::Issued).bit_index();
+    assert_eq!(w_date, 2);
+    assert_eq!(b_date.count_ones(), 1);
+
+    // Fast type + variable CondSet.
+    let mut fast_set = FnvHashSet::default();
+    fast_set.insert(Cond::Type(CslType::Book));
+    fast_set.insert(Cond::Variable(AnyVariable::Ordinary(Variable::Title)));
+    fast_set.insert(Cond::Variable(AnyVariable::Ordinary(Variable::CitationLabel)));
+    fast_set.insert(Cond::Variable(AnyVariable::Ordinary(Variable::JournalAbbreviation)));
+    fast_set.insert(Cond::Variable(AnyVariable::Ordinary(Variable::ContainerTitleShort)));
+    fast_set.insert(Cond::Variable(AnyVariable::Ordinary(Variable::YearSuffix)));
+    fast_set.insert(Cond::Variable(AnyVariable::Name(NameVariable::Author)));
+    fast_set.insert(Cond::Variable(AnyVariable::Date(DateVariable::Issued)));
+    let cs = CondSet::new(Match::All, fast_set);
+    assert!(!cs.compiled.has_slow_conds);
+    assert!(!cs.compiled.has_disambiguate);
+    assert!(cs.compiled.has_type_cond);
+    assert_eq!(cs.compiled.type_mask, CslType::Book.bit_mask());
+    assert_eq!(cs.compiled.var_cond_count, 7);
+
+    // PageFirst, Hereinafter, Locator, and Disambiguate must mark has_slow_conds.
+    for slow in [
+        Cond::Variable(AnyVariable::Number(NumberVariable::PageFirst)),
+        Cond::Variable(AnyVariable::Number(NumberVariable::Locator)),
+        Cond::Variable(AnyVariable::Ordinary(Variable::Hereinafter)),
+        Cond::Disambiguate(true),
+    ] {
+        let mut s = FnvHashSet::default();
+        s.insert(slow.clone());
+        let compiled = CondSet::compile_conds(&s);
+        assert!(compiled.has_slow_conds, "expected slow for {:?}", slow);
+        assert_eq!(
+            compiled.has_disambiguate,
+            matches!(slow, Cond::Disambiguate(_))
+        );
+    }
+}
+

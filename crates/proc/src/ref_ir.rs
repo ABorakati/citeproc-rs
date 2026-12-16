@@ -9,6 +9,8 @@ use crate::disamb::SharedNfa;
 use crate::prelude::*;
 use citeproc_io::output::LocalizedQuotes;
 use csl::{Affixes, Formatting};
+use fnv::FnvHasher;
+use std::hash::{Hash, Hasher};
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -116,45 +118,125 @@ impl RefIR {
         }
     }
 
-    pub(crate) fn keep_first_ysh(
-        &mut self,
-        ysh_explicit_edge: EdgeData,
-        ysh_plain_edge: EdgeData,
-        ysh_edge: EdgeData,
-    ) {
-        let found = &mut false;
-        self.visit_ysh(ysh_explicit_edge, &mut |opt_e| {
-            if !*found {
-                // first time
-                *found = true;
-                *opt_e = Some(ysh_edge.clone());
-            } else {
-                // subsequent ones are extraneous, so make them disappear
-                *opt_e = None;
-            }
-            false
-        });
-        self.visit_ysh(ysh_plain_edge, &mut |opt_e| {
-            if !*found {
-                *found = true;
-                *opt_e = Some(ysh_edge.clone());
-            } else {
-                *opt_e = None;
-            }
-            false
-        });
+    pub(crate) fn structural_hash(&self) -> u64 {
+        let mut hasher = FnvHasher::default();
+        self.hash_into(&mut hasher);
+        hasher.finish()
     }
 
-    pub(crate) fn visit_ysh<F>(&mut self, ysh_edge: EdgeData, callback: &mut F) -> bool
-    where
-        F: (FnMut(&mut Option<EdgeData>) -> bool),
-    {
+    fn hash_into<H: Hasher>(&self, state: &mut H) {
         match self {
-            RefIR::Edge(ref mut opt_e) if opt_e.as_ref() == Some(&ysh_edge) => callback(opt_e),
+            RefIR::Edge(opt) => {
+                0u8.hash(state);
+                opt.hash(state);
+            }
+            RefIR::Name(rnir, nfa) => {
+                1u8.hash(state);
+                rnir.variable.hash(state);
+                rnir.disamb_name_ids.hash(state);
+                nfa.structural_hash(state);
+            }
+            RefIR::Seq(seq) => {
+                2u8.hash(state);
+                seq.contents.len().hash(state);
+                for ch in &seq.contents {
+                    ch.hash_into(state);
+                }
+                seq.formatting.hash(state);
+                if let Some(ref aff) = seq.affixes {
+                    true.hash(state);
+                    aff.prefix.hash(state);
+                    aff.suffix.hash(state);
+                } else {
+                    false.hash(state);
+                }
+                seq.delimiter.hash(state);
+                seq.quotes.is_some().hash(state);
+                (seq.text_case != TextCase::None).hash(state);
+                seq.should_inherit_delim.hash(state);
+            }
+        }
+    }
+
+    pub(crate) fn keep_first_ysh(
+        &mut self,
+        ysh_explicit_edge: &EdgeData,
+        ysh_plain_edge: &EdgeData,
+        ysh_edge: &EdgeData,
+    ) {
+        let mut found_explicit = false;
+        let mut saw_plain = false;
+        self.visit_ysh_first_pass(
+            ysh_explicit_edge,
+            ysh_plain_edge,
+            ysh_edge,
+            &mut found_explicit,
+            &mut saw_plain,
+        );
+        if saw_plain {
+            let replacement = if found_explicit {
+                None
+            } else {
+                Some(ysh_edge.clone())
+            };
+            self.visit_ysh(ysh_plain_edge, &mut |opt_e| {
+                *opt_e = replacement.clone();
+                true
+            });
+        }
+    }
+
+    fn visit_ysh_first_pass(
+        &mut self,
+        ysh_explicit_edge: &EdgeData,
+        ysh_plain_edge: &EdgeData,
+        ysh_edge: &EdgeData,
+        found_explicit: &mut bool,
+        saw_plain: &mut bool,
+    ) {
+        match self {
+            RefIR::Edge(ref mut opt_e) => {
+                if let Some(e) = opt_e.as_ref() {
+                    if e == ysh_explicit_edge {
+                        if !*found_explicit {
+                            *found_explicit = true;
+                            *opt_e = Some(ysh_edge.clone());
+                        } else {
+                            *opt_e = None;
+                        }
+                    } else if e == ysh_plain_edge {
+                        if *found_explicit || *saw_plain {
+                            *opt_e = None;
+                        } else {
+                            *saw_plain = true;
+                        }
+                    }
+                }
+            }
             RefIR::Seq(seq) => {
                 for ir in seq.contents.iter_mut() {
-                    let done = ir.visit_ysh(ysh_edge.clone(), callback);
-                    if done {
+                    ir.visit_ysh_first_pass(
+                        ysh_explicit_edge,
+                        ysh_plain_edge,
+                        ysh_edge,
+                        found_explicit,
+                        saw_plain,
+                    );
+                }
+            }
+            RefIR::Name(_, _) => {}
+        }
+    }
+
+    pub(crate) fn visit_ysh<F>(&mut self, ysh_edge: &EdgeData, callback: &mut F) -> bool
+    where
+        F: FnMut(&mut Option<EdgeData>) -> bool,
+    {
+        match self {
+            RefIR::Edge(ref mut opt_e) if opt_e.as_ref() == Some(ysh_edge) => callback(opt_e),
+            RefIR::Seq(seq) => {
+                for ir in seq.contents.iter_mut() {
+                    if ir.visit_ysh(ysh_edge, callback) {
                         return true;
                     }
                 }

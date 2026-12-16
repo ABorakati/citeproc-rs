@@ -65,14 +65,14 @@ where
     O: OutputFormat,
     I: OutputFormat,
 {
+    if els.is_empty() {
+        return arena.new_node((IR::Rendered(None), GroupVars::Plain));
+    }
+
     let mut overall_gv = GroupVars::Plain;
     let mut dropped_gv = GroupVars::Plain;
-
-    // We will edit this later if it turns out it has content & isn't discarded
-    let self_node = arena.new_node((IR::Rendered(None), GroupVars::Plain));
-    if els.is_empty() {
-        return self_node;
-    }
+    let mut self_node: Option<NodeId> = None;
+    let mut orphan_leaf: Option<NodeId> = None;
 
     let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
     let (mut head_blob, mut tail_blob) = (false, false);
@@ -95,10 +95,23 @@ where
         let rendered = match ch_ir {
             IR::Rendered(None) if !ch_gv.is_unresolved() => {
                 dropped_gv = dropped_gv.neighbour(ch_gv);
+                if self_node.is_none()
+                    && orphan_leaf.is_none()
+                    && child.children(arena).next().is_none()
+                {
+                    orphan_leaf = Some(child);
+                } else if child.children(arena).next().is_none() {
+                    child.remove_subtree(arena);
+                }
                 false
             }
             _ => {
-                self_node.append(child, arena);
+                let sn = *self_node.get_or_insert_with(|| {
+                    orphan_leaf
+                        .take()
+                        .unwrap_or_else(|| arena.new_node((IR::Rendered(None), GroupVars::Plain)))
+                });
+                sn.append(child, arena);
                 true
             }
         };
@@ -120,7 +133,8 @@ where
     }
     state.name_override.leave_sequence(saved_guard);
 
-    let ir = if self_node.children(arena).next().is_none() {
+    let is_empty = self_node.is_none();
+    let ir = if is_empty {
         IR::Rendered(None)
     } else {
         let mut seq = IrSeq {
@@ -144,16 +158,24 @@ where
     };
 
     let (set_ir, set_gv) = if implicit_conditional {
-        let is_empty = self_node.children(arena).next().is_none();
         overall_gv.implicit_conditional(ir, is_empty)
     } else {
         (ir, overall_gv)
     };
 
-    let (self_ir, self_gv) = arena.get_mut(self_node).unwrap().get_mut();
-    *self_ir = set_ir;
-    *self_gv = set_gv;
-    self_node
+    if let Some(sn) = self_node {
+        let (self_ir, self_gv) = arena.get_mut(sn).unwrap().get_mut();
+        *self_ir = set_ir;
+        *self_gv = set_gv;
+        sn
+    } else if let Some(orphan) = orphan_leaf {
+        let (self_ir, self_gv) = arena.get_mut(orphan).unwrap().get_mut();
+        *self_ir = set_ir;
+        *self_gv = set_gv;
+        orphan
+    } else {
+        arena.new_node((set_ir, set_gv))
+    }
 }
 
 pub fn ref_sequence<'c>(

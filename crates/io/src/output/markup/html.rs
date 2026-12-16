@@ -25,7 +25,7 @@ impl<'a> HtmlWriter<'a> {
 
 /// The whitespace citeproc-js's HTML format writes around each display div
 /// (`CSL.Output.Formats.html["@display/*"]`), as (before the open tag, after the close tag).
-fn display_whitespace(cmd: FormatCmd) -> (&'static str, &'static str) {
+pub(crate) fn html_display_whitespace(cmd: FormatCmd) -> (&'static str, &'static str) {
     match cmd {
         FormatCmd::DisplayBlock => ("\n\n    ", "\n"),
         FormatCmd::DisplayLeftMargin => ("\n    ", ""),
@@ -39,11 +39,11 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         self.dest
     }
     fn write_escaped(&mut self, text: &str) {
-        write!(self.dest, "{}", escape_html(text)).unwrap();
+        escape_html_smart_into(text, self.dest);
     }
     fn stack_preorder(&mut self, stack: &[FormatCmd]) {
         for cmd in stack.iter() {
-            self.dest.push_str(display_whitespace(*cmd).0);
+            self.dest.push_str(html_display_whitespace(*cmd).0);
             let tag = cmd.html_tag(&self.options);
             self.dest.push_str("<");
             self.dest.push_str(tag.0);
@@ -58,7 +58,7 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
             self.dest.push_str("</");
             self.dest.push_str(tag.0);
             self.dest.push_str(">");
-            self.dest.push_str(display_whitespace(*cmd).1);
+            self.dest.push_str(html_display_whitespace(*cmd).1);
         }
     }
 
@@ -69,42 +69,45 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
             trailing_slash,
             in_attr,
             |b, s| write!(b, "{}", escape_html_attribute(s)),
-            |b, s| write!(b, "{}", escape_html(s)),
+            |b, s| {
+                escape_html_smart_into(s, b);
+                Ok(())
+            },
         )
         .unwrap()
     }
 }
 
+pub(crate) fn html_tag_parts(cmd: FormatCmd) -> (&'static str, &'static str) {
+    match cmd {
+        FormatCmd::DisplayBlock => ("div", r#" class="csl-block""#),
+        FormatCmd::DisplayIndent => ("div", r#" class="csl-indent""#),
+        FormatCmd::DisplayLeftMargin => ("div", r#" class="csl-left-margin""#),
+        FormatCmd::DisplayRightInline => ("div", r#" class="csl-right-inline""#),
+
+        FormatCmd::FontStyleItalic => ("i", ""),
+        FormatCmd::FontStyleOblique => ("span", r#" style="font-style:oblique;""#),
+        FormatCmd::FontStyleNormal => ("span", r#" style="font-style:normal;""#),
+
+        FormatCmd::FontWeightBold => ("b", ""),
+        FormatCmd::FontWeightNormal => ("span", r#" style="font-weight:normal;""#),
+        FormatCmd::FontWeightLight => ("span", r#" style="font-weight:lighter;""#),
+
+        FormatCmd::FontVariantSmallCaps => ("span", r#" style="font-variant:small-caps;""#),
+        FormatCmd::FontVariantNormal => ("span", r#" style="font-variant:normal;""#),
+
+        FormatCmd::TextDecorationUnderline => ("span", r#" style="text-decoration:underline;""#),
+        FormatCmd::TextDecorationNone => ("span", r#" style="text-decoration:none;""#),
+
+        FormatCmd::VerticalAlignmentSuperscript => ("sup", ""),
+        FormatCmd::VerticalAlignmentSubscript => ("sub", ""),
+        FormatCmd::VerticalAlignmentBaseline => ("span", r#" style="baseline""#),
+    }
+}
+
 impl FormatCmd {
     fn html_tag(self, _options: &FormatOptions) -> (&'static str, &'static str) {
-        match self {
-            FormatCmd::DisplayBlock => ("div", r#" class="csl-block""#),
-            FormatCmd::DisplayIndent => ("div", r#" class="csl-indent""#),
-            FormatCmd::DisplayLeftMargin => ("div", r#" class="csl-left-margin""#),
-            FormatCmd::DisplayRightInline => ("div", r#" class="csl-right-inline""#),
-
-            FormatCmd::FontStyleItalic => ("i", ""),
-            FormatCmd::FontStyleOblique => ("span", r#" style="font-style:oblique;""#),
-            FormatCmd::FontStyleNormal => ("span", r#" style="font-style:normal;""#),
-
-            FormatCmd::FontWeightBold => ("b", ""),
-            FormatCmd::FontWeightNormal => ("span", r#" style="font-weight:normal;""#),
-            FormatCmd::FontWeightLight => ("span", r#" style="font-weight:lighter;""#),
-
-            FormatCmd::FontVariantSmallCaps => ("span", r#" style="font-variant:small-caps;""#),
-            FormatCmd::FontVariantNormal => ("span", r#" style="font-variant:normal;""#),
-
-            FormatCmd::TextDecorationUnderline => {
-                ("span", r#" style="text-decoration:underline;""#)
-            }
-            FormatCmd::TextDecorationNone => ("span", r#" style="text-decoration:none;""#),
-
-            FormatCmd::VerticalAlignmentSuperscript => ("sup", ""),
-            FormatCmd::VerticalAlignmentSubscript => ("sub", ""),
-            FormatCmd::VerticalAlignmentBaseline => {
-                ("span", r#" style="baseline""#)
-            }
-        }
+        html_tag_parts(self)
     }
 }
 
@@ -128,111 +131,156 @@ fn is_js_space(c: char) -> bool {
     )
 }
 
+trait HtmlSink {
+    fn write_chunk(&mut self, s: &str) -> fmt::Result;
+}
+
+impl HtmlSink for std::string::String {
+    #[inline]
+    fn write_chunk(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
+impl HtmlSink for String {
+    #[inline]
+    fn write_chunk(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
+impl HtmlSink for fmt::Formatter<'_> {
+    #[inline]
+    fn write_chunk(&mut self, s: &str) -> fmt::Result {
+        self.write_str(s)
+    }
+}
+
+fn escape_html_into(s: &str, sink: &mut impl HtmlSink) -> fmt::Result {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut plain_from = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b > 0x3E || (b > b' ' && !matches!(b, b'&' | b'<' | b'>')) {
+                i += 1;
+                continue;
+            }
+            match b {
+                b'&' => {
+                    if plain_from < i {
+                        sink.write_chunk(&s[plain_from..i])?;
+                    }
+                    sink.write_chunk("&#38;")?;
+                    i += 1;
+                    plain_from = i;
+                }
+                b'<' => {
+                    if plain_from < i {
+                        sink.write_chunk(&s[plain_from..i])?;
+                    }
+                    sink.write_chunk("&#60;")?;
+                    i += 1;
+                    plain_from = i;
+                }
+                b'>' => {
+                    if plain_from < i {
+                        sink.write_chunk(&s[plain_from..i])?;
+                    }
+                    sink.write_chunk("&#62;")?;
+                    i += 1;
+                    plain_from = i;
+                }
+                b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r' => {
+                    let next_i = i + 1;
+                    if next_i < len {
+                        let nb = bytes[next_i];
+                        if nb < 0x80 {
+                            if is_ascii_js_space(nb) {
+                                if plain_from < i {
+                                    sink.write_chunk(&s[plain_from..i])?;
+                                }
+                                sink.write_chunk("\u{A0} ")?;
+                                i = next_i + 1;
+                                plain_from = i;
+                                continue;
+                            }
+                        } else {
+                            let next_c = s[next_i..].chars().next().unwrap();
+                            if is_js_space(next_c) {
+                                if plain_from < i {
+                                    sink.write_chunk(&s[plain_from..i])?;
+                                }
+                                sink.write_chunk("\u{A0} ")?;
+                                i = next_i + next_c.len_utf8();
+                                plain_from = i;
+                                continue;
+                            }
+                        }
+                    }
+                    i = next_i;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            let next_i = i + c.len_utf8();
+            if is_js_space(c) {
+                if let Some(next_c) = s[next_i..].chars().next() {
+                    if is_js_space(next_c) {
+                        if plain_from < i {
+                            sink.write_chunk(&s[plain_from..i])?;
+                        }
+                        sink.write_chunk("\u{A0} ")?;
+                        i = next_i + next_c.len_utf8();
+                        plain_from = i;
+                        continue;
+                    }
+                }
+            } else if let Some(sup) = citeproc_js_superscript(c) {
+                if plain_from < i {
+                    sink.write_chunk(&s[plain_from..i])?;
+                }
+                sink.write_chunk("<sup>")?;
+                sink.write_chunk(sup)?;
+                sink.write_chunk("</sup>")?;
+                i = next_i;
+                plain_from = i;
+                continue;
+            }
+            i = next_i;
+        }
+    }
+    if plain_from < len {
+        sink.write_chunk(&s[plain_from..])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn escape_html_std_into(s: &str, out: &mut std::string::String) {
+    let _ = escape_html_into(s, out);
+}
+
+pub(crate) fn escape_html_smart_into(s: &str, out: &mut String) {
+    let _ = escape_html_into(s, out);
+}
+
 /// Escapes text exactly as citeproc-js's HTML `text_escape` does: `&`, `<` and `>` become
 /// the numeric entities `&#38;`, `&#60;` and `&#62;`, quote marks stay as they are, and each
 /// pair of whitespace characters (`/\s\s/g`, left to right) becomes a no-break space and a space,
 /// and each Unicode superscript character in citeproc-js's table becomes its own `<sup>` element.
 impl fmt::Display for HtmlEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = self.text;
-        let bytes = s.as_bytes();
-        let len = bytes.len();
-        let mut plain_from = 0usize;
-        let mut i = 0usize;
-        while i < len {
-            let b = bytes[i];
-            if b < 0x80 {
-                match b {
-                    b'&' => {
-                        if plain_from < i {
-                            f.write_str(&s[plain_from..i])?;
-                        }
-                        f.write_str("&#38;")?;
-                        i += 1;
-                        plain_from = i;
-                    }
-                    b'<' => {
-                        if plain_from < i {
-                            f.write_str(&s[plain_from..i])?;
-                        }
-                        f.write_str("&#60;")?;
-                        i += 1;
-                        plain_from = i;
-                    }
-                    b'>' => {
-                        if plain_from < i {
-                            f.write_str(&s[plain_from..i])?;
-                        }
-                        f.write_str("&#62;")?;
-                        i += 1;
-                        plain_from = i;
-                    }
-                    b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r' => {
-                        let next_i = i + 1;
-                        if next_i < len {
-                            let nb = bytes[next_i];
-                            if nb < 0x80 {
-                                if is_ascii_js_space(nb) {
-                                    if plain_from < i {
-                                        f.write_str(&s[plain_from..i])?;
-                                    }
-                                    f.write_str("\u{A0} ")?;
-                                    i = next_i + 1;
-                                    plain_from = i;
-                                    continue;
-                                }
-                            } else {
-                                let next_c = s[next_i..].chars().next().unwrap();
-                                if is_js_space(next_c) {
-                                    if plain_from < i {
-                                        f.write_str(&s[plain_from..i])?;
-                                    }
-                                    f.write_str("\u{A0} ")?;
-                                    i = next_i + next_c.len_utf8();
-                                    plain_from = i;
-                                    continue;
-                                }
-                            }
-                        }
-                        i = next_i;
-                    }
-                    _ => {
-                        i += 1;
-                    }
-                }
-            } else {
-                let c = s[i..].chars().next().unwrap();
-                let next_i = i + c.len_utf8();
-                if is_js_space(c) {
-                    if let Some(next_c) = s[next_i..].chars().next() {
-                        if is_js_space(next_c) {
-                            if plain_from < i {
-                                f.write_str(&s[plain_from..i])?;
-                            }
-                            f.write_str("\u{A0} ")?;
-                            i = next_i + next_c.len_utf8();
-                            plain_from = i;
-                            continue;
-                        }
-                    }
-                } else if let Some(sup) = citeproc_js_superscript(c) {
-                    if plain_from < i {
-                        f.write_str(&s[plain_from..i])?;
-                    }
-                    f.write_str("<sup>")?;
-                    f.write_str(sup)?;
-                    f.write_str("</sup>")?;
-                    i = next_i;
-                    plain_from = i;
-                    continue;
-                }
-                i = next_i;
-            }
-        }
-        if plain_from < len {
-            f.write_str(&s[plain_from..])?;
-        }
-        Ok(())
+        escape_html_into(self.text, f)
     }
 }
 
@@ -240,30 +288,40 @@ struct HtmlAttrEscaper<'a> {
     attr_inner: &'a str,
 }
 
+fn escape_html_attribute_into(s: &str, sink: &mut impl HtmlSink) -> fmt::Result {
+    let bytes = s.as_bytes();
+    let mut plain_from = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => continue,
+        };
+        if plain_from < i {
+            sink.write_chunk(&s[plain_from..i])?;
+        }
+        sink.write_chunk(esc)?;
+        plain_from = i + 1;
+    }
+    if plain_from < bytes.len() {
+        sink.write_chunk(&s[plain_from..])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_escaped_html_attribute(
+    out: &mut std::string::String,
+    attr_inner: &str,
+) -> fmt::Result {
+    escape_html_attribute_into(attr_inner, out)
+}
+
 impl fmt::Display for HtmlAttrEscaper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = self.attr_inner;
-        let bytes = s.as_bytes();
-        let mut plain_from = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc = match b {
-                b'<' => "&lt;",
-                b'>' => "&gt;",
-                b'&' => "&amp;",
-                b'"' => "&quot;",
-                b'\'' => "&#x27;",
-                _ => continue,
-            };
-            if plain_from < i {
-                f.write_str(&s[plain_from..i])?;
-            }
-            f.write_str(esc)?;
-            plain_from = i + 1;
-        }
-        if plain_from < bytes.len() {
-            f.write_str(&s[plain_from..])?;
-        }
-        Ok(())
+        escape_html_attribute_into(self.attr_inner, f)
     }
 }
 
@@ -271,6 +329,7 @@ fn escape_html_attribute(attr_inner: &str) -> HtmlAttrEscaper<'_> {
     HtmlAttrEscaper { attr_inner }
 }
 
+#[allow(dead_code)]
 fn escape_html(text: &str) -> HtmlEscaper<'_> {
     HtmlEscaper { text }
 }
@@ -438,5 +497,21 @@ mod tests {
             fmt.output(all, false),
             r#"<sup><span style="text-decoration:underline;"><b><span style="font-variant:small-caps;"><i>x</i></span></b></span></sup>"#
         );
+    }
+
+    #[test]
+    fn test_escape_html_std_into_matches_display() {
+        for sample in [
+            "",
+            "Plain ASCII text 123, (2024).",
+            "Smith & Jones <tag> > \"q\"",
+            "a  b \t c\u{A0} d",
+            "1ʳᵉ édition H₂O x²³ ™",
+        ] {
+            let mut std_out = std::string::String::new();
+            super::escape_html_std_into(sample, &mut std_out);
+            let display_out = format!("{}", super::escape_html(sample));
+            assert_eq!(std_out, display_out, "sample {:?}", sample);
+        }
     }
 }

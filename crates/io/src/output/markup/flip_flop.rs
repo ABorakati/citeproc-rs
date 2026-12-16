@@ -15,96 +15,275 @@
 
 use crate::output::queue::{format_name_value, Blob, Content, Decor, DecorScope};
 use crate::output::FormatCmd;
+use csl::{FontStyle, FontVariant, FontWeight, VerticalAlignment};
 
-type Pair = (&'static str, std::string::String);
-/// A set of decorations as citeproc-js keeps them in `alldecor`.
-type DecorSet = Vec<Pair>;
+pub type DecorList = smallvec::SmallVec<[Decor; 2]>;
 
-fn pairs(decorations: &[Decor]) -> DecorSet {
-    decorations
-        .iter()
-        .map(|d| {
-            let (n, v) = d.name_value();
-            (n, v)
-        })
-        .collect()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttrKind {
+    Weight,
+    Style,
+    Variant,
 }
 
-fn format_cmd_for(attr: &str, value: &str) -> Option<FormatCmd> {
-    use FormatCmd::*;
-    Some(match (attr, value) {
-        ("@font-style", "italic") => FontStyleItalic,
-        ("@font-style", "oblique") => FontStyleOblique,
-        ("@font-style", "normal") => FontStyleNormal,
-        ("@font-weight", "bold") => FontWeightBold,
-        ("@font-weight", "normal") => FontWeightNormal,
-        ("@font-weight", "light") => FontWeightLight,
-        ("@font-variant", "small-caps") => FontVariantSmallCaps,
-        ("@font-variant", "normal") => FontVariantNormal,
-        ("@vertical-align", "sup") => VerticalAlignmentSuperscript,
-        ("@vertical-align", "sub") => VerticalAlignmentSubscript,
-        ("@vertical-align", "baseline") => VerticalAlignmentBaseline,
-        _ => return None,
-    })
-}
-
-/// `_nestingData[tag]`: the attribute, the outer value, and the flip-flop of an enclosing value.
-fn nesting_data(cmd: FormatCmd) -> Option<(&'static str, &'static str, fn(&str) -> Option<&'static str>)> {
-    use FormatCmd::*;
-    Some(match cmd {
-        FontStyleItalic => ("@font-style", "italic", |v| match v {
-            "italic" => Some("normal"),
-            "normal" => Some("italic"),
-            _ => None,
-        }),
-        FontWeightBold => ("@font-weight", "bold", |v| match v {
-            "bold" => Some("normal"),
-            "normal" => Some("bold"),
-            _ => None,
-        }),
-        FontVariantSmallCaps => ("@font-variant", "small-caps", |v| match v {
-            "small-caps" => Some("normal"),
-            "normal" => Some("small-caps"),
-            _ => None,
-        }),
-        VerticalAlignmentSuperscript => ("@vertical-align", "sup", |v| match v {
-            "sub" | "sup" => Some("sup"),
-            _ => None,
-        }),
-        VerticalAlignmentSubscript => ("@vertical-align", "sub", |v| match v {
-            "sup" | "sub" => Some("sub"),
-            _ => None,
-        }),
-        _ => return None,
-    })
-}
-
-/// The value of the first decoration named `attr` in `[layout] ++ alldecor`, searched like
-/// `TagReg.set` (:21461-21490): from the last set (the outermost ancestor) to the first (the
-/// layout decorations), each set from its end.
-fn find_decor(layout: &DecorSet, chain: &[DecorSet], attr: &str) -> Option<std::string::String> {
-    for set in chain.iter().rev() {
-        // The `normal` decorations of a `nodecor` span are in the `alldecor` of its blobs only,
-        // `TagReg` looks at its own stack, where the span is `[@class, nodecor]` (:21461-21498).
-        if is_nodecor_set(set) {
-            continue;
+impl AttrKind {
+    #[inline]
+    fn normal_cmd(self) -> FormatCmd {
+        match self {
+            AttrKind::Weight => FormatCmd::FontWeightNormal,
+            AttrKind::Style => FormatCmd::FontStyleNormal,
+            AttrKind::Variant => FormatCmd::FontVariantNormal,
         }
-        for (n, v) in set.iter().rev() {
-            if *n == attr {
-                return Some(v.clone());
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Mru3 {
+    slots: [Option<AttrKind>; 3],
+}
+
+impl Mru3 {
+    #[inline]
+    fn push_front(&mut self, attr: AttrKind) {
+        if self.slots[0] == Some(attr) {
+            return;
+        }
+        if self.slots[1] == Some(attr) {
+            self.slots[1] = self.slots[0];
+            self.slots[0] = Some(attr);
+            return;
+        }
+        self.slots[2] = self.slots[1];
+        self.slots[1] = self.slots[0];
+        self.slots[0] = Some(attr);
+    }
+
+    #[inline]
+    fn push_back_if_absent(&mut self, attr: AttrKind) {
+        for slot in &mut self.slots {
+            match *slot {
+                Some(a) if a == attr => return,
+                Some(_) => continue,
+                None => {
+                    *slot = Some(attr);
+                    return;
+                }
             }
         }
     }
-    for (n, v) in layout.iter().rev() {
-        if *n == attr {
-            return Some(v.clone());
-        }
-    }
-    None
 }
 
-fn is_nodecor_set(set: &DecorSet) -> bool {
-    matches!(set.first(), Some(("@class", v)) if v == "nodecor")
+#[derive(Clone, Copy, Default, Debug)]
+struct DecorLayer {
+    font_style: Option<FontStyle>,
+    font_weight: Option<FontWeight>,
+    font_variant: Option<FontVariant>,
+    vertical_align: Option<VerticalAlignment>,
+    quotes_inner: Option<bool>,
+    mru: Mru3,
+}
+
+impl DecorLayer {
+    #[inline]
+    fn record_format_front(&mut self, cmd: FormatCmd) {
+        match cmd {
+            FormatCmd::FontStyleItalic => {
+                self.font_style = Some(FontStyle::Italic);
+                self.mru.push_front(AttrKind::Style);
+            }
+            FormatCmd::FontStyleOblique => {
+                self.font_style = Some(FontStyle::Oblique);
+                self.mru.push_front(AttrKind::Style);
+            }
+            FormatCmd::FontStyleNormal => {
+                self.font_style = Some(FontStyle::Normal);
+                self.mru.push_front(AttrKind::Style);
+            }
+            FormatCmd::FontWeightBold => {
+                self.font_weight = Some(FontWeight::Bold);
+                self.mru.push_front(AttrKind::Weight);
+            }
+            FormatCmd::FontWeightNormal => {
+                self.font_weight = Some(FontWeight::Normal);
+                self.mru.push_front(AttrKind::Weight);
+            }
+            FormatCmd::FontWeightLight => {
+                self.font_weight = Some(FontWeight::Light);
+                self.mru.push_front(AttrKind::Weight);
+            }
+            FormatCmd::FontVariantSmallCaps => {
+                self.font_variant = Some(FontVariant::SmallCaps);
+                self.mru.push_front(AttrKind::Variant);
+            }
+            FormatCmd::FontVariantNormal => {
+                self.font_variant = Some(FontVariant::Normal);
+                self.mru.push_front(AttrKind::Variant);
+            }
+            FormatCmd::VerticalAlignmentSuperscript => {
+                self.vertical_align = Some(VerticalAlignment::Superscript);
+            }
+            FormatCmd::VerticalAlignmentSubscript => {
+                self.vertical_align = Some(VerticalAlignment::Subscript);
+            }
+            FormatCmd::VerticalAlignmentBaseline => {
+                self.vertical_align = Some(VerticalAlignment::Baseline);
+            }
+            FormatCmd::TextDecorationUnderline
+            | FormatCmd::TextDecorationNone
+            | FormatCmd::DisplayBlock
+            | FormatCmd::DisplayIndent
+            | FormatCmd::DisplayLeftMargin
+            | FormatCmd::DisplayRightInline => {}
+        }
+    }
+
+    #[inline]
+    fn record_decor_rev_if_absent(&mut self, decors: &[Decor]) {
+        for d in decors.iter().rev() {
+            match d {
+                Decor::Format(cmd) | Decor::Tag(cmd) => match cmd {
+                    FormatCmd::FontStyleItalic => {
+                        if self.font_style.is_none() {
+                            self.font_style = Some(FontStyle::Italic);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Style);
+                    }
+                    FormatCmd::FontStyleOblique => {
+                        if self.font_style.is_none() {
+                            self.font_style = Some(FontStyle::Oblique);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Style);
+                    }
+                    FormatCmd::FontStyleNormal => {
+                        if self.font_style.is_none() {
+                            self.font_style = Some(FontStyle::Normal);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Style);
+                    }
+                    FormatCmd::FontWeightBold => {
+                        if self.font_weight.is_none() {
+                            self.font_weight = Some(FontWeight::Bold);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Weight);
+                    }
+                    FormatCmd::FontWeightNormal => {
+                        if self.font_weight.is_none() {
+                            self.font_weight = Some(FontWeight::Normal);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Weight);
+                    }
+                    FormatCmd::FontWeightLight => {
+                        if self.font_weight.is_none() {
+                            self.font_weight = Some(FontWeight::Light);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Weight);
+                    }
+                    FormatCmd::FontVariantSmallCaps => {
+                        if self.font_variant.is_none() {
+                            self.font_variant = Some(FontVariant::SmallCaps);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Variant);
+                    }
+                    FormatCmd::FontVariantNormal => {
+                        if self.font_variant.is_none() {
+                            self.font_variant = Some(FontVariant::Normal);
+                        }
+                        self.mru.push_back_if_absent(AttrKind::Variant);
+                    }
+                    FormatCmd::VerticalAlignmentSuperscript => {
+                        if self.vertical_align.is_none() {
+                            self.vertical_align = Some(VerticalAlignment::Superscript);
+                        }
+                    }
+                    FormatCmd::VerticalAlignmentSubscript => {
+                        if self.vertical_align.is_none() {
+                            self.vertical_align = Some(VerticalAlignment::Subscript);
+                        }
+                    }
+                    FormatCmd::VerticalAlignmentBaseline => {
+                        if self.vertical_align.is_none() {
+                            self.vertical_align = Some(VerticalAlignment::Baseline);
+                        }
+                    }
+                    FormatCmd::TextDecorationUnderline
+                    | FormatCmd::TextDecorationNone
+                    | FormatCmd::DisplayBlock
+                    | FormatCmd::DisplayIndent
+                    | FormatCmd::DisplayLeftMargin
+                    | FormatCmd::DisplayRightInline => {}
+                },
+                Decor::Quotes { inner, .. } | Decor::TextQuote { inner, .. } => {
+                    if self.quotes_inner.is_none() {
+                        self.quotes_inner = Some(*inner);
+                    }
+                }
+                Decor::Display(_) | Decor::Link(_) | Decor::NoDecor | Decor::NoCase => {}
+            }
+        }
+    }
+}
+
+/// Zero-allocation decoration environment passed by value down `visit`, matching the exact
+/// `[layout] ++ alldecor` lookup precedence (`pending` overrides `desc` which overrides `layout`,
+/// while `Decor::NoDecor` spans are skipped for `find_decor` via `is_nodecor_set` semantics
+/// and tracked via a 3-slot MRU stack).
+#[derive(Clone, Copy, Default, Debug)]
+struct DecorEnv {
+    pending: DecorLayer,
+    desc: DecorLayer,
+    layout: DecorLayer,
+}
+
+impl DecorEnv {
+    fn from_layout(layout: &[Decor]) -> Self {
+        let mut layout_layer = DecorLayer::default();
+        layout_layer.record_decor_rev_if_absent(layout);
+        Self {
+            pending: DecorLayer::default(),
+            desc: DecorLayer::default(),
+            layout: layout_layer,
+        }
+    }
+
+    #[inline]
+    fn font_style(self) -> Option<FontStyle> {
+        self.pending
+            .font_style
+            .or(self.desc.font_style)
+            .or(self.layout.font_style)
+    }
+
+    #[inline]
+    fn font_weight(self) -> Option<FontWeight> {
+        self.pending
+            .font_weight
+            .or(self.desc.font_weight)
+            .or(self.layout.font_weight)
+    }
+
+    #[inline]
+    fn font_variant(self) -> Option<FontVariant> {
+        self.pending
+            .font_variant
+            .or(self.desc.font_variant)
+            .or(self.layout.font_variant)
+    }
+
+    #[inline]
+    fn vertical_align(self) -> Option<VerticalAlignment> {
+        self.pending
+            .vertical_align
+            .or(self.desc.vertical_align)
+            .or(self.layout.vertical_align)
+    }
+
+    #[inline]
+    fn quotes_inner(self) -> Option<bool> {
+        self.pending
+            .quotes_inner
+            .or(self.desc.quotes_inner)
+            .or(self.layout.quotes_inner)
+    }
 }
 
 fn has_pending_tags(blobs: &[Blob]) -> bool {
@@ -132,19 +311,29 @@ pub fn resolve(roots: &mut Vec<Blob>, layout: &[Decor]) {
     if !has_pending_tags(roots) {
         return;
     }
-    let layout = pairs(layout);
-    let mut out = Vec::with_capacity(roots.len());
-    for mut root in roots.drain(..) {
-        if visit(&mut root, &[], &layout) {
-            if let Content::Blobs(inner) = root.content {
-                out.extend(inner);
+    let env = DecorEnv::from_layout(layout);
+    let has_root_nocase = roots
+        .iter()
+        .any(|r| matches!(r.decorations.first(), Some(Decor::NoCase)));
+    if !has_root_nocase {
+        for root in roots.iter_mut() {
+            let nocase = visit(root, env);
+            debug_assert!(!nocase);
+        }
+    } else {
+        let mut out = Vec::with_capacity(roots.len());
+        for mut root in roots.drain(..) {
+            if visit(&mut root, env) {
+                if let Content::Blobs(inner) = root.content {
+                    out.extend(inner);
+                    continue;
+                }
                 continue;
             }
-            continue;
+            out.push(root);
         }
-        out.push(root);
+        *roots = out;
     }
-    *roots = out;
 }
 
 fn is_pending(d: &Decor) -> bool {
@@ -154,139 +343,154 @@ fn is_pending(d: &Decor) -> bool {
     )
 }
 
-/// `chain` is `blob.alldecor` of the parent (parent's own set first, then its ancestors').
 /// Returns whether the blob was a `nocase` span (to be replaced by its children).
-fn visit(blob: &mut Blob, parent_chain: &[DecorSet], layout: &DecorSet) -> bool {
-    let mut chain_for_children: Vec<DecorSet>;
+fn visit(blob: &mut Blob, env: DecorEnv) -> bool {
+    let mut child_env = env;
     let pending = blob.decorations.first().map_or(false, is_pending);
     let mut was_nocase = false;
     if pending {
-        // `newblob.alldecor = latest.alldecor.slice(); newblob.alldecor.push([decor])`
-        let decor = blob.decorations[0].clone();
-        was_nocase = decor == Decor::NoCase;
-        let (resolved, set) = resolve_one(&decor, layout, parent_chain);
-        blob.decorations = resolved;
-        chain_for_children = parent_chain.to_vec();
-        chain_for_children.push(set);
-    } else if blob.scope != DecorScope::Descendants {
-        // A wrapper `append(blob, token)` made around finished blobs, or a level they were
-        // pushed into afterwards: the tags inside were resolved when they were appended, before
-        // `Blob.push` could copy its decorations (JS:18646-18653).
-        chain_for_children = parent_chain.to_vec();
-    } else {
-        // `blob.alldecor = [blob.decorations].concat(parent.alldecor)` (Blob.push)
-        chain_for_children = Vec::with_capacity(parent_chain.len() + 1);
-        chain_for_children.push(pairs(&blob.decorations));
-        chain_for_children.extend(parent_chain.iter().cloned());
+        let old = std::mem::take(&mut blob.decorations);
+        let decor = old.into_iter().next().unwrap();
+        was_nocase = matches!(decor, Decor::NoCase);
+        blob.decorations = resolve_one(decor, env, &mut child_env);
+    } else if blob.scope == DecorScope::Descendants && !blob.decorations.is_empty() {
+        child_env.desc.record_decor_rev_if_absent(&blob.decorations);
     }
+
     if let Content::Blobs(kids) = &mut blob.content {
-        let mut flat: Vec<Blob> = Vec::with_capacity(kids.len());
-        // The strings on both sides of a `nocase` span are one string in citeproc-js, which
-        // blanks the tags (:21677-21680, 21707-21713).
-        let mut join_next = false;
-        let plain_text = |b: &Blob| {
-            matches!(b.content, Content::Text(_))
-                && b.decorations.is_empty()
-                && b.prefix.is_empty()
-                && b.suffix.is_empty()
-                && b.lead.is_empty()
-                && b.delimiter.is_empty()
-                && b.num.is_none()
-        };
-        let push = |flat: &mut Vec<Blob>, b: Blob, join: bool| {
-            if join && plain_text(&b) {
-                if let Some(last) = flat.last_mut() {
-                    if plain_text(last) {
-                        if let (Content::Text(a), Content::Text(t)) = (&mut last.content, &b.content) {
-                            a.push_str(t);
-                            return;
+        let has_direct_nocase = kids
+            .iter()
+            .any(|k| matches!(k.decorations.first(), Some(Decor::NoCase)));
+        if !has_direct_nocase {
+            for kid in kids.iter_mut() {
+                let nocase = visit(kid, child_env);
+                debug_assert!(!nocase);
+            }
+        } else {
+            let mut flat: Vec<Blob> = Vec::with_capacity(kids.len());
+            // The strings on both sides of a `nocase` span are one string in citeproc-js, which
+            // blanks the tags (:21677-21680, 21707-21713).
+            let mut join_next = false;
+            let plain_text = |b: &Blob| {
+                matches!(b.content, Content::Text(_))
+                    && b.decorations.is_empty()
+                    && b.prefix.is_empty()
+                    && b.suffix.is_empty()
+                    && b.lead.is_empty()
+                    && b.delimiter.is_empty()
+                    && b.num.is_none()
+            };
+            let push = |flat: &mut Vec<Blob>, b: Blob, join: bool| {
+                if join && plain_text(&b) {
+                    if let Some(last) = flat.last_mut() {
+                        if plain_text(last) {
+                            if let (Content::Text(a), Content::Text(t)) =
+                                (&mut last.content, &b.content)
+                            {
+                                a.push_str(t);
+                                return;
+                            }
                         }
                     }
                 }
-            }
-            flat.push(b);
-        };
-        for mut kid in kids.drain(..) {
-            let nocase = visit(&mut kid, &chain_for_children, layout);
-            // A `nocase` span leaves no blob behind (:21700-21703).
-            if nocase {
-                if let Content::Blobs(inner) = kid.content {
-                    for (n, b) in inner.into_iter().enumerate() {
-                        push(&mut flat, b, n == 0);
+                flat.push(b);
+            };
+            for mut kid in kids.drain(..) {
+                let nocase = visit(&mut kid, child_env);
+                // A `nocase` span leaves no blob behind (:21700-21703).
+                if nocase {
+                    if let Content::Blobs(inner) = kid.content {
+                        for (n, b) in inner.into_iter().enumerate() {
+                            push(&mut flat, b, n == 0);
+                        }
+                        join_next = true;
+                        continue;
                     }
-                    join_next = true;
-                    continue;
                 }
+                push(&mut flat, kid, join_next);
+                join_next = false;
             }
-            push(&mut flat, kid, join_next);
-            join_next = false;
+            *kids = flat;
         }
-        *kids = flat;
     }
     was_nocase
 }
 
-fn resolve_one(decor: &Decor, layout: &DecorSet, chain: &[DecorSet]) -> (Vec<Decor>, DecorSet) {
+fn resolve_one(decor: Decor, env: DecorEnv, child_env: &mut DecorEnv) -> DecorList {
     match decor {
         Decor::Tag(cmd) => {
-            let Some((attr, outer, flip)) = nesting_data(*cmd) else {
-                return (vec![Decor::Format(*cmd)], pairs(&[Decor::Format(*cmd)]));
+            let resolved_cmd = match cmd {
+                FormatCmd::FontStyleItalic => match env.font_style() {
+                    None | Some(FontStyle::Normal) => FormatCmd::FontStyleItalic,
+                    Some(FontStyle::Italic) => FormatCmd::FontStyleNormal,
+                    Some(FontStyle::Oblique) => FormatCmd::FontStyleOblique,
+                },
+                FormatCmd::FontWeightBold => match env.font_weight() {
+                    None | Some(FontWeight::Normal) => FormatCmd::FontWeightBold,
+                    Some(FontWeight::Bold) => FormatCmd::FontWeightNormal,
+                    Some(FontWeight::Light) => FormatCmd::FontWeightLight,
+                },
+                FormatCmd::FontVariantSmallCaps => match env.font_variant() {
+                    None | Some(FontVariant::Normal) => FormatCmd::FontVariantSmallCaps,
+                    Some(FontVariant::SmallCaps) => FormatCmd::FontVariantNormal,
+                },
+                FormatCmd::VerticalAlignmentSuperscript => match env.vertical_align() {
+                    None
+                    | Some(VerticalAlignment::Superscript)
+                    | Some(VerticalAlignment::Subscript) => {
+                        FormatCmd::VerticalAlignmentSuperscript
+                    }
+                    Some(VerticalAlignment::Baseline) => FormatCmd::VerticalAlignmentBaseline,
+                },
+                FormatCmd::VerticalAlignmentSubscript => match env.vertical_align() {
+                    None
+                    | Some(VerticalAlignment::Superscript)
+                    | Some(VerticalAlignment::Subscript) => FormatCmd::VerticalAlignmentSubscript,
+                    Some(VerticalAlignment::Baseline) => FormatCmd::VerticalAlignmentBaseline,
+                },
+                other => other,
             };
-            let value = match find_decor(layout, chain, attr) {
-                None => outer.to_string(),
-                Some(v) => flip(&v).map_or(v, |x| x.to_string()),
-            };
-            let resolved = format_cmd_for(attr, &value).map_or(Decor::Format(*cmd), Decor::Format);
-            let set = pairs(std::slice::from_ref(&resolved));
-            (vec![resolved], set)
+            child_env.pending.record_format_front(resolved_cmd);
+            smallvec::smallvec![Decor::Format(resolved_cmd)]
         }
         Decor::TextQuote { inner, localized } => {
             // `TagReg.set` (JS:21461-21498): the value of `@quotes` around the text flips
             // (`true` to `inner` and back, `false` to `true`); without one the tag takes the
             // form `outer` it was given.
-            let outer = if *inner { "inner" } else { "true" };
-            let value = match find_decor(layout, chain, "@quotes") {
-                None => outer,
-                Some(v) => match v.as_str() {
-                    "true" => "inner",
-                    "inner" => "true",
-                    _ => "true",
-                },
+            let resolved_inner = match env.quotes_inner() {
+                None => inner,
+                Some(prev_inner) => !prev_inner,
             };
-            let resolved = Decor::Quotes {
-                inner: value == "inner",
-                localized: localized.clone(),
-            };
-            let set = pairs(std::slice::from_ref(&resolved));
-            (vec![resolved], set)
+            child_env.pending.quotes_inner = Some(resolved_inner);
+            smallvec::smallvec![Decor::Quotes {
+                inner: resolved_inner,
+                localized,
+            }]
         }
         Decor::NoDecor => {
             // :21542-21570: a `normal` for each of the font-weight, font-style and font-variant
             // decorations found in `[layout] ++ alldecor`, searched from the end.
-            let mut seen: Vec<&'static str> = Vec::new();
-            let mut decorations = Vec::new();
-            let mut visit_set = |set: &DecorSet| {
-                for (n, _) in set.iter().rev() {
-                    if matches!(*n, "@font-weight" | "@font-style" | "@font-variant")
-                        && !seen.contains(n)
-                    {
-                        if let Some(cmd) = format_cmd_for(n, "normal") {
-                            decorations.push(Decor::Format(cmd));
-                        }
-                        seen.push(n);
-                    }
-                }
-            };
-            for set in chain.iter().rev() {
-                visit_set(set);
+            let mut seen = Mru3::default();
+            for attr in env
+                .pending
+                .mru
+                .slots
+                .iter()
+                .chain(env.desc.mru.slots.iter())
+                .chain(env.layout.mru.slots.iter())
+                .flatten()
+            {
+                seen.push_back_if_absent(*attr);
             }
-            visit_set(layout);
-            let mut set: DecorSet = vec![("@class", "nodecor".to_string())];
-            set.extend(pairs(&decorations));
-            (decorations, set)
+            let mut decorations = DecorList::new();
+            for attr in seen.slots.iter().flatten() {
+                decorations.push(Decor::Format(attr.normal_cmd()));
+                child_env.pending.mru.push_front(*attr);
+            }
+            decorations
         }
-        Decor::NoCase => (Vec::new(), Vec::new()),
-        other => (vec![other.clone()], pairs(std::slice::from_ref(other))),
+        Decor::NoCase => DecorList::new(),
+        other => smallvec::smallvec![other],
     }
 }
 

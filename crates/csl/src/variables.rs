@@ -20,6 +20,22 @@ pub enum AnyVariable {
     Number(NumberVariable),
 }
 
+impl AnyVariable {
+    /// Returns `(word_index, bit_mask)` into a `[u64; 4]` variable bitset:
+    /// - `Variable` -> word 0 (`0..64`)
+    /// - `NumberVariable` -> word 1 bits `0..32`
+    /// - `NameVariable` -> word 1 bits `32..64`
+    /// - `DateVariable` -> word 2 (`0..64`)
+    pub const fn bit_index(self) -> (usize, u64) {
+        match self {
+            AnyVariable::Ordinary(v) => v.bit_index(),
+            AnyVariable::Number(v) => v.bit_index(),
+            AnyVariable::Name(v) => v.bit_index(),
+            AnyVariable::Date(v) => v.bit_index(),
+        }
+    }
+}
+
 impl FromStr for AnyVariable {
     type Err = strum::ParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -261,6 +277,73 @@ pub enum Variable {
 }
 
 impl Variable {
+    pub const fn bit_index(self) -> (usize, u64) {
+        let idx = match self {
+            Variable::JournalAbbreviation => 0,
+            Variable::Abstract => 1,
+            Variable::Annote => 2,
+            Variable::Archive => 3,
+            Variable::ArchiveLocation => 4,
+            Variable::ArchivePlace => 5,
+            Variable::Authority => 6,
+            Variable::CitationLabel => 7,
+            Variable::CollectionTitle => 8,
+            Variable::CollectionTitleShort => 9,
+            Variable::ContainerTitle => 10,
+            Variable::ContainerTitleShort => 11,
+            Variable::Dimensions => 12,
+            Variable::DOI => 13,
+            Variable::Event => 14,
+            Variable::EventPlace => 15,
+            Variable::Genre => 16,
+            Variable::ISBN => 17,
+            Variable::ISSN => 18,
+            Variable::Jurisdiction => 19,
+            Variable::Keyword => 20,
+            Variable::Medium => 21,
+            Variable::Note => 22,
+            Variable::OriginalPublisher => 23,
+            Variable::OriginalPublisherPlace => 24,
+            Variable::OriginalTitle => 25,
+            Variable::PMCID => 26,
+            Variable::PMID => 27,
+            Variable::Publisher => 28,
+            Variable::PublisherPlace => 29,
+            Variable::References => 30,
+            Variable::ReviewedTitle => 31,
+            Variable::Scale => 32,
+            Variable::Source => 33,
+            Variable::Status => 34,
+            Variable::Title => 35,
+            Variable::TitleShort => 36,
+            Variable::URL => 37,
+            Variable::YearSuffix => 38,
+            Variable::CitationKey => 39,
+            Variable::EventTitle => 40,
+            Variable::PartTitle => 41,
+            Variable::ReviewedGenre => 42,
+            Variable::ArchiveCollection => 43,
+            Variable::VolumeTitle => 44,
+            Variable::VolumeTitleShort => 45,
+            Variable::Hereinafter => 46,
+            Variable::Committee => 47,
+            Variable::DocumentName => 48,
+            Variable::GazetteFlag => 49,
+            Variable::AdminFlag => 50,
+            Variable::Country => 51,
+            Variable::CourtClass => 52,
+            Variable::LanguageName => 53,
+            Variable::LanguageNameOriginal => 54,
+            Variable::LocatorRevision => 55,
+            Variable::TitleMain => 56,
+            Variable::TitleSub => 57,
+            Variable::AltContainerTitle => 58,
+            Variable::AltTitle => 59,
+            Variable::License => 60,
+            Variable::Language => 61,
+        };
+        (0, 1u64 << idx)
+    }
     pub fn should_replace_hyphens(self) -> bool {
         false
     }
@@ -346,6 +429,38 @@ pub enum NumberVariable {
 }
 
 impl NumberVariable {
+    pub const fn bit_index(self) -> (usize, u64) {
+        let idx = match self {
+            NumberVariable::ChapterNumber => 0,
+            NumberVariable::CollectionNumber => 1,
+            NumberVariable::Edition => 2,
+            NumberVariable::Issue => 3,
+            NumberVariable::Number => 4,
+            NumberVariable::NumberOfPages => 5,
+            NumberVariable::NumberOfVolumes => 6,
+            NumberVariable::Volume => 7,
+            NumberVariable::Locator => 8,
+            NumberVariable::Page => 9,
+            NumberVariable::PageFirst => 10,
+            NumberVariable::FirstReferenceNoteNumber => 11,
+            NumberVariable::FirstContainerReferenceNoteNumber => 12,
+            NumberVariable::CitationNumber => 13,
+            NumberVariable::CallNumber => 14,
+            NumberVariable::Division => 15,
+            NumberVariable::LocatorExtra => 16,
+            NumberVariable::Section => 17,
+            NumberVariable::Version => 18,
+            NumberVariable::PartNumber => 19,
+            NumberVariable::PrintingNumber => 20,
+            NumberVariable::SupplementNumber => 21,
+            NumberVariable::PublicationNumber => 22,
+            NumberVariable::Supplement => 23,
+            NumberVariable::Authority => 24,
+            NumberVariable::Part => 25,
+            NumberVariable::Printing => 26,
+        };
+        (1, 1u64 << idx)
+    }
     pub fn should_replace_hyphens(self, style: &Style) -> bool {
         match self {
             NumberVariable::Locator => true,
@@ -425,6 +540,45 @@ pub enum NameVariable {
     AltTranslator,
 }
 
+impl NameVariable {
+    pub const fn bit_index(self) -> (usize, u64) {
+        let idx = match self {
+            NameVariable::Author => 0,
+            NameVariable::CollectionEditor => 1,
+            NameVariable::Composer => 2,
+            NameVariable::ContainerAuthor => 3,
+            NameVariable::Director => 4,
+            NameVariable::Editor => 5,
+            NameVariable::EditorialDirector => 6,
+            NameVariable::Illustrator => 7,
+            NameVariable::Interviewer => 8,
+            NameVariable::OriginalAuthor => 9,
+            NameVariable::Recipient => 10,
+            NameVariable::ReviewedAuthor => 11,
+            NameVariable::Translator => 12,
+            NameVariable::EditorTranslator => 13,
+            NameVariable::Authority => 14,
+            NameVariable::Dummy => 15,
+            NameVariable::Curator => 16,
+            NameVariable::ScriptWriter => 17,
+            NameVariable::Performer => 18,
+            NameVariable::Producer => 19,
+            NameVariable::ExecutiveProducer => 20,
+            NameVariable::Guest => 21,
+            NameVariable::Narrator => 22,
+            NameVariable::Chair => 23,
+            NameVariable::Compiler => 24,
+            NameVariable::Contributor => 25,
+            NameVariable::SeriesCreator => 26,
+            NameVariable::Organizer => 27,
+            NameVariable::Host => 28,
+            NameVariable::Commenter => 29,
+            NameVariable::AltTranslator => 30,
+        };
+        (1, 1u64 << (32 + idx))
+    }
+}
+
 impl Default for NameVariable {
     fn default() -> Self {
         NameVariable::Dummy
@@ -457,4 +611,23 @@ pub enum DateVariable {
     AltIssued,
     /// citeproc-js / CSL-M: alt-event
     AltEvent,
+}
+
+impl DateVariable {
+    pub const fn bit_index(self) -> (usize, u64) {
+        let idx = match self {
+            DateVariable::Accessed => 0,
+            DateVariable::Container => 1,
+            DateVariable::EventDate => 2,
+            DateVariable::Issued => 3,
+            DateVariable::OriginalDate => 4,
+            DateVariable::Submitted => 5,
+            DateVariable::LocatorDate => 6,
+            DateVariable::PublicationDate => 7,
+            DateVariable::AvailableDate => 8,
+            DateVariable::AltIssued => 9,
+            DateVariable::AltEvent => 10,
+        };
+        (2, 1u64 << idx)
+    }
 }

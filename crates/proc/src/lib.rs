@@ -242,6 +242,23 @@ impl NamesInheritance {
 
 use fnv::FnvHashSet;
 
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct VarBitSet([u64; 4]);
+
+impl VarBitSet {
+    #[inline]
+    pub(crate) fn insert(&mut self, var: AnyVariable) {
+        let (word, mask) = var.bit_index();
+        self.0[word] |= mask;
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, var: AnyVariable) -> bool {
+        let (word, mask) = var.bit_index();
+        (self.0[word] & mask) != 0
+    }
+}
+
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
 pub struct IrState {
     /// This can be a set because macros are strictly non-recursive.
@@ -249,6 +266,7 @@ pub struct IrState {
     /// When you exit a frame, delete from the set.
     macro_stack: HashSet<SmartString>,
     pub name_override: NameOverrider,
+    suppressed_bits: VarBitSet,
     suppressed: FnvHashSet<AnyVariable>,
     pub disamb_count: u32,
     strip_periods_depth: u32,
@@ -449,7 +467,9 @@ impl IrState {
     pub fn maybe_suppress_name_vars(&mut self, vars: &[NameVariable]) {
         if self.name_override.in_substitute {
             for &var in vars {
-                self.suppressed.insert(AnyVariable::Name(var));
+                let any = AnyVariable::Name(var);
+                self.suppressed_bits.insert(any);
+                self.suppressed.insert(any);
             }
         }
     }
@@ -463,7 +483,9 @@ impl IrState {
             Default::default()
         } else {
             if self.name_override.in_substitute {
-                self.suppressed.insert(AnyVariable::Date(var));
+                let any = AnyVariable::Date(var);
+                self.suppressed_bits.insert(any);
+                self.suppressed.insert(any);
             }
             f(self)
         }
@@ -478,13 +500,17 @@ impl IrState {
             None
         } else {
             if self.name_override.in_substitute {
-                self.suppressed.insert(AnyVariable::Ordinary(var));
+                let any = AnyVariable::Ordinary(var);
+                self.suppressed_bits.insert(any);
+                self.suppressed.insert(any);
                 if var == Variable::Title {
-                    self.suppressed
-                        .insert(AnyVariable::Ordinary(Variable::TitleShort));
+                    let short = AnyVariable::Ordinary(Variable::TitleShort);
+                    self.suppressed_bits.insert(short);
+                    self.suppressed.insert(short);
                 } else if var == Variable::TitleShort {
-                    self.suppressed
-                        .insert(AnyVariable::Ordinary(Variable::Title));
+                    let title = AnyVariable::Ordinary(Variable::Title);
+                    self.suppressed_bits.insert(title);
+                    self.suppressed.insert(title);
                 }
             }
             f(self)
@@ -500,26 +526,32 @@ impl IrState {
             None
         } else {
             if self.name_override.in_substitute {
-                self.suppressed.insert(AnyVariable::Number(var));
+                let any = AnyVariable::Number(var);
+                self.suppressed_bits.insert(any);
+                self.suppressed.insert(any);
             }
             f(self)
         }
     }
 
+    #[inline]
     pub fn is_suppressed_name(&self, var: NameVariable) -> bool {
-        self.suppressed.contains(&AnyVariable::Name(var))
+        self.suppressed_bits.contains(AnyVariable::Name(var))
     }
 
+    #[inline]
     pub fn is_suppressed_ordinary(&self, var: Variable) -> bool {
-        self.suppressed.contains(&AnyVariable::Ordinary(var))
+        self.suppressed_bits.contains(AnyVariable::Ordinary(var))
     }
 
+    #[inline]
     pub fn is_suppressed_num(&self, var: NumberVariable) -> bool {
-        self.suppressed.contains(&AnyVariable::Number(var))
+        self.suppressed_bits.contains(AnyVariable::Number(var))
     }
 
+    #[inline]
     pub fn is_suppressed_date(&self, var: DateVariable) -> bool {
-        self.suppressed.contains(&AnyVariable::Date(var))
+        self.suppressed_bits.contains(AnyVariable::Date(var))
     }
 
     pub(crate) fn is_strip_periods(&self) -> bool {
@@ -531,6 +563,9 @@ impl IrState {
     }
 
     pub(crate) fn extend_suppressed(&mut self, vars: &[AnyVariable]) {
+        for &v in vars {
+            self.suppressed_bits.insert(v);
+        }
         self.suppressed.extend(vars.iter().copied());
     }
 }
@@ -597,5 +632,81 @@ mod macro_stack_tests {
         assert!(!state.push_macro(&b));
         state.pop_macro(&b);
         assert!(state.push_macro(&b));
+    }
+
+    #[test]
+    fn var_bitset_delegates_to_any_variable_bit_index_and_matches_suppressed_set() {
+        let vars = [
+            AnyVariable::Ordinary(Variable::Title),
+            AnyVariable::Ordinary(Variable::TitleShort),
+            AnyVariable::Ordinary(Variable::ContainerTitle),
+            AnyVariable::Ordinary(Variable::ContainerTitleShort),
+            AnyVariable::Ordinary(Variable::JournalAbbreviation),
+            AnyVariable::Ordinary(Variable::CitationLabel),
+            AnyVariable::Ordinary(Variable::URL),
+            AnyVariable::Ordinary(Variable::DOI),
+            AnyVariable::Ordinary(Variable::Language),
+            AnyVariable::Ordinary(Variable::Jurisdiction),
+            AnyVariable::Ordinary(Variable::Country),
+            AnyVariable::Ordinary(Variable::CourtClass),
+            AnyVariable::Ordinary(Variable::YearSuffix),
+            AnyVariable::Ordinary(Variable::Authority),
+            AnyVariable::Number(NumberVariable::Locator),
+            AnyVariable::Number(NumberVariable::LocatorExtra),
+            AnyVariable::Number(NumberVariable::FirstReferenceNoteNumber),
+            AnyVariable::Number(NumberVariable::CitationNumber),
+            AnyVariable::Number(NumberVariable::Page),
+            AnyVariable::Number(NumberVariable::PageFirst),
+            AnyVariable::Number(NumberVariable::Volume),
+            AnyVariable::Number(NumberVariable::Issue),
+            AnyVariable::Number(NumberVariable::Number),
+            AnyVariable::Number(NumberVariable::Edition),
+            AnyVariable::Number(NumberVariable::ChapterNumber),
+            AnyVariable::Number(NumberVariable::CollectionNumber),
+            AnyVariable::Number(NumberVariable::NumberOfPages),
+            AnyVariable::Number(NumberVariable::NumberOfVolumes),
+            AnyVariable::Name(NameVariable::Author),
+            AnyVariable::Name(NameVariable::Editor),
+            AnyVariable::Name(NameVariable::Translator),
+            AnyVariable::Name(NameVariable::Director),
+            AnyVariable::Name(NameVariable::Composer),
+            AnyVariable::Name(NameVariable::Dummy),
+            AnyVariable::Date(DateVariable::Issued),
+            AnyVariable::Date(DateVariable::Accessed),
+            AnyVariable::Date(DateVariable::OriginalDate),
+            AnyVariable::Date(DateVariable::EventDate),
+        ];
+
+        let mut bits = VarBitSet::default();
+        let mut set = FnvHashSet::default();
+        for (idx, &v) in vars.iter().enumerate() {
+            let (word, mask) = v.bit_index();
+            assert!(word < 4, "bit_index word out of range for {:?}", v);
+            assert_eq!(mask.count_ones(), 1, "bit_index mask must be single bit for {:?}", v);
+            assert!(!bits.contains(v));
+            if idx % 2 == 0 {
+                bits.insert(v);
+                set.insert(v);
+            }
+        }
+        for &v in &vars {
+            assert_eq!(bits.contains(v), set.contains(&v));
+        }
+
+        let mut state = IrState::new();
+        state.name_override.in_substitute = true;
+        let _: Option<()> = state.maybe_suppress(Variable::Title, |_| Some(()));
+        assert!(state.is_suppressed_ordinary(Variable::Title));
+        assert!(state.is_suppressed_ordinary(Variable::TitleShort));
+        assert!(state.suppressed_set().contains(&AnyVariable::Ordinary(Variable::Title)));
+        assert!(state.suppressed_set().contains(&AnyVariable::Ordinary(Variable::TitleShort)));
+        state.extend_suppressed(&[
+            AnyVariable::Number(NumberVariable::Volume),
+            AnyVariable::Date(DateVariable::Issued),
+            AnyVariable::Name(NameVariable::Author),
+        ]);
+        assert!(state.is_suppressed_num(NumberVariable::Volume));
+        assert!(state.is_suppressed_date(DateVariable::Issued));
+        assert!(state.is_suppressed_name(NameVariable::Author));
     }
 }
