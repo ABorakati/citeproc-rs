@@ -585,7 +585,9 @@ impl<'de> Deserialize<'de> for Reference {
                         Field::Custom => {
                             let CustomObject(entries) = map.next_value()?;
                             for (k, v) in entries {
-                                custom.insert(k, v);
+                                if !v.trim().is_empty() {
+                                    custom.insert(k, v);
+                                }
                             }
                         }
                         Field::Any(var_name) => {
@@ -594,19 +596,29 @@ impl<'de> Deserialize<'de> for Reference {
                                     // Preserve unrecognized string/number fields in `custom`
                                     // instead of discarding them.
                                     if let LenientString(Some(val)) = map.next_value()? {
-                                        custom.insert(Atom::from(var_name.as_ref()), val);
+                                        if !val.trim().is_empty() {
+                                            custom.insert(Atom::from(var_name.as_ref()), val);
+                                        }
                                     } else {
                                         log::warn!("reference had unknown non-scalar variable `{}`", var_name);
                                     }
                                 }
                                 Ok(AnyVariable::Ordinary(v)) => {
                                     if let LenientString(Some(val)) = map.next_value()? {
-                                        ordinary.insert(v, val);
+                                        if !val.trim().is_empty() {
+                                            ordinary.insert(v, val);
+                                        }
                                     }
                                 }
                                 Ok(AnyVariable::Number(v)) => {
                                     if let LenientNumberLike(Some(val)) = map.next_value()? {
-                                        number.insert(v, val);
+                                        let non_empty = match &val {
+                                            NumberLike::Str(s) => !s.trim().is_empty(),
+                                            NumberLike::Num(_) => true,
+                                        };
+                                        if non_empty {
+                                            number.insert(v, val);
+                                        }
                                     }
                                 }
                                 Ok(AnyVariable::Name(v)) => {
@@ -645,7 +657,7 @@ impl<'de> Deserialize<'de> for Reference {
                                 number.entry(var).or_insert_with(|| NumberLike::Str(v));
                             }
                             Ok(AnyVariable::Date(var)) => {
-                                date.entry(var).or_insert_with(|| DateOrRange::parse_raw(&v));
+                                date.insert(var, DateOrRange::parse_raw(&v));
                             }
                             Ok(AnyVariable::Name(var)) => {
                                 name.entry(var)
@@ -659,7 +671,7 @@ impl<'de> Deserialize<'de> for Reference {
                     for (k, v) in parsed.dates {
                         match AnyVariable::get_attr(&k, &features) {
                             Ok(AnyVariable::Date(var)) => {
-                                date.entry(var).or_insert_with(|| DateOrRange::parse_raw(&v));
+                                date.insert(var, DateOrRange::parse_raw(&v));
                             }
                             Ok(AnyVariable::Ordinary(var)) => {
                                 ordinary.entry(var).or_insert(v);

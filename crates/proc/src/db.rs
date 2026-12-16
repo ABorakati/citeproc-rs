@@ -3214,6 +3214,7 @@ fn build_bib_item_gen0(
                 disambiguate_add_year_suffix(&mut tree, &ctx, suffix);
                 log::debug!("bib_ir add_year_suffix: {}", tree);
             }
+            tree.capitalize_first_term_of_cluster(&ctx.format);
 
             if tree.tree_ref().is_empty() {
                 log::warn!("tree empty for bibliography ref {}", &ref_id);
@@ -4906,6 +4907,71 @@ mod phase6_audit_tests {
         db.set_clusters_ordered(Arc::new((1..=3).map(ClusterId::new).collect()));
         assert_eq!(db.built_cluster(ClusterId::new(3)).as_str(), "Brandt, art. cit.");
     }
+
+    #[test]
+    fn test_bib_auto_capitalizes_leading_term_for_authorless_entry() {
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation>
+    <layout prefix="(" suffix=")">
+      <text variable="title"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <group delimiter=" ">
+        <choose>
+          <if variable="author">
+            <names variable="author"><name/></names>
+          </if>
+        </choose>
+        <group prefix="(" suffix=")"><text term="no date" form="short"/></group>
+        <text variable="title"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#,
+        );
+        let authorless_no_title = Reference::empty("nd_only".into(), CslType::Book);
+        let mut authorless_with_title = Reference::empty("nd_title".into(), CslType::Book);
+        authorless_with_title
+            .ordinary
+            .insert(Variable::Title, "Untitled Report".into());
+        let mut authored = Reference::empty("authored".into(), CslType::Book);
+        authored
+            .name
+            .insert(NameVariable::Author, vec![mk_person("Doe", "Jane")]);
+        authored
+            .ordinary
+            .insert(Variable::Title, "Authored Report".into());
+
+        db.insert_references(vec![authorless_no_title, authorless_with_title, authored]);
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![
+                Cite::basic("nd_only"),
+                Cite::basic("nd_title"),
+                Cite::basic("authored"),
+            ],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+
+        assert_eq!(db.bib_item("nd_only".into()).as_str(), "(N.d.).");
+        assert_eq!(
+            db.bib_item("nd_title".into()).as_str(),
+            "(N.d.) Untitled Report."
+        );
+        assert_eq!(
+            db.bib_item("authored".into()).as_str(),
+            "Jane Doe (n.d.) Authored Report."
+        );
+        let bib = db.get_bibliography_map();
+        assert_eq!(bib[&Atom::from("nd_only")].as_str(), "(N.d.).");
+    }
 }
+
 
 

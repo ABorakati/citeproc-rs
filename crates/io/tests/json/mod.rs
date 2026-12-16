@@ -636,3 +636,98 @@ test_parse!(
     }
 );
 
+test_parse!(
+    ignore_empty_and_whitespace_string_fields,
+    r#" {
+        "id": "ITEM-EMPTY",
+        "type": "article-journal",
+        "title": "Non-empty Title",
+        "publisher": "",
+        "ISSN": "  ",
+        "abstract": "",
+        "note": "",
+        "page": "",
+        "volume": "   \t\n ",
+        "issue": 0,
+        "custom-empty": "",
+        "custom-ws": "   ",
+        "custom-keep": "kept",
+        "custom": {
+            "obj-empty": "",
+            "obj-ws": "  ",
+            "obj-keep": "ok"
+        }
+    } "#,
+    |r: Reference| {
+        assert_key_deref!(r.ordinary, Variable::Title, Some("Non-empty Title"));
+        assert!(!r.ordinary.contains_key(&Variable::Publisher));
+        assert!(!r.ordinary.contains_key(&Variable::ISSN));
+        assert!(!r.ordinary.contains_key(&Variable::Abstract));
+        assert!(!r.ordinary.contains_key(&Variable::Note));
+        assert!(!r.number.contains_key(&NumberVariable::Page));
+        assert!(!r.number.contains_key(&NumberVariable::PageFirst));
+        assert!(!r.number.contains_key(&NumberVariable::Volume));
+        assert_eq!(r.number.get(&NumberVariable::Issue), Some(&NumberLike::Num(0)));
+        assert_eq!(r.custom("custom-empty"), None);
+        assert_eq!(r.custom("custom-ws"), None);
+        assert_eq!(r.custom("custom-keep"), Some("kept"));
+        assert_eq!(r.custom("obj-empty"), None);
+        assert_eq!(r.custom("obj-ws"), None);
+        assert_eq!(r.custom("obj-keep"), Some("ok"));
+    }
+);
+
+test_equiv!(
+    empty_and_whitespace_fields_equiv_to_absent,
+    r#" {
+        "id": 1,
+        "publisher": "",
+        "ISSN": "  ",
+        "abstract": "",
+        "note": "   ",
+        "page": "",
+        "volume": " ",
+        "custom-empty": "",
+        "custom": "  "
+    } "# => EMPTY
+);
+
+test_parse!(
+    note_field_hack_date_override_preserves_non_date_fields,
+    r#" {
+        "id": "ITEM-DATE-OVERRIDE",
+        "type": "book",
+        "original-date": { "date-parts": [[1859]] },
+        "DOI": "10.1000/existing",
+        "note": "original-date: 1890\nDOI: 10.1000/from-note"
+    } "#,
+    |r: Reference| {
+        assert_key!(
+            r.date,
+            DateVariable::OriginalDate,
+            Some(DateOrRange::Single(Date::new(1890, 0, 0)))
+        );
+        assert_key_deref!(r.ordinary, Variable::DOI, Some("10.1000/existing"));
+        assert!(!r.ordinary.contains_key(&Variable::Note));
+    }
+);
+
+test_parse!(
+    note_field_hack_bracketed_date_override_and_empty_doi_fallback,
+    r#" {
+        "id": "ITEM-DATE-OVERRIDE-2",
+        "type": "book",
+        "issued": { "date-parts": [[2001]] },
+        "DOI": "",
+        "note": "{:issued: 2020-05-01}\nDOI: 10.1000/from-empty-json"
+    } "#,
+    |r: Reference| {
+        assert_key!(
+            r.date,
+            DateVariable::Issued,
+            Some(DateOrRange::Single(Date::new(2020, 5, 1)))
+        );
+        assert_key_deref!(r.ordinary, Variable::DOI, Some("10.1000/from-empty-json"));
+        assert!(!r.ordinary.contains_key(&Variable::Note));
+    }
+);

@@ -99,7 +99,12 @@ export type KnownBugKind =
 	| "substitute_name_part_leak"
 	| "substitute_shorthand_formatting"
 	| "double_entity_decoding"
-	| "missing_lang_base_id";
+	| "missing_lang_base_id"
+	| "skip_words_unescaped_dot_regex"
+	| "sentence_case_destroys_internal_uppercase"
+	| "ambiguous_cite_hardcoded_near_note"
+	| "author_only_suppress_decorations_and_by_cite"
+	| "unbalanced_affix_paren_bugs";
 
 const KNOWN_BUG_INFO: Record<KnownBugKind, { docRef: string; description: string }> = {
 	shared_dateput_range_affix: {
@@ -161,6 +166,26 @@ const KNOWN_BUG_INFO: Record<KnownBugKind, { docRef: string; description: string
 	missing_lang_base_id: {
 		docRef: "docs/citeproc-js-differences.md (LANG_BASES :1155)",
 		description: "citeproc-js lacks an 'id' (Indonesian) entry in LANG_BASES.",
+	},
+	skip_words_unescaped_dot_regex: {
+		docRef: "docs/citeproc-js-differences.md (makeRegExp :3926)",
+		description: "citeproc-js leaves '.' unescaped in 'v.'/'vs.' inside skip-words-regexp, treating words like Turkish 've' as stop-words in title case.",
+	},
+	sentence_case_destroys_internal_uppercase: {
+		docRef: "docs/citeproc-js-differences.md (:22081)",
+		description: "citeproc-js text-case=\"sentence\" blindly lowercases all non-initial words (e.g. RNA, O'Reilly's, Part II).",
+	},
+	ambiguous_cite_hardcoded_near_note: {
+		docRef: "docs/citeproc-js-differences.md (getAmbiguousCite :7938)",
+		description: "citeproc-js hardcodes near-note: true in getAmbiguousCite, masking collisions in first/far-note positions.",
+	},
+	author_only_suppress_decorations_and_by_cite: {
+		docRef: "docs/citeproc-js-differences.md (:8222)",
+		description: "citeproc-js leaves suppress_decorations = true across author-only cites (stripping literal inline markup) and skips by-cite givenname expansion.",
+	},
+	unbalanced_affix_paren_bugs: {
+		docRef: "docs/citeproc-js-differences.md (:275-298, :8063, :8303)",
+		description: "citeproc-js injects spurious commas after unbalanced '(' affixes in numeric cites and leaks checkNestedBrace.depth into bibliography (... -> [...]).",
 	},
 };
 
@@ -3093,6 +3118,226 @@ function styleHasDateSortKey(xml: string): boolean {
 	return false;
 }
 
+function hasUnbalancedParens(s: string | undefined): boolean {
+	if (!s) return false;
+	let depth = 0;
+	for (const ch of s) {
+		if (ch === "(") depth++;
+		else if (ch === ")") {
+			depth--;
+			if (depth < 0) return true;
+		}
+	}
+	return depth !== 0;
+}
+
+function escapeRegex(s: string): string {
+	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function tokenizeWords(s: string): string[] {
+	return s
+		.replace(/[\p{P}\p{S}]+/gu, " ")
+		.trim()
+		.split(/\s+/)
+		.filter((w) => w.length > 0);
+}
+
+const PERSON_NAME_FIELDS = [
+	"author",
+	"editor",
+	"translator",
+	"recipient",
+	"interviewer",
+	"composer",
+	"director",
+	"collection-editor",
+	"container-author",
+	"editorial-director",
+	"illustrator",
+	"original-author",
+	"reviewed-author",
+] as const;
+
+function collectItemGivenTokens(items: CslItem[]): Set<string> {
+	const tokens = new Set<string>();
+	for (const it of items) {
+		for (const field of PERSON_NAME_FIELDS) {
+			const arr = it[field];
+			if (!Array.isArray(arr)) continue;
+			for (const entry of arr) {
+				if (!entry || typeof entry !== "object") continue;
+				const given = (entry as Record<string, unknown>).given;
+				if (typeof given !== "string" || given.trim().length === 0) continue;
+				const words = tokenizeWords(unifyChars(given));
+				for (const w of words) {
+					const lw = w.toLowerCase();
+					tokens.add(lw);
+					if (lw.length > 0) tokens.add(lw[0]!);
+				}
+				if (words.length > 1) {
+					tokens.add(words.map((w) => w[0] ?? "").join("").toLowerCase());
+				}
+			}
+		}
+	}
+	return tokens;
+}
+
+function lcsMatchPairs(a: string[], b: string[]): Array<[number, number]> {
+	const m = a.length;
+	const n = b.length;
+	const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+	for (let i = m - 1; i >= 0; i--) {
+		for (let j = n - 1; j >= 0; j--) {
+			if (a[i] === b[j]) {
+				dp[i]![j] = 1 + dp[i + 1]![j + 1]!;
+			} else {
+				dp[i]![j] = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+			}
+		}
+	}
+	const pairs: Array<[number, number]> = [];
+	let i = 0;
+	let j = 0;
+	while (i < m && j < n) {
+		if (a[i] === b[j]) {
+			pairs.push([i, j]);
+			i++;
+			j++;
+		} else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+			i++;
+		} else {
+			j++;
+		}
+	}
+	return pairs;
+}
+
+function lineDiffExplainedByGivenNames(
+	items: CslItem[],
+	format: OutputFormat,
+	jsOut: string,
+	rsOut: string,
+): boolean {
+	const givenTokens = collectItemGivenTokens(items);
+	if (givenTokens.size === 0) return false;
+	const aLines = normalizeLinesForFormat(format, jsOut);
+	const bLines = normalizeLinesForFormat(format, rsOut);
+	if (aLines.length !== bLines.length) return false;
+
+	let sawGivenDiff = false;
+	for (let idx = 0; idx < aLines.length; idx++) {
+		if (aLines[idx] === bLines[idx]) continue;
+		const ja = tokenizeWords(unifyChars(diagnosticPlainText(format, aLines[idx]!)));
+		const rb = tokenizeWords(unifyChars(diagnosticPlainText(format, bLines[idx]!)));
+		if (ja.length === rb.length && ja.every((t, k) => t === rb[k])) continue;
+		if (ja.length > 160 || rb.length > 160) return false;
+
+		const pairs = lcsMatchPairs(ja, rb);
+		const sentinels: Array<[number, number]> = [...pairs, [ja.length, rb.length]];
+		let prevI = 0;
+		let prevJ = 0;
+		for (const [mi, mj] of sentinels) {
+			const jSlice = ja.slice(prevI, mi);
+			const rSlice = rb.slice(prevJ, mj);
+			prevI = mi + 1;
+			prevJ = mj + 1;
+			if (jSlice.length === 0 && rSlice.length === 0) continue;
+			if (rSlice.length === 0) return false;
+			if (!rSlice.every((t) => givenTokens.has(t.toLowerCase()))) return false;
+			if (jSlice.length > 0) {
+				const jJoin = jSlice.join("").toLowerCase();
+				const rJoin = rSlice.join("").toLowerCase();
+				const rInit = rSlice.map((t) => t[0] ?? "").join("").toLowerCase();
+				const matchesInitialOrPrefix =
+					jJoin !== rJoin &&
+					(rJoin.startsWith(jJoin) ||
+						rInit === jJoin ||
+						(jSlice.length <= rSlice.length &&
+							jSlice.every((jt, k) => rSlice[k]!.toLowerCase().startsWith(jt.toLowerCase()))));
+				if (!matchesInitialOrPrefix) return false;
+			}
+			sawGivenDiff = true;
+		}
+	}
+	return sawGivenDiff;
+}
+
+function countSubstr(haystack: string, needle: string): number {
+	if (!needle) return 0;
+	let count = 0;
+	let pos = 0;
+	while (true) {
+		const idx = haystack.indexOf(needle, pos);
+		if (idx < 0) break;
+		count++;
+		pos = idx + needle.length;
+	}
+	return count;
+}
+
+function lineDiffExplainedByTitles(
+	items: CslItem[],
+	format: OutputFormat,
+	jsOut: string,
+	rsOut: string,
+): boolean {
+	const titleSet = new Set<string>();
+	for (const it of items) {
+		for (const key of ["title", "title-short"] as const) {
+			const raw = it[key];
+			if (typeof raw !== "string") continue;
+			const plain = unifyChars(diagnosticPlainText("html", raw)).trim();
+			if (plain.length >= 4) titleSet.add(plain);
+		}
+	}
+	if (titleSet.size === 0) return false;
+	const titles = [...titleSet].sort((a, b) => b.length - a.length);
+
+	const aLines = normalizeLinesForFormat(format, jsOut);
+	const bLines = normalizeLinesForFormat(format, rsOut);
+	if (aLines.length !== bLines.length) return false;
+
+	let sawTitleDiff = false;
+	for (let idx = 0; idx < aLines.length; idx++) {
+		if (aLines[idx] === bLines[idx]) continue;
+		const uJs = unifyChars(diagnosticPlainText(format, aLines[idx]!));
+		const uRs = unifyChars(diagnosticPlainText(format, bLines[idx]!));
+		if (stripPunctSpace(uJs) === stripPunctSpace(uRs)) continue;
+
+		let cleanedRs = uRs;
+		for (const title of titles) {
+			const jsCnt = countSubstr(uJs, title);
+			let rsCnt = countSubstr(cleanedRs, title);
+			if (rsCnt <= jsCnt) continue;
+			if (jsCnt === 0) {
+				cleanedRs = cleanedRs.split(title).join("");
+				sawTitleDiff = true;
+				continue;
+			}
+			let searchFrom = 0;
+			while (rsCnt > jsCnt) {
+				const hit = cleanedRs.indexOf(title, searchFrom);
+				if (hit < 0) break;
+				const windowStart = Math.max(0, hit - 40);
+				const windowEnd = hit + title.length + 40;
+				if (!uJs.slice(windowStart, windowEnd).includes(title)) {
+					cleanedRs = cleanedRs.slice(0, hit) + cleanedRs.slice(hit + title.length);
+					rsCnt--;
+					sawTitleDiff = true;
+				} else {
+					searchFrom = hit + title.length;
+				}
+			}
+		}
+		if (stripPunctSpace(uJs) !== stripPunctSpace(cleanedRs)) {
+			return false;
+		}
+	}
+	return sawTitleDiff;
+}
+
 function classifyKnownBug(
 	job: Job,
 	jsOut: string,
@@ -3167,7 +3412,7 @@ function classifyKnownBug(
 		}
 		for (const affix of dateAffixes) {
 			const trimmed = affix.trim();
-			const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const escaped = escapeRegex(trimmed);
 			const rangeAffixPattern = new RegExp(
 				`(?:\\b\\d{1,4}|[A-Za-z]{3,}\\.?)\\s*(?:-|\u2013|\u2014)\\s*${escaped}|${escaped}\\s*(?:-|\u2013|\u2014)\\s*(?:\\b\\d{1,4}|[A-Za-z]{3,})`,
 			);
@@ -3182,7 +3427,11 @@ function classifyKnownBug(
 		const jsPlain = diagnosticPlainText(format, firstJs);
 		const rsPlain = diagnosticPlainText(format, firstRs);
 		const pageTok = (s: string): string =>
-			(s.match(/\b(?:pp?\.|ss?\.|vol\.|pages?)\s*[\d\w.\-–]+|p\.\s*\./gi) ?? []).join("|");
+			(
+				s.match(
+					/(?:\b(?:pp?\.|ss?\.|vol\.|pages?)|น\.|หน้า|ページ|पृ\.|页|頁|쪽|ص\.?|עמ'|'עמ)\s*[\d\w.\-–]+|p\.\s*\./gi,
+				) ?? []
+			).join("|");
 		const hasPageOrLabelDiff =
 			stripPunctSpace(jsPlain) !== stripPunctSpace(rsPlain) &&
 			(pageTok(jsPlain) !== pageTok(rsPlain) ||
@@ -3193,23 +3442,22 @@ function classifyKnownBug(
 						jsPlain.includes(it.page) !== rsPlain.includes(it.page),
 				));
 		if (hasPageOrLabelDiff) {
-			const hasItemLabel = job.items.some((it) => typeof it.label === "string" && it.label.length > 0);
 			if (job.mode === "bibliography") {
-				if (hasItemLabel) return "missing_locator_page_fallback";
-			} else {
-				const clusters = job.clusters ?? [];
-				const a = normalizeLinesForFormat(format, jsOut);
-				const b = normalizeLinesForFormat(format, rsOut);
-				for (let idx = 0; idx < Math.max(a.length, b.length); idx++) {
-					if (a[idx] === b[idx]) continue;
-					const cl = clusters[idx];
-					if (cl && cl.items.some((ci) => !ci.label)) {
-						return "missing_locator_page_fallback";
-					}
-				}
-				if (hasItemLabel) {
+				return "missing_locator_page_fallback";
+			}
+			const hasItemLabel = job.items.some((it) => typeof it.label === "string" && it.label.length > 0);
+			const clusters = job.clusters ?? [];
+			const a = normalizeLinesForFormat(format, jsOut);
+			const b = normalizeLinesForFormat(format, rsOut);
+			for (let idx = 0; idx < Math.max(a.length, b.length); idx++) {
+				if (a[idx] === b[idx]) continue;
+				const cl = clusters[idx];
+				if (cl && cl.items.some((ci) => !ci.label)) {
 					return "missing_locator_page_fallback";
 				}
+			}
+			if (hasItemLabel) {
+				return "missing_locator_page_fallback";
 			}
 		}
 	}
@@ -3223,49 +3471,218 @@ function classifyKnownBug(
 		}
 	}
 
-	// 7. HTML/RTF #4 & #6: ambiguity name/given-name leak into first cites (:13032-13039) or later cites (EnvAndUrb)
+	// 7. HTML/RTF #4: ambiguity name-count leak into first cites (:13032-13039)
 	if (job.mode === "citation" && /\bet-al-min=/.test(style)) {
 		const jsPlain = diagnosticPlainText(format, firstJs);
 		const rsPlain = diagnosticPlainText(format, firstRs);
-		const etAlRegex = /(?:\bet\s+al\.?|and\s+others|\bvd\.?|\bu\.?\s*a\.?|и\s+др\.?|他|等|기타)/i;
-		const hasEtAlDiff = etAlRegex.test(jsPlain) !== etAlRegex.test(rsPlain);
+		const etAlRegex =
+			/(?:\bet\s+al\.?|and\s+others|\bvd\.?|\bu\.?\s*a\.?|и\s+др\.?|ほか|他|等|기타|وآخرون|इत्यादि|และคณะ|ואח')/gi;
+		const jsEtAlCount = (jsPlain.match(etAlRegex) ?? []).length;
+		const rsEtAlCount = (rsPlain.match(etAlRegex) ?? []).length;
 		if (
-			hasEtAlDiff &&
+			jsEtAlCount < rsEtAlCount &&
 			(/\bdisambiguate-add-names="true"/.test(style) || /\bet-al-subsequent-(?:min|use-first)=/.test(style))
 		) {
 			return "first_cite_ambiguity_name_leak";
 		}
+	}
+
+	const jsPlainAll = diagnosticPlainText(format, jsOut);
+	const rsPlainAll = diagnosticPlainText(format, rsOut);
+
+	// 8. HTML/RTF #7: getAmbiguousCite hardcodes "near-note": true (:7938), masking collisions at first/far-note
+	if (
+		/\bclass="note"/.test(style) &&
+		/\bposition="[^"]*\bnear-note\b/.test(style) &&
+		(/\bdisambiguate="true"/.test(style) || /\bdisambiguate-add-givenname="true"/.test(style))
+	) {
 		if (
-			/\bdisambiguate-add-givenname="true"/.test(style) &&
-			(job.tags?.includes("environment-and-urbanization") || /\bgivenname-disambiguation-rule=/.test(style)) &&
-			stripPunctSpace(jsPlain.replace(/\d+/g, "")) !== stripPunctSpace(rsPlain.replace(/\d+/g, ""))
+			(/\bdisambiguate="true"/.test(style) && lineDiffExplainedByTitles(job.items, format, jsOut, rsOut)) ||
+			(/\bdisambiguate-add-givenname="true"/.test(style) &&
+				lineDiffExplainedByGivenNames(job.items, format, jsOut, rsOut))
 		) {
-			const ysJs = (jsPlain.match(/\b\d{4}[a-z]\b/g) ?? []).join(",");
-			const ysRs = (rsPlain.match(/\b\d{4}[a-z]\b/g) ?? []).join(",");
-			const yearsJs = (jsPlain.match(/\b\d{4}\b/g) ?? []).join(",");
-			const yearsRs = (rsPlain.match(/\b\d{4}\b/g) ?? []).join(",");
-			if (ysJs === ysRs && yearsJs === yearsRs && yearsJs.length > 0) {
-				// Ensure the difference isn't a disambiguate="true" title insertion
-				const hasTitleDiff = job.items.some(
-					(it) =>
-						typeof it.title === "string" &&
-						it.title.length >= 8 &&
-						jsPlain.includes(it.title.slice(0, 12)) !== rsPlain.includes(it.title.slice(0, 12)),
-				);
-				if (!hasTitleDiff) {
-					return "shared_disambig_base_leak";
+			return "ambiguous_cite_hardcoded_near_note";
+		}
+	}
+
+	// 9. HTML/RTF #6: shared disambiguation base / year-suffix collision group leak (EnvAndUrb, citation & bibliography)
+	if (/\bdisambiguate-add-givenname="true"/.test(style)) {
+		if (/\bdisambiguate-add-year-suffix="true"/.test(style)) {
+			const ysJsAll = jsPlainAll.match(/\b\d{4}[a-z]\b/g) ?? [];
+			const ysRsAll = rsPlainAll.match(/\b\d{4}[a-z]\b/g) ?? [];
+			if (
+				ysJsAll.length > ysRsAll.length &&
+				stripPunctSpace(unifyChars(jsPlainAll).replace(/\b(\d{4})[a-z]\b/g, "$1")) ===
+					stripPunctSpace(unifyChars(rsPlainAll).replace(/\b(\d{4})[a-z]\b/g, "$1"))
+			) {
+				return "shared_disambig_base_leak";
+			}
+		}
+		if (job.mode === "citation" && /\bet-al-min=/.test(style)) {
+			const jsPlain = diagnosticPlainText(format, firstJs);
+			const rsPlain = diagnosticPlainText(format, firstRs);
+			if (
+				(job.tags?.includes("environment-and-urbanization") || /\bgivenname-disambiguation-rule=/.test(style)) &&
+				stripPunctSpace(jsPlain.replace(/\d+/g, "")) !== stripPunctSpace(rsPlain.replace(/\d+/g, ""))
+			) {
+				const ysJs = (jsPlain.match(/\b\d{4}[a-z]\b/g) ?? []).join(",");
+				const ysRs = (rsPlain.match(/\b\d{4}[a-z]\b/g) ?? []).join(",");
+				const yearsJs = (jsPlain.match(/\b\d{4}\b/g) ?? []).join(",");
+				const yearsRs = (rsPlain.match(/\b\d{4}\b/g) ?? []).join(",");
+				if (ysJs === ysRs && yearsJs === yearsRs && yearsJs.length > 0) {
+					const hasTitleDiff = job.items.some(
+						(it) =>
+							typeof it.title === "string" &&
+							it.title.length >= 8 &&
+							jsPlain.includes(it.title.slice(0, 12)) !== rsPlain.includes(it.title.slice(0, 12)),
+					);
+					if (!hasTitleDiff) {
+						return "shared_disambig_base_leak";
+					}
 				}
 			}
 		}
 	}
 
-	// 8. Additional documented citeproc-js quirks from docs/citeproc-js-differences.md
+	// 10. Additional documented citeproc-js quirks from docs/citeproc-js-differences.md
 	if (job.locale === "id" || /\bdefault-locale="id"/.test(style)) {
 		return "missing_lang_base_id";
 	}
 
-	const jsPlainAll = diagnosticPlainText(format, jsOut);
-	const rsPlainAll = diagnosticPlainText(format, rsOut);
+	// Unescaped '.' in skip-words-regexp ("v." / "vs.") treating Turkish "ve" etc. as stop-words (:3926)
+	if (
+		/\btext-case="title"/.test(style) &&
+		jsPlainAll !== rsPlainAll &&
+		jsPlainAll.toLowerCase() === rsPlainAll.toLowerCase()
+	) {
+		const jsWords = jsPlainAll.split(/\s+/);
+		const rsWords = rsPlainAll.split(/\s+/);
+		if (jsWords.length === rsWords.length) {
+			const diffWords: string[] = [];
+			let validSkipDiff = true;
+			for (let idx = 0; idx < jsWords.length; idx++) {
+				const jw = jsWords[idx]!;
+				const rw = rsWords[idx]!;
+				if (jw === rw) continue;
+				const subJ = jw.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+				const subR = rw.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+				if (subJ.length !== subR.length) {
+					validSkipDiff = false;
+					break;
+				}
+				for (let k = 0; k < subJ.length; k++) {
+					if (subJ[k] === subR[k]) continue;
+					if (subJ[k]!.toLowerCase() !== subR[k]!.toLowerCase() || !/^vs?.$/i.test(subJ[k]!)) {
+						validSkipDiff = false;
+						break;
+					}
+					diffWords.push(subJ[k]!);
+				}
+				if (!validSkipDiff) break;
+			}
+			if (validSkipDiff && diffWords.length > 0) {
+				return "skip_words_unescaped_dot_regex";
+			}
+		}
+	}
+
+	// text-case="sentence" blindly lowercasing non-initial mixed-case/acronym words (:22081)
+	if (
+		/\btext-case="sentence"/.test(style) &&
+		jsPlainAll !== rsPlainAll &&
+		jsPlainAll.toLowerCase() === rsPlainAll.toLowerCase()
+	) {
+		const jsTokens = jsPlainAll.split(/\s+/);
+		const rsTokens = rsPlainAll.split(/\s+/);
+		if (jsTokens.length === rsTokens.length) {
+			const hasInternalCaseLoss = jsTokens.some((jt, idx) => {
+				const rt = rsTokens[idx]!;
+				if (jt === rt) return false;
+				const cleanJ = jt.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "");
+				const cleanR = rt.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "");
+				if (/^n\.?d\.?$/i.test(cleanR)) return false;
+				return cleanJ === cleanJ.toLowerCase() && cleanR !== cleanR.toLowerCase();
+			});
+			if (hasInternalCaseLoss) {
+				return "sentence_case_destroys_internal_uppercase";
+			}
+		}
+	}
+
+	// Unbalanced '(' / ')' in cite prefix/suffix: spurious comma in collapsed numeric cites & checkNestedBrace.depth leak (:275-298, :8063, :8303)
+	const clusters = job.clusters ?? [];
+	const unbalancedPrefixes = clusters.flatMap((c) =>
+		c.items.map((ci) => ci.prefix).filter((p): p is string => hasUnbalancedParens(p)),
+	);
+	const hasUnbalancedSuffix = clusters.some((c) => c.items.some((ci) => hasUnbalancedParens(ci.suffix)));
+	if (unbalancedPrefixes.length > 0 || hasUnbalancedSuffix) {
+		const uJsAll = unifyChars(jsPlainAll);
+		const uRsAll = unifyChars(rsPlainAll);
+		if (
+			uJsAll !== uRsAll &&
+			/\[/.test(uJsAll) &&
+			/\]/.test(uJsAll) &&
+			uJsAll.replace(/\[/g, "(").replace(/\]/g, ")") === uRsAll.replace(/\[/g, "(").replace(/\]/g, ")")
+		) {
+			return "unbalanced_affix_paren_bugs";
+		}
+		if (unbalancedPrefixes.length > 0 && uJsAll !== uRsAll) {
+			let normalizedJs = uJsAll.replace(/\(\s*cf\.\s*,\s*/g, "(cf. ");
+			for (const rawPre of unbalancedPrefixes) {
+				const plainPre = unifyChars(diagnosticPlainText(format, rawPre));
+				const trimmed = plainPre.trimEnd();
+				if (trimmed.length === 0) continue;
+				normalizedJs = normalizedJs.replace(
+					new RegExp(`${escapeRegex(trimmed)}\\s*,\\s*(?=\\d)`, "g"),
+					plainPre,
+				);
+			}
+			if (normalizedJs === uRsAll) {
+				return "unbalanced_affix_paren_bugs";
+			}
+		}
+	}
+
+	// author-only: suppress_decorations = true strips inline markup on literal names & skips by-cite givenname expansion (:8222)
+	if (clusters.some((c) => c.items.some((ci) => ci["author-only"]))) {
+		const hasLiteralMarkupItem = job.items.some((it) =>
+			PERSON_NAME_FIELDS.some((field) => {
+				const arr = it[field];
+				return (
+					Array.isArray(arr) &&
+					arr.some(
+						(entry) =>
+							entry &&
+							typeof entry === "object" &&
+							typeof (entry as Record<string, unknown>).literal === "string" &&
+							/<(?:i|b|span|sup|sub)\b/i.test(String((entry as Record<string, unknown>).literal)),
+					)
+				);
+			}),
+		);
+		if (
+			format !== "text" &&
+			hasLiteralMarkupItem &&
+			unifyChars(jsPlainAll) === unifyChars(rsPlainAll) &&
+			diagnosticPlainText(format, firstJs) === diagnosticPlainText(format, firstRs)
+		) {
+			const hasMarkupDiff =
+				format === "html"
+					? /<(?:i|b|span|sup|sub)\b/i.test(`${firstJs}${firstRs}`)
+					: /\\(?:i|b|scaps|ul|super|sub)\b/.test(`${firstJs}${firstRs}`);
+			if (hasMarkupDiff) {
+				return "author_only_suppress_decorations_and_by_cite";
+			}
+		}
+		if (
+			job.mode === "citation" &&
+			(/\bgivenname-disambiguation-rule="by-cite"/.test(style) ||
+				(/\bdisambiguate-add-givenname="true"/.test(style) && !/\bgivenname-disambiguation-rule=/.test(style))) &&
+			lineDiffExplainedByGivenNames(job.items, format, jsOut, rsOut)
+		) {
+			return "author_only_suppress_decorations_and_by_cite";
+		}
+	}
 
 	if (
 		/<substitute>[\s\S]*?<names\b[^>]*\b(?:font-style|font-variant|font-weight|text-decoration)="[^"]*"[^>]*\/>[\s\S]*?<\/substitute>/.test(
