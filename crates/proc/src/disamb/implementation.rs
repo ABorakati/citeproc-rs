@@ -35,6 +35,7 @@ fn ref_sequence_with_stack<'c>(
     let mut overall_gv = GroupVars::new();
     let explicit_ys = ctx.uses_explicit_year_suffix.unwrap_or(true);
 
+    let saved_names_seen = state.names_seen;
     let (saved_guard, stop_after_first) = state.name_override.enter_sequence(implicit_conditional);
     for el in els {
         let (ch_ir, ch_gv) = el.ref_ir(db, ctx, state, child_stack);
@@ -60,7 +61,7 @@ fn ref_sequence_with_stack<'c>(
     }
     state.name_override.leave_sequence(saved_guard);
 
-    if !contents.iter().any(|x| !matches!(x, RefIR::Edge(None))) {
+    let (res_ir, res_gv) = if !contents.iter().any(|x| !matches!(x, RefIR::Edge(None))) {
         (RefIR::Edge(None), overall_gv)
     } else {
         let mut seq = if let Some(tmpl) = seq_template {
@@ -76,7 +77,13 @@ fn ref_sequence_with_stack<'c>(
         } else {
             (RefIR::Seq(seq), overall_gv)
         }
+    };
+    if implicit_conditional
+        && (matches!(res_ir, RefIR::Edge(None)) || !res_gv.should_render_tree(true))
+    {
+        state.names_seen = saved_names_seen;
     }
+    (res_ir, res_gv)
 }
 
 impl Disambiguation<Markup> for Style {

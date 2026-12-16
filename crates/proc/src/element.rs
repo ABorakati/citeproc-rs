@@ -790,4 +790,85 @@ mod year_suffix_group_tests {
             "Grant in press."
         );
     }
+
+    #[test]
+    fn test_empty_macro_with_names_restores_names_seen_for_following_term() {
+        let mut db = MockProcessor::new();
+        let mut anonymous = Reference::empty("anon".into(), CslType::ArticleJournal);
+        anonymous
+            .ordinary
+            .insert(csl::Variable::Title, "Undated nameless note".into());
+        let mut authored = Reference::empty("authored".into(), CslType::ArticleJournal);
+        authored
+            .ordinary
+            .insert(csl::Variable::Title, "Undated authored note".into());
+        authored.name.insert(
+            NameVariable::Author,
+            vec![Name::Person(PersonName {
+                family: Some("Kato".into()),
+                given: Some("Haruto".into()),
+                is_latin_cyrillic: true,
+                ..Default::default()
+            })],
+        );
+        db.insert_references(vec![authored, anonymous]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+              <macro name="m-contributors">
+                <names variable="author">
+                  <name form="short"/>
+                  <substitute>
+                    <text macro="m-editor-sub"/>
+                  </substitute>
+                </names>
+              </macro>
+              <macro name="m-editor-sub">
+                <names variable="editor translator"/>
+              </macro>
+              <macro name="m-date">
+                <choose>
+                  <if variable="issued">
+                    <date variable="issued"><date-part name="year"/></date>
+                  </if>
+                  <else>
+                    <text term="no date" form="short" prefix="(" suffix=")"/>
+                  </else>
+                </choose>
+              </macro>
+              <citation>
+                <layout prefix="(" suffix=")" delimiter="; ">
+                  <group delimiter=". ">
+                    <text macro="m-contributors"/>
+                    <text macro="m-date"/>
+                  </group>
+                </layout>
+              </citation>
+              <bibliography>
+                <layout suffix=".">
+                  <group delimiter=". ">
+                    <text macro="m-contributors"/>
+                    <text macro="m-date"/>
+                    <text variable="title"/>
+                  </group>
+                </layout>
+              </bibliography>
+            </style>"#,
+        );
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("authored"), Cite::basic("anon")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        let bib = db.get_bibliography_map();
+        assert_eq!(
+            bib.get(&csl::Atom::from("authored")).unwrap().as_str(),
+            "Kato. (n.d.). Undated authored note."
+        );
+        assert_eq!(
+            bib.get(&csl::Atom::from("anon")).unwrap().as_str(),
+            "(N.d.). Undated nameless note."
+        );
+    }
 }

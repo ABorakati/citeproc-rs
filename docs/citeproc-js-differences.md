@@ -39,7 +39,9 @@ positions (:7938); `author-only` leaving `suppress_decorations = true` across th
 stripping inline markup on literal names and skipping `by-cite` given-name expansion (:8222);
 `checkNestedBrace.depth` leaking from unbalanced cite affixes into subsequent citations and
 `makeBibliography()`, flipping `(...)` to `[...]` and injecting commas in `see (cf. ,1`
-(:275-298, :8063, :8303, :8641).
+(:275-298, :8063, :8303, :8641); `getCite` in bibliography mode leaving `disambig_request`
+`false` unless `disambiguate-add-givenname="true"` is also set, silently dropping
+`disambiguate-add-names` expansion in the bibliography (:8536-8544, :13073-13088).
 
 ## Differences in RTF only
 

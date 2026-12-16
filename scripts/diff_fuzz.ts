@@ -104,7 +104,8 @@ export type KnownBugKind =
 	| "sentence_case_destroys_internal_uppercase"
 	| "ambiguous_cite_hardcoded_near_note"
 	| "author_only_suppress_decorations_and_by_cite"
-	| "unbalanced_affix_paren_bugs";
+	| "unbalanced_affix_paren_bugs"
+	| "bib_add_names_dropped_without_givenname";
 
 const KNOWN_BUG_INFO: Record<KnownBugKind, { docRef: string; description: string }> = {
 	shared_dateput_range_affix: {
@@ -186,6 +187,10 @@ const KNOWN_BUG_INFO: Record<KnownBugKind, { docRef: string; description: string
 	unbalanced_affix_paren_bugs: {
 		docRef: "docs/citeproc-js-differences.md (:275-298, :8063, :8303)",
 		description: "citeproc-js injects spurious commas after unbalanced '(' affixes in numeric cites and leaks checkNestedBrace.depth into bibliography (... -> [...]).",
+	},
+	bib_add_names_dropped_without_givenname: {
+		docRef: "docs/citeproc-js-differences.md (:8536-8544, :13073-13088)",
+		description: "citeproc-js getCite in bibliography mode leaves disambig_request false unless disambiguate-add-givenname is also enabled, dropping bibliography add-names expansion.",
 	},
 };
 
@@ -3606,6 +3611,73 @@ function classifyKnownBug(
 			if (hasInternalCaseLoss) {
 				return "sentence_case_destroys_internal_uppercase";
 			}
+		}
+	}
+
+	// getCite in bibliography mode leaves disambig_request false unless disambiguate-add-givenname="true" is also set (:8536-8544, :13073-13088)
+	if (
+		job.mode === "bibliography" &&
+		/\bdisambiguate-add-names="true"/.test(style) &&
+		!/\bdisambiguate-add-givenname="true"/.test(style) &&
+		/\bet-al-min=/.test(style) &&
+		jsLines.length === rsLines.length
+	) {
+		const etAlSingle =
+			/(?:\bet\s+al\.?|and\s+others|\bvd\.?|\bu\.?\s*a\.?|и\s+др\.?|ほか|他|等|기타|وآخرون|इत्यादि|และคณะ|ואח')/i;
+		const isAddNamesLineDiff = (jl: string, rl: string): boolean => {
+			if (rl.length <= jl.length) return false;
+			const jm = etAlSingle.exec(jl);
+			const rm = etAlSingle.exec(rl);
+			if (!jm || !rm) return false;
+			const jBefore = jl.slice(0, jm.index);
+			const rBefore = rl.slice(0, rm.index);
+			const jAfter = jl.slice(jm.index);
+			const rAfter = rl.slice(rm.index);
+			return jAfter === rAfter && rBefore.startsWith(jBefore.replace(/[,;\s]+$/, ""));
+		};
+		const isSentenceCaseLineDiff = (jl: string, rl: string): boolean => {
+			if (
+				!/\btext-case="sentence"/.test(style) ||
+				jl === rl ||
+				jl.toLowerCase() !== rl.toLowerCase()
+			) {
+				return false;
+			}
+			const jsTokens = jl.split(/\s+/);
+			const rsTokens = rl.split(/\s+/);
+			if (jsTokens.length !== rsTokens.length) return false;
+			let sawCaseLoss = false;
+			for (let k = 0; k < jsTokens.length; k++) {
+				const jt = jsTokens[k]!;
+				const rt = rsTokens[k]!;
+				if (jt === rt) continue;
+				const cleanJ = jt.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "");
+				const cleanR = rt.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "");
+				if (/^n\.?d\.?$/i.test(cleanR)) return false;
+				if (!(cleanJ === cleanJ.toLowerCase() && cleanR !== cleanR.toLowerCase())) {
+					return false;
+				}
+				sawCaseLoss = true;
+			}
+			return sawCaseLoss;
+		};
+		let sawAddNames = false;
+		let allExplained = true;
+		let anyDiff = false;
+		for (let i = 0; i < jsLines.length; i++) {
+			if (jsLines[i] === rsLines[i]) continue;
+			anyDiff = true;
+			const jl = diagnosticPlainText(format, jsLines[i]!);
+			const rl = diagnosticPlainText(format, rsLines[i]!);
+			if (isAddNamesLineDiff(jl, rl)) {
+				sawAddNames = true;
+			} else if (!isSentenceCaseLineDiff(jl, rl)) {
+				allExplained = false;
+				break;
+			}
+		}
+		if (anyDiff && sawAddNames && allExplained) {
+			return "bib_add_names_dropped_without_givenname";
 		}
 	}
 

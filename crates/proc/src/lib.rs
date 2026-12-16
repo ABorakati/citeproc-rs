@@ -279,7 +279,9 @@ pub struct IrState {
     /// `<names>` once the session has made a `notSerious` append, which is true from the first
     /// rendered names on (`term_predecessor_name`, citeproc_commonjs.js:12130-12133), so a term
     /// after any `<names>`, even an empty one, is not capitalized as the first of an entry
-    /// (:15530).
+    /// (:15530). However, `<group>` and `<text macro="..."/>` save and restore
+    /// `old_term_predecessor` when suppressed or empty (`citeproc_commonjs.js:10538, :10804`), so
+    /// an empty contributor macro/group does not block capitalizing a following term.
     pub names_seen: bool,
 }
 
