@@ -164,6 +164,9 @@ pub struct Blob {
     pub rich_leaf: bool,
     /// Which descendants see `decorations` (see [`DecorScope`]).
     pub scope: DecorScope,
+    /// True iff `self.num.is_some()` or any descendant in `self.content` has `has_numeric == true`.
+    /// Maintained incrementally so `tree_has_numeric` is O(roots) instead of O(tree).
+    pub has_numeric: bool,
 }
 
 impl Blob {
@@ -180,11 +183,13 @@ impl Blob {
             lead: String::new(),
             rich_leaf: false,
             scope: DecorScope::Descendants,
+            has_numeric: false,
         }
     }
 
     /// A level holding `children`.
     pub fn level(children: Vec<Blob>) -> Blob {
+        let has_numeric = children.iter().any(|c| c.has_numeric || c.num.is_some());
         Blob {
             content: Content::Blobs(children),
             prefix: String::new(),
@@ -196,6 +201,7 @@ impl Blob {
             lead: String::new(),
             rich_leaf: false,
             scope: DecorScope::Descendants,
+            has_numeric,
         }
     }
 
@@ -621,14 +627,19 @@ pub fn snapshot_numeric(blob: &mut Blob) {
 pub fn purge_empty_blobs(parent: &mut Blob) {
     if let Content::Blobs(v) = &mut parent.content {
         if v.is_empty() {
+            parent.has_numeric = parent.num.is_some();
             return;
         }
+        let mut any_num = false;
         for i in (0..v.len()).rev() {
             purge_empty_blobs(&mut v[i]);
             if v[i].is_empty() {
                 v.remove(i);
+            } else if v[i].has_numeric || v[i].num.is_some() {
+                any_num = true;
             }
         }
+        parent.has_numeric = parent.num.is_some() || any_num;
     }
 }
 
@@ -997,16 +1008,17 @@ impl Item {
 }
 
 fn u16len(s: &str) -> usize {
-    s.encode_utf16().count()
+    crate::simd::utf16_len(s)
 }
 
-fn tree_has_numeric(blobs: &[Blob]) -> bool {
+#[cfg(debug_assertions)]
+fn tree_has_numeric_slow(blobs: &[Blob]) -> bool {
     for b in blobs {
         if b.num.is_some() {
             return true;
         }
         if let Content::Blobs(kids) = &b.content {
-            if tree_has_numeric(kids) {
+            if tree_has_numeric_slow(kids) {
                 return true;
             }
         }
@@ -1015,8 +1027,23 @@ fn tree_has_numeric(blobs: &[Blob]) -> bool {
 }
 
 #[inline]
+fn tree_has_numeric(blobs: &[Blob]) -> bool {
+    let fast = blobs.iter().any(|b| b.has_numeric || b.num.is_some());
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(fast, tree_has_numeric_slow(blobs), "Blob::has_numeric invariant violated");
+    fast
+}
+
+#[inline]
 fn blob_has_numeric(b: &Blob) -> bool {
-    b.num.is_some() || matches!(&b.content, Content::Blobs(kids) if tree_has_numeric(kids))
+    let fast = b.has_numeric || b.num.is_some();
+    #[cfg(debug_assertions)]
+    {
+        let slow = b.num.is_some()
+            || matches!(&b.content, Content::Blobs(kids) if tree_has_numeric_slow(kids));
+        debug_assert_eq!(fast, slow, "Blob::has_numeric invariant violated");
+    }
+    fast
 }
 
 /// `blob.status` bookkeeping of `CSL.NumericBlob.prototype.checkNext`. JS:18724-18755.
@@ -2068,6 +2095,7 @@ mod tests {
                 kind: "1".into(),
                 ..Default::default()
             }));
+            blob.has_numeric = true;
         }
         blob
     }
@@ -2112,9 +2140,9 @@ mod tests {
             for (fmt, key) in [(Markup::test_html(), "html"), (Markup::plain(), "text")] {
                 let root = blob_from_json(&case["tree"]);
                 let got = if citation {
-                    fmt.output(vec![root], piq)
+                    fmt.output(smallvec::smallvec![root], piq)
                 } else {
-                    fmt.output_bib_entry(vec![root], piq).0
+                    fmt.output_bib_entry(smallvec::smallvec![root], piq).0
                 };
                 if got.as_str() != case[key].as_str().unwrap() {
                     bad.push((i, key));
@@ -2199,9 +2227,9 @@ mod tests {
         for case in &cases {
             let piq = case["piq"].as_bool().unwrap();
             for (fmt, mode) in [(Markup::test_html(), "html"), (Markup::plain(), "text")] {
-                let citation = fmt.output(vec![blob_from_json(&case["tree"])], piq);
+                let citation = fmt.output(smallvec::smallvec![blob_from_json(&case["tree"])], piq);
                 let bibliography = fmt
-                    .output_bib_entry(vec![blob_from_json(&case["tree"])], piq)
+                    .output_bib_entry(smallvec::smallvec![blob_from_json(&case["tree"])], piq)
                     .0;
                 assert_eq!(
                     citation.as_str(),
@@ -2280,6 +2308,7 @@ mod tests {
             range_prefix: "\u{2013}".into(),
             ..Default::default()
         }));
+        num1.has_numeric = true;
         let mut num2 = Blob::text("2");
         num2.num = Some(Box::new(NumericInfo {
             num: 2,
@@ -2287,6 +2316,7 @@ mod tests {
             range_prefix: "\u{2013}".into(),
             ..Default::default()
         }));
+        num2.has_numeric = true;
         let mut num3 = Blob::text("3");
         num3.num = Some(Box::new(NumericInfo {
             num: 3,
@@ -2294,6 +2324,7 @@ mod tests {
             range_prefix: "\u{2013}".into(),
             ..Default::default()
         }));
+        num3.has_numeric = true;
 
         // Non-numeric level marked as `first_blob` (e.g. csl-left-margin) before numeric blobs.
         let mut leaf_a = Blob::text("a&b");

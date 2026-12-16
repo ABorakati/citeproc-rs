@@ -29,6 +29,9 @@ pub use self::flip_flop::ParenFlipFlopper;
 
 pub use super::queue::{Blob, Content, DecorScope, Decor, NumericInfo, Status};
 
+/// Stack-inline builder storage for [`Markup`] output (`0` or `1` blobs cover the common case).
+pub type MarkupBuild = smallvec::SmallVec<[Blob; 1]>;
+
 /// One cite of a cluster: its queue root and the splice delimiter that joins it to the cite
 /// before it (see [`Markup::output_cites`]).
 #[derive(Debug, Clone)]
@@ -155,10 +158,10 @@ fn add_decors(blob: &mut Blob, decs: impl IntoIterator<Item = Decor>) {
 /// Puts `decs` on the blob when `build` is a single blob that does not carry a decoration of the
 /// same name yet (one citeproc-js token carries them all), and on a new level otherwise.
 fn decorate_build(
-    build: Vec<Blob>,
+    build: MarkupBuild,
     decs: smallvec::SmallVec<[Decor; 2]>,
     first_blob: bool,
-) -> Vec<Blob> {
+) -> MarkupBuild {
     if build.is_empty() || (decs.is_empty() && !first_blob) {
         return build;
     }
@@ -173,7 +176,7 @@ fn decorate_build(
         })
         && !(first_blob && build[0].first_blob);
     if !mergeable {
-        build = vec![Blob::level(build)];
+        build = smallvec::smallvec![Blob::level(build.into_vec())];
     }
     add_decors(&mut build[0], decs);
     if first_blob {
@@ -184,7 +187,7 @@ fn decorate_build(
 
 /// Sets the affixes on the blob when `build` is a single blob without them, and on a new level
 /// otherwise.
-fn set_affixes(build: Vec<Blob>, prefix: &str, suffix: &str) -> Vec<Blob> {
+fn set_affixes(build: MarkupBuild, prefix: &str, suffix: &str) -> MarkupBuild {
     if build.is_empty() || (prefix.is_empty() && suffix.is_empty()) {
         return build;
     }
@@ -193,7 +196,7 @@ fn set_affixes(build: Vec<Blob>, prefix: &str, suffix: &str) -> Vec<Blob> {
         && (prefix.is_empty() || build[0].prefix.is_empty())
         && (suffix.is_empty() || build[0].suffix.is_empty());
     if !mergeable {
-        build = vec![Blob::level(build)];
+        build = smallvec::smallvec![Blob::level(build.into_vec())];
     }
     if !prefix.is_empty() {
         build[0].prefix = prefix.into();
@@ -269,16 +272,8 @@ fn is_clean_ascii_for_ingest(input: &str, options: &IngestOptions) -> bool {
     if bytes.is_empty() || matches!(bytes[0], b':' | b'.' | b';' | b'!' | b'?') {
         return false;
     }
-    let check_french = !options.is_number;
-    let mut prev_space = false;
-    for &b in bytes {
-        if b >= 0x80 || matches!(b, b'<' | b'\'' | b'"') {
-            return false;
-        }
-        if check_french && prev_space && matches!(b, b':' | b';' | b'?' | b'!') {
-            return false;
-        }
-        prev_space = b == b' ';
+    if !crate::simd::is_clean_ascii_ingest_bytes(bytes, !options.is_number) {
+        return false;
     }
     let straight = |s: &str| matches!(s, " \"" | " '" | "\"" | "'");
     for (open, close) in [
@@ -300,7 +295,7 @@ fn is_clean_ascii_for_ingest(input: &str, options: &IngestOptions) -> bool {
     true
 }
 
-fn ingest_slow(input: &str, options: &IngestOptions) -> Vec<Blob> {
+fn ingest_slow(input: &str, options: &IngestOptions) -> MarkupBuild {
     // citeproc-js applies the French-orthography spacing to the strings it appends
     // (`Queue.append`). Affixes are attributes of a node, and numbers are rendered as
     // blobs; neither goes through it.
@@ -309,12 +304,14 @@ fn ingest_slow(input: &str, options: &IngestOptions) -> Vec<Blob> {
         let mut kids = Vec::new();
         micro_blobs(nodes, &mut kids);
         return match kids.len() {
-            0 => Vec::new(),
-            _ if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() => kids,
+            0 => MarkupBuild::new(),
+            _ if kids.len() == 1 && kids[0].is_leaf() && kids[0].decorations.is_empty() => {
+                smallvec::smallvec![kids.pop().unwrap()]
+            }
             _ => {
                 let mut level = Blob::level(kids);
                 level.rich_leaf = true;
-                vec![level]
+                smallvec::smallvec![level]
             }
         };
     }
@@ -328,7 +325,7 @@ fn ingest_slow(input: &str, options: &IngestOptions) -> Vec<Blob> {
     let (mut nodes, tagged) = MicroNode::tagged(rest, options);
     options.apply_text_case_micro(&mut nodes);
     if nodes.is_empty() {
-        return Vec::new();
+        return MarkupBuild::new();
     }
     let lead = String::from(lead);
     let mut kids = Vec::new();
@@ -340,19 +337,19 @@ fn ingest_slow(input: &str, options: &IngestOptions) -> Vec<Blob> {
     {
         kids.pop().unwrap()
     } else if kids.is_empty() {
-        return Vec::new();
+        return MarkupBuild::new();
     } else {
         let mut level = Blob::level(kids);
         level.rich_leaf = true;
         level
     };
     blob.lead = lead;
-    vec![blob]
+    smallvec::smallvec![blob]
 }
 
 impl OutputFormat for Markup {
     type Input = String;
-    type Build = Vec<Blob>;
+    type Build = MarkupBuild;
     type Output = String;
     type BibMeta = MarkupBibMeta;
 
@@ -380,10 +377,10 @@ impl OutputFormat for Markup {
             && !options.replace_hyphens
         {
             if input.is_empty() {
-                return Vec::new();
+                return MarkupBuild::new();
             }
             if is_clean_ascii_for_ingest(input, options) {
-                let out = vec![Blob::text(input)];
+                let out = smallvec::smallvec![Blob::text(input)];
                 #[cfg(debug_assertions)]
                 debug_assert_eq!(out, ingest_slow(input, options));
                 return out;
@@ -400,18 +397,29 @@ impl OutputFormat for Markup {
     #[inline]
     fn text_node(&self, text: String, f: Option<Formatting>) -> Self::Build {
         if text.is_empty() {
-            return vec![];
+            return MarkupBuild::new();
         }
         let mut blob = Blob::text(text);
         if let Some(f) = f {
             add_decors(&mut blob, decorations_from_formatting(f));
         }
-        vec![blob]
+        smallvec::smallvec![blob]
     }
 
     #[inline]
     fn seq(&self, nodes: impl IntoIterator<Item = Self::Build>) -> Self::Build {
-        itertools::concat(nodes.into_iter())
+        let mut iter = nodes.into_iter();
+        let Some(mut out) = iter.next() else {
+            return MarkupBuild::new();
+        };
+        for n in iter {
+            if out.is_empty() {
+                out = n;
+            } else if !n.is_empty() {
+                out.extend(n);
+            }
+        }
+        out
     }
 
     #[inline]
@@ -429,16 +437,20 @@ impl OutputFormat for Markup {
         delimiter: &str,
         formatting: Option<Formatting>,
     ) -> Self::Build {
-        let children: Vec<Blob> = nodes.into_iter().flatten().collect();
-        if children.is_empty() {
-            return children;
+        let cap: usize = nodes.iter().map(|n| n.len()).sum();
+        if cap == 0 {
+            return MarkupBuild::new();
+        }
+        let mut children = Vec::with_capacity(cap);
+        for n in nodes {
+            children.extend(n);
         }
         let mut blob = Blob::level(children);
         blob.delimiter = delimiter.into();
         if let Some(f) = formatting {
             add_decors(&mut blob, decorations_from_formatting(f));
         }
-        vec![blob]
+        smallvec::smallvec![blob]
     }
 
     #[inline]
@@ -464,10 +476,10 @@ impl OutputFormat for Markup {
                 if a.is_empty() {
                     return a;
                 }
-                let mut level = Blob::level(a);
+                let mut level = Blob::level(a.into_vec());
                 level.decorations.push(Decor::Display(d));
                 level.first_blob = d == DisplayMode::LeftMargin;
-                return vec![level];
+                return smallvec::smallvec![level];
             }
         }
         a
@@ -490,6 +502,7 @@ impl OutputFormat for Markup {
     fn numeric_blob_info(&self, mut b: Self::Build, info: NumericInfo) -> Self::Build {
         if let Some(last) = b.last_mut() {
             last.num = Some(Box::new(info));
+            last.has_numeric = true;
         }
         b
     }
@@ -532,7 +545,7 @@ impl OutputFormat for Markup {
     fn link(&self, link: Link) -> Self::Build {
         let text = self.link_text(&link);
         if text.is_empty() {
-            return Vec::new();
+            return MarkupBuild::new();
         }
         let mut blob = Blob::text(text);
         // citeproc-js builds no link at all unless it wraps URLs in anchors (`@URL`/`@DOI`
@@ -546,7 +559,7 @@ impl OutputFormat for Markup {
         {
             blob.decorations.push(Decor::Link(Box::new(link)));
         }
-        vec![blob]
+        smallvec::smallvec![blob]
     }
 
     #[inline]
@@ -1066,12 +1079,18 @@ impl Markup {
 
     fn render_build(
         &self,
-        intermediate: Vec<Blob>,
+        intermediate: MarkupBuild,
         context: Formatting,
         punctuation_in_quote: Option<bool>,
         in_citation: bool,
     ) -> (String, usize, usize) {
-        self.render_tree(intermediate, context, punctuation_in_quote, in_citation, false)
+        self.render_tree(
+            intermediate.into_vec(),
+            context,
+            punctuation_in_quote,
+            in_citation,
+            false,
+        )
     }
 
     /// Renders the cites of a citation cluster as `getCitationCluster` does
@@ -1131,7 +1150,7 @@ impl Markup {
         punctuation_in_quote: bool,
     ) -> (<Self as OutputFormat>::Output, usize, usize) {
         self.render_tree(
-            intermediate,
+            intermediate.into_vec(),
             Formatting::default(),
             Some(punctuation_in_quote),
             false,

@@ -4,30 +4,19 @@
 //
 // Copyright © 2019 Corporation for Digital Scholarship
 
-// For the salsa macro expansion
-#![allow(clippy::large_enum_variant)]
-#![allow(clippy::enum_variant_names)]
-
 use crate::prelude::*;
 
 use crate::api::{
     string_id, BibEntry, BibliographyMeta, BibliographyUpdate, ClusterPosition, IncludeUncited,
     ReorderingError, SecondFieldAlign, UpdateSummary,
 };
-use citeproc_db::{
-    CiteData, CiteDatabaseStorage, HasFetcher, LocaleDatabaseStorage, StyleDatabaseStorage, Uncited,
-};
+use citeproc_db::{CiteData, HasFetcher, Uncited};
 use citeproc_io::output::markup::FormatOptions;
-use citeproc_proc::db::IrDatabaseStorage;
-use citeproc_proc::BibNumber;
+use citeproc_proc::{BibNumber, IrStore};
 use indexmap::set::IndexSet;
 
-use salsa::{Database, Durability, SweepStrategy};
-#[cfg(feature = "rayon")]
-use salsa::{ParallelDatabase, Snapshot};
-#[cfg(feature = "rayon")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, RwLock};
 
@@ -61,14 +50,8 @@ impl SavedBib {
     }
 }
 
-#[salsa::database(
-    StyleDatabaseStorage,
-    LocaleDatabaseStorage,
-    CiteDatabaseStorage,
-    IrDatabaseStorage
-)]
 pub struct Processor {
-    storage: salsa::Storage<Self>,
+    store: IrStore,
     pub fetcher: Arc<dyn LocaleFetcher>,
     pub formatter: Markup,
     format_options: FormatOptions,
@@ -76,39 +59,21 @@ pub struct Processor {
     last_clusters: Arc<Mutex<FnvHashMap<ClusterId, Arc<SmartString>>>>,
     interner: Arc<RwLock<Interner>>,
     preview_cluster_id: ClusterId,
-    /// Counts compute/batched_updates calls since the last Salsa GC sweep so single interactive
-    /// edits do not pay a full O(cache_size) sweep on every keystroke while keeping stale entries
-    /// strictly bounded.
-    edits_since_sweep: Arc<AtomicU32>,
     /// Set on cold/bulk invalidations (style change, reset_references, bulk extend, locales) so
-    /// Rayon pre-warming accelerates full rebuilds without adding thread-pool + Salsa snapshot
-    /// lock overhead to warm single-citation interactive edits.
-    #[cfg(feature = "rayon")]
+    /// Rayon pre-warming accelerates full rebuilds without adding thread-pool overhead to warm
+    /// single-citation interactive edits.
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     parallel_prewarm_clusters: Arc<AtomicBool>,
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     parallel_prewarm_bib: Arc<AtomicBool>,
 }
 
-impl Database for Processor {}
+citeproc_proc::delegate_ir_database!(Processor, store);
 
-#[cfg(feature = "rayon")]
-impl ParallelDatabase for Processor {
-    fn snapshot(&self) -> Snapshot<Self> {
-        Snapshot::new(Processor {
-            storage: self.storage.snapshot(),
-            fetcher: self.fetcher.clone(),
-            format_options: self.format_options.clone(),
-            formatter: self.formatter.clone(),
-            last_bibliography: self.last_bibliography.clone(),
-            last_clusters: self.last_clusters.clone(),
-            interner: self.interner.clone(),
-            preview_cluster_id: self.preview_cluster_id,
-            edits_since_sweep: self.edits_since_sweep.clone(),
-            parallel_prewarm_clusters: self.parallel_prewarm_clusters.clone(),
-            parallel_prewarm_bib: self.parallel_prewarm_bib.clone(),
-        })
-    }
-}
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Processor>();
+};
 
 impl HasFetcher for Processor {
     fn get_fetcher(&self) -> Arc<dyn LocaleFetcher> {
@@ -123,17 +88,6 @@ impl ImplementationDetails for Processor {
     fn lookup_cluster_id(&self, symbol: ClusterId) -> Option<SmartString> {
         let reader = self.interner.read().unwrap();
         reader.resolve(symbol).map(SmartString::from)
-    }
-}
-
-// need a Clone impl for map_with
-// thanks to rust-analyzer for the tip
-#[cfg(feature = "rayon")]
-struct Snap(pub salsa::Snapshot<Processor>);
-#[cfg(feature = "rayon")]
-impl Clone for Snap {
-    fn clone(&self) -> Self {
-        Snap(self.0.snapshot())
     }
 }
 
@@ -178,7 +132,7 @@ impl Processor {
         let interner = Interner::with_capacity(40);
         let preview_cluster_id = ClusterId::new(u32::MAX);
         let mut db = Processor {
-            storage: Default::default(),
+            store: IrStore::new(),
             fetcher,
             formatter: Markup::default(),
             format_options: FormatOptions::default(),
@@ -187,10 +141,9 @@ impl Processor {
             // This uses DefaultBackend, which is
             interner: Arc::new(RwLock::new(interner)),
             preview_cluster_id,
-            edits_since_sweep: Arc::new(AtomicU32::new(0)),
-            #[cfg(feature = "rayon")]
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             parallel_prewarm_clusters: Arc::new(AtomicBool::new(true)),
-            #[cfg(feature = "rayon")]
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             parallel_prewarm_bib: Arc::new(AtomicBool::new(true)),
         };
         citeproc_db::safe_default(&mut db);
@@ -247,10 +200,10 @@ impl Processor {
         let fetcher =
             fetcher.unwrap_or_else(|| Arc::new(crate::engine::BundledLocaleFetcher::new()));
         let mut db = Processor::safe_default(fetcher);
-        db.set_style_with_durability(style, Durability::HIGH);
+        db.set_style(style);
         db.set_output_format(format, format_options);
-        db.set_default_lang_override_with_durability(locale_override, Durability::HIGH);
-        db.set_bibliography_no_sort_with_durability(bibliography_no_sort, Durability::HIGH);
+        db.set_default_lang_override(locale_override);
+        db.set_bibliography_no_sort(bibliography_no_sort);
         db
     }
 
@@ -263,7 +216,7 @@ impl Processor {
             return;
         }
         self.formatter = formatter.clone();
-        self.set_formatter_with_durability(formatter, Durability::HIGH);
+        self.set_formatter(formatter);
         self.mark_bulk_dirty();
     }
 
@@ -271,13 +224,13 @@ impl Processor {
     /// `<citation><layout suffix>`. Recomputes every cluster only when the value changes.
     pub fn set_suppress_trailing_punctuation(&mut self, suppress: bool) {
         if self.suppress_trailing_punctuation() != suppress {
-            self.set_suppress_trailing_punctuation_with_durability(suppress, Durability::LOW);
+            IrDatabase::set_suppress_trailing_punctuation(self, suppress);
         }
     }
 
     #[inline]
     fn mark_bulk_dirty(&self) {
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         {
             self.parallel_prewarm_clusters.store(true, Ordering::Release);
             self.parallel_prewarm_bib.store(true, Ordering::Release);
@@ -287,19 +240,12 @@ impl Processor {
     /// Sets the CSL style to be used. Will require nearly everything to be recomputed, so call sparingly.
     pub fn set_style_text(&mut self, style_text: &str) -> Result<(), StyleError> {
         let style = Style::parse(style_text)?;
-        self.set_style_with_durability(Arc::new(style), Durability::HIGH);
+        self.set_style(Arc::new(style));
         self.mark_bulk_dirty();
         Ok(())
     }
 
-    #[cfg(feature = "rayon")]
-    fn snap(&self) -> Snap {
-        Snap(self.snapshot())
-    }
-
-    // TODO: This might not play extremely well with Salsa's garbage collector,
-    // which will have a new revision number for each built_cluster call.
-    // Probably better to have this as a real query.
+    // TODO: consider incremental cluster-diff state right in IrStore.
     fn compute_inner(&self) -> Vec<(ClusterId, Arc<SmartString>)> {
         fn upsert_diff(
             into_h: &mut FnvHashMap<ClusterId, Arc<SmartString>>,
@@ -310,6 +256,9 @@ impl Processor {
             into_h
                 .entry(id)
                 .and_modify(|existing| {
+                    if Arc::ptr_eq(existing, &built) {
+                        return;
+                    }
                     if built != *existing {
                         diff = Some((id, built.clone()));
                     }
@@ -322,16 +271,16 @@ impl Processor {
             diff
         }
 
-        #[cfg(feature = "rayon")]
-        let use_parallel = self.last_clusters.lock().unwrap().is_empty()
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        let cold_or_bulk = self.last_clusters.lock().unwrap().is_empty()
             || self.parallel_prewarm_clusters.swap(false, Ordering::AcqRel);
 
-        #[cfg(feature = "rayon")]
-        let clusters = if use_parallel {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        let clusters = if cold_or_bulk {
             use rayon::prelude::*;
             // On cold/bulk builds, pre-warm unique person-name variants, bibliography sort keys,
             // and per-cluster sort queries in parallel; on warm incremental edits, almost every
-            // memo is already Salsa-cached so waking Rayon workers adds pure lock/sync overhead.
+            // memo is already cached so waking Rayon workers only helps when >= 24 clusters are dirty.
             let style = self.style();
             let rule = style.citation.givenname_disambiguation_rule;
             if style.citation.disambiguate_add_givenname
@@ -351,8 +300,12 @@ impl Processor {
                         }
                     }
                     if work.len() >= 64 {
-                        work.par_iter().for_each_with(self.snap(), |snap, (el, person, primary)| {
-                            let _ = snap.0.rendered_name_variants(el.clone(), person.clone(), *primary);
+                        work.par_iter().for_each(|(el, person, primary)| {
+                            let _ = self.rendered_name_variants(
+                                el.clone(),
+                                person.clone(),
+                                *primary,
+                            );
                         });
                     }
                 }
@@ -362,30 +315,27 @@ impl Processor {
                 let participants = self.disamb_participants();
                 if participants.len() >= 32 {
                     let keys: Vec<Atom> = participants.iter().cloned().collect();
-                    keys.par_iter()
-                        .for_each_with(self.snap(), |snap, key| {
-                            let _ = snap.0.bib_sort_key(key.clone());
-                        });
+                    keys.par_iter().for_each(|key| {
+                        let _ = self.bib_sort_key(key.clone());
+                    });
                 }
             }
             let _ = self.sorted_refs();
             let ordered = self.clusters_ordered();
             if ordered.len() >= 32 {
-                ordered
-                    .par_iter()
-                    .for_each_with(self.snap(), |snap, &cid| {
-                        let _ = snap.0.cluster_data_sorted(cid);
-                    });
+                ordered.par_iter().for_each(|&cid| {
+                    let _ = self.cluster_data_sorted(cid);
+                });
             }
             self.clusters_cites_sorted()
         } else {
             self.clusters_cites_sorted()
         };
-        #[cfg(not(feature = "rayon"))]
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
         let clusters = self.clusters_cites_sorted();
 
-        #[cfg(feature = "rayon")]
-        let result = if use_parallel {
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+        let result = if cold_or_bulk {
             use rayon::prelude::*;
 
             // Pre-warm `ref_first_edges()` (or `ref_dfa()` directly for ibid styles, which share
@@ -394,12 +344,12 @@ impl Processor {
             if participants.len() >= 32 {
                 let keys: Vec<Atom> = participants.iter().cloned().collect();
                 if self.style_direct_deps().0.has_ibid {
-                    keys.par_iter().for_each_with(self.snap(), |snap, key| {
-                        let _ = snap.0.ref_dfa(key.clone());
+                    keys.par_iter().for_each(|key| {
+                        let _ = self.ref_dfa(key.clone());
                     });
                 } else {
-                    keys.par_iter().for_each_with(self.snap(), |snap, key| {
-                        let _ = snap.0.ref_first_edges_of(key.clone());
+                    keys.par_iter().for_each(|key| {
+                        let _ = self.ref_first_edges_of(key.clone());
                     });
                 }
                 let _ = self.ref_first_edges();
@@ -408,11 +358,9 @@ impl Processor {
             let cite_ids = self.all_cite_ids();
             // Compute ir2s in parallel before `year_suffixes`.
             if cite_ids.len() >= 32 {
-                cite_ids
-                    .par_iter()
-                    .for_each_with(self.snap(), |snap, &cite_id| {
-                        let _ = snap.0.ir_gen2_add_given_name(cite_id);
-                    });
+                cite_ids.par_iter().for_each(|&cite_id| {
+                    let _ = self.ir_gen2_add_given_name(cite_id);
+                });
             } else {
                 for &cite_id in cite_ids.iter() {
                     let _ = self.ir_gen2_add_given_name(cite_id);
@@ -431,11 +379,9 @@ impl Processor {
                             self.cite(CiteData::BibliographyGhost { cite })
                         })
                         .collect();
-                    ghost_ids
-                        .par_iter()
-                        .for_each_with(self.snap(), |snap, &cite_id| {
-                            let _ = snap.0.ir_gen2_matching_refs(cite_id);
-                        });
+                    ghost_ids.par_iter().for_each(|&cite_id| {
+                        let _ = self.ir_gen2_matching_refs(cite_id);
+                    });
                 }
             }
             let _ = self.year_suffixes();
@@ -448,10 +394,9 @@ impl Processor {
                 && participants.len() >= 32
             {
                 let keys: Vec<Atom> = participants.iter().cloned().collect();
-                keys.par_iter()
-                    .for_each_with(self.snap(), |snap, key| {
-                        let _ = snap.0.ambiguity_key_for(key.clone());
-                    });
+                keys.par_iter().for_each(|key| {
+                    let _ = self.ambiguity_key_for(key.clone());
+                });
             }
             let _ = self.disamb_group_flagged();
 
@@ -459,9 +404,7 @@ impl Processor {
             let built_all: Vec<(ClusterId, Arc<SmartString>)> = if clusters.len() >= 16 {
                 clusters
                     .par_iter()
-                    .map_with(self.snap(), |snap, cluster| {
-                        (cluster.id, snap.0.built_cluster(cluster.id))
-                    })
+                    .map(|cluster| (cluster.id, self.built_cluster(cluster.id)))
                     .collect()
             } else {
                 clusters
@@ -469,6 +412,17 @@ impl Processor {
                     .map(|cluster| (cluster.id, self.built_cluster(cluster.id)))
                     .collect()
             };
+            let mut into_hashmap = self.last_clusters.lock().unwrap();
+            built_all
+                .into_iter()
+                .filter_map(|(id, built)| upsert_diff(&mut into_hashmap, id, built))
+                .collect()
+        } else if clusters.len() >= 24 && self.store.count_dirty_clusters(self, &clusters) >= 24 {
+            use rayon::prelude::*;
+            let built_all: Vec<(ClusterId, Arc<SmartString>)> = clusters
+                .par_iter()
+                .map(|cluster| (cluster.id, self.built_cluster(cluster.id)))
+                .collect();
             let mut into_hashmap = self.last_clusters.lock().unwrap();
             built_all
                 .into_iter()
@@ -484,7 +438,7 @@ impl Processor {
                 })
                 .collect()
         };
-        #[cfg(not(feature = "rayon"))]
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
         let result = {
             let mut into_hashmap = self.last_clusters.lock().unwrap();
             clusters
@@ -499,29 +453,13 @@ impl Processor {
         result
     }
 
-    const SWEEP_INTERVAL: u32 = 16;
-
-    fn maybe_sweep(&self) {
-        let n = self.edits_since_sweep.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= Self::SWEEP_INTERVAL {
-            self.edits_since_sweep.store(0, Ordering::Relaxed);
-            self.sweep_all(SweepStrategy::discard_outdated());
-        }
-    }
-
     pub fn compute(&self) -> Vec<(ClusterId, Arc<SmartString>)> {
-        let result = self.compute_inner();
-        self.maybe_sweep();
-        result
+        self.compute_inner()
     }
 
     pub fn batched_updates(&self) -> UpdateSummary {
         let delta = self.compute_inner();
         let bibliography = self.save_and_diff_bibliography();
-        // Run salsa GC periodically *after* bibliography queries have been verified in this
-        // revision so incremental edits do not evict and rebuild all N bibliography entries or
-        // walk the entire Salsa memo table on every single interactive edit.
-        self.maybe_sweep();
         UpdateSummary {
             clusters: delta,
             bibliography,
@@ -531,7 +469,6 @@ impl Processor {
     pub fn batched_updates_str(&self) -> string_id::UpdateSummary {
         let delta = self.compute_inner();
         let bibliography = self.save_and_diff_bibliography();
-        self.maybe_sweep();
         let mut delta_str = Vec::with_capacity(delta.len());
         let interner = self.interner.read().unwrap();
         for (cid, neu) in delta {
@@ -550,8 +487,7 @@ impl Processor {
     }
 
     pub fn clear_references(&mut self) {
-        self.set_all_keys_with_durability(Arc::new(IndexSet::new()), Durability::MEDIUM);
-        self.edits_since_sweep.store(Self::SWEEP_INTERVAL, Ordering::Relaxed);
+        self.set_all_keys(Arc::new(IndexSet::new()));
         self.mark_bulk_dirty();
     }
 
@@ -600,10 +536,9 @@ impl Processor {
     pub fn reset_references(&mut self, refs: Vec<Reference>) {
         let keys: IndexSet<Atom> = refs.iter().map(|r| r.id.clone()).collect();
         for r in refs {
-            self.set_reference_input_with_durability(r.id.clone(), Arc::new(r), Durability::MEDIUM);
+            self.set_reference_input(r.id.clone(), Arc::new(r));
         }
-        self.set_all_keys_with_durability(Arc::new(keys), Durability::MEDIUM);
-        self.edits_since_sweep.store(Self::SWEEP_INTERVAL, Ordering::Relaxed);
+        self.set_all_keys(Arc::new(keys));
         self.mark_bulk_dirty();
     }
 
@@ -620,10 +555,10 @@ impl Processor {
                     .get_or_insert_with(|| IndexSet::clone(&keys))
                     .insert(id.clone());
             }
-            self.set_reference_input_with_durability(id, Arc::new(r), Durability::MEDIUM);
+            self.set_reference_input(id, Arc::new(r));
         }
         if let Some(updated) = new_keys {
-            self.set_all_keys_with_durability(Arc::new(updated), Durability::MEDIUM);
+            self.set_all_keys(Arc::new(updated));
         }
     }
 
@@ -631,11 +566,11 @@ impl Processor {
         let keys = self.all_keys();
         let id = refr.id.clone();
         let needs_key = !keys.contains(&id);
-        self.set_reference_input_with_durability(id.clone(), Arc::new(refr), Durability::MEDIUM);
+        self.set_reference_input(id.clone(), Arc::new(refr));
         if needs_key {
             let mut updated = IndexSet::clone(&keys);
             updated.insert(id);
-            self.set_all_keys_with_durability(Arc::new(updated), Durability::MEDIUM);
+            self.set_all_keys(Arc::new(updated));
         }
     }
 
@@ -643,7 +578,7 @@ impl Processor {
         let keys = self.all_keys();
         let mut keys = IndexSet::clone(&keys);
         keys.remove(&id);
-        self.set_all_keys_with_durability(Arc::new(keys), Durability::MEDIUM);
+        self.set_all_keys(Arc::new(keys));
     }
 
     pub fn include_uncited(&mut self, uncited: IncludeUncited) {
@@ -654,7 +589,7 @@ impl Processor {
                 Uncited::Enumerated(list.iter().map(String::as_str).map(Atom::from).collect())
             }
         };
-        self.set_all_uncited_with_durability(Arc::new(db_uncited), Durability::MEDIUM);
+        self.set_all_uncited(Arc::new(db_uncited));
     }
 
     pub fn init_clusters(&mut self, clusters: Vec<Cluster>) {
@@ -857,50 +792,45 @@ impl Processor {
         self.get_bibliography_trailing().get(id).copied().unwrap_or(0)
     }
 
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     fn prewarm_bibliography(&self) {
         use rayon::prelude::*;
-        let use_parallel = self.last_bibliography.lock().unwrap().bib_entries.is_empty()
+        let cold_or_bulk = self.last_bibliography.lock().unwrap().bib_entries.is_empty()
             || self.parallel_prewarm_bib.swap(false, Ordering::AcqRel);
-        if !use_parallel {
+        let sorted_refs = self.sorted_refs();
+        if sorted_refs.0.len() < 24 {
             return;
         }
-        let sorted_refs = self.sorted_refs();
-        if sorted_refs.0.len() >= 32 {
-            let has_sas = self
-                .style()
-                .bibliography
-                .as_ref()
-                .and_then(|b| b.subsequent_author_substitute.as_ref())
-                .is_some();
-            if has_sas {
-                sorted_refs
-                    .0
-                    .par_iter()
-                    .for_each_with(self.snap(), |snap, key| {
-                        let _ = snap.0.bib_item_gen0(key.clone());
-                    });
-                let mut pairs: Vec<(Atom, Option<Atom>)> = Vec::with_capacity(sorted_refs.0.len());
-                let mut prev_key: Option<Atom> = None;
-                for key in sorted_refs.0.iter() {
-                    if self.bib_item_gen0(key.clone()).is_some() {
-                        pairs.push((key.clone(), prev_key.clone()));
-                        prev_key = Some(key.clone());
-                    }
-                }
-                pairs
-                    .par_iter()
-                    .for_each_with(self.snap(), |snap, (key, prev)| {
-                        let _ = snap.0.bib_item_rendered_sas(key.clone(), prev.clone());
-                    });
-            } else {
-                sorted_refs
-                    .0
-                    .par_iter()
-                    .for_each_with(self.snap(), |snap, key| {
-                        let _ = snap.0.bib_item_rendered(key.clone());
-                    });
+        let has_sas = self
+            .style()
+            .bibliography
+            .as_ref()
+            .and_then(|b| b.subsequent_author_substitute.as_ref())
+            .is_some();
+        if !cold_or_bulk {
+            if has_sas || self.store.count_dirty_bib_entries(self, &sorted_refs.0) < 24 {
+                return;
             }
+        }
+        if has_sas {
+            sorted_refs.0.par_iter().for_each(|key| {
+                let _ = self.bib_item_gen0(key.clone());
+            });
+            let mut pairs: Vec<(Atom, Option<Atom>)> = Vec::with_capacity(sorted_refs.0.len());
+            let mut prev_key: Option<Atom> = None;
+            for key in sorted_refs.0.iter() {
+                if self.bib_item_gen0(key.clone()).is_some() {
+                    pairs.push((key.clone(), prev_key.clone()));
+                    prev_key = Some(key.clone());
+                }
+            }
+            pairs.par_iter().for_each(|(key, prev)| {
+                let _ = self.bib_item_rendered_sas(key.clone(), prev.clone());
+            });
+        } else {
+            sorted_refs.0.par_iter().for_each(|key| {
+                let _ = self.bib_item_rendered(key.clone());
+            });
         }
     }
 
@@ -908,21 +838,24 @@ impl Processor {
         if self.get_style().bibliography.is_none() {
             return None;
         }
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         self.prewarm_bibliography();
         let mut last_bibliography = self.last_bibliography.lock().unwrap();
         let new = self.get_bibliography_map();
         let old = std::mem::replace(&mut *last_bibliography, SavedBib::new());
         let mut update = BibliographyUpdate::new();
         for (k, v) in new.iter() {
-            let old_v = old.bib_entries.get(k);
-            if Some(v) != old_v {
+            let unchanged = old
+                .bib_entries
+                .get(k)
+                .map_or(false, |ov| Arc::ptr_eq(ov, v) || ov == v);
+            if !unchanged {
                 update.updated_entries.insert(k.clone(), v.clone());
             }
         }
         last_bibliography.bib_entries = new;
         let sorted_refs = self.sorted_refs();
-        if sorted_refs.0 != old.sorted_refs.0 {
+        if !Arc::ptr_eq(&sorted_refs, &old.sorted_refs) && sorted_refs.0 != old.sorted_refs.0 {
             update.entry_ids = Some(sorted_refs.0.clone());
         }
         last_bibliography.sorted_refs = sorted_refs;
@@ -972,7 +905,7 @@ impl Processor {
     }
 
     pub fn get_bibliography(&self) -> Vec<BibEntry> {
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         self.prewarm_bibliography();
         let bib_map = self.get_bibliography_map();
         self.sorted_refs()
@@ -1004,7 +937,7 @@ impl Processor {
         let mut langs = (*self.locale_input_langs()).clone();
         for (lang, xml) in locales {
             langs.insert(lang.clone());
-            self.set_locale_input_xml_with_durability(lang, Arc::new(xml), Durability::HIGH);
+            self.set_locale_input_xml(lang, Arc::new(xml));
         }
         self.set_locale_input_langs(Arc::new(langs));
         self.mark_bulk_dirty();
@@ -1024,7 +957,7 @@ impl Processor {
     }
 }
 
-/// Stores all the relevant #[salsa::input] entries from CiteDatabase.
+/// Stores all the relevant input entries from CiteDatabase.
 /// They are all Arcs, so this is cheap.
 #[derive(Debug)]
 struct ClusterState {

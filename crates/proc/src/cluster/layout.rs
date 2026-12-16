@@ -229,7 +229,7 @@ impl<'a> LayoutStream<'a> {
                 last.delim_after = Some(delim_kind);
             }
             self.chunks.push(CiteChunk {
-                root: Blob::level(built),
+                root: Blob::level(built.into_vec()),
                 pos,
                 prefix: None,
                 prev_suffix: None,
@@ -286,7 +286,7 @@ impl<'a> LayoutStream<'a> {
                 {
                     b.pop().unwrap()
                 } else {
-                    Blob::level(b)
+                    Blob::level(b.into_vec())
                 }
             }
             None => Blob::level(Vec::new()),

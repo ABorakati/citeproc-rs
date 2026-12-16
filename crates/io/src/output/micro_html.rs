@@ -47,32 +47,8 @@ fn is_plain_html5_text(fragment: &str) -> bool {
 /// An ASCII space before `:`, `;`, `?`, `!` or `»`, and after `«`, becomes a narrow no-break
 /// space (U+202F). It does not depend on the locale, and affixes and delimiters never pass
 /// through it (they are not appended, they sit in the token strings).
-#[inline]
-fn needs_french_orthography(bytes: &[u8]) -> bool {
-    let len = bytes.len();
-    if len < 2 {
-        return false;
-    }
-    let mut i = 0;
-    while i + 1 < len {
-        let b = bytes[i];
-        if b == b' ' {
-            let next = bytes[i + 1];
-            if matches!(next, b':' | b';' | b'?' | b'!')
-                || (next == 0xC2 && i + 2 < len && bytes[i + 2] == 0xBB)
-            {
-                return true;
-            }
-        } else if b == 0xC2 && i + 2 < len && bytes[i + 1] == 0xAB && bytes[i + 2] == b' ' {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 pub fn french_orthography(s: &str) -> std::borrow::Cow<'_, str> {
-    if !needs_french_orthography(s.as_bytes()) {
+    if !crate::simd::french_orthography_needs_edit(s) {
         return std::borrow::Cow::Borrowed(s);
     }
     const NARROW_NBSP: char = '\u{202f}';

@@ -5,9 +5,13 @@
 //! `<sup>` element, in RTF a `\super` group, and plain text keeps the character. Subscript
 //! characters (`H₂O`) are never converted. This covers terms and affixes too (French ordinals `ᵉ`).
 
+pub use crate::simd::citeproc_js_superscript;
+
+#[cfg(test)]
 use crate::unicode::sup_sub::lookup_decomposition;
 
 /// The characters in citeproc-js's `CSL.SUPERSCRIPTS` table, as inclusive ranges.
+#[cfg(test)]
 const CITEPROC_JS_SUPERSCRIPTS: &[(char, char)] = &[
     ('\u{AA}', '\u{AA}'),
     ('\u{B2}', '\u{B3}'),
@@ -26,62 +30,6 @@ const CITEPROC_JS_SUPERSCRIPTS: &[(char, char)] = &[
     ('\u{2122}', '\u{2122}'),
     ('\u{3192}', '\u{319F}'),
 ];
-
-const MAX_SUPERSCRIPT_CP: u32 = 0x319F;
-const PAGE_COUNT: usize = (MAX_SUPERSCRIPT_CP as usize >> 8) + 1;
-
-const fn build_superscript_bitset() -> ([u8; PAGE_COUNT], [[u64; 4]; 8]) {
-    let mut slots = [0u8; PAGE_COUNT];
-    let mut pages = [[0u64; 4]; 8];
-    let mut next_slot: u8 = 1;
-
-    let mut i = 0;
-    while i < CITEPROC_JS_SUPERSCRIPTS.len() {
-        let (from, upto) = CITEPROC_JS_SUPERSCRIPTS[i];
-        let mut cp = from as u32;
-        let end = upto as u32;
-        while cp <= end {
-            let page = (cp >> 8) as usize;
-            let low = (cp & 0xFF) as usize;
-            let mut slot = slots[page];
-            if slot == 0 {
-                slot = next_slot;
-                slots[page] = slot;
-                next_slot += 1;
-            }
-            pages[slot as usize][low >> 6] |= 1u64 << (low & 63);
-            cp += 1;
-        }
-        i += 1;
-    }
-    (slots, pages)
-}
-
-const SUPERSCRIPT_TABLES: ([u8; 50], [[u64; 4]; 8]) = build_superscript_bitset();
-const SUPERSCRIPT_PAGE_SLOT: [u8; 50] = SUPERSCRIPT_TABLES.0;
-const SUPERSCRIPT_PAGES: [[u64; 4]; 8] = SUPERSCRIPT_TABLES.1;
-
-/// If citeproc-js writes `c` as a superscript, the text it puts inside the superscript
-/// (`'ʳ'` gives `"r"`, `'™'` gives `"TM"`).
-#[inline]
-pub fn citeproc_js_superscript(c: char) -> Option<&'static str> {
-    let cp = c as u32;
-    if cp < 0xAA || cp > MAX_SUPERSCRIPT_CP {
-        return None;
-    }
-    let page = (cp >> 8) as usize;
-    let slot = SUPERSCRIPT_PAGE_SLOT[page];
-    if slot == 0 {
-        return None;
-    }
-    let low = (cp & 0xFF) as usize;
-    let is_sup = ((SUPERSCRIPT_PAGES[slot as usize][low >> 6] >> (low & 63)) & 1) != 0;
-    if is_sup {
-        Some(lookup_decomposition(c))
-    } else {
-        None
-    }
-}
 
 #[test]
 fn superscripts_match_citeproc_js() {

@@ -185,18 +185,24 @@ having a `group delimiter="..."` from interfering with what was originally a
 unitary `<choose>` block.
 
 
-### Modular output formats and streaming queue (`crates/io`)
+### Modular output formats, SIMD kernels, and streaming queue (`crates/io`)
 
-* Output generation is abstracted behind `OutputFormat` (`Markup` for HTML, Plain text, and RTF; `Pandoc` for structured AST output) in [`crates/io/src/output`](../crates/io/src/output).
-* `Blob` nodes store formatting attributes inline via `SmallVec<[Decor; 2]>` to avoid heap allocations for common styles, while `Markup::ingest` takes a clean-ASCII fast path when no entities or markup splitting are required.
+* Output generation is abstracted behind `OutputFormat` (`Markup` for HTML, Plain text, and RTF) in [`crates/io/src/output`](../crates/io/src/output).
+* `Blob` nodes store formatting attributes inline via `SmallVec<[Decor; 2]>` and leaf/builder fragments use `MarkupBuild = SmallVec<[Blob; 1]>` to eliminate single-element heap allocations; `Blob::has_numeric` (`tree_has_numeric` / `blob_has_numeric`) maintains numeric flags bottom-up in `O(1)` per subtree.
+* Runtime-dispatched SIMD kernels (AVX2/SSE2 on `x86_64`, NEON on `aarch64`, SWAR/scalar fallbacks on `wasm32`) are isolated strictly inside [`crates/io/src/simd.rs`](../crates/io/src/simd.rs) for UTF-16 length measurement, HTML/RTF escaping, French orthography pre-scanning, clean-ASCII ingest checks (`Markup::ingest`), and tag/quote flag scanning.
 * Flip-flop resolution (`flip_flop::resolve`) uses pass-by-value `Copy` environments (`DecorEnv` / `LayoutEnv` with 3-byte MRU `NoDecor` tracking) and borrowed `first_byte_mask` state in `flip_flopper`, avoiding intermediate `String` allocations.
 * `Queue::render` and `render_cites` stream directly into a single `SmartString` output buffer; `Queue::string` also streams non-numeric subtrees directly without cloning queue items whenever numeric blob disambiguation is unnecessary.
 
-### Implemented pipeline & Salsa optimisations (`crates/csl`, `crates/proc`, `crates/unicode`)
+### Implemented pipeline & flat-slot `IrStore` optimisations (`crates/csl`, `crates/proc`, `crates/io`, `crates/unicode`)
 
-Several architectural optimizations build on the 3-pass Salsa pipeline without introducing `unsafe` code:
+Several architectural optimizations build on the 3-pass compiler pipeline with zero runtime Salsa overhead and all SIMD `unsafe` strictly isolated to `crates/io/src/simd.rs`:
 
+* **4-stage concurrent & incremental `IrStore` (`crates/proc/src/store.rs`):** Replaces Salsa with explicit flat-slot storage implementing `citeproc_db` and `IrDatabase` traits without holding any `parking_lot::RwLock` guard across downstream `db.*` or compute calls:
+  1. **Stage 1 (`StyleEpoch`):** Immutable per style/formatter/locale revision with lock-free `OnceLock` metadata (`StyleDirectDeps::has_ibid`, `style_cite_sort_uses_citation_number`, `style_bib_sort_uses_citation_number`) and 16-shard concurrent `rendered_name_variants` tables.
+  2. **Stage 2 (`RefEntry` / `RefEpochMemo`):** Monotonic `ref_nonce` per reference mutation, caching intrinsic per-epoch DFAs/`FirstEdges`/`PersonNames` alongside fingerprint-validated contextual sort/ambiguity/bibliography caches (`BibSortFp`, `AmbiguityFp`, `BibEntryFp`, `BibSasFp`).
+  3. **Stage 3 (`ClusterSlot` & `ConcInterner`):** Dense `Vec<ClusterSlot>` indexed by `ClusterId.0` storing ABA-safe `BuiltClusterCache` entries (pinning `_held_irs`/`_held_intexts` `Arc<IrGen>` handles alongside `Arc::as_ptr` equality checks).
+  4. **Stage 4 (`DocMemo` & 16-shard `CiteShard`):** Lock-free `OnceLock` document reductions paired with 16-shard cross-revision `CiteId` caches validated via thread-local `RECORDER_STACK` dependency frames.
+* **Default threshold-gated parallelism on native targets (`not(target_arch = "wasm32")`):** Because `Processor` is directly `Send + Sync` without `salsa::Snapshot`, `parallel` is enabled by default on native targets (`rayon` is compiled out on `wasm32`) and gated by `count_dirty_clusters` / `count_dirty_bib_entries` (`>= 24` dirty cutoff), participant (`>= 32`), and sort-key (`>= 128`) thresholds so small documents and single-cite warm edits stay sequential.
 * **Precompiled `<choose>` condition masks:** `csl` precompiles `<if>` / `<else-if>` variable and type checks into 256-bit `CompiledCondSet` bitmasks paired with `VarBitSet`, gating expensive contextual checks (such as `NumberVariable::PageFirst`) behind slow-path flags.
-* **Salsa-memoized style metadata & parallel pre-warming:** Queries such as `StyleDirectDeps::has_ibid`, `style_cite_sort_uses_citation_number`, and `style_bib_sort_uses_citation_number` are cached per style in Salsa, and `--features parallel` enables Rayon pre-warming in `Processor::compute_inner`.
-* **Lazy ambiguity gating & indexed DFAs:** On non-ibid styles, `compute_ref_first_edges` computes leading candidate edges in a single dynamic-read-tracked `RefIR` pass (`observed_dyn`) with early group/name termination so unambiguous cites skip full DFA construction; when disambiguation is needed, `to_dfa_capped(MAX_DFA_STATES)` produces flat `DfaStateMeta` / `DfaEdgeIndex` lookup tables with a compressed-sparse-row `CachedNfa` fallback.
+* **Zero-alloc edge extraction, lazy ambiguity gating, & indexed DFAs:** `tree_first_edge` extracts the first edge without materializing the full edge stream (`is_unambiguous` / `refs_accepting_cite` exit early before calling `tree_to_edge_stream`), `tree_to_edge_stream` avoids `Vec::insert` shifts via prefix pushing, and `bib_number` queries are gated on `style_cite_uses_citation_number()`. On non-ibid styles, `compute_ref_first_edges` walks each reference's `RefIR` once with dynamic-read tracking (`observed_dyn`), and `to_dfa_capped(MAX_DFA_STATES)` falls back to compressed-sparse-row `CachedNfa` when capped.
 * **Fast sorting, collation & move-flattened bibliography IR:** Numeric styles hit an O(1) `citation-number` sort fast path; string sorts cache ICU4X collation keys (`CollationSortKey`) and pre-tokenized `NaturalCmp` keys; Unicode casemapping avoids grapheme/ICU overhead on non-Turkic ASCII words; and bibliography entries without `subsequent-author-substitute` flatten via `bib_entry_roots_owned` / `IrTree::flatten_owned` by move instead of deep cloning.

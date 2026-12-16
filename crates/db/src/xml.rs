@@ -16,18 +16,17 @@ use csl::{
 };
 use fnv::FnvHashSet;
 
-pub trait HasFetcher {
+pub trait HasFetcher: Send + Sync {
     fn get_fetcher(&self) -> Arc<dyn LocaleFetcher>;
 }
 
-/// Salsa interface to a CSL style.
-#[salsa::query_group(StyleDatabaseStorage)]
-pub trait StyleDatabase {
-    #[salsa::input]
+/// Interface to a CSL style.
+pub trait StyleDatabase: Send + Sync {
     fn style(&self) -> Arc<Style>;
+    fn set_style(&mut self, style: Arc<Style>);
 
-    #[salsa::input]
     fn formatter(&self) -> Markup;
+    fn set_formatter(&mut self, formatter: Markup);
 
     /// Grabs the Name options from `<style>` + `<citation>` elements
     /// First one is the inherited names-delimiter
@@ -40,12 +39,12 @@ pub trait StyleDatabase {
     fn name_configurations(&self) -> Arc<Vec<(NameVariable, Name)>>;
 }
 
-fn name_info_citation(db: &dyn StyleDatabase) -> (Option<SmartString>, Arc<Name>) {
+pub fn compute_name_info_citation(db: &dyn StyleDatabase) -> (Option<SmartString>, Arc<Name>) {
     let style = db.style();
     style.name_info_citation()
 }
 
-fn name_info_bibliography(db: &dyn StyleDatabase) -> (Option<SmartString>, Arc<Name>) {
+pub fn compute_name_info_bibliography(db: &dyn StyleDatabase) -> (Option<SmartString>, Arc<Name>) {
     let style = db.style();
     style.name_info_bibliography()
 }
@@ -123,7 +122,7 @@ fn name_configurations_middle(style: &Style) -> Vec<(NameVariable, Name)> {
     vec
 }
 
-fn name_configurations(db: &dyn StyleDatabase) -> Arc<Vec<(NameVariable, Name)>> {
+pub fn compute_name_configurations(db: &dyn StyleDatabase) -> Arc<Vec<(NameVariable, Name)>> {
     let style = db.style();
     Arc::new(name_configurations_middle(&style))
 }
@@ -166,38 +165,35 @@ fn test_name_configurations() {
     );
 }
 
-/// Salsa interface to locales, including merging.
-#[salsa::query_group(LocaleDatabaseStorage)]
-pub trait LocaleDatabase: StyleDatabase + HasFetcher {
-    #[salsa::input]
+/// Interface to locales, including merging.
+pub trait LocaleDatabase: StyleDatabase + HasFetcher + Send + Sync {
     fn locale_input_xml(&self, key: Lang) -> Arc<String>;
-    #[salsa::input]
+    fn set_locale_input_xml(&mut self, key: Lang, xml: Arc<String>);
+
     fn locale_input_langs(&self) -> Arc<FnvHashSet<Lang>>;
-    #[salsa::input]
+    fn set_locale_input_langs(&mut self, langs: Arc<FnvHashSet<Lang>>);
+
     fn default_lang_override(&self) -> Option<Lang>;
+    fn set_default_lang_override(&mut self, lang: Option<Lang>);
 
     /// Backed by the LocaleFetcher implementation
-    #[salsa::transparent]
     fn locale_xml(&self, key: Lang) -> Option<Arc<String>>;
 
     /// Derived from a `Style`
-    #[salsa::transparent]
     fn inline_locale(&self, key: Option<Lang>) -> Option<Arc<Locale>>;
 
     /// A locale object, which may be `Default::default()`
     fn parsed_locale(&self, key: LocaleSource) -> Option<Arc<Locale>>;
 
     /// Derives the full lang inheritance chain, and merges them into one
-    #[salsa::transparent]
     fn merged_locale(&self, key: Lang) -> Arc<Locale>;
 
     fn default_locale(&self) -> Arc<Locale>;
 
-    #[salsa::transparent]
     fn default_lang(&self) -> Lang;
 }
 
-fn default_lang(db: &dyn LocaleDatabase) -> Lang {
+pub fn compute_default_lang(db: &dyn LocaleDatabase) -> Lang {
     db.default_lang_override().unwrap_or_else(|| {
         db.style()
             .default_locale
@@ -206,11 +202,11 @@ fn default_lang(db: &dyn LocaleDatabase) -> Lang {
     })
 }
 
-fn default_locale(db: &dyn LocaleDatabase) -> Arc<Locale> {
+pub fn compute_default_locale(db: &dyn LocaleDatabase) -> Arc<Locale> {
     db.merged_locale(db.default_lang())
 }
 
-fn locale_xml(db: &dyn LocaleDatabase, key: Lang) -> Option<Arc<String>> {
+pub fn compute_locale_xml(db: &dyn LocaleDatabase, key: Lang) -> Option<Arc<String>> {
     let stored = db.locale_input_langs();
     if stored.contains(&key) {
         return Some(db.locale_input_xml(key));
@@ -226,7 +222,7 @@ fn locale_xml(db: &dyn LocaleDatabase, key: Lang) -> Option<Arc<String>> {
     }
 }
 
-fn inline_locale(db: &dyn LocaleDatabase, key: Option<Lang>) -> Option<Arc<Locale>> {
+pub fn compute_inline_locale(db: &dyn LocaleDatabase, key: Option<Lang>) -> Option<Arc<Locale>> {
     db.style().locale_overrides.get(&key).cloned().map(Arc::new)
 }
 
@@ -286,7 +282,7 @@ pub fn parse_locale_cached(xml: &str) -> Result<Arc<Locale>, csl::StyleError> {
     Ok(parsed)
 }
 
-fn parsed_locale(db: &dyn LocaleDatabase, key: LocaleSource) -> Option<Arc<Locale>> {
+pub fn compute_parsed_locale(db: &dyn LocaleDatabase, key: LocaleSource) -> Option<Arc<Locale>> {
     match key {
         LocaleSource::File(ref lang) => {
             let string = db.locale_xml(lang.clone());
@@ -302,7 +298,7 @@ fn parsed_locale(db: &dyn LocaleDatabase, key: LocaleSource) -> Option<Arc<Local
     }
 }
 
-fn merged_locale(db: &dyn LocaleDatabase, key: Lang) -> Arc<Locale> {
+pub fn compute_merged_locale(db: &dyn LocaleDatabase, key: Lang) -> Arc<Locale> {
     debug!("requested locale {:?}", key);
     let mut locales = key
         .iter()

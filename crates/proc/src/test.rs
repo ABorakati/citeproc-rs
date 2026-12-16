@@ -42,20 +42,13 @@ pub fn with_test_citation<T>(mut f: impl FnMut(Style) -> T, s: &str) -> T {
     f(sty)
 }
 
-#[allow(clippy::large_enum_variant)]
-#[salsa::database(
-    citeproc_db::StyleDatabaseStorage,
-    citeproc_db::LocaleDatabaseStorage,
-    citeproc_db::CiteDatabaseStorage,
-    crate::db::IrDatabaseStorage
-)]
 pub struct MockProcessor {
-    storage: salsa::Storage<Self>,
+    store: crate::store::IrStore,
     fetcher: Arc<dyn LocaleFetcher>,
     formatter: Markup,
 }
 
-impl salsa::Database for MockProcessor {}
+crate::delegate_ir_database!(MockProcessor, store);
 
 impl ImplementationDetails for MockProcessor {
     fn get_formatter(&self) -> Markup {
@@ -76,12 +69,13 @@ impl MockProcessor {
     pub fn rtf() -> Self {
         let mut new = Self::new();
         new.formatter = Markup::rtf();
+        new.set_formatter(Markup::rtf());
         new
     }
     pub fn new() -> Self {
         let fetcher = Arc::new(PredefinedLocales::bundled_en_us());
         let mut db = MockProcessor {
-            storage: Default::default(),
+            store: crate::store::IrStore::new(),
             fetcher,
             formatter: Markup::html(),
         };
@@ -92,8 +86,7 @@ impl MockProcessor {
 
     pub fn set_style_text(&mut self, style_text: &str) {
         let style = Style::parse_for_test(style_text, None).unwrap();
-        use salsa::Durability;
-        self.set_style_with_durability(Arc::new(style), Durability::MEDIUM);
+        self.set_style(Arc::new(style));
     }
 
     pub fn init_clusters(&mut self, clusters: Vec<(ClusterId, ClusterNumber, Vec<Cite<Markup>>)>) {

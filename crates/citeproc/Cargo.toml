@@ -18,19 +18,17 @@ bench = false
 
 [features]
 
-default = ["bundled-locales"]
+default = ["bundled-locales", "parallel"]
 
 # Embeds the 63 official CSL locales via `citeproc-locales` (pure Rust, wasm32-compatible)
 bundled-locales = ["citeproc-locales"]
 
-# Lets the processor compute batched updates in parallel on multiple threads,
-# using rayon's work-stealing queues
+# Lets the processor compute cold and bulk updates in parallel on non-wasm32 targets
+# using Rayon's work-stealing queues, gated by adaptive dirty/size thresholds so small docs and
+# single-cite warm edits stay on the zero-overhead sequential path.
 parallel = [
   "rayon",
   "citeproc-db/parallel",
-  # enables rayon for checking many DFA matches in parallel.
-  # should only really help for docs with many references,
-  # and otherwise slow things down a little bit.
   "citeproc-proc/parallel",
 ]
 
@@ -48,10 +46,8 @@ citeproc-proc = { path = "../proc" }
 citeproc-db = { path = "../db" }
 citeproc-locales = { path = "../locales", optional = true }
 
-rayon = { version = "1.4.1", optional = true }
 cfg-if = "0.1.10"
 fnv = "1.0.7"
-salsa = "0.16.1"
 log = "0.4.11"
 serde = { version = "1.0.116", features = ["rc", "derive"] }
 serde_json = "1.0.57"
@@ -62,6 +58,9 @@ parking_lot = "0.11.0"
 # custom targets / rustc -Z build-std, cfg(has_std) stops working and you get
 # indexmap in no_std mode? idk. But this works. Petgraph stops complaining.
 indexmap = { version = "1.6.2", features = ["std"]}
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { version = "1.4.1", optional = true }
 
 
 [dev-dependencies]

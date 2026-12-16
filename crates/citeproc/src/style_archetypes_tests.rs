@@ -1803,10 +1803,10 @@ fn scale_parallel_threshold_multi_archetype_incremental_parity() {
 }
 
 #[test]
-fn incremental_survives_salsa_sweep_interval() {
-    // Perform 24 sequential warm edits (> Processor::SWEEP_INTERVAL = 16) across both
-    // author-date+SAS and note+ibid+SAS styles to verify periodic `sweep_all` GC does not
-    // corrupt incremental `batched_updates()` deltas or cached bibliography/cluster state.
+fn incremental_survives_repeated_edit_cycles() {
+    // Perform 24 sequential warm edits across both author-date+SAS and note+ibid+SAS styles to
+    // verify repeated `IrStore` revision cycles do not corrupt incremental `batched_updates()`
+    // deltas or cached bibliography/cluster state.
     for &(name, style_xml, is_note) in &[
         ("sweep-author-date-sas", STYLE_AUTHOR_DATE_SAS, false),
         ("sweep-note-ibid-sas", STYLE_NOTE_IBID_SAS, true),
@@ -2082,4 +2082,340 @@ fn warm_bulk_warm_style_format_and_extend_references_parity() {
         &refs,
         &clusters,
     );
+}
+
+#[test]
+fn concurrent_and_incremental_flat_store_matches_cold_oracle() {
+    let surnames = ["Smith", "Brown", "Jones", "Garcia", "Miller"];
+    let givens = ["Alice", "Benjamin", "Claire", "Daniel", "Elena"];
+
+    for &(arch_name, style_xml, is_note) in &[
+        ("apa", STYLE_AUTHOR_DATE, false),
+        ("vancouver", STYLE_NUMERIC_APPEARANCE, false),
+        ("chicago-ibid", STYLE_NOTE_IBID_SAS, true),
+    ] {
+        let mut refs = corpus_refs();
+        for i in refs.len()..25 {
+            let s = surnames[i % surnames.len()];
+            let g = givens[(i / 2) % givens.len()];
+            let yr = 2020 + (i as u32 % 4);
+            let mut authors = vec![person(s, g)];
+            if i % 3 == 0 {
+                authors.push(person(
+                    surnames[(i + 1) % surnames.len()],
+                    givens[(i + 2) % givens.len()],
+                ));
+            }
+            refs.push(make_ref(
+                &format!("flat-ref-{i:02}"),
+                authors,
+                yr,
+                &format!("Flat Store Corpus Paper {i}"),
+                &format!("Flat {i}"),
+                "Journal of Incremental Parity",
+            ));
+        }
+
+        let mut clusters: Vec<DocClusterSpec> = Vec::with_capacity(30);
+        for c in 0..30usize {
+            let note_num = if is_note { Some((c + 1) as u32) } else { None };
+            let cites = match c % 5 {
+                0 => vec![
+                    Cite::basic(&refs[c % refs.len()].id),
+                    Cite::basic(&refs[(c + 1) % refs.len()].id),
+                ],
+                1 => {
+                    // Immediate repeat on previous primary ref to exercise ibid / back-ref
+                    let prev_idx = (c - 1) % refs.len();
+                    vec![cite_with_page(&refs[prev_idx].id, &format!("{}", 20 + c))]
+                }
+                2 => {
+                    let prev_idx = (c - 2) % refs.len();
+                    vec![Cite::basic(&refs[prev_idx].id)]
+                }
+                _ => vec![Cite::basic(&refs[c % refs.len()].id)],
+            };
+            clusters.push(DocClusterSpec {
+                id: format!("flat-c-{c:02}"),
+                cites,
+                note_num,
+            });
+        }
+
+        let mut cold_shared_proc = Processor::new(InitOptions {
+            style: style_xml,
+            format: SupportedFormat::Html,
+            ..Default::default()
+        })
+        .unwrap();
+        cold_shared_proc.reset_references(refs.clone());
+        for spec in &clusters {
+            let cid = cold_shared_proc.cluster_id(&spec.id);
+            cold_shared_proc.insert_cluster(Cluster::new(cid, spec.cites.clone(), None));
+        }
+        sync_order(&mut cold_shared_proc, &clusters);
+
+        // Concurrent cold reads from 4 OS threads on a shared Arc<Processor>
+        let shared = Arc::new(cold_shared_proc);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = Arc::clone(&shared);
+                let specs = clusters.clone();
+                std::thread::spawn(move || {
+                    let all_map = p.all_clusters();
+                    assert_eq!(all_map.len(), specs.len());
+                    let mut by_str: Vec<(String, String)> = p
+                        .all_clusters_str()
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    by_str.sort_by(|a, b| a.0.cmp(&b.0));
+
+                    let mut per_id = Vec::with_capacity(specs.len());
+                    for spec in &specs {
+                        let cid = p.cluster_id(&spec.id);
+                        let got = p.get_cluster(cid).unwrap().to_string();
+                        assert_eq!(all_map.get(&cid).map(|s| s.as_str()), Some(got.as_str()));
+                        per_id.push((spec.id.clone(), got));
+                    }
+
+                    let bib: Vec<(String, String)> = p
+                        .get_bibliography()
+                        .into_iter()
+                        .map(|e| (e.id.to_string(), e.value.to_string()))
+                        .collect();
+
+                    (by_str, per_id, bib)
+                })
+            })
+            .collect();
+
+        let thread_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let cold_oracle = build_cold(style_xml, SupportedFormat::Html, &refs, &clusters);
+        let mut expected_str: Vec<(String, String)> = cold_oracle
+            .all_clusters_str()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        expected_str.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected_bib: Vec<(String, String)> = cold_oracle
+            .get_bibliography()
+            .into_iter()
+            .map(|e| (e.id.to_string(), e.value.to_string()))
+            .collect();
+
+        for (tid, (by_str, per_id, bib)) in thread_results.iter().enumerate() {
+            assert_eq!(
+                by_str, &expected_str,
+                "{arch_name}: concurrent thread {tid} all_clusters_str mismatch"
+            );
+            assert_eq!(
+                bib, &expected_bib,
+                "{arch_name}: concurrent thread {tid} bibliography mismatch"
+            );
+            for (cid_str, val) in per_id {
+                assert_eq!(
+                    val.as_str(),
+                    cold_oracle.get_cluster_str(cid_str).unwrap().as_str(),
+                    "{arch_name}: concurrent thread {tid} get_cluster({cid_str}) mismatch"
+                );
+            }
+        }
+
+        let mut inc = Arc::try_unwrap(shared)
+            .ok()
+            .expect("all concurrent Arc<Processor> handles dropped");
+        let mut client = ClientRenderState::default();
+        client.apply(inc.batched_updates());
+        assert_matches_cold(
+            &format!("{arch_name}-post-concurrent"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Step 1: Warm single-citation locator/cluster edit
+        clusters[14].cites = vec![cite_with_page(&refs[14].id, "215-218")];
+        let cid14 = inc.cluster_id(&clusters[14].id);
+        inc.insert_cluster(Cluster::new(cid14, clusters[14].cites.clone(), None));
+        client.apply(inc.batched_updates());
+        assert_eq!(inc.all_clusters().len(), clusters.len());
+        assert_matches_cold(
+            &format!("{arch_name}-step1-warm-locator"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Step 2: Non-author reference metadata edit (title + short title + journal)
+        refs[12]
+            .ordinary
+            .insert(Variable::Title, "Revised Non-Author Metadata Title".into());
+        refs[12]
+            .ordinary
+            .insert(Variable::TitleShort, "Revised Meta".into());
+        refs[12]
+            .ordinary
+            .insert(Variable::ContainerTitle, "Updated Metadata Journal".into());
+        inc.insert_reference(refs[12].clone());
+        client.apply(inc.batched_updates());
+        assert_eq!(inc.all_clusters().len(), clusters.len());
+        assert_matches_cold(
+            &format!("{arch_name}-step2-nonauthor-ref"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Step 3: Disambiguating author/year reference edit
+        refs[10]
+            .name
+            .insert(NameVariable::Author, vec![person("Smith", "Zoe")]);
+        refs[10]
+            .date
+            .insert(DateVariable::Issued, DateOrRange::from_str("2020-05-15").unwrap());
+        inc.insert_reference(refs[10].clone());
+        client.apply(inc.batched_updates());
+        assert_eq!(inc.all_clusters().len(), clusters.len());
+        assert_matches_cold(
+            &format!("{arch_name}-step3-disamb-author-year"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Step 4: Position-0 cluster insertion triggering full note/citation-number renumbering
+        let pos0 = DocClusterSpec {
+            id: "flat-c-pos0".into(),
+            cites: vec![Cite::basic(&refs[21].id)],
+            note_num: if is_note { Some(1) } else { None },
+        };
+        let pos0_cid = inc.cluster_id(&pos0.id);
+        inc.insert_cluster(Cluster::new(pos0_cid, pos0.cites.clone(), None));
+        clusters.insert(0, pos0);
+        if is_note {
+            for (idx, spec) in clusters.iter_mut().enumerate() {
+                spec.note_num = Some((idx + 1) as u32);
+            }
+        }
+        sync_order(&mut inc, &clusters);
+        client.apply(inc.batched_updates());
+        assert_eq!(inc.all_clusters().len(), clusters.len());
+        assert_matches_cold(
+            &format!("{arch_name}-step4-pos0-insert"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Step 5: Cluster deletion & cluster reordering
+        let removed = clusters.remove(6);
+        let removed_cid = inc.cluster_id(&removed.id);
+        inc.remove_cluster(removed_cid);
+        client.remove_cluster(removed_cid);
+        clusters.swap(3, 18);
+        if is_note {
+            for (idx, spec) in clusters.iter_mut().enumerate() {
+                spec.note_num = Some((idx + 1) as u32);
+            }
+        }
+        sync_order(&mut inc, &clusters);
+        client.apply(inc.batched_updates());
+        assert_eq!(inc.all_clusters().len(), clusters.len());
+        assert_matches_cold(
+            &format!("{arch_name}-step5-delete-and-reorder"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+
+        // Step 6: Non-mutating preview_citation_cluster and preview_reference calls
+        let preview_replace_cid = inc.cluster_id(&clusters[2].id);
+        let preview_rendered = inc
+            .preview_citation_cluster(
+                PreviewCluster::new(vec![cite_with_page(&refs[0].id, "99")], None),
+                PreviewPosition::ReplaceCluster(preview_replace_cid),
+                Some(SupportedFormat::Html),
+            )
+            .unwrap();
+        assert!(!preview_rendered.is_empty());
+
+        let mut mark_positions = Vec::with_capacity(clusters.len() + 1);
+        for (idx, spec) in clusters.iter().enumerate() {
+            if idx == 1 {
+                mark_positions.push(ClusterPosition {
+                    id: None,
+                    note: if is_note { Some(2) } else { None },
+                });
+            }
+            let cid = inc.cluster_id(&spec.id);
+            let shifted_note = if is_note {
+                Some((if idx >= 1 { idx + 2 } else { idx + 1 }) as u32)
+            } else {
+                None
+            };
+            mark_positions.push(ClusterPosition {
+                id: Some(cid),
+                note: shifted_note,
+            });
+        }
+        let mark_zero_rendered = inc
+            .preview_citation_cluster(
+                PreviewCluster::new(
+                    vec![cite_with_page(&refs[3].id, "77"), Cite::basic(&refs[18].id)],
+                    None,
+                ),
+                PreviewPosition::MarkWithZero(&mark_positions),
+                Some(SupportedFormat::Html),
+            )
+            .unwrap();
+        assert!(!mark_zero_rendered.is_empty());
+
+        let standalone_preview = make_ref(
+            "temp-preview-ref",
+            vec![person("Preview", "Author")],
+            2025,
+            "Ephemeral Preview Entry",
+            "Ephemeral",
+            "Journal Preview",
+        );
+        let preview_bib_html = inc.preview_reference(standalone_preview, Some(SupportedFormat::Html));
+        assert!(preview_bib_html.contains("Ephemeral Preview Entry"));
+
+        let post_preview_delta = inc.batched_updates();
+        assert!(
+            post_preview_delta.clusters.is_empty(),
+            "{arch_name}: previews leaked cluster changes into batched_updates: {:?}",
+            post_preview_delta.clusters
+        );
+        client.apply(post_preview_delta);
+        assert_eq!(inc.all_clusters().len(), clusters.len());
+        assert_matches_cold(
+            &format!("{arch_name}-step6-post-preview"),
+            style_xml,
+            SupportedFormat::Html,
+            &inc,
+            &client,
+            &refs,
+            &clusters,
+        );
+    }
 }
