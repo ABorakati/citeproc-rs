@@ -31,7 +31,15 @@ decoration (`TagReg.set`, :21468-21496); a `normal` override on a name dropped i
 (:5549); name-part formatting leaking into names built inside `cs:substitute` (:14952-14958);
 formatting on a shorthand `<names/>` in `cs:substitute` ignored (`reinit`, :11871-11912); double
 entity decoding (`_decodeHtmlEntities`, :2117-2121); no `id` (Indonesian) entry in `LANG_BASES`
-(:1155).
+(:1155); `makeRegExp` for `skip-words-regexp` leaving `.` unescaped in `v.`/`vs.`, treating words
+like Turkish `ve` as English stop-words in `title` case (:3926); `sentence` case blindly
+lowercasing mixed-case words and acronyms like `RNA` and `O'Reilly's` on non-first words (:22081);
+`CSL.getAmbiguousCite` hardcoding `"near-note": true`, masking collisions in `first` and far-note
+positions (:7938); `author-only` leaving `suppress_decorations = true` across the queue,
+stripping inline markup on literal names and skipping `by-cite` given-name expansion (:8222);
+`checkNestedBrace.depth` leaking from unbalanced cite affixes into subsequent citations and
+`makeBibliography()`, flipping `(...)` to `[...]` and injecting commas in `see (cf. ,1`
+(:275-298, :8063, :8303, :8641).
 
 ## Differences in RTF only
 
