@@ -15,7 +15,7 @@ use citeproc_io::output::markup::FormatOptions;
 use citeproc_proc::{BibNumber, IrStore};
 use indexmap::set::IndexSet;
 
-#[cfg(feature = "rayon")]
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, RwLock};
@@ -62,9 +62,9 @@ pub struct Processor {
     /// Set on cold/bulk invalidations (style change, reset_references, bulk extend, locales) so
     /// Rayon pre-warming accelerates full rebuilds without adding thread-pool overhead to warm
     /// single-citation interactive edits.
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     parallel_prewarm_clusters: Arc<AtomicBool>,
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     parallel_prewarm_bib: Arc<AtomicBool>,
 }
 
@@ -141,9 +141,9 @@ impl Processor {
             // This uses DefaultBackend, which is
             interner: Arc::new(RwLock::new(interner)),
             preview_cluster_id,
-            #[cfg(feature = "rayon")]
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             parallel_prewarm_clusters: Arc::new(AtomicBool::new(true)),
-            #[cfg(feature = "rayon")]
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             parallel_prewarm_bib: Arc::new(AtomicBool::new(true)),
         };
         citeproc_db::safe_default(&mut db);
@@ -230,7 +230,7 @@ impl Processor {
 
     #[inline]
     fn mark_bulk_dirty(&self) {
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         {
             self.parallel_prewarm_clusters.store(true, Ordering::Release);
             self.parallel_prewarm_bib.store(true, Ordering::Release);
@@ -271,11 +271,11 @@ impl Processor {
             diff
         }
 
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         let cold_or_bulk = self.last_clusters.lock().unwrap().is_empty()
             || self.parallel_prewarm_clusters.swap(false, Ordering::AcqRel);
 
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         let clusters = if cold_or_bulk {
             use rayon::prelude::*;
             // On cold/bulk builds, pre-warm unique person-name variants, bibliography sort keys,
@@ -331,10 +331,10 @@ impl Processor {
         } else {
             self.clusters_cites_sorted()
         };
-        #[cfg(not(feature = "rayon"))]
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
         let clusters = self.clusters_cites_sorted();
 
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         let result = if cold_or_bulk {
             use rayon::prelude::*;
 
@@ -438,7 +438,7 @@ impl Processor {
                 })
                 .collect()
         };
-        #[cfg(not(feature = "rayon"))]
+        #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
         let result = {
             let mut into_hashmap = self.last_clusters.lock().unwrap();
             clusters
@@ -792,7 +792,7 @@ impl Processor {
         self.get_bibliography_trailing().get(id).copied().unwrap_or(0)
     }
 
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
     fn prewarm_bibliography(&self) {
         use rayon::prelude::*;
         let cold_or_bulk = self.last_bibliography.lock().unwrap().bib_entries.is_empty()
@@ -838,7 +838,7 @@ impl Processor {
         if self.get_style().bibliography.is_none() {
             return None;
         }
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         self.prewarm_bibliography();
         let mut last_bibliography = self.last_bibliography.lock().unwrap();
         let new = self.get_bibliography_map();
@@ -905,7 +905,7 @@ impl Processor {
     }
 
     pub fn get_bibliography(&self) -> Vec<BibEntry> {
-        #[cfg(feature = "rayon")]
+        #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
         self.prewarm_bibliography();
         let bib_map = self.get_bibliography_map();
         self.sorted_refs()

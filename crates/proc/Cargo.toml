@@ -5,7 +5,7 @@ authors = ["Cormac Relf <web@cormacrelf.net>"]
 edition = "2018"
 
 [features]
-default = []
+default = ["parallel"]
 parallel = ["rayon"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -33,8 +33,10 @@ nom = { version = "7.1.3", default-features = false, features = ["std"] }
 unic-segment = "0.9.0"
 unic-ucd-category = "0.9.0"
 indextree = "4.3.1"
-rayon = { version = "1.4.1", optional = true }
 string-interner = "0.12.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { version = "1.4.1", optional = true }
 
 [dev-dependencies]
 lazy_static = "1.4.0"

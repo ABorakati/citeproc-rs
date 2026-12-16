@@ -429,7 +429,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
                         .collect()
                 })
             };
-            #[cfg(feature = "rayon")]
+            #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
             if keyed.len() >= 128 {
                 use rayon::prelude::*;
                 keyed.par_sort_by(|(_, ka), (_, kb)| {
@@ -440,7 +440,7 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
                     compare_opt_demoting(ka.as_deref(), kb.as_deref())
                 });
             }
-            #[cfg(not(feature = "rayon"))]
+            #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
             keyed.sort_by(|(_, ka), (_, kb)| compare_opt_demoting(ka.as_deref(), kb.as_deref()));
             keyed.into_iter().map(|(a, _)| a).collect()
         }
