@@ -3107,10 +3107,50 @@ mod phase3_names_tests {
             "got: {}",
             db.built_cluster(ClusterId::new(2))
         );
-        // Cluster 3: citeproc-js 1.4.63 renders a term after a `<names>` that is empty too in
-        // lower case (`term_predecessor` is set after every `<names>`, citeproc_commonjs.js:12130-12133).
+        // Cluster 3: `<text macro="author"/>` compiles as a `CSL.Node.group` (`:2983, :3038`),
+        // which saves `old_term_predecessor` (`:10538`) and restores it when the macro renders
+        // empty (`:10804`), so `In:` capitalizes in citeproc-js as well.
         assert_eq!(
             db.built_cluster(ClusterId::new(3)).as_str(),
+            ", In: Smith v Jones"
+        );
+
+        // Direct `<names>` under `<layout>` (without an enclosing `<text macro>` or `<group>`)
+        // does not wrap in a group, so `names_seen` persists across an empty `<names>` too
+        // (`term_predecessor_name`, citeproc_commonjs.js:12181-12183) and `in:` stays lowercase.
+        let mut db_direct = MockProcessor::new();
+        db_direct.insert_references(vec![r1.clone(), r3.clone()]);
+        db_direct.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+              <citation>
+                <layout delimiter="; ">
+                  <names variable="author">
+                    <name font-variant="small-caps" initialize-with=". "/>
+                  </names>
+                  <group prefix=", ">
+                    <text term="in" suffix=": "/>
+                    <text variable="title"/>
+                  </group>
+                </layout>
+              </citation>
+            </style>"#,
+        );
+        db_direct.init_clusters(vec![
+            (
+                ClusterId::new(1),
+                ClusterNumber::Note(IntraNote::Single(1)),
+                vec![Cite::basic("r1")],
+            ),
+            (
+                ClusterId::new(2),
+                ClusterNumber::Note(IntraNote::Single(2)),
+                vec![Cite::basic("r3")],
+            ),
+        ]);
+        db_direct.set_clusters_ordered(Arc::new(vec![ClusterId::new(1), ClusterId::new(2)]));
+        assert_eq!(
+            db_direct.built_cluster(ClusterId::new(2)).as_str(),
             ", in: Smith v Jones"
         );
 
