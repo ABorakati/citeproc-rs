@@ -42,28 +42,26 @@ job counts and `citeproc-js` line references in
 
 ## Performance
 
-### Engine benchmarks (vs. `citeproc-js 2.5.0` and prior baseline)
+### Engine benchmarks (vs. `citeproc-js 2.5.0`)
 
-Measured against npm `citeproc-js 2.5.0` and the pre-refactor `citeproc-rs` baseline (`6907207`) across author-date, humanities note, alpha-label, and numeric styles (HTML and RTF outputs) with **100% output parity** and zero new `unsafe` code:
+Measured single-threaded against npm `citeproc-js 2.5.0` across author-date, humanities note, alpha-label, and numeric styles (HTML and RTF outputs):
 
 - **In-process formatting & incremental editing (`N = 150` items/citations, 7 styles):**
-  - **Cold parse + batch formatting:** **`9.12x` faster GeoMean** than `citeproc-js 2.5.0` (`7,060.0 ms` -> `709.5 ms` aggregate) and **`1.36x` faster GeoMean** (`1.22x`–`1.51x`) than the prior `citeproc-rs` baseline (`1.36x` GeoMean, up to `1.48x`, with preparsed styles).
-  - **Warm incremental reference edit + bibliography refresh:** **`49.73x` faster GeoMean** than `citeproc-js 2.5.0` (`1,825.4 ms` -> `78.5 ms` aggregate) and **`1.29x` faster GeoMean** (up to `1.40x`–`1.50x` on `apa`, `chicago-author-date`, and `mhra`) than the prior `citeproc-rs` baseline.
+  - **Cold open + batch formatting:** **`9.1x` faster GeoMean** (`709.5 ms` vs `7,060.0 ms` aggregate across all 7 styles).
+  - **Warm incremental reference edit + bibliography refresh:** **`49.7x` faster GeoMean** (`78.5 ms` vs `1,825.4 ms` aggregate across all 7 styles).
 
-| Style (`N = 150`) | Cold JS | Cold Base | Cold Now | vs JS / vs Base | Warm Base -> Now (`speedup`) |
-| --- | ---: | ---: | ---: | --- | ---: |
-| `apa` (`en-US`, HTML) | 1,094.2 ms | 192.1 ms | 142.6 ms | 7.67x / **1.35x** | 41.3 -> 29.5 ms (**1.40x**) |
-| `chicago-author-date` (`en-US`, HTML) | 1,209.8 ms | 242.8 ms | 177.4 ms | 6.82x / **1.37x** | 27.5 -> 18.6 ms (**1.48x**) |
-| `mhra` (`en-GB`, HTML note) | 3,512.8 ms | 310.4 ms | 254.3 ms | 13.81x / **1.22x** | 34.2 -> 22.8 ms (**1.50x**) |
-| `french-alpha-label` (`fr-FR`, HTML) | 310.0 ms | 42.6 ms | 33.5 ms | 9.26x / **1.27x** | 5.0 -> 4.1 ms (**1.22x**) |
-| `vancouver` (`en-US`, HTML) | 352.1 ms | 55.0 ms | 40.6 ms | 8.66x / **1.35x** | 1.5 -> 1.3 ms (**1.22x**) |
-| `ieee` (`en-US`, HTML) | 311.8 ms | 48.2 ms | 33.0 ms | 9.46x / **1.46x** | 1.3 -> 1.1 ms (**1.14x**) |
-| `transplantation` (`en-US`, RTF) | 269.4 ms | 42.3 ms | 28.1 ms | 9.59x / **1.51x** | 1.3 -> 1.1 ms (**1.11x**) |
-| **Sum / GeoMean (All 7)** | **7,060.0 ms** | **933.5 ms** | **709.5 ms** | **9.12x / 1.36x** | **112.0 -> 78.5 ms (49.73x JS / 1.29x Base)** |
+| Style (`N = 150`) | `citeproc-rs` (Cold) | `citeproc-js` (Cold) | Cold speedup | `citeproc-rs` (Warm refresh) |
+| --- | ---: | ---: | ---: | ---: |
+| `apa` (`en-US`, HTML) | 142.6 ms | 1,094.2 ms | **7.7x** | 29.5 ms |
+| `chicago-author-date` (`en-US`, HTML) | 177.4 ms | 1,209.8 ms | **6.8x** | 18.6 ms |
+| `mhra` (`en-GB`, HTML note) | 254.3 ms | 3,512.8 ms | **13.8x** | 22.8 ms |
+| `french-alpha-label` (`fr-FR`, HTML) | 33.5 ms | 310.0 ms | **9.3x** | 4.1 ms |
+| `vancouver` (`en-US`, HTML) | 40.6 ms | 352.1 ms | **8.7x** | 1.3 ms |
+| `ieee` (`en-US`, HTML) | 33.0 ms | 311.8 ms | **9.5x** | 1.1 ms |
+| `transplantation` (`en-US`, RTF) | 28.1 ms | 269.4 ms | **9.6x** | 1.1 ms |
+| **Sum / GeoMean (All 7)** | **709.5 ms** | **7,060.0 ms** | **9.1x** | **78.5 ms vs 1,825.4 ms (49.7x)** |
 
-- **End-to-end 72-workload CLI suite (`11` styles × `N ∈ {30, 100, 250}` × `{citation, bibliography}`):**
-  - **`7.44x` faster overall GeoMean** than `citeproc-js 2.5.0` (**`9.52x`** `author-date`, **`9.15x`** `alpha-label`, **`5.50x`** `numeric` — up to `14.15x` on `ieee/N250/bibliography`, and **`23.78x`** `humanities-note` — up to **`45.30x`** on `mhra/N250/citation`, `10,677.8 ms` -> `235.7 ms`).
-  - **`1.34x` faster overall GeoMean** than the prior `citeproc-rs` baseline (`1.27x` at `N=30`, `1.33x` at `N=100`, **`1.42x` at `N=250`**, peaking at **`1.54x`–`1.70x`** on numeric workloads).
+- **End-to-end CLI suite (72 workloads across 11 styles, `N ∈ {30, 100, 250}`):** **`7.4x` faster overall GeoMean** than `citeproc-js 2.5.0` (`9.5x` author-date, `9.2x` alpha-label, `5.5x` numeric — up to `14.2x` on `ieee` bibliography at `N=250`, and `23.8x` humanities note — up to **`45.3x`** on `mhra` citations at `N=250`, `235.7 ms` vs `10,677.8 ms`).
 
 ### End-to-end in Microsoft Word (via Zinc)
 
