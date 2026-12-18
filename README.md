@@ -63,6 +63,11 @@ Measured with default features against npm `citeproc-js 2.5.0` across author-dat
 
 - **End-to-end CLI suite (72 workloads across 11 styles, `N ∈ {30, 100, 250}`):** **`8.8x` faster overall GeoMean** than `citeproc-js 2.5.0` (`10.3x` author-date, `9.9x` alpha-label, `6.9x` numeric — up to `16.1x` on `vancouver` bibliography at `N=30` and `15.8x` on `ieee` bibliography at `N=250`, and `27.8x` humanities note — up to **`49.1x`** on `mhra` citations at `N=250`, `221.4 ms` vs `10,869.1 ms`).
 
+To reproduce on your machine, `cargo bench -p citeproc --bench some` runs the cold open and three warm edits
+(change a reference, change a cite, insert and remove a cluster in the middle) on `apa`, `ieee` and `aglc`
+with `N = 150`; set `CITEPROC_BENCH_N` to change `N`. Single runs vary by up to about 30%, so compare two or
+more runs of each build.
+
 ### End-to-end in Microsoft Word (via Zinc)
 
 Measured in [Zinc](https://github.com/ABorakati/zinc)'s Word add-in on a 200-citation document with
