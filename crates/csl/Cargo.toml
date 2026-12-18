@@ -33,3 +33,7 @@ optional = true
 [dev-dependencies]
 insta = "1.1.0"
 indoc = "1.0.3"
+
+[lints.rust]
+# `cfg(kani)` gates the Kani bounded-model-checking harnesses (`cargo kani`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

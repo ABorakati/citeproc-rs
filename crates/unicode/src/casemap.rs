@@ -125,7 +125,6 @@ pub const DEFAULT_STOP_WORDS: &[&str] = &[
     "the",
     "through",
     "throughout",
-    "thru",
     "thruout",
     "till",
     "to",
@@ -244,12 +243,23 @@ impl StopWords {
     /// Returns `true` if `lower_word` (already lowercased) is a stop-word.
     pub fn contains(&self, lower_word: &str) -> bool {
         match &self.inner {
-            StopWordsInner::Default => DEFAULT_STOP_WORDS.binary_search(&lower_word).is_ok(),
+            StopWordsInner::Default => {
+                DEFAULT_STOP_WORDS.binary_search(&lower_word).is_ok() || matches_unescaped_dot(lower_word)
+            }
             StopWordsInner::Custom(list) => {
                 list.binary_search_by(|w| w.as_str().cmp(lower_word)).is_ok()
             }
         }
     }
+}
+
+/// citeproc-js builds its stop-word matcher with `new RegExp(list.join("|"))` without escaping,
+/// so the `.` in its `v.` and `vs.` entries matches any character: any two-letter word starting
+/// with `v` and any three-letter word starting with `vs` is a stop word. Reproduced for parity.
+fn matches_unescaped_dot(lower_word: &str) -> bool {
+    let n = lower_word.chars().count();
+    let no_newline = !lower_word.contains(['\n', '\r', '\u{2028}', '\u{2029}']);
+    no_newline && ((n == 2 && lower_word.starts_with('v')) || (n == 3 && lower_word.starts_with("vs")))
 }
 
 /// Options controlling CSL text-case transformations.
@@ -465,30 +475,6 @@ pub fn transform_chunks(
         _ => {}
     }
 
-    let entire_is_uppercase = if mode == TextCaseMode::Sentence {
-        let mut saw_upper = false;
-        let mut saw_lower = false;
-        for chunk in chunks {
-            if let CaseChunk::Text(s) = chunk {
-                for ch in s.chars() {
-                    if ch.is_lowercase() {
-                        saw_lower = true;
-                        break;
-                    }
-                    if ch.is_uppercase() {
-                        saw_upper = true;
-                    }
-                }
-                if saw_lower {
-                    break;
-                }
-            }
-        }
-        saw_upper && !saw_lower
-    } else {
-        false
-    };
-
     // Tokenize each Text chunk via citeproc-js's tagDoppel rules.
     let mut tokenized: Vec<ChunkTokens> = chunks
         .iter()
@@ -502,16 +488,11 @@ pub fn transform_chunks(
         mode,
         lang: &lang,
         stop_words: options.stop_words.as_ref(),
-        entire_is_uppercase,
         is_first: true,
         after_punct: false,
         quote_state: Vec::new(),
         last_word_pos: None,
     };
-
-    // Track the delimiter tag immediately preceding the current segment across
-    // chunks so hyphenated compounds work even across chunk boundaries.
-    let mut prev_tag: Option<String> = None;
 
     for chunk_idx in 0..tokenized.len() {
         let is_protected = matches!(tokenized[chunk_idx], ChunkTokens::Protected(_));
@@ -524,7 +505,6 @@ pub fn transform_chunks(
                 state.is_first = false;
                 state.after_punct = false;
                 state.last_word_pos = None;
-                prev_tag = None;
             }
             continue;
         }
@@ -557,8 +537,6 @@ pub fn transform_chunks(
                     seg_idx,
                     next_chunk_leading_tag.as_deref(),
                 );
-                let preceded_by_hyphen = tag == "-";
-
                 let seg_text = match &tokenized[chunk_idx] {
                     ChunkTokens::Text(d) => d.strings[seg_idx].clone(),
                     ChunkTokens::Protected(_) => unreachable!(),
@@ -569,7 +547,7 @@ pub fn transform_chunks(
                     &seg_text,
                     chunk_idx,
                     seg_idx,
-                    preceded_by_hyphen,
+                    false,
                     following_tag.as_deref(),
                 );
 
@@ -591,7 +569,6 @@ pub fn transform_chunks(
                 }
 
                 if !tag.is_empty() {
-                    prev_tag = Some(tag);
                 }
             } else {
                 // seg_idx == 0: leading string before the first tag in this chunk.
@@ -600,8 +577,6 @@ pub fn transform_chunks(
                     0,
                     next_chunk_leading_tag.as_deref(),
                 );
-                let preceded_by_hyphen = prev_tag.as_deref() == Some("-");
-
                 let seg_text = match &tokenized[chunk_idx] {
                     ChunkTokens::Text(d) => d.strings[0].clone(),
                     ChunkTokens::Protected(_) => unreachable!(),
@@ -613,7 +588,7 @@ pub fn transform_chunks(
                         &seg_text,
                         chunk_idx,
                         0,
-                        preceded_by_hyphen,
+                        chunk_idx == 0,
                         following_tag.as_deref(),
                     );
                     if let ChunkTokens::Text(d) = &mut tokenized[chunk_idx] {
@@ -621,7 +596,6 @@ pub fn transform_chunks(
                     }
                     state.is_first = false;
                     state.after_punct = false;
-                    prev_tag = None;
                 }
             }
         }
@@ -632,28 +606,20 @@ pub fn transform_chunks(
         restore_first_char(&mut tokenized, entry.pos);
     }
 
-    // In Title mode, always capitalize the last word if it is a stop-word of
-    // more than 1 grapheme cluster and contains no existing uppercase letters.
+    // citeproc-js: the last word recorded is capitalised if `lastWord.length > 1` and its
+    // lowercase form is a stop word. Unlike the main loop there is no "already has capitals"
+    // check, so `oF` becomes `OF`.
     if mode == TextCaseMode::Title {
         if let Some(last_pos) = state.last_word_pos {
             if let ChunkTokens::Text(d) = &mut tokenized[last_pos.chunk_idx] {
                 let mut words = split_words(&d.strings[last_pos.seg_idx]);
                 if let Some(last_word) = words.strings.get_mut(last_pos.word_idx) {
-                    if last_word.is_ascii() && !is_turkic(&lang) {
-                        if grapheme_count(last_word) > 1
-                            && !last_word.as_bytes().iter().any(u8::is_ascii_uppercase)
-                            && options.stop_words.contains(last_word)
-                        {
-                            capitalise_word_in_place(last_word, &lang);
-                        }
-                    } else {
-                        let lower = CASE_MAPPER.lowercase_to_string(last_word, &lang);
-                        if grapheme_count(last_word) > 1
-                            && last_word.as_str() == lower.as_ref()
-                            && options.stop_words.contains(lower.as_ref())
-                        {
-                            *last_word = capitalise_word(last_word, &lang);
-                        }
+                    if utf16_len(last_word) > 1
+                        && options
+                            .stop_words
+                            .contains(lowercase_word(last_word, &lang).as_ref())
+                    {
+                        capitalise_word_in_place(last_word, &lang);
                     }
                 }
                 d.strings[last_pos.seg_idx] = words.join();
@@ -740,7 +706,6 @@ struct EngineState<'a> {
     mode: TextCaseMode,
     lang: &'a LanguageIdentifier,
     stop_words: &'a StopWords,
-    entire_is_uppercase: bool,
     is_first: bool,
     after_punct: bool,
     quote_state: Vec<QuoteFrame>,
@@ -915,14 +880,6 @@ fn is_word_space(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{200B}'
 }
 
-#[inline]
-fn grapheme_count(word: &str) -> usize {
-    if word.is_ascii() && !word.as_bytes().contains(&b'\r') {
-        return word.len();
-    }
-    word.graphemes(true).count()
-}
-
 /// Returns `true` if the word is a single Greek letter (`U+0370..=U+03FF`),
 /// which `citeproc-js` leaves untouched in science titles (e.g. `β-Carotine`).
 fn is_lone_greek_letter(word: &str) -> bool {
@@ -938,24 +895,6 @@ fn is_lone_greek_letter(word: &str) -> bool {
     }
     let mut chars = first.chars();
     matches!(chars.next(), Some('\u{0370}'..='\u{03FF}')) && chars.next().is_none()
-}
-
-/// Returns `true` if `word` contains any uppercase letter after its first
-/// Unicode scalar (e.g. `iPhone`, `LaTeX`, `DNA`, `pH`), so it should be
-/// preserved in sentence case when the overall string is not all-caps.
-fn has_internal_uppercase(word: &str, lang: &LanguageIdentifier) -> bool {
-    if word.is_ascii() && !is_turkic(lang) {
-        return word.len() > 1 && word.as_bytes()[1..].iter().any(u8::is_ascii_uppercase);
-    }
-    let mut chars = word.chars();
-    let Some(_) = chars.next() else {
-        return false;
-    };
-    let rest = chars.as_str();
-    if rest.is_empty() {
-        return false;
-    }
-    rest != CASE_MAPPER.lowercase_to_string(rest, lang).as_ref()
 }
 
 /// Exact port of `citeproc-js` `_capitalise(word)`:
@@ -1004,12 +943,35 @@ fn capitalise_word_in_place(word: &mut String, lang: &LanguageIdentifier) {
     *word = capitalise_word(word, lang);
 }
 
+/// JS string `.length`: UTF-16 code units.
+#[inline]
+fn utf16_len(word: &str) -> usize {
+    if word.is_ascii() {
+        word.len()
+    } else {
+        word.encode_utf16().count()
+    }
+}
+
+#[inline]
+fn lowercase_word<'a>(word: &'a str, lang: &LanguageIdentifier) -> Cow<'a, str> {
+    if word.is_ascii() && !is_turkic(lang) {
+        if word.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(word.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(word)
+        }
+    } else {
+        CASE_MAPPER.lowercase_to_string(word, lang)
+    }
+}
+
 fn process_segment(
     state: &mut EngineState<'_>,
     seg: &str,
     chunk_idx: usize,
     seg_idx: usize,
-    preceded_by_hyphen: bool,
+    hyphen_applies: bool,
     following_tag: Option<&str>,
 ) -> String {
     if seg.trim().is_empty() {
@@ -1025,40 +987,21 @@ fn process_segment(
                 if word.is_empty() {
                     continue;
                 }
-                if word.is_ascii() && !is_turkic(state.lang) {
-                    // Preserve any word that already contains uppercase (e.g. iPhone,
-                    // LaTeX, DNA, pH, UK, IS).
-                    if !word.as_bytes().iter().any(u8::is_ascii_uppercase) {
-                        let before_hyphen = j + 1 == words_len
-                            && following_tag == Some("-")
-                            && !(j == 0 && preceded_by_hyphen);
-                        let capitalize = state.is_first
-                            || state.after_punct
-                            || before_hyphen
-                            || (grapheme_count(word) > 1
-                                && !state.stop_words.contains(word.as_str()));
-                        if capitalize {
-                            capitalise_word_in_place(word, state.lang);
-                        }
-                    }
-                } else {
-                    let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
-                    let is_stopword = state.stop_words.contains(lower.as_ref());
-                    let is_multi_char = grapheme_count(word) > 1;
-                    let before_hyphen = j + 1 == words_len
-                        && following_tag == Some("-")
-                        && !(j == 0 && preceded_by_hyphen);
+                // citeproc-js: `word.length > 1 && !lcase.match(skipWordsRex)` (UTF-16 length),
+                // else last-word-before-hyphen (only ever true for the very first segment of
+                // the string, see `process_segment` callers), else first word / after `!?:`.
+                let lower = lowercase_word(word, state.lang);
+                let is_stopword = state.stop_words.contains(lower.as_ref());
+                let before_hyphen = hyphen_applies && j + 1 == words_len && following_tag == Some("-");
+                let capitalize = (utf16_len(word) > 1 && !is_stopword)
+                    || before_hyphen
+                    || state.is_first
+                    || state.after_punct;
 
-                    let capitalize = (is_multi_char && !is_stopword)
-                        || before_hyphen
-                        || state.is_first
-                        || state.after_punct;
-
-                    // Preserve any word that already contains uppercase (e.g. iPhone,
-                    // LaTeX, DNA, pH, UK, IS).
-                    if capitalize && word.as_str() == lower.as_ref() {
-                        *word = capitalise_word(word, state.lang);
-                    }
+                // Preserve any word that already contains uppercase (e.g. iPhone,
+                // LaTeX, DNA, pH, UK, IS).
+                if capitalize && word.as_str() == lower.as_ref() {
+                    capitalise_word_in_place(word, state.lang);
                 }
 
                 state.after_punct = false;
@@ -1071,38 +1014,25 @@ fn process_segment(
             }
         }
         TextCaseMode::Sentence => {
-            for word in &mut wordle.strings {
+            // citeproc-js `sentence`: split on U+0020 only; the first non-empty word is
+            // `_capitalise`d (no lowercasing, no preservation test), every later word is
+            // lowercased wholesale, including acronyms and internal capitals.
+            let mut out = String::with_capacity(seg.len());
+            for (k, word) in seg.split(' ').enumerate() {
+                if k > 0 {
+                    out.push(' ');
+                }
                 if word.is_empty() {
                     continue;
                 }
-                let preserve_internal =
-                    !state.entire_is_uppercase && has_internal_uppercase(word, state.lang);
-
                 if state.is_first {
-                    if !preserve_internal {
-                        if word.is_ascii() && !is_turkic(state.lang) {
-                            if state.entire_is_uppercase {
-                                word.make_ascii_lowercase();
-                            }
-                            capitalise_word_in_place(word, state.lang);
-                        } else if state.entire_is_uppercase {
-                            let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
-                            *word = capitalise_word(&lower, state.lang);
-                        } else {
-                            *word = capitalise_word(word, state.lang);
-                        }
-                    }
+                    out.push_str(&capitalise_word(word, state.lang));
                     state.is_first = false;
-                } else if !preserve_internal {
-                    if word.is_ascii() && !is_turkic(state.lang) {
-                        word.make_ascii_lowercase();
-                    } else {
-                        *word = CASE_MAPPER
-                            .lowercase_to_string(word, state.lang)
-                            .into_owned();
-                    }
+                } else {
+                    out.push_str(&lowercase_word(word, state.lang));
                 }
             }
+            return out;
         }
         TextCaseMode::CapitalizeFirst => {
             for word in &mut wordle.strings {
@@ -1390,6 +1320,35 @@ mod tests {
     }
 
     #[test]
+    fn title_case_hyphen_follow_tag_only_applies_to_first_segment() {
+        // citeproc-js passes the following tag to `capitaliseWords` only for strings[0];
+        // for every later segment it passes the doppel object, so a trailing stop word or
+        // single letter before a hyphen is not capitalised.
+        assert_eq!(title("up-to-date"), "Up-to-Date");
+        assert_eq!(title("x-ray"), "X-Ray");
+        assert_eq!(title("a-b"), "A-b");
+        assert_eq!(title("foo up-to-date"), "Foo Up-to-Date");
+        assert_eq!(title("foo: up-to-date"), "Foo: Up-to-Date");
+        assert_eq!(title("gamma; DNA unto up-to-date; up"), "Gamma; DNA unto up-to-Date; Up");
+        assert_eq!(title("Alpha model x-ray at et de x-ray"), "Alpha Model X-Ray at et de x-Ray");
+        assert_eq!(title("The x-ray"), "The X-Ray");
+        assert_eq!(title("Alpha: the x-ray"), "Alpha: The x-Ray");
+        assert_eq!(title("Alpha: between a-b and c"), "Alpha: Between a-b and c");
+    }
+
+    #[test]
+    fn title_case_stop_word_list_quirks() {
+        // " thru" has a leading space in citeproc-js's list, so `thru` is not a stop word.
+        assert_eq!(title("and gamma thru towards"), "And Gamma Thru Towards");
+        // Unescaped `.` in the `v.` / `vs.` entries.
+        assert_eq!(title("alpha vx gamma"), "Alpha vx Gamma");
+        assert_eq!(title("alpha vsx gamma"), "Alpha vsx Gamma");
+        assert_eq!(title("alpha vxyz gamma"), "Alpha Vxyz Gamma");
+        // The last word is capitalised without the "no existing capitals" test.
+        assert_eq!(title("what for oF"), "What for OF");
+    }
+
+    #[test]
     fn title_case_internal_uppercase_acronyms_and_lone_greek() {
         // Internal uppercase preserved
         assert_eq!(title("iPad is a thing"), "iPad Is a Thing");
@@ -1461,15 +1420,18 @@ mod tests {
         let out = transform_chunks(&chunks, TextCaseMode::Sentence, &TextCaseOptions::new());
         assert_eq!(out, vec!["This is a pen that is a ", "Smith", " pencil"]);
 
-        // Internal uppercase words preserved
+        // citeproc-js 2.4.63 lowercases every word after the first, acronyms and internal
+        // capitals included, and capitalises the first word without lowercasing it.
         assert_eq!(
             sentence("Using iPhone and LaTeX for DNA pH Measurement"),
-            "Using iPhone and LaTeX for DNA pH measurement"
+            "Using iphone and latex for dna ph measurement"
         );
-        assert_eq!(sentence("iPhone is Great"), "iPhone is great");
-
-        // All-uppercase string lowers subsequent words
-        assert_eq!(sentence("THIS IS ALL UPPERCASE"), "This is all uppercase");
+        assert_eq!(sentence("iPhone is Great"), "IPhone is great");
+        assert_eq!(sentence("DNA Gamma forenenst UK résumé"), "DNA gamma forenenst uk résumé");
+        assert_eq!(sentence("1990S UK IPHONE."), "1990S uk iphone.");
+        assert_eq!(sentence("THIS IS ALL UPPERCASE"), "THIS is all uppercase");
+        // Only U+0020 separates words for sentence case.
+        assert_eq!(sentence("a\u{00A0}B C"), "A\u{00A0}B c");
     }
 
     #[test]
@@ -1568,7 +1530,7 @@ mod tests {
 
     #[test]
     fn ascii_fast_path_matches_icu4x_and_turkic_exclusions() {
-        // grapheme_count parity (including CRLF fallback)
+        // utf16_len parity with JS `String.length`
         for sample in [
             "",
             "a",
@@ -1581,9 +1543,9 @@ mod tests {
             "supercalifragilisticexpialidocious",
         ] {
             assert_eq!(
-                grapheme_count(sample),
-                sample.graphemes(true).count(),
-                "grapheme_count mismatch for {:?}",
+                utf16_len(sample),
+                sample.encode_utf16().count(),
+                "utf16_len mismatch for {:?}",
                 sample
             );
         }
@@ -1661,21 +1623,10 @@ mod tests {
                     loc
                 );
 
-                let ref_internal = {
-                    let mut chars = w.chars();
-                    match chars.next() {
-                        None => false,
-                        Some(_) => {
-                            let rest = chars.as_str();
-                            !rest.is_empty()
-                                && rest != CASE_MAPPER.lowercase_to_string(rest, &lang).as_ref()
-                        }
-                    }
-                };
                 assert_eq!(
-                    has_internal_uppercase(w, &lang),
-                    ref_internal,
-                    "has_internal_uppercase mismatch for {:?} loc={:?}",
+                    lowercase_word(w, &lang).as_ref(),
+                    CASE_MAPPER.lowercase_to_string(w, &lang).as_ref(),
+                    "lowercase_word mismatch for {:?} loc={:?}",
                     w,
                     loc
                 );
@@ -1739,15 +1690,15 @@ mod tests {
             );
             assert_eq!(
                 transform_str("ISTANBUL IS NICE", TextCaseMode::Sentence, &opts),
-                "Istanbul \u{0131}s n\u{0131}ce"
+                "ISTANBUL \u{0131}s n\u{0131}ce"
             );
             assert_eq!(
                 transform_str(
-                    "Using iPhone and LaTeX for pH",
+                    "Using iphone and latex for ph",
                     TextCaseMode::Sentence,
                     &opts
                 ),
-                "Using iPhone and LaTeX for pH"
+                "Using iphone and latex for ph"
             );
         }
 
@@ -1780,15 +1731,15 @@ mod tests {
             let sent_opts = TextCaseOptions::new().with_locale(loc);
             assert_eq!(
                 transform_str("THIS IS ALL UPPERCASE", TextCaseMode::Sentence, &sent_opts),
-                "This is all uppercase"
+                "THIS is all uppercase"
             );
             assert_eq!(
                 transform_str(
-                    "Using iPhone and LaTeX for pH",
+                    "Using iphone and latex for ph",
                     TextCaseMode::Sentence,
                     &sent_opts
                 ),
-                "Using iPhone and LaTeX for pH"
+                "Using iphone and latex for ph"
             );
             assert_eq!(
                 transform_str("iPhone", TextCaseMode::Lowercase, &sent_opts),

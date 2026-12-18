@@ -270,6 +270,17 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
         quotes: bool,
         strip_periods: bool,
     ) -> O::Build {
+        // `processNumber` treats `page-first` as `page` (citeproc_commonjs.js:20113).
+        let as_page;
+        let number = if number.variable == NumberVariable::PageFirst {
+            as_page = NumberElement {
+                variable: NumberVariable::Page,
+                ..number.clone()
+            };
+            &as_page
+        } else {
+            number
+        };
         let locale = self.ctx.locale();
         debug!("number {:?}", val);
         let prf = self.page_range_format(number.variable);
@@ -471,7 +482,10 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
     ) -> O::Build {
         let style = self.ctx.style();
         let _mod_page = style.page_range_format.is_some();
-        if variable == NumberVariable::Locator || variable == NumberVariable::Page {
+        if matches!(
+            variable,
+            NumberVariable::Locator | NumberVariable::Page | NumberVariable::PageFirst
+        ) {
             let number = csl::NumberElement {
                 variable,
                 form: csl::NumericForm::default(),
@@ -1024,8 +1038,8 @@ mod phase4_renderer_tests {
     use crate::prelude::*;
     use crate::test::MockProcessor;
     use citeproc_db::{ClusterId, ClusterNumber, IntraNote};
-    use citeproc_io::{Cite, Name, NumberLike, PersonName, Reference};
-    use csl::{CslType, NameVariable, NumberVariable, Variable};
+    use citeproc_io::{Cite, Locator, Locators, Name, NumberLike, PersonName, Reference};
+    use csl::{CslType, LocatorType, NameVariable, NumberVariable, Variable};
     use std::sync::Arc;
 
     fn render_volume(volume: &str, volume_suffix: &str) -> String {
@@ -1108,6 +1122,114 @@ mod phase4_renderer_tests {
         )]);
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), ";:A4.");
+    }
+
+    /// Renders one cite of a journal article with `number` fields in a single-element layout.
+    fn render_number_fields(layout: &str, fields: &[(NumberVariable, &str)]) -> String {
+        let mut db = MockProcessor::new();
+        let mut art = Reference::empty("a1".into(), CslType::ArticleJournal);
+        for (var, val) in fields {
+            art.number.insert(*var, NumberLike::Str((*val).into()));
+        }
+        art.ordinary.insert(Variable::Title, "T".into());
+        db.insert_references(vec![art]);
+        db.set_style_text(&format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout>{}</layout></citation>
+            </style>"#,
+            layout
+        ));
+        db.init_clusters(vec![(
+            ClusterId::new(1),
+            ClusterNumber::InText(1),
+            vec![Cite::basic("a1")],
+        )]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        db.built_cluster(ClusterId::new(1)).to_string()
+    }
+
+    #[test]
+    fn page_first_input_field_renders_without_page() {
+        // citeproc-js keeps an input `page-first` when there is no `page` (build.js:4309-4315).
+        let f = [(NumberVariable::PageFirst, "5")];
+        assert_eq!(render_number_fields(r#"<number variable="page-first"/>"#, &f), "5");
+        assert_eq!(render_number_fields(r#"<text variable="page-first"/>"#, &f), "5");
+        assert_eq!(render_number_fields(r#"<label variable="page-first"/>"#, &f), "page");
+    }
+
+    #[test]
+    fn page_first_from_page_wins_over_input_page_first() {
+        let f = [(NumberVariable::PageFirst, "9"), (NumberVariable::Page, "5-7")];
+        assert_eq!(render_number_fields(r#"<number variable="page-first"/>"#, &f), "5");
+    }
+
+    #[test]
+    fn label_page_first_plural_follows_input_range() {
+        let f = [(NumberVariable::PageFirst, "1-3")];
+        assert_eq!(render_number_fields(r#"<label variable="page-first"/>"#, &f), "pages");
+        let f = [(NumberVariable::Page, "1-3")];
+        assert_eq!(render_number_fields(r#"<label variable="page-first"/>"#, &f), "page");
+    }
+
+    #[test]
+    fn label_quantity_zero_and_leading_zero_plurality() {
+        // citeproc-js: plural only when `parseInt(value, 10) > 1` (citeproc_commonjs.js:20773).
+        for (val, label) in [("0", "page"), ("00", "page"), ("1", "page"), ("2", "pages"), ("02", "pages"), ("2a", "pages")] {
+            let f = [(NumberVariable::NumberOfPages, val)];
+            assert_eq!(
+                render_number_fields(r#"<label variable="number-of-pages"/>"#, &f),
+                label,
+                "number-of-pages {val:?}"
+            );
+        }
+        let f = [(NumberVariable::NumberOfVolumes, "0")];
+        assert_eq!(render_number_fields(r#"<label variable="number-of-volumes"/>"#, &f), "volume");
+    }
+
+    #[test]
+    fn range_delimiter_only_on_last_pair_of_hyphen_chain() {
+        // `fixRanges` hands `manglePageNumbers` the last two values of a chain
+        // (citeproc_commonjs.js:20639-20669): `1-3-5` is `1-3–5`.
+        let page = |v: &'static str| [(NumberVariable::Page, v)];
+        for layout in [r#"<text variable="page"/>"#, r#"<number variable="page"/>"#] {
+            assert_eq!(render_number_fields(layout, &page("1-3-5")), "1-3\u{2013}5");
+            assert_eq!(render_number_fields(layout, &page("1-2-3-4")), "1-2-3\u{2013}4");
+            assert_eq!(render_number_fields(layout, &page("1-3")), "1\u{2013}3");
+            assert_eq!(render_number_fields(layout, &page("1-2, 5-7")), "1\u{2013}2, 5\u{2013}7");
+        }
+    }
+
+    #[test]
+    fn locator_with_several_hyphens() {
+        let mut db = MockProcessor::new();
+        db.insert_references(vec![Reference::empty("a1".into(), CslType::Book)]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="locator"/></layout></citation>
+            </style>"#,
+        );
+        let mut cite = Cite::basic("a1");
+        cite.locators = Some(Locators::Single(Locator {
+            locator: NumberLike::Str("1-3-5".into()),
+            loc_type: LocatorType::Page,
+        }));
+        db.init_clusters(vec![(ClusterId::new(1), ClusterNumber::InText(1), vec![cite])]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(db.built_cluster(ClusterId::new(1)).as_str(), "1-3\u{2013}5");
+    }
+
+    #[test]
+    fn number_with_trailing_text_keeps_hyphen() {
+        // The second value is `4 edition`, which the range regex rejects
+        // (citeproc_commonjs.js:20610), so the hyphen stays.
+        let f = [(NumberVariable::Number, "2 - 4 edition")];
+        assert_eq!(render_number_fields(r#"<number variable="number"/>"#, &f), "2-4 edition");
+        let f = [(NumberVariable::Number, "2-4 edition")];
+        assert_eq!(render_number_fields(r#"<number variable="number"/>"#, &f), "2-4 edition");
+        let f = [(NumberVariable::Number, "2-4")];
+        assert_eq!(render_number_fields(r#"<number variable="number"/>"#, &f), "2\u{2013}4");
     }
 
     #[test]

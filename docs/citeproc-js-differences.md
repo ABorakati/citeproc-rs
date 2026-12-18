@@ -43,9 +43,57 @@ stripping inline markup on literal names and skipping `by-cite` given-name expan
 `false` unless `disambiguate-add-givenname="true"` is also set, silently dropping
 `disambiguate-add-names` expansion in the bibliography (:8536-8544, :13073-13088).
 
+With `et-al-min="2"`, `et-al-use-first="1"` and `et-al-use-last="true"`, citeproc-js drops the
+first name: `_imposeNameConstraints` clamps the names kept before the ellipsis to `et-al-min - 2`
+(`this.etal_use_last && discretionary_names_length > (this.etal_min - 2)`, :13051-13053), which is
+zero, so three names `J. Smith`, `T. Jones`, `B. Gates` render as `B. Gates` alone. citeproc-rs keeps
+the first name and follows the specification (name delimiter, ellipsis, last name):
+`J. Smith, … B. Gates`. For `et-al-min` of 3 or more the output is still citeproc-js's
+(`J. Smith … B. Gates`, a single space before the ellipsis, which is also not the specification's
+`J. Smith, … B. Gates`). Checked by `name-et-al-use-last-single-first` in
+`scripts/spec/check_names.py`.
+
+`page-range-format="chicago"` (and `chicago-15`) with a first page of 10000 or more: when the
+hundreds rule does not apply, citeproc-js keeps only the last three digits of the second page
+(`m[3] = "" + (end % 1000)`, `chicago15` in `util_page.js`, :21074-21076), so `10000-20000` renders
+`10000–0` and `10000-12345` renders `10000–345`. citeproc-rs drops the leading digits the two pages
+share and keeps the rest: `10000–20000` and `10000–2345`. For first pages below 10000 the two agree:
+`all_pairs_below_10000` in `crates/parse/src/kani_page_range.rs` checks every pair below 10000, and
+`dense_and_sparse_to_999999` samples second pages up to 999999.
+
 ## Differences in RTF only
 
 | Behaviour of citeproc-js | Jobs | Why citeproc-rs does not copy it |
 |---|---:|---|
 | A numeric blob is uppercased after RTF escaping (`renderBlobs`, :5703-5707), so a roman `ii` becomes a raw `İİ`. | 3 | Raw non-ASCII text in RTF instead of `\uc0\u304{}`. |
 | Sorting compares the already-escaped RTF text, so RTF and HTML order the same names differently. | 2 | Sort order must not depend on the output format. |
+
+## Disambiguation (random differential, `scripts/formal_csl_disambiguation.py --citeproc-js`)
+
+Over 8,000 scenarios from the script's generator (seed 20240601; 1 of the first 1,500) and 12,000
+`disambiguate-add-names`-heavy ones (four other seeds) citeproc-rs and citeproc-js now differ only
+in the ways below; all are citeproc-js bugs, not copied. Reproducers use the
+script's style: `<names variable="author"><name form="short" initialize-with="." delimiter=", "/>`
+then the year, `disambiguate-add-names="true"` where stated, `et-al-min="2" et-al-use-first="1"`
+where stated, `<bibliography>` sorted by title, all items in one cluster.
+
+| Behaviour of citeproc-js | Why citeproc-rs does not copy it |
+|---|---|
+| With `givenname-disambiguation-rule` other than `by-cite` and `disambiguate-add-year-suffix="true"`, an item that the global name registry has already told apart still takes part in the year-suffix group of its pre-expansion cite, and an identical pair can be left unsuffixed: `all-names`, items `Roe, John` / `Roe, Mary` / `Roe, Mary` (all 2001) give `J. Roe 2001`, `M. Roe 2001`, `M. Roe 2001` (two identical cites); with `Roe, Mary` / `Roe, Mary` / `Roe, John` the unique `J. Roe` gets `2001c`. The registry updates names after the groups were formed (`CSL.Registry.NameReg` :23603-23930, `Disambiguation.disYears` :24206-24242). | Identical cites stay ambiguous, and a unique cite gets a letter. Reproducing the order dependence would need the whole registry history. |
+| `disambiguate-add-names`, a group in which some cites can never be separated: with `et-al-min="2" et-al-use-first="1"`, by-cite, items `Roe John, Doe Jane, Doe Jane` / `Roe John, Doe John, Doe John, Roe John` / `Roe Jane, Doe John` / `Roe Jane, Poe Jane` / `Roe Jane, Poe John` (all 2000), citeproc-js leaves the first two as `Roe et al. 2000` twice, although a third name separates them; citeproc-rs gives `Roe, Doe, Doe` and `Roe, Doe, Doe, et al.`. The last two items clash whatever is added; once the list holds an unseparable pair, names are not added for the others, and `namesMax` is the name count of the group's shortest item (`this.namesMax = this.maxNamesByItemId[this.Item.id][0]`, :24409, items sorted ascending :24380). | Identical cites stay ambiguous although the method that is switched on could separate them. |
+| `disambiguate-add-names`, a group that splits into sub-lists: `base` is a forward-only counter shared by the lists (:23956-23983, 24046-24143), so a cite resolved by two names is registered with the three names a later list needed. Items `Doe J., Roe Jane, Poe Jane, Doe Jane` / `Doe J., Poe John, Roe John` / `Doe Jane, Poe John, Poe John` / `Doe Jane, Doe Jane, Poe Jane` render `Doe, Roe, Poe, et al.` and `Doe, Doe, Poe`; citeproc-rs stops at the two names that already separate them (`Doe, Roe, et al.`, `Doe, Doe, et al.`). | The CSL specification adds names until the cite is disambiguated, not beyond. Needs a group-level port of `disNames`. |
+
+Deliberately copied although the specification says otherwise (each has a regression test in
+`crates/citeproc/src/disamb_spec_tests.rs`):
+
+* `by-cite` raises the given names of the first name of each cite first, one name at a time, and
+  stops as soon as the cite is told apart; without `disambiguate-add-names` it never reaches the
+  second name (`Disambiguation.incrementDisambig` :24243-24340, `disNames` :24046-24143;
+  `this.gname` only advances together with `names[gnameset]`, :24289-24297). With
+  `disambiguate-add-names` the given names of name 0 are raised before another name is shown.
+* `*-with-initials` decides from the initials of the family name's bearers, not from the full
+  names, and with `initialize="false"` it then shows the full given name; with `initialize-with`
+  unset it shows initials without a terminator (`NameReg.evalname` :23704-23722, `_givenName`
+  :14037-14095). Specification: no attempt in both cases.
+* Rules other than `by-cite` never expand given names per cite (`givensMax` is only set for
+  `by-cite`, :24424-24427); citeproc-rs used to expand a cite on its own.

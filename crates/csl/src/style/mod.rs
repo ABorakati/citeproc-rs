@@ -2455,6 +2455,9 @@ impl Default for MonthForm {
 pub enum YearForm {
     Long,
     Short,
+    /// Not in CSL 1.0.2, but citeproc-js accepts `form="numeric"` on a year and zero-pads it
+    /// to four digits (`CSL.Util.Dates.year.numeric`).
+    Numeric,
     /// CSL-M Japanese imperial calendar year
     Imperial,
 }
@@ -2464,6 +2467,7 @@ impl YearForm {
         match self {
             YearForm::Long => "long",
             YearForm::Short => "short",
+            YearForm::Numeric => "numeric",
             YearForm::Imperial => "imperial",
         }
     }
@@ -2481,6 +2485,7 @@ impl FromStr for YearForm {
         match s {
             "long" => Ok(YearForm::Long),
             "short" => Ok(YearForm::Short),
+            "numeric" => Ok(YearForm::Numeric),
             "imperial" => Ok(YearForm::Imperial),
             _ => Err(EnumParseError::VariantNotFound),
         }

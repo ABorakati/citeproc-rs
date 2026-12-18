@@ -175,7 +175,9 @@ fn minimize_internal(begin: &str, end: &str, min_chars: usize, is_year: bool) ->
 }
 
 /// Chicago 15th edition collapsing rule (`chicago` / `chicago-15`).
-/// Exact port of `chicago15` in `citeproc-js/src/util_page.js`.
+/// Port of `chicago15` in `citeproc-js/src/util_page.js`, except for a first page of 10000 or
+/// more, where citeproc-js keeps `end % 1000` (`10000-20000` gives `10000–0`) and this keeps the
+/// digits the two pages do not share (see `docs/citeproc-js-differences.md`).
 fn collapse_chicago15(begin: u128, end: u128) -> String {
     if begin > 100 && !begin.is_multiple_of(100) && (begin / 100) == (end / 100) {
         return (end % 100).to_string();
@@ -810,3 +812,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(any(test, kani))]
+#[path = "kani_page_range.rs"]
+mod kani_page_range;

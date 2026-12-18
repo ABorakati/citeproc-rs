@@ -1735,13 +1735,24 @@ fn disambiguate_add_names(
             } else {
                 break;
             }
-            if let Some(ref double_vec) = prebuilt_matchers {
-                if let Some(expanded) = expand_one_name_ir_with_matchers(
-                    db,
-                    ctx,
-                    double_vec,
-                    get_nir_mut(nid, &mut tree.arena),
-                ) {
+            tree.recompute_group_vars();
+            let mut new_count = total_ambiguity_number(tree.tree_ref(), ctx);
+            // `by-cite`: showing one more name comes first; its given names (and those of the
+            // names before it) are only raised if the cite is still ambiguous, one name at a
+            // time, stopping at the first that tells the cite apart (`incrementDisambig`,
+            // citeproc_commonjs.js:24273-24297).
+            if let (Some(double_vec), true) = (prebuilt_matchers.as_ref(), new_count > 1) {
+                let nir = get_nir_mut(nid, &mut tree.arena);
+                let visible = nir
+                    .visible_name_count(&ctx.format, ctx.position.0)
+                    .min(nir.disamb_names.len());
+                for person in 0..visible {
+                    let nir = get_nir_mut(nid, &mut tree.arena);
+                    let Some(expanded) =
+                        expand_one_name_ir_with_matchers(db, ctx, double_vec, nir, Some(person))
+                    else {
+                        continue;
+                    };
                     let seq = NameIR::rendered_ntbs_to_node(
                         expanded,
                         &mut tree.arena,
@@ -1750,10 +1761,13 @@ fn disambiguate_add_names(
                         built_label.as_ref(),
                     );
                     tree.replace_single_child(nid, seq);
+                    tree.recompute_group_vars();
+                    new_count = total_ambiguity_number(tree.tree_ref(), ctx);
+                    if new_count <= 1 {
+                        break;
+                    }
                 }
             }
-            tree.recompute_group_vars();
-            let new_count = total_ambiguity_number(tree.tree_ref(), ctx);
             get_nir_mut(nid, &mut tree.arena).achieved_count(new_count);
             best = std::cmp::min(best, new_count);
         }
@@ -1801,22 +1815,13 @@ fn build_name_matchers(
     double_vec
 }
 
-fn expand_one_name_ir(
-    db: &dyn IrDatabase,
-    ctx: &CiteContext<'_, Markup>,
-    refs_accepting: &[Atom],
-    nir: &mut NameIR<Markup>,
-    index: u32,
-) -> Option<Vec<MarkupBuild>> {
-    let double_vec = build_name_matchers(db, ctx, refs_accepting, index, nir.disamb_names.len());
-    expand_one_name_ir_with_matchers(db, ctx, &double_vec, nir)
-}
-
 fn expand_one_name_ir_with_matchers(
     db: &dyn IrDatabase,
     ctx: &CiteContext<'_, Markup>,
     double_vec: &[Vec<Arc<NameVariantMatcher>>],
     nir: &mut NameIR<Markup>,
+    // Only expand the `n`-th person of the block (`by-cite` expands one name at a time).
+    only_person: Option<usize>,
 ) -> Option<Vec<MarkupBuild>> {
     let style = db.style();
     let fmt = db.get_formatter();
@@ -1835,7 +1840,7 @@ fn expand_one_name_ir_with_matchers(
     for dnr in nir.disamb_names.iter_mut() {
         if let DisambNameRatchet::Person(ratchet) = dnr {
             let mut peek = ratchet.iter;
-            if peek.next().is_some() {
+            if only_person.map_or(true, |o| o == n) && peek.next().is_some() {
                 if let Some(ref slot) = double_vec.get(n) {
                     // First, get the initial count
                     /* TODO: store format stack */
@@ -1905,13 +1910,9 @@ fn expand_one_name_ir_with_matchers(
     if !any_changed {
         return None;
     }
-    nir.intermediate_custom(
-        &ctx.format,
-        ctx.position.0,
-        ctx.sort_key.is_some(),
-        ctx.disamb_pass,
-        None,
-    )
+    // Not `ctx.disamb_pass`: during `disambiguate-add-names` that would make the render report
+    // "nothing new" (`names_to_builds`' `max_recorded` check) whenever only given names changed.
+    nir.intermediate_custom(&ctx.format, ctx.position.0, ctx.sort_key.is_some(), None, None)
 }
 
 fn disambiguate_add_givennames(
@@ -1944,8 +1945,10 @@ fn disambiguate_add_givennames(
     );
 
     let is_sort_key = ctx.sort_key.is_some();
+    let add_names = ctx.style.citation.disambiguate_add_names;
     let mut changed_any = false;
-    for (n, nid) in name_refs.into_iter().enumerate() {
+    let mut resolved = false;
+    'blocks: for (n, nid) in name_refs.into_iter().enumerate() {
         let nir = get_nir_mut(nid, &mut tree.arena);
         if !nir.can_expand_givennames() {
             continue;
@@ -1958,20 +1961,59 @@ fn disambiguate_add_givennames(
             .map_or(false, |x| x.after_name);
         let built_label = nir.built_label.clone();
 
-        if let Some(expanded) = expand_one_name_ir(db, ctx, &refs, nir, n as u32) {
-            let seq = NameIR::rendered_ntbs_to_node(
-                expanded,
-                &mut tree.arena,
-                is_sort_key,
-                label_after_name,
-                built_label.as_ref(),
-            );
-            tree.replace_single_child(nid, seq);
-            tree.recompute_group_vars();
-            changed_any = true;
+        // `by-cite`: citeproc-js walks the names of the cite one at a time and stops at the first
+        // step that tells the cite apart (`CSL.Disambiguation.prototype.incrementDisambig` /
+        // `disNames`, citeproc_commonjs.js:24243-24340, 24046-24143): the given names of the
+        // first name of each name set are raised first, and later names of a name set are only
+        // reached when `disambiguate-add-names` moves on to them (:24289-24297). Without
+        // `disambiguate-add-names` the pointer never leaves the first name (`this.gname` stays 0).
+        let persons = get_nir_mut(nid, &mut tree.arena)
+            .disamb_names
+            .iter()
+            .filter(|dnr| matches!(dnr, DisambNameRatchet::Person(_)))
+            .count();
+        // With `disambiguate-add-names` the pointer reaches a later name only once it is shown
+        // (`this.base.names[this.gnameset] += 1`, :24290-24292); names that `et-al` hides are
+        // handled, one at a time, by the add-names pass once it shows them.
+        let reachable = if add_names {
+            get_nir_mut(nid, &mut tree.arena)
+                .visible_name_count(&ctx.format, ctx.position.0)
+                .min(persons)
+        } else {
+            persons.min(1)
+        };
+        let double_vec = build_name_matchers(db, ctx, &refs, n as u32, persons);
+        for person in 0..reachable {
+            let nir = get_nir_mut(nid, &mut tree.arena);
+            if let Some(expanded) =
+                expand_one_name_ir_with_matchers(db, ctx, &double_vec, nir, Some(person))
+            {
+                let seq = NameIR::rendered_ntbs_to_node(
+                    expanded,
+                    &mut tree.arena,
+                    is_sort_key,
+                    label_after_name,
+                    built_label.as_ref(),
+                );
+                tree.replace_single_child(nid, seq);
+                tree.recompute_group_vars();
+                changed_any = true;
+                let still = refs_accepting_cite(
+                    db,
+                    tree.tree_ref(),
+                    ctx.cite_id,
+                    &ctx.reference.id,
+                    ctx.disamb_pass,
+                    Some(ctx),
+                );
+                if still.len() <= 1 {
+                    resolved = true;
+                    break 'blocks;
+                }
+            }
         }
     }
-    if also_add && tree_can_add_names(tree.tree_ref()) {
+    if also_add && !resolved && tree_can_add_names(tree.tree_ref()) {
         disambiguate_add_names(db, tree, ctx, true);
         changed_any = true;
     }
@@ -2328,6 +2370,15 @@ impl IrGenCow {
         if self.disambiguation_finished {
             return;
         }
+        // citeproc-js raises the given names of a name before it shows another one
+        // (`incrementDisambig`, citeproc_commonjs.js:24273-24297), so `by-cite` leaves adding
+        // names to `disambiguate_add_given_name` when that can expand something first.
+        if ctx.style.citation.disambiguate_add_givenname
+            && ctx.style.citation.givenname_disambiguation_rule == GNDR::ByCite
+            && tree_can_expand_givennames(self.tree_ref())
+        {
+            return;
+        }
         if ctx.style.citation.disambiguate_add_names && tree_can_add_names(self.tree_ref()) {
             // Clone ir0; disambiguate by adding names
             let cloned = self.to_mut();
@@ -2338,6 +2389,12 @@ impl IrGenCow {
 
     fn disambiguate_add_given_name(&mut self, db: &dyn IrDatabase, ctx: &mut CiteContext<Markup>) {
         if self.disambiguation_finished {
+            return;
+        }
+        // citeproc-js only raises given names per cite for `by-cite` (`this.givensMax` is only
+        // set then, citeproc_commonjs.js:24424-24427); every other rule is settled globally by
+        // `global_name_disamb_passes` (`CSL.Registry.NameReg`), never from the clashes of one cite.
+        if ctx.style.citation.givenname_disambiguation_rule != GNDR::ByCite {
             return;
         }
         if ctx.style.citation.disambiguate_add_givenname
@@ -3439,7 +3496,10 @@ pub(crate) fn cite_positions(
                         prev_cluster.cites.last().and_then(|&pid| {
                             let last_cite = pid.lookup(db);
                             if last_cite.ref_id == cite.ref_id {
-                                Some(Where::PrevCluster(last_cite, None))
+                                // citeproc-js compares locators against the FIRST cite of the
+                                // previous citation (`citations[j-1].sortedItems[0][1]`).
+                                let first_cite = prev_cluster.cites.first().unwrap().lookup(db);
+                                Some(Where::PrevCluster(first_cite, None))
                             } else {
                                 None
                             }
@@ -3457,34 +3517,37 @@ pub(crate) fn cite_positions(
                             prev_cluster.cites.last().and_then(|&pid| {
                                 let last_cite = pid.lookup(db);
                                 if last_cite.ref_id == cite.ref_id {
-                                    Some(Where::PrevCluster(last_cite, Some(prev_n)))
+                                    // Locator comes from the previous citation's first cite.
+                                    let first_cite =
+                                        prev_cluster.cites.first().unwrap().lookup(db);
+                                    Some(Where::PrevCluster(first_cite, Some(prev_n)))
                                 } else {
                                     None
                                 }
                             })
                         } else if this_n.checked_sub(prev_n) == Some(1) {
-                            // Consecutive note (no intervening prose footnotes):
-                            // require all cites in the previous note to reference this same item.
-                            let cites_all_same = if prev_in_group {
+                            // Consecutive note (no intervening prose footnotes).
+                            // citeproc-js (`citationsInNote[prevNote] === 1`) gives ibid only
+                            // when the previous note holds exactly one cite in total (across all
+                            // its clusters), and that cite refers to this item.
+                            let total_in_prev_note: usize = if prev_in_group {
                                 clusters_in_last_note
                                     .iter()
                                     .filter_map(|&cluster_id| db.cluster_cites_sorted(cluster_id))
-                                    .all(|cites| {
-                                        cites.iter().all(|cite_id| {
-                                            cite_id.lookup(db).ref_id == cite.ref_id
-                                        })
-                                    })
+                                    .map(|cites| cites.len())
+                                    .sum()
                             } else {
-                                prev_cluster
-                                    .cites
-                                    .iter()
-                                    .all(|&pid| pid.lookup(db).ref_id == cite.ref_id)
+                                prev_cluster.cites.len()
                             };
-                            if cites_all_same {
-                                prev_cluster
-                                    .cites
-                                    .last()
-                                    .map(|&pid| Where::PrevCluster(pid.lookup(db), Some(prev_n)))
+                            if total_in_prev_note == 1 {
+                                prev_cluster.cites.first().and_then(|&pid| {
+                                    let pc = pid.lookup(db);
+                                    if pc.ref_id == cite.ref_id {
+                                        Some(Where::PrevCluster(pc, Some(prev_n)))
+                                    } else {
+                                        None
+                                    }
+                                })
                             } else {
                                 None
                             }
@@ -3508,7 +3571,9 @@ pub(crate) fn cite_positions(
                 };
                 let near = match nn {
                     Num::SameCluster => true,
-                    Num::PrevButInText => false,
+                    // citeproc-js sets near-note for every non-first cite outside notes
+                    // (`api_cite.js`: `else if (item[1].position !== CSL.POSITION_FIRST)`).
+                    Num::PrevButInText => true,
                     Num::PrevNote(n) => is_near(n),
                 };
                 let prev = match &prev {
@@ -3555,7 +3620,13 @@ pub(crate) fn cite_positions(
                         let first_num = first_note_number.note_number();
                         // Suppress FRNN when citing in the same note as the first reference
                         // (citeproc-js api_cite.js:655-657).
-                        let frnn = if this_intranote.note_number() == first_num {
+                        // citeproc-js fills `first-reference-note-number` only in
+                        // `CSL.POSITION` update mode, i.e. when the style tests `position`
+                        // (`Style::tracks_position`); otherwise the variable stays empty
+                        // whatever the class (api_cite.js:7282, 7581-7582).
+                        let frnn = if !style.tracks_position
+                            || this_intranote.note_number() == first_num
+                        {
                             None
                         } else {
                             Some(first_num)
@@ -3582,19 +3653,11 @@ pub(crate) fn cite_positions(
                     }
                 }
                 ClusterNumber::InText(itnum) => {
-                    if let Some(&seen_in_text_num) = first_seen_in_text.get(&cite.ref_id) {
-                        let last_in_text = last_seen_in_text
-                            .get(&cite.ref_id)
-                            .copied()
-                            .unwrap_or(seen_in_text_num);
-                        let diff = itnum.wrapping_sub(last_in_text);
-                        let pos = if let Some(pos) = matching_prev {
-                            pos
-                        } else if diff <= near_note_distance {
-                            Position::NearNote
-                        } else {
-                            Position::FarNote
-                        };
+                    if first_seen_in_text.contains_key(&cite.ref_id) {
+                        // Outside notes citeproc-js marks every non-first cite near-note, so it
+                        // is never far-note (`api_cite.js`, near-note assignment for
+                        // `noteIndex == 0`; `attributes.js`: far-note = subsequent && !near-note).
+                        let pos = matching_prev.unwrap_or(Position::NearNote);
                         map.insert(cite_id, (pos, None));
                         last_seen_in_text.insert(cite.ref_id.clone(), itnum);
                     } else {
@@ -3680,6 +3743,10 @@ pub(crate) fn intext(db: &dyn IrDatabase, id: CiteId) -> Option<Arc<IrGen>> {
 }
 
 #[cfg(test)]
+#[path = "kani_cite_positions.rs"]
+mod kani_cite_positions;
+
+#[cfg(test)]
 mod phase6_audit_tests {
     use super::*;
     use crate::test::MockProcessor;
@@ -3702,6 +3769,8 @@ mod phase6_audit_tests {
   <citation near-note-distance="{}">
     <layout delimiter="; ">
       <text variable="title"/>
+      <!-- a position test puts the style in citeproc-js CSL.POSITION mode (tracks_position) -->
+      <choose><if position="first"><text value=""/></if></choose>
     </layout>
   </citation>
 </style>"#,

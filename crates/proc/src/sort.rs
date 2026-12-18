@@ -97,6 +97,34 @@ fn encode_sort_spaces(s: SmartString) -> SmartString {
     out
 }
 
+/// `CSL.Util.padding` (`citeproc_commonjs.js:19937-19950`): finds the first (optionally negative)
+/// integer anywhere in the string and zero-pads it to 20 digits; strings without digits are
+/// returned unchanged and are then sorted as text.
+fn js_number_sort_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let neg = i > 0 && bytes[i - 1] == b'-';
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = &raw[start..i];
+            let key = if neg {
+                // JS: `99999999999999999999 + num` in f64 arithmetic.
+                let n: f64 = digits.parse().unwrap_or(0.0);
+                format!("{}", 99999999999999999999f64 - n)
+            } else {
+                digits.trim_start_matches('0').to_string()
+            };
+            return format!("{:0>20}", key);
+        }
+        i += 1;
+    }
+    raw.to_string()
+}
+
 fn sort_lang(db: &dyn IrDatabase) -> String {
     db.default_lang().to_string()
 }
@@ -1160,7 +1188,20 @@ fn ctx_sort_items(
                 AnyVariable::Number(NumberVariable::CitationNumber) => {
                     SortValue::Cnum(fake_cnum.get().or(key_cnum(key)))
                 }
-                AnyVariable::Number(v) => SortValue::Number(sort_ctx.get_number(v).map(Into::into)),
+                AnyVariable::Number(v) => {
+                    // Match `citeproc-js` (`CSL.Util.padding`, `citeproc_commonjs.js:19937`): a
+                    // number-variable key is the raw value with its first integer zero-padded; a
+                    // value with no digits stays text and is compared with the text collator
+                    // (so `alpha` < `Beta` < `Gamma`, as for ordinary variables).
+                    let got = sort_ctx.get_number(v).map(|nv| {
+                        let raw: &str = match &nv {
+                            citeproc_io::NumericValue::Tokens(raw, _, _) => raw.as_ref(),
+                            citeproc_io::NumericValue::Str(raw) => raw.as_ref(),
+                        };
+                        CollatedStr(collator.sort_key(&js_number_sort_key(raw)))
+                    });
+                    SortValue::OrdinaryVariable(got)
+                }
                 AnyVariable::Name(v) => {
                     if sort_ctx.name_citation.form == Some(NameForm::Short) {
                         // Match `citeproc-js` (`node_key.js:81-88`): `<key variable="author"/>`
@@ -2864,6 +2905,95 @@ mod phase3_sort_tests {
         let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
         assert_eq!(ids, vec!["conf", "es", "season"]);
     }
+
+    #[test]
+    fn sort_number_variable_with_text_value_sorts_case_insensitively() {
+        // citeproc-js `CSL.Util.padding` only pads values that contain digits; `Beta`, `alpha`
+        // and `Gamma` stay text and are compared with the text collator, so `alpha` < `Beta` <
+        // `Gamma` (a code-point comparison would put `alpha` last).
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, volume: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(Variable::Title, id.into());
+            r.number
+                .insert(NumberVariable::Volume, citeproc_io::NumberLike::Str(volume.into()));
+            r
+        };
+        db.insert_references(vec![mk("n0", "Beta"), mk("n1", "alpha"), mk("n2", "Gamma")]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort><key variable="volume"/></sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["n0", "n1", "n2"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["n1", "n0", "n2"]);
+    }
+
+    #[test]
+    fn sort_number_variable_with_digits_is_numeric() {
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, volume: &str| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(Variable::Title, id.into());
+            r.number
+                .insert(NumberVariable::Volume, citeproc_io::NumberLike::Str(volume.into()));
+            r
+        };
+        db.insert_references(vec![mk("a", "10"), mk("b", "2"), mk("c", "100"), mk("d", "9")]);
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort><key variable="volume"/></sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+        );
+        cite_all(&mut db, &["a", "b", "c", "d"]);
+        let sorted = db.sorted_refs();
+        let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+        assert_eq!(ids, vec!["b", "d", "a", "c"]);
+    }
+
+    #[test]
+    fn sort_demoted_particle_empty_secondary_key_sorts_first() {
+        // `Berg, Mike` has no particle, `de Berg, Zed` has one. With the particle demoted the
+        // family names tie and the empty particle key sorts before `de`, so Mike comes first
+        // (citeproc-js and the spec). The given name only breaks later ties.
+        let mut db = MockProcessor::new();
+        let mk = |id: &str, given: &str, ndp: Option<&str>| {
+            let mut r = Reference::empty(id.into(), CslType::Book);
+            r.ordinary.insert(Variable::Title, id.into());
+            r.name
+                .insert(NameVariable::Author, vec![person_with_ndp("Berg", given, ndp)]);
+            r
+        };
+        db.insert_references(vec![mk("zed", "Zed", Some("de")), mk("mike", "Mike", None)]);
+        for mode in ["sort-only", "display-and-sort"] {
+            db.set_style_text(&format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"
+                   demote-non-dropping-particle="{}">
+              <citation><layout><text variable="title"/></layout></citation>
+              <bibliography>
+                <sort><key variable="author"/></sort>
+                <layout><text variable="title"/></layout>
+              </bibliography>
+            </style>"#,
+                mode
+            ));
+            cite_all(&mut db, &["zed", "mike"]);
+            let sorted = db.sorted_refs();
+            let ids: Vec<&str> = sorted.0.iter().map(|a| a.as_ref()).collect();
+            assert_eq!(ids, vec!["mike", "zed"], "{}", mode);
+        }
+    }
 }
-
-

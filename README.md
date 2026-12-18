@@ -282,6 +282,20 @@ bun scripts/diff_fuzz.ts --mode all
 Run `bun scripts/diff_fuzz.ts --help` for the full list of options (`--binary`, `--citeproc-js`,
 `--locales-dir`, `--report`, `--timeout-ms`).
 
+### Checking against the CSL specification
+
+Each statement of the CSL 1.0.2 specification is written as a rule and checked against
+`citeproc-rs` and `citeproc-js`. Results are in
+[`docs/csl-spec-rules/`](docs/csl-spec-rules/README.md).
+
+```sh
+# Spec rules, Z3 proofs (cite positions, disambiguation) and schema validation of every style
+python3 scripts/spec/run_all.py   # CITEPROC_JS=path/to/citeproc_commonjs.js adds the citeproc-js comparison
+
+# Bounded model checking of one algorithm against the spec (Kani 0.68)
+cargo kani -p citeproc-proc --harness sort_order_matches_spec_tables
+```
+
 ## Architecture & documentation
 
 - [`docs/design.md`](docs/design.md) — 3-pass compiler + 4-stage flat-slot `IrStore` memoization architecture, SIMD-accelerated streaming `Queue` / `flip_flop` output pipeline, and optimization passes (`CompiledCondSet`, `tree_first_edge` / `FirstEdges`, move-flattened bibliography IR).

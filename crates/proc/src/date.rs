@@ -864,6 +864,37 @@ fn attach_range_to_previous<'a>(top: &mut [Top<'a>], delimiter: SmartString, dat
     }
 }
 
+/// `*_end` is defined where the end has a value. An open range keeps the parts of its start,
+/// as the end `[0]` of `[[1987], [0]]`.
+fn end_defined_for(first: &Date, second: &Date, which: WhichDelim) -> bool {
+    let open_end = second.year == 0 && second.month == 0 && second.day == 0;
+    part_value(second, which) != 0 || (open_end && part_value(first, which) != 0)
+}
+
+/// `state.tmp.date_collapse_at` (JS:9945-9985): the parts, in year, month, day order, from the
+/// first one whose start and end differ (`mypos` is 2 when none differs). Only the parts that are
+/// in the `date` (`has_part`, indexed year, month, day) and have an end value take part.
+fn collapse_parts(first: &Date, second: &Date, has_part: [bool; 3]) -> Vec<WhichDelim> {
+    let dp: Vec<WhichDelim> = [WhichDelim::Year, WhichDelim::Month, WhichDelim::Day]
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, which)| end_defined_for(first, second, which) && has_part[i])
+        .map(|(_, which)| which)
+        .collect();
+    let mypos = dp
+        .iter()
+        .position(|&which| part_value(first, which) != part_value(second, which))
+        .unwrap_or(2);
+    dp.get(mypos..).map(<[_]>::to_vec).unwrap_or_default()
+}
+
+/// JS:10190-10197: the collapse happens at the first part by which every part of `collapse_at`
+/// has been executed (`donesies`); that part supplies the range delimiter.
+fn collapse_ready(collapse_at: &[WhichDelim], donesies: &[WhichDelim]) -> bool {
+    collapse_at.iter().all(|c| donesies.contains(c))
+}
+
 /// Runs the exec of every `cs:date-part` of the date in order (citeproc_commonjs.js:10100-10366)
 /// and returns the children of the `date` level.
 ///
@@ -907,29 +938,18 @@ fn plan_parts<'a, O: OutputFormat, I: OutputFormat>(
         }
     };
 
-    // `*_end` is defined where the end has a value. An open range keeps the parts of its start,
-    // as the end `[0]` of `[[1987], [0]]`.
-    let open_end = second.map_or(false, |s| s.year == 0 && s.month == 0 && s.day == 0);
-    let end_defined = |which: WhichDelim| {
-        second.map_or(false, |s| {
-            part_value(s, which) != 0 || (open_end && part_value(first, which) != 0)
-        })
-    };
     let mut collapse_at: Vec<WhichDelim> = Vec::new();
     if let Some(second) = second {
-        let dp: Vec<WhichDelim> = [WhichDelim::Year, WhichDelim::Month, WhichDelim::Day]
-            .iter()
-            .copied()
-            .filter(|&which| {
-                end_defined(which) && visible.iter().any(|p| which.matches_form(&p.form))
-            })
-            .collect();
-        let mypos = dp
-            .iter()
-            .position(|&which| part_value(first, which) != part_value(second, which))
-            .unwrap_or(2);
-        collapse_at = dp.get(mypos..).map(<[_]>::to_vec).unwrap_or_default();
+        let has_part = |which: WhichDelim| visible.iter().any(|p| which.matches_form(&p.form));
+        collapse_at = collapse_parts(first, second, [
+            has_part(WhichDelim::Year),
+            has_part(WhichDelim::Month),
+            has_part(WhichDelim::Day),
+        ]);
     }
+    let end_defined = |which: WhichDelim| {
+        second.map_or(false, |s| end_defined_for(first, s, which))
+    };
 
     let range_delimiter = |part: &DatePart| -> SmartString {
         part.range_delimiter
@@ -969,7 +989,7 @@ fn plan_parts<'a, O: OutputFormat, I: OutputFormat>(
         }
         let mut level: Vec<Piece<'a>> = Vec::new();
         if !collapse_at.is_empty() {
-            let ready = collapse_at.iter().all(|c| donesies.contains(c));
+            let ready = collapse_ready(&collapse_at, &donesies);
             if ready {
                 if let Some(end) = &end {
                     // `dateput.current.value().blobs[0].strings.prefix = ""` (JS:10227-10233) reaches the
@@ -1068,6 +1088,10 @@ fn test_same_year_localized_range_collapses() {
     assert_eq!(out.as_str(), "2020");
 }
 
+#[cfg(any(kani, test))]
+#[path = "kani_date_range.rs"]
+mod kani_date_range;
+
 #[cfg(test)]
 mod phase6_date_tests {
     use crate::prelude::*;
@@ -1089,6 +1113,34 @@ mod phase6_date_tests {
         )]);
         db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
         db.built_cluster(ClusterId::new(1)).to_string()
+    }
+
+    #[test]
+    fn date_part_forms_accepted_only_by_citeproc_js_render_like_it() {
+        // citeproc-js `year.numeric` zero-pads to four digits (`0033 AD`); `day.long` is an alias
+        // of `day.numeric`.
+        let style = |parts: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+          <citation><layout><date variable="issued" delimiter=" ">{}</date></layout></citation>
+        </style>"#,
+                parts
+            )
+        };
+        let reference = |y: i32| {
+            let mut r = Reference::empty("r1".into(), CslType::Book);
+            r.date
+                .insert(DateVariable::Issued, DateOrRange::Single(Date::new(y, 3, 4)));
+            r
+        };
+        let year_numeric = style(r#"<date-part name="year" form="numeric"/>"#);
+        assert_eq!(render_single_cite(&year_numeric, reference(33)), "0033 AD");
+        assert_eq!(render_single_cite(&year_numeric, reference(-50)), "0050 BC");
+        assert_eq!(render_single_cite(&year_numeric, reference(1999)), "1999");
+        assert_eq!(render_single_cite(&year_numeric, reference(12345)), "12345");
+        let day_long = style(r#"<date-part name="day" form="long"/>"#);
+        assert_eq!(render_single_cite(&day_long, reference(2004)), "4");
     }
 
     #[test]
@@ -1471,6 +1523,8 @@ fn render_year(date: &Date, form: YearForm) -> SmartString {
     // Only do short form ('07) for four-digit years (>= 1000)
     match (form, year >= 1000) {
         (YearForm::Short, true) => write!(s, "{:02}", year.unsigned_abs() % 100).unwrap(),
+        // citeproc-js `year.numeric` (:19378): digits left-padded with zeros to four places.
+        (YearForm::Numeric, _) => write!(s, "{:04}", year.unsigned_abs()).unwrap(),
         (YearForm::Long, _) | (YearForm::Short, false) | (YearForm::Imperial, _) => {
             write!(s, "{}", year.unsigned_abs()).unwrap()
         }

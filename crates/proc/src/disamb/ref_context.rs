@@ -123,8 +123,14 @@ pub struct RefContext<'a, O: OutputFormat = Markup> {
 
 impl From<FreeCond> for Position {
     fn from(pos: FreeCond) -> Self {
-        if pos.contains(FreeCond::IBID_WITH_LOCATOR) {
+        // An ibid in the same or the previous note is also near-note (CSL 1.0.2 `position`;
+        // citeproc-js attributes.js), so check the combined positions first.
+        if pos.contains(FreeCond::IBID_WITH_LOCATOR | FreeCond::NEAR_NOTE) {
+            Position::IbidWithLocatorNear
+        } else if pos.contains(FreeCond::IBID_WITH_LOCATOR) {
             Position::IbidWithLocator
+        } else if pos.contains(FreeCond::IBID | FreeCond::NEAR_NOTE) {
+            Position::IbidNear
         } else if pos.contains(FreeCond::IBID) {
             Position::Ibid
         } else if pos.contains(FreeCond::NEAR_NOTE) {
@@ -359,7 +365,12 @@ impl<'c, O: OutputFormat> RenderContext for RefContext<'c, O> {
                 .map(NumericValue::from_localized(and_term))
         };
         match var {
-            NumberVariable::PageFirst => get(NumberVariable::Page).and_then(|pp| pp.page_first()),
+            // citeproc-js (build.js:4309-4315) overwrites `page-first` with the first page of
+            // `page` whenever `page` is set, and otherwise keeps an input `page-first`.
+            NumberVariable::PageFirst => match get(NumberVariable::Page) {
+                Some(pp) => pp.page_first(),
+                None => get(NumberVariable::PageFirst),
+            },
 
             // Should never be accessed, handled without using the actual NumericValue
             NumberVariable::FirstReferenceNoteNumber

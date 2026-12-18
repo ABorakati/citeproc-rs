@@ -977,9 +977,25 @@ pub fn global_name_disamb_passes(db: &dyn IrDatabase) -> Arc<GlobalNameDisamb> {
         group_key_maps.push(map);
     }
 
+    // `*-with-initials` decides whether to expand a name from the *initials* of the family name's
+    // other bearers (`CSL.Registry.NameReg` `evalname`, citeproc_commonjs.js:23704-23722:
+    // `namereg[pkey].count` counts distinct initials keys, whatever `initialize` says), and then
+    // renders level 1 (`_givenName`, :14078-14092), which with `initialize="false"` is the full
+    // given name. Compare initials in the clash counts so that `Doe, John` / `Doe, Jane` (same
+    // initials) stay `Doe`, instead of being told apart by the full names the expansion renders.
+    let initials_decide = matches!(
+        rule,
+        GNDR::AllNamesWithInitials | GNDR::PrimaryNameWithInitials
+    );
     let all_rendered: Vec<Arc<SmallVec<[EdgeData; 3]>>> = unique_work
         .iter()
-        .map(|dn| db.rendered_name_variants(dn.el.clone(), dn.value.clone(), dn.primary))
+        .map(|dn| {
+            let mut el = dn.el.clone();
+            if initials_decide && el.initialize == Some(false) {
+                el.initialize = Some(true);
+            }
+            db.rendered_name_variants(el, dn.value.clone(), dn.primary)
+        })
         .collect();
 
     let mut out = GlobalNameDisamb::default();
@@ -1373,3 +1389,7 @@ impl<O: OutputFormat> IrTree<O> {
         of_node.append(with, &mut self.arena);
     }
 }
+
+#[cfg(test)]
+#[path = "spec_tests.rs"]
+mod spec_tests;

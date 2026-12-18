@@ -574,7 +574,17 @@ impl<O: OutputFormat> NameIR<O> {
                 // `_joinEllipsis` (JS:12792-12805)
                 let final_join = if count > 1 {
                     let mut piece = Piece::kept(fmt.text_node(SmartString::from("\u{2026}"), None));
-                    piece.prefix = if count > 2 { delimiter.into() } else { " ".into() };
+                    // With `et-al-min="2"` citeproc-js clamps the names before the ellipsis to
+                    // `et-al-min - 2 = 0` (JS:13051-13053) and renders the last name alone, so
+                    // there is no citeproc-js output to copy for `et-al-use-first="1"`; keep
+                    // the first name and follow the specification (`J. Smith, … B. Gates`).
+                    // See docs/citeproc-js-differences.md.
+                    let js_drops_first = el.et_al_min.unwrap_or(0) <= 2;
+                    piece.prefix = if count > 2 || js_drops_first {
+                        delimiter.into()
+                    } else {
+                        " ".into()
+                    };
                     piece.suffix = " ".into();
                     Some(with_inverted_prefix(piece))
                 } else {

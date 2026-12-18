@@ -5,3 +5,4 @@ wasm-pack.log
 *.bench
 .DS_Store
 .snapshots
+__pycache__/

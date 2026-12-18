@@ -117,6 +117,64 @@ jobs:
           path: ~/.forge/store
           key: ${{ steps.forge-store.outputs.cache-primary-key }}
 
+  formal:
+    name: Formal proofs and CSL schema
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The CSL test suite submodule carries the jing jar used for schema validation.
+          submodules: true
+
+      - name: Install Z3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install z3-solver==5.5.0.0
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: SIMD, Atom, condition and FreeCond proofs (Z3)
+        run: python3 scripts/formal_z3_proofs.py
+
+      - name: CSL position rules vs FreeCond
+        run: python3 scripts/formal_csl_positions.py --current
+
+      - name: CSL disambiguation theorems
+        run: python3 scripts/formal_csl_disambiguation.py
+
+      - name: Validate bundled styles and locales against the CSL schemas
+        run: python3 scripts/validate_csl_schema.py --no-fixtures
+
+  spec:
+    name: CSL 1.0.2 spec rules (executable checks + coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *cache-cargo-registry
+
+      - name: Build citeproc-parity
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --release -p citeproc-parity --locked
+
+      - name: Fetch citeproc-js 2.4.63 (the parity reference)
+        run: |
+          mkdir -p "$RUNNER_TEMP/cpjs"
+          cd "$RUNNER_TEMP/cpjs"
+          npm pack citeproc@2.4.63
+          tar xzf citeproc-2.4.63.tgz
+          echo "CITEPROC_JS=$RUNNER_TEMP/cpjs/package/citeproc_commonjs.js" >> "$GITHUB_ENV"
+
+      - name: Run every spec rule and check spec coverage
+        env:
+          CITEPROC_PARITY_BIN: target/release/citeproc-parity
+        run: python3 scripts/spec/run_all.py --skip-formal --skip-schema
+
   wasm32:
     name: wasm32 check
     runs-on: ubuntu-24.04

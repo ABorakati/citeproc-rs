@@ -118,32 +118,23 @@ impl<'a> NumericValue<'a> {
         citeproc_parse::number::is_multiple(self.verbatim())
     }
     pub fn is_multiple(&self, var: csl::NumberVariable) -> bool {
-        match *self {
-            // “contextual” - (default), the term plurality matches that of the variable
-            // content. Content is considered plural when it contains multiple numbers (e.g.
-            // “page 1”, “pages 1-3”, “volume 2”, “volumes 2 & 4”), or, in the case of the
-            // “number-of-pages” and “number-of-volumes” variables, when the number is higher
-            // than 1 (“1 volume” and “3 volumes”).
-            NumericValue::Tokens(_, ref ts, _isnum) => {
-                if var.is_quantity() {
-                    match ts.len() {
-                        0 => true, // doesn't matter
-                        1 => {
-                            if let Some(Num(i)) = ts.get(0) {
-                                *i != 1
-                            } else {
-                                false
-                            }
-                        }
-                        _ => true,
-                    }
-                } else {
-                    ts.len() > 1
-                }
-            }
-
+        // “contextual” - (default), the term plurality matches that of the variable
+        // content. Content is considered plural when it contains multiple numbers (e.g.
+        // “page 1”, “pages 1-3”, “volume 2”, “volumes 2 & 4”), or, in the case of the
+        // “number-of-pages” and “number-of-volumes” variables, when the number is higher
+        // than 1 (“1 volume” and “3 volumes”).
+        //
+        // citeproc-js (`processNumber`, citeproc_commonjs.js:20396-20413, :20444-20470,
+        // :20773-20775) only makes a value plural when it is numeric, and a
+        // quantity is plural when it is numeric and `parseInt(value, 10) > 1`.
+        let multiple = match *self {
+            NumericValue::Tokens(_, ref ts, _) => ts.len() > 1,
             NumericValue::Str(ref s) => citeproc_parse::number::is_plural_number(s),
-        }
+        };
+        multiple
+            || (var.is_quantity()
+                && self.is_numeric()
+                && js_parse_int(self.verbatim()).map_or(false, |n| n > 1))
     }
     pub fn verbatim(&self) -> &str {
         match self {
@@ -157,6 +148,13 @@ impl<'a> NumericValue<'a> {
 /// backed by `citeproc_parse::number::is_multiple` (`citeproc-js` 1.4.56/1.4.58).
 pub fn is_multiple_str(s: &str) -> bool {
     citeproc_parse::number::is_multiple(s)
+}
+
+/// JavaScript `parseInt(value, 10)` for a non-negative integer prefix.
+fn js_parse_int(value: &str) -> Option<u64> {
+    let t = value.trim_start();
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    t[..digits].parse().ok()
 }
 
 /// Determine whether a string tests true for CSL `<if is-numeric="...">`,

@@ -19,7 +19,10 @@ pub enum TextTermSelector {
     Simple(SimpleTermSelector),
     Gendered(GenderedTermSelector),
     Role(RoleTermSelector),
-    // You can't render ordinals using a <text> node, only using <number>
+    /// `<text term="ordinal"/>`, `ordinal-NN` and `long-ordinal-NN`: looked up by name only, like
+    /// any other term (citeproc-js `getTerm`). The suffix selection machinery used by
+    /// `<number form="ordinal">` is not involved.
+    Ordinal(OrdinalTerm),
 }
 
 // It's awkward to check if a term is equal to a TTS. So implement PartialEq for some convenient
@@ -173,14 +176,13 @@ impl Iterator for OrdinalTermIter {
                 OrdinalTerm::Mod100(n, OrdinalMatch::LastTwoDigits) => {
                     Some(OrdinalTerm::Mod100(n % 10, OrdinalMatch::LastDigit))
                 }
+                // `whole-number` carries the complete number, which only ever matches a term
+                // with exactly that number. The next level is keyed by its last two digits.
                 OrdinalTerm::Mod100(n, OrdinalMatch::WholeNumber) => {
-                    Some(OrdinalTerm::Mod100(n, OrdinalMatch::LastTwoDigits))
+                    Some(OrdinalTerm::Mod100(n % 100, OrdinalMatch::LastTwoDigits))
                 }
                 // The rest are LongOrdinal*, which should fall back with LongOrdinal01 -> Mod100(1), etc.
-                t => Some(OrdinalTerm::Mod100(
-                    t.to_number(),
-                    OrdinalMatch::WholeNumber,
-                )),
+                t => Some(OrdinalTerm::Mod100(t.to_number(), OrdinalMatch::WholeNumber)),
             }
         } else {
             None
@@ -1688,13 +1690,15 @@ pub enum OrdinalTerm {
 impl EnumProperty for OrdinalTerm {}
 
 impl OrdinalTerm {
-    /// Returns 0 for OrdinalTerm::Ordinal, and clipped by the match property for Mod100. Useful for fallback to ordinal terms.
+    /// Returns 0 for OrdinalTerm::Ordinal, and clipped by the match property for Mod100
+    /// (`whole-number` is not clipped). Useful for fallback to ordinal terms.
     pub fn to_number(&self) -> u32 {
         match self {
             OrdinalTerm::Ordinal => 0,
             OrdinalTerm::Mod100(n, m) => match m {
                 OrdinalMatch::LastDigit => n % 10,
-                OrdinalMatch::LastTwoDigits | OrdinalMatch::WholeNumber => n % 100,
+                OrdinalMatch::LastTwoDigits => n % 100,
+                OrdinalMatch::WholeNumber => *n,
             },
             OrdinalTerm::LongOrdinal01 => 1,
             OrdinalTerm::LongOrdinal02 => 2,
@@ -1728,7 +1732,9 @@ impl OrdinalTerm {
         if long && n > 0 && n <= 10 {
             OrdinalTerm::from_number_long(n)
         } else {
-            OrdinalTerm::Mod100(n % 100, OrdinalMatch::WholeNumber)
+            // Not reduced: `whole-number` only matches the exact number (ordinal-12 does not
+            // match 112).
+            OrdinalTerm::Mod100(n, OrdinalMatch::WholeNumber)
         }
     }
 }

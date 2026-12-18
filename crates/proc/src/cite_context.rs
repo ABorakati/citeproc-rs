@@ -150,7 +150,12 @@ impl<'a, O: OutputFormat, I: OutputFormat> RenderContext for CiteContext<'a, O, 
                 .map(NumericValue::from_localized(and_term)),
             NumberVariable::FirstReferenceNoteNumber => self.position.1.map(NumericValue::num),
             NumberVariable::CitationNumber => self.bib_number.map(NumericValue::num),
-            NumberVariable::PageFirst => get(NumberVariable::Page).and_then(|pp| pp.page_first()),
+            // citeproc-js (build.js:4309-4315) overwrites `page-first` with the first page of
+            // `page` whenever `page` is set, and otherwise keeps an input `page-first`.
+            NumberVariable::PageFirst => match get(NumberVariable::Page) {
+                Some(pp) => pp.page_first(),
+                None => get(NumberVariable::PageFirst),
+            },
             _ => get(var),
         }
     }

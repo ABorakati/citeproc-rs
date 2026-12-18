@@ -456,6 +456,25 @@ mod tests {
     }
 
     #[test]
+    fn test_sentence_case_matches_citeproc_js_on_acronyms() {
+        let fmt = Markup::test_html();
+        let opts = IngestOptions {
+            text_case: TextCase::Sentence,
+            is_english: true,
+            ..Default::default()
+        };
+        let built = fmt.ingest("DNA Gamma forenenst UK résumé", &opts);
+        assert_eq!(fmt.output(built, false), "DNA gamma forenenst uk résumé");
+        let title = IngestOptions {
+            text_case: TextCase::Title,
+            is_english: true,
+            ..Default::default()
+        };
+        let built = fmt.ingest("Alpha model x-ray at et de x-ray", &title);
+        assert_eq!(fmt.output(built, false), "Alpha Model X-Ray at et de x-Ray");
+    }
+
+    #[test]
     fn test_sentence_case_preserves_nocase() {
         let fmt = Markup::test_html();
         let opts = IngestOptions {

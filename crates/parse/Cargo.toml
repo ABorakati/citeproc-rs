@@ -12,3 +12,7 @@ license = "MPL-2.0"
 description = "Pure-Rust ports of citeproc-js page-range, numeric/locator, raw date/EDTF, and name-particle parsing algorithms"
 
 [dependencies]
+
+[lints.rust]
+# `cfg(kani)` gates the Kani bounded-model-checking harnesses (`cargo kani`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

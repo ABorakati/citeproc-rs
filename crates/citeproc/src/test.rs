@@ -27,8 +27,10 @@ fn test_db(style: Option<&str>) -> Processor {
     });
     Processor::new(InitOptions {
         style: style.unwrap_or(
+            // The position test makes the style track positions (citeproc-js `CSL.POSITION`
+            // update mode), so `first-reference-note-number` is computed.
             r#"<style version="1.0" class="in-text">
-                                    <citation><layout></layout></citation>
+                                    <citation><layout><choose><if position="first"><text value=""/></if></choose></layout></citation>
                                   </style>"#,
         ),
         format: SupportedFormat::Plain,
@@ -138,9 +140,54 @@ mod position {
                 ]
             },
             (Position::First, None),
-            // No FRNN as not in a note!
-            (Position::Ibid, None),
+            // No FRNN as not in a note! citeproc-js marks every non-first in-text cite
+            // near-note (`api_cite.js`, `noteIndex == 0` branch), so this is ibid AND near-note.
+            (Position::IbidNear, None),
         );
+    }
+
+    #[test]
+    fn cite_positions_intext_far_apart_is_near_note() {
+        // Outside notes citeproc-js never produces far-note: any non-first cite is near-note,
+        // however many clusters lie between.
+        let mut db = test_db(None);
+        let ids = ["one", "a", "b", "c", "d", "e", "f", "g", "one"];
+        let mut clusters = Vec::new();
+        let mut positions = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let c = cid(&mut db, i as u32 + 1);
+            clusters.push(Cluster::new(c, vec![Cite::basic(*id)], None));
+            positions.push(ClusterPosition::in_text(c));
+        }
+        db.init_clusters(clusters);
+        db.set_cluster_order(&positions).unwrap();
+        let last = cid(&mut db, ids.len() as u32);
+        let poss = db.cite_positions();
+        let cite = db.cluster_cites(last.raw())[0];
+        assert_eq!(poss[&cite], (Position::NearNote, None));
+    }
+
+    #[test]
+    fn frnn_is_empty_unless_the_style_tests_position() {
+        // citeproc-js computes `first-reference-note-number` only in `CSL.POSITION` update
+        // mode, i.e. when the style has a `position` condition, whatever the style class.
+        for (cls, layout, expect) in [
+            ("note", "", None),
+            ("in-text", "", None),
+            ("note", r#"<choose><if position="first"><text value=""/></if></choose>"#, Some(1)),
+            ("in-text", r#"<choose><if position="first"><text value=""/></if></choose>"#, Some(1)),
+        ] {
+            let style = format!(
+                r#"<style version="1.0" class="{}"><citation><layout>{}</layout></citation></style>"#,
+                cls, layout
+            );
+            let mut db = test_db(Some(&style));
+            insert_ascending_notes(&mut db, &["one", "other", "one"]);
+            let three = cid(&mut db, 3);
+            let poss = db.cite_positions();
+            let id3 = db.cluster_cites(three.raw())[0];
+            assert_eq!(poss[&id3].1, expect, "class={} layout={:?}", cls, layout);
+        }
     }
 
     #[test]

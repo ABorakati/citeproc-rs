@@ -29,6 +29,9 @@ mod et_al_wrap_tests;
 #[cfg(test)]
 mod style_archetypes_tests;
 
+#[cfg(test)]
+mod disamb_spec_tests;
+
 pub use self::api::*;
 pub use self::engine::{
     BibFilterCondition, BibFilterValue, BibSectionFilter, BibliographyParams, BibliographyResult,

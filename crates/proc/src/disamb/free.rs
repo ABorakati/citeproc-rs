@@ -11,6 +11,10 @@ use csl::{Cond, Position};
 use csl::{CondSet, Match};
 use csl::FnvHashSet;
 
+#[cfg(kani)]
+#[path = "../kani_position.rs"]
+mod kani_position;
+
 /// A convenient enum of the only conds that can actually change between cites
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 #[repr(transparent)]
@@ -252,10 +256,14 @@ impl std::iter::Extend<FreeCond> for FreeCond {
     }
 }
 
+/// Bits 16..=47: the locator-type bits only. Excludes the DISAMBIGUATE / DISAMBIGUATE_FALSE bits
+/// (48, 49) that sit above them in `ALL_BITS`.
+const LT_BITS: u64 = ((1u64 << 48) - 1) & !((1u64 << 16) - 1);
 #[allow(dead_code)]
-const LT_MASK: FreeCond = FreeCond::from_bits_truncate(u64::MAX << 16);
-const LT_MASK_TRUE: FreeCond = FreeCond::from_bits_truncate(0x5555_5555_5555_5555 << 16);
-const LT_MASK_FALSE: FreeCond = FreeCond::from_bits_truncate(0xAAAA_AAAA_AAAA_AAAA << 16);
+const LT_MASK: FreeCond = FreeCond::from_bits_truncate(u64::MAX << 16 & LT_BITS);
+const LT_MASK_TRUE: FreeCond = FreeCond::from_bits_truncate(0x5555_5555_5555_5555 << 16 & LT_BITS);
+const LT_MASK_FALSE: FreeCond =
+    FreeCond::from_bits_truncate(0xAAAA_AAAA_AAAA_AAAA << 16 & LT_BITS);
 
 const FC_MASK_TRUE: FreeCond = FreeCond::from_bits_truncate(0x5555_5555_5555_5555);
 const FC_MASK_FALSE: FreeCond = FreeCond::from_bits_truncate(0xAAAA_AAAA_AAAA_AAAA);
@@ -358,8 +366,12 @@ pub const MAX_BRANCH_RUNS: usize = 64;
 impl FreeCond {
     /// Returns the semantic tuple that `RefContext::from_free_cond` actually observes.
     pub fn to_semantic_key(self) -> (Option<LocatorType>, Position, bool) {
-        let pos = if self.contains(FreeCond::IBID_WITH_LOCATOR) {
+        let pos = if self.contains(FreeCond::IBID_WITH_LOCATOR | FreeCond::NEAR_NOTE) {
+            Position::IbidWithLocatorNear
+        } else if self.contains(FreeCond::IBID_WITH_LOCATOR) {
             Position::IbidWithLocator
+        } else if self.contains(FreeCond::IBID | FreeCond::NEAR_NOTE) {
+            Position::IbidNear
         } else if self.contains(FreeCond::IBID) {
             Position::Ibid
         } else if self.contains(FreeCond::NEAR_NOTE) {
@@ -384,17 +396,15 @@ impl FreeCond {
             return None;
         }
         match_fc!(@locator_type self);
-        let deductive = self & LT_MASK_FALSE;
-        // Could do this with xor, but can't be bothered
-        if deductive.bits().count_zeros() >= 1 {
-            // At least one possible locator type, but the run doesn't care which as long as its
-            // not one of the ones it didn't want.
-            let opposite = deductive.invert();
-            match_fc!(@locator_type opposite);
-        }
-        if self.contains(FreeCond::LOCATOR) {
+        // Here `self` contains LOCATOR and no positive locator type: the run only cares that the
+        // locator type is not one of the excluded (`LT_*_FALSE`) ones. Pick an allowed type,
+        // preferring `Page` (the default locator type) when it is allowed.
+        let excluded = (self & LT_MASK_FALSE).invert();
+        if !excluded.contains(FreeCond::LT_PAGE) {
             return Some(LocatorType::Page);
         }
+        let allowed = LT_MASK_TRUE - excluded;
+        match_fc!(@locator_type allowed);
         None
     }
 
@@ -405,9 +415,7 @@ impl FreeCond {
     }
     pub fn is_incompatible(self) -> bool {
         const INCOMPAT: &[FreeCond] = &[
-            FreeCond::IBID.union(FreeCond::NEAR_NOTE),
             FreeCond::IBID.union(FreeCond::FAR_NOTE),
-            FreeCond::IBID_WITH_LOCATOR.union(FreeCond::NEAR_NOTE),
             FreeCond::IBID_WITH_LOCATOR.union(FreeCond::FAR_NOTE),
             FreeCond::IBID_FALSE.union(FreeCond::IBID_WITH_LOCATOR),
             FreeCond::SUBSEQUENT_FALSE.union(FreeCond::IBID),
@@ -421,9 +429,9 @@ impl FreeCond {
             FreeCond::FIRST.union(FreeCond::IBID_WITH_LOCATOR),
             FreeCond::FIRST.union(FreeCond::SUBSEQUENT),
             FreeCond::IBID_WITH_LOCATOR.union(FreeCond::LOCATOR_FALSE),
-            FreeCond::IBID
-                .union(FreeCond::IBID_WITH_LOCATOR_FALSE)
-                .union(FreeCond::LOCATOR),
+            // near-note and far-note are complements for any subsequent cite (citeproc-js
+            // attributes.js: far-note = subsequent && !near-note).
+            FreeCond::NEAR_NOTE.union(FreeCond::FAR_NOTE),
             FreeCond::FIRST_FALSE
                 .union(FreeCond::IBID_FALSE)
                 .union(FreeCond::SUBSEQUENT_FALSE)
@@ -449,10 +457,11 @@ impl FreeCond {
     }
 
     fn imply(mut self) -> Self {
-        let prev = self;
-        while self != prev {
+        loop {
+            let prev = self;
             if self & FreeCond::IBID_WITH_LOCATOR != FreeCond::empty() {
-                self |= FreeCond::IBID;
+                // CSL 1.0.2: ibid-with-locator implies ibid, and it requires a locator.
+                self |= FreeCond::IBID | FreeCond::LOCATOR;
             }
             if self & FreeCond::NEAR_NOTE != FreeCond::empty() {
                 self |= FreeCond::SUBSEQUENT;
@@ -478,6 +487,9 @@ impl FreeCond {
                 self |= FreeCond::LOCATOR;
             }
             // ugh what a pain
+            if self == prev {
+                break;
+            }
         }
         self
     }
@@ -892,6 +904,8 @@ fn free_scalar_multiply() {
     check.0.insert(FreeCond::FIRST_FALSE);
     // branch taken, most combos with First are incompatible
     check.0.insert(FreeCond::LOCATOR | FreeCond::FIRST);
+    // results are closed under `imply()`, so compare against the closure of the expected sets
+    let check = FreeCondSets(check.0.into_iter().map(FreeCond::imply).collect());
     assert_eq!(sets, check);
 }
 
@@ -906,10 +920,15 @@ fn free_scalar_multiply_false() {
     let mut check = FreeCondSets::empty();
     // 'branch not taken'
     check.0.insert(FreeCond::FIRST);
-    // branch taken, many combos with FIRST_FALSE are compatible
-    check.0.insert(FreeCond::IBID | FreeCond::FIRST_FALSE);
-    check.0.insert(FreeCond::LOCATOR | FreeCond::FIRST_FALSE);
-    check.0.insert(FreeCond::SUBSEQUENT | FreeCond::FIRST_FALSE);
+    // branch taken, many combos with FIRST_FALSE are compatible. These are produced via
+    // `imply()`, so compare against their closure ('branch not taken' above is not closed).
+    for fc in [
+        FreeCond::IBID | FreeCond::FIRST_FALSE,
+        FreeCond::LOCATOR | FreeCond::FIRST_FALSE,
+        FreeCond::SUBSEQUENT | FreeCond::FIRST_FALSE,
+    ] {
+        check.0.insert(fc.imply());
+    }
     assert_eq!(sets, check);
 }
 
@@ -941,6 +960,8 @@ fn free_all_branches_match_all() {
     result.insert(FreeCond::IBID_FALSE | FreeCond::FIRST);
     // and the one where the branch is not taken has a FIRST_FALSE
     result.insert(FreeCond::FIRST_FALSE);
+    // results are closed under `imply()`, so compare against the closure of the expected sets
+    let result: FnvHashSet<FreeCond> = result.into_iter().map(FreeCond::imply).collect();
     assert_eq!(all.0, result);
 }
 
@@ -985,4 +1006,174 @@ fn free_all_branches_match_any() {
     // and the one where the branch is not taken:
     result.insert(FreeCond::LOCATOR_FALSE | FreeCond::LT_PAGE_FALSE);
     assert_eq!(all.0, result);
+}
+
+#[cfg(test)]
+mod lt_mask_regression_tests {
+    use super::*;
+
+    #[test]
+    fn disambiguate_is_not_a_locator_type_bit() {
+        for m in [LT_MASK, LT_MASK_TRUE, LT_MASK_FALSE] {
+            assert!(!m.intersects(FreeCond::DISAMBIGUATE | FreeCond::DISAMBIGUATE_FALSE));
+            assert!(!m.intersects(FreeCond::LOCATOR | FreeCond::LOCATOR_FALSE));
+        }
+        assert_eq!(LT_MASK_TRUE | LT_MASK_FALSE, LT_MASK);
+        assert_eq!(LT_MASK.bits().count_ones(), 32);
+    }
+
+    #[test]
+    fn disambiguate_not_incompatible_with_locator_bits() {
+        assert!(!(FreeCond::DISAMBIGUATE | FreeCond::LOCATOR_FALSE).is_incompatible());
+        assert!(!(FreeCond::DISAMBIGUATE | FreeCond::LT_PAGE).is_incompatible());
+        assert!(!FreeCond::DISAMBIGUATE.is_incompatible());
+        assert!(!FreeCond::DISAMBIGUATE_FALSE.is_incompatible());
+        // genuine incompatibilities remain
+        assert!((FreeCond::LT_PAGE | FreeCond::LOCATOR_FALSE).is_incompatible());
+        assert!((FreeCond::LT_PAGE | FreeCond::LT_BOOK).is_incompatible());
+    }
+
+    #[test]
+    fn to_loc_type_all_types_excluded_is_none() {
+        assert_eq!(LT_MASK_FALSE.to_loc_type(), None);
+        assert_eq!((LT_MASK_FALSE | FreeCond::LOCATOR).to_loc_type(), None);
+    }
+
+    /// A run that excludes some locator types must get an allowed type, never an excluded one.
+    #[test]
+    fn to_loc_type_never_returns_an_excluded_type() {
+        assert_eq!(
+            (FreeCond::LOCATOR | FreeCond::LT_BOOK_FALSE).to_loc_type(),
+            Some(LocatorType::Page)
+        );
+        assert_eq!(
+            (FreeCond::LOCATOR | FreeCond::LT_PAGE_FALSE).to_loc_type(),
+            Some(LocatorType::Book)
+        );
+        assert_eq!(
+            (FreeCond::LOCATOR | FreeCond::LT_PAGE_FALSE | FreeCond::LT_BOOK_FALSE).to_loc_type(),
+            Some(LocatorType::Chapter)
+        );
+        let all_but_verse = LT_MASK_FALSE - FreeCond::LT_VERSE_FALSE;
+        assert_eq!((FreeCond::LOCATOR | all_but_verse).to_loc_type(), Some(LocatorType::Verse));
+        assert_eq!((FreeCond::LOCATOR | LT_MASK_FALSE).to_loc_type(), None);
+    }
+
+    #[test]
+    fn to_loc_type_of_disambiguate_alone_is_none() {
+        assert_eq!(FreeCond::DISAMBIGUATE.to_loc_type(), None);
+        assert_eq!(FreeCond::DISAMBIGUATE_FALSE.to_loc_type(), None);
+        assert_eq!(
+            (FreeCond::DISAMBIGUATE | FreeCond::LT_PAGE).to_loc_type(),
+            Some(LocatorType::Page)
+        );
+    }
+}
+
+#[cfg(test)]
+mod imply_tests {
+    use super::*;
+
+    #[test]
+    fn imply_ibid_with_locator_closes_to_ibid_and_subsequent() {
+        let x = FreeCond::IBID_WITH_LOCATOR.imply();
+        assert!(x.contains(FreeCond::IBID | FreeCond::SUBSEQUENT));
+    }
+
+    #[test]
+    fn imply_note_positions_imply_subsequent() {
+        assert!(FreeCond::NEAR_NOTE.imply().contains(FreeCond::SUBSEQUENT));
+        assert!(FreeCond::FAR_NOTE.imply().contains(FreeCond::SUBSEQUENT));
+        assert!(FreeCond::IBID.imply().contains(FreeCond::SUBSEQUENT));
+    }
+
+    #[test]
+    fn imply_first_implies_negations() {
+        let x = FreeCond::FIRST.imply();
+        let falses = FreeCond::IBID_FALSE
+            | FreeCond::IBID_WITH_LOCATOR_FALSE
+            | FreeCond::SUBSEQUENT_FALSE
+            | FreeCond::NEAR_NOTE_FALSE
+            | FreeCond::FAR_NOTE_FALSE;
+        assert!(x.contains(FreeCond::FIRST | falses));
+        assert!(!x.is_incompatible());
+    }
+
+    #[test]
+    fn imply_locator_type_implies_locator() {
+        assert!(FreeCond::LT_PAGE.imply().contains(FreeCond::LOCATOR | FreeCond::LT_PAGE));
+        assert!(!FreeCond::LT_PAGE.imply().is_incompatible());
+        // not for negated types or DISAMBIGUATE
+        assert!(!FreeCond::LT_PAGE_FALSE.imply().contains(FreeCond::LOCATOR));
+        assert!(!FreeCond::DISAMBIGUATE.imply().contains(FreeCond::LOCATOR));
+    }
+
+    #[test]
+    fn imply_chains_to_fixpoint_and_is_idempotent() {
+        // IBID_WITH_LOCATOR -> IBID -> SUBSEQUENT requires more than one pass
+        // (depending on rule order); all bits must be present afterwards.
+        let x = (FreeCond::IBID_WITH_LOCATOR | FreeCond::LT_BOOK).imply();
+        assert!(x.contains(
+            FreeCond::IBID_WITH_LOCATOR | FreeCond::IBID | FreeCond::SUBSEQUENT | FreeCond::LOCATOR
+        ));
+        for bits in [
+            FreeCond::empty(),
+            FreeCond::FIRST,
+            FreeCond::IBID_WITH_LOCATOR,
+            FreeCond::FAR_NOTE | FreeCond::LT_VOLUME,
+            FreeCond::NEAR_NOTE | FreeCond::LT_PAGE_FALSE | FreeCond::DISAMBIGUATE,
+            FreeCond::from_bits_truncate(FreeCond::ALL_BITS),
+        ] {
+            let once = bits.imply();
+            assert_eq!(once.imply(), once);
+            assert!(once.contains(bits));
+        }
+    }
+}
+
+/// Regression tests for position combinations checked against the CSL 1.0.2 `position` rules and
+/// citeproc-js (see scripts/formal_csl_positions.py).
+#[cfg(test)]
+mod position_spec_tests {
+    use super::*;
+    use csl::Position;
+
+    #[test]
+    fn ibid_can_also_be_near_note() {
+        assert!(!(FreeCond::IBID | FreeCond::NEAR_NOTE).is_incompatible());
+        assert!(!(FreeCond::IBID_WITH_LOCATOR | FreeCond::NEAR_NOTE).imply().is_incompatible());
+        assert_eq!(
+            Position::from(FreeCond::IBID | FreeCond::NEAR_NOTE),
+            Position::IbidNear
+        );
+        assert_eq!(
+            Position::from(FreeCond::IBID_WITH_LOCATOR | FreeCond::NEAR_NOTE),
+            Position::IbidWithLocatorNear
+        );
+        assert_eq!(
+            (FreeCond::IBID | FreeCond::NEAR_NOTE).to_semantic_key().1,
+            Position::IbidNear
+        );
+    }
+
+    #[test]
+    fn ibid_with_same_locator_is_feasible() {
+        // "Ibid., p. 5" after "p. 5": ibid, has a locator, not ibid-with-locator.
+        let fc = FreeCond::IBID | FreeCond::IBID_WITH_LOCATOR_FALSE | FreeCond::LOCATOR;
+        assert!(!fc.is_incompatible());
+        assert!(!(FreeCond::IBID | FreeCond::IBID_WITH_LOCATOR_FALSE | FreeCond::LT_PAGE)
+            .imply()
+            .is_incompatible());
+    }
+
+    #[test]
+    fn near_and_far_note_are_exclusive() {
+        assert!((FreeCond::NEAR_NOTE | FreeCond::FAR_NOTE).is_incompatible());
+    }
+
+    #[test]
+    fn ibid_with_locator_implies_locator() {
+        let x = FreeCond::IBID_WITH_LOCATOR.imply();
+        assert!(x.contains(FreeCond::LOCATOR | FreeCond::IBID | FreeCond::SUBSEQUENT));
+    }
 }

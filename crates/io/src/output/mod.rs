@@ -56,11 +56,12 @@ impl LocalizedQuotes {
 
     pub fn from_locale(locale: &Locale) -> Self {
         let getter = |qt: QuoteTerm| {
+            // An undefined quote term renders as an empty string (spec, Locale Fallback: "If no
+            // locale or form fallback is available, the term is rendered as an empty string").
             locale
                 .simple_terms
                 .get(&SimpleTermSelector::Quote(qt))
-                .unwrap()
-                .singular()
+                .map_or("", |t| t.singular())
         };
         let open_outer = getter(QuoteTerm::OpenQuote);
         let close_outer = getter(QuoteTerm::CloseQuote);
@@ -257,4 +258,16 @@ pub trait OutputFormat: Send + Sync + Clone + Default + PartialEq + std::fmt::De
     /// Flip-flop nested parentheses `(...)` -> `[...]` across a built output tree
     /// (used for `class="note"` styles matching `citeproc-js` `checkNestedBrace`).
     fn flip_flop_parens(&self, _build: &mut Self::Build) {}
+}
+
+#[cfg(test)]
+mod missing_quote_terms_tests {
+    use super::*;
+
+    #[test]
+    fn locale_without_quote_terms_does_not_panic() {
+        let q = LocalizedQuotes::from_locale(&Locale::default());
+        assert_eq!(q.outer, (Atom::from(""), Atom::from("")));
+        assert_eq!(q.inner, (Atom::from(""), Atom::from("")));
+    }
 }

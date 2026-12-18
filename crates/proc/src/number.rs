@@ -329,8 +329,8 @@ fn format_locator_segment_value(
     }
 
     match parsed {
-        NumericValue::Tokens(_, ref ts, _) => {
-            tokens_to_string_with_slugs(ts, locale, variable, prf, true)
+        NumericValue::Tokens(ref verbatim, ref ts, _) => {
+            tokens_to_string_with_slugs(verbatim, ts, locale, variable, prf, true)
         }
         NumericValue::Str(ref s) => {
             if prf.is_some() {
@@ -479,11 +479,15 @@ pub fn render_ordinal(
     for token in ts {
         match *token {
             Num(n) | Roman(n, _) => {
-                if !long || n == 0 || n > 10 {
-                    write!(s, "{}", n).unwrap();
+                if long {
+                    if let Some(word) = locale.get_long_ordinal_term(n, gender) {
+                        s.push_str(word);
+                        continue;
+                    }
+                    // No long-ordinal-NN defined (or n is out of range): the plain ordinal form
                 }
-                let term = OrdinalTerm::from_number_for_selector(n, long);
-                if let Some(suffix) = locale.get_ordinal_term(OrdinalTermSelector(term, gender)) {
+                write!(s, "{}", n).unwrap();
+                if let Some(suffix) = locale.get_ordinal_suffix(n, gender) {
                     s.push_str(suffix);
                 }
             }
@@ -940,8 +944,8 @@ pub fn arabic_number(
         }
     }
     match num {
-        NumericValue::Tokens(_, ts, _) => {
-            tokens_to_string_with_slugs(ts, locale, variable, prf, is_locator)
+        NumericValue::Tokens(verbatim, ts, _) => {
+            tokens_to_string_with_slugs(verbatim, ts, locale, variable, prf, is_locator)
         }
         NumericValue::Str(s) => {
             if prf.is_some() {
@@ -1104,7 +1108,63 @@ impl HyphenInsert {
     }
 }
 
+/// `fixRanges` (citeproc_commonjs.js:20639-20669) hands `manglePageNumbers` (:20578-20622) only
+/// the last two values of a hyphen chain, and only when the second one is a whole number: in
+/// `1-3-5` it is `3-5` that gets the range delimiter (`1-3–5`), and in `2-4 edition` the
+/// second value is `4 edition`, which the range regex rejects, so the hyphen stays. When the
+/// number just read is followed by another hyphen or by a non-numeric remainder, keep a plain
+/// hyphen before it and let it start the next pair.
+#[allow(clippy::too_many_arguments)]
+fn js_range_only_for_last_pair<'a>(
+    cropped: SmartString,
+    hyphen: HyphenInsert,
+    newstate: State<'a>,
+    num: u32,
+    is_roman: bool,
+    pfx: &'a str,
+    sfx: &'a str,
+    next: Option<&NumericToken>,
+    chain_ok: bool,
+) -> (SmartString, HyphenInsert, State<'a>) {
+    if !chain_ok || !matches!(hyphen, HyphenInsert::Locale) {
+        return (cropped, hyphen, newstate);
+    }
+    match next {
+        Some(Hyphen) => (
+            smart_format!("{}", num),
+            HyphenInsert::Simple,
+            State::Hyphenating {
+                prefix: pfx,
+                has_suffix: !sfx.is_empty(),
+                last: NumBefore::see_num(num, is_roman),
+            },
+        ),
+        Some(Str(_)) => (smart_format!("{}", num), HyphenInsert::Simple, State::Normal),
+        _ => (cropped, hyphen, newstate),
+    }
+}
+
+/// Whether the hyphens of `verbatim` are the single `-` joiners that `fixRanges` counts
+/// (citeproc_commonjs.js:20218, :20639-20669). `parseString` turns an en dash into a hyphen
+/// only for `page` (:20255-20258), and a run of dashes is one joiner that is not `-`.
+fn js_hyphen_chain(verbatim: &str, variable: NumberVariable) -> bool {
+    let is_dash = |c: char| c == '-' || c == '\u{2013}';
+    let is_page = matches!(variable, NumberVariable::Page | NumberVariable::PageFirst);
+    let mut last_dash = false;
+    for c in verbatim.chars() {
+        if c == '\\' || (c == '\u{2013}' && !is_page) {
+            return false;
+        }
+        if is_dash(c) && last_dash {
+            return false;
+        }
+        last_dash = is_dash(c);
+    }
+    true
+}
+
 fn tokens_to_string_with_slugs(
+    verbatim: &str,
     ts: &[NumericToken],
     locale: &Locale,
     variable: NumberVariable,
@@ -1112,6 +1172,7 @@ fn tokens_to_string_with_slugs(
     format_slug_ranges: bool,
 ) -> SmartString {
     let mut s = SmartString::new();
+    let chain_ok = js_hyphen_chain(verbatim, variable);
     let mut state = State::Normal;
     let mut iter = ts.iter().peekable();
     while let Some(t) = iter.next() {
@@ -1125,18 +1186,52 @@ fn tokens_to_string_with_slugs(
             }
             Num(i) => {
                 let (_, cropped, hyphen, newstate) = state.crop(prf, i, false, "", "");
+                let (cropped, hyphen, newstate) = js_range_only_for_last_pair(
+                    cropped,
+                    hyphen,
+                    newstate,
+                    i,
+                    false,
+                    "",
+                    "",
+                    iter.peek().copied(),
+                    chain_ok,
+                );
                 hyphen.write(&mut s, locale, variable);
                 write!(s, "{}", cropped).unwrap();
                 newstate
             }
             Affixed(ref pre, num, ref suf) => {
                 let (prefix, cropped, hyphen, newstate) = state.crop(prf, num, false, pre, suf);
+                let (cropped, hyphen, newstate) = js_range_only_for_last_pair(
+                    cropped,
+                    hyphen,
+                    newstate,
+                    num,
+                    false,
+                    pre,
+                    suf,
+                    iter.peek().copied(),
+                    chain_ok,
+                );
+                let prefix = if matches!(hyphen, HyphenInsert::Simple) { pre.as_str() } else { prefix };
                 hyphen.write(&mut s, locale, variable);
                 write!(s, "{}{}{}", prefix, cropped, suf).unwrap();
                 newstate
             }
             Roman(i, upper) => {
-                let (_, _, hyphen, newstate) = state.crop(prf, i, true, "", "");
+                let (_, cropped, hyphen, newstate) = state.crop(prf, i, true, "", "");
+                let (_, hyphen, newstate) = js_range_only_for_last_pair(
+                    cropped,
+                    hyphen,
+                    newstate,
+                    i,
+                    true,
+                    "",
+                    "",
+                    iter.peek().copied(),
+                    chain_ok,
+                );
                 hyphen.write(&mut s, locale, variable);
                 // Prefer to print roman as roman, because usually roman means a preamble page.
                 if let Some(x) = roman::to(i) {

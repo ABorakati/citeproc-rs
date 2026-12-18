@@ -15,6 +15,9 @@ use roxmltree::{Document, Node};
 use std::str::FromStr;
 
 mod lang;
+#[cfg(any(test, kani))]
+#[path = "kani_ordinals.rs"]
+mod kani_ordinals;
 pub use self::lang::{IsoCountry, IsoLang, Lang, LocaleSource};
 
 pub const EN_US: &str = include_str!("locales-en-US.xml");
@@ -355,7 +358,101 @@ impl Locale {
                 .filter_map(|sel| self.role_terms.get(&sel))
                 .next()
                 .map(|r| r.get(plural)),
+            Ordinal(term) => self.get_named_ordinal_term(term),
         }
+    }
+
+    /// `<text term="ordinal|ordinal-NN|long-ordinal-NN"/>`: the term of exactly that name, with
+    /// no suffix matching. Plain terms may be defined only in a gendered form, in which case the
+    /// feminine and then masculine form stand in (citeproc-js fills these at locale load time).
+    fn get_named_ordinal_term(&self, term: OrdinalTerm) -> Option<&str> {
+        let genders: &[Gender] = match term {
+            OrdinalTerm::Mod100(..) => &[Gender::Neuter],
+            _ => &[Gender::Neuter, Gender::Feminine, Gender::Masculine],
+        };
+        match term {
+            OrdinalTerm::Mod100(n, _) => {
+                // `match` only controls how a number is matched; any term of this name is it.
+                [
+                    OrdinalMatch::LastDigit,
+                    OrdinalMatch::LastTwoDigits,
+                    OrdinalMatch::WholeNumber,
+                ]
+                .iter()
+                .find_map(|m| {
+                    self.ordinal_terms
+                        .get(&OrdinalTermSelector(OrdinalTerm::Mod100(n, *m), Gender::Neuter))
+                })
+                .map(String::as_str)
+            }
+            _ => genders
+                .iter()
+                .find_map(|g| self.ordinal_terms.get(&OrdinalTermSelector(term, *g)))
+                .map(String::as_str),
+        }
+    }
+
+    /// `<number form="long-ordinal">` for 1 to 10: the `long-ordinal-NN` term only, falling back
+    /// through genders but not to the ordinal suffix terms; the caller falls back to the ordinary
+    /// ordinal form (number and suffix) when this is `None`.
+    pub fn get_long_ordinal_term(&self, n: u32, gender: Gender) -> Option<&str> {
+        if n == 0 || n > 10 {
+            return None;
+        }
+        let term = OrdinalTerm::from_number_long(n);
+        OrdinalTermSelector(term, gender)
+            .fallback()
+            .take_while(|sel| sel.0 == term)
+            .find_map(|sel| self.ordinal_terms.get(&sel))
+            .map(String::as_str)
+    }
+
+    /// Whether the original CSL 1.0 ordinal scheme applies: no `ordinal` term is defined, but
+    /// `ordinal-01` to `ordinal-04` are.
+    fn uses_legacy_ordinals(&self) -> bool {
+        let has_ordinal = [Gender::Neuter, Gender::Feminine, Gender::Masculine]
+            .iter()
+            .any(|g| {
+                self.ordinal_terms
+                    .contains_key(&OrdinalTermSelector(OrdinalTerm::Ordinal, *g))
+            });
+        !has_ordinal && (1..=4).all(|k| self.legacy_ordinal_term(k, Gender::Neuter).is_some())
+    }
+
+    fn legacy_ordinal_term(&self, k: u32, gender: Gender) -> Option<&str> {
+        [gender, Gender::Neuter].iter().find_map(|g| {
+            [
+                OrdinalMatch::LastDigit,
+                OrdinalMatch::LastTwoDigits,
+                OrdinalMatch::WholeNumber,
+            ]
+            .iter()
+            .find_map(|m| {
+                self.ordinal_terms
+                    .get(&OrdinalTermSelector(OrdinalTerm::Mod100(k, *m), *g))
+            })
+            .map(String::as_str)
+        })
+    }
+
+    /// The suffix for `<number form="ordinal">`. Implements the 1.0.1 matching terms
+    /// (`ordinal`, `ordinal-NN` with `match`), or the original CSL 1.0 scheme when the locale
+    /// defines `ordinal-01` to `ordinal-04` but no `ordinal` term.
+    pub fn get_ordinal_suffix(&self, n: u32, gender: Gender) -> Option<&str> {
+        if self.uses_legacy_ordinals() {
+            let (last, last_two) = (n % 10, n % 100);
+            let k = match last {
+                1 if last_two != 11 => 1,
+                2 if last_two != 12 => 2,
+                3 if last_two != 13 => 3,
+                _ => 4,
+            };
+            return self.legacy_ordinal_term(k, gender);
+        }
+        self.get_ordinal_term(OrdinalTermSelector(
+            OrdinalTerm::from_number_for_selector(n, false),
+            gender,
+        ))
     }
 
     pub fn get_custom_term(
@@ -545,7 +642,17 @@ impl Locale {
                 .ordinal_terms
                 .keys()
                 .any(|sel| matches!(sel.0, OrdinalTerm::Ordinal | OrdinalTerm::Mod100(..)));
-            if has_suffix_ordinals {
+            // citeproc-js only resets the inherited ordinals when the overriding locale defines
+            // `ordinal` itself (JS:9470-9476); a locale that adds the CSL 1.0 set `ordinal-01` to
+            // `ordinal-04` without `ordinal` is merged into the inherited terms. (JS-PARITY: the
+            // spec says any ordinal definition replaces all.)
+            let has_ordinal = with
+                .ordinal_terms
+                .keys()
+                .any(|sel| matches!(sel.0, OrdinalTerm::Ordinal));
+            let adds_legacy_set =
+                !has_ordinal && (1..=4).all(|k| with.legacy_ordinal_term(k, Gender::Neuter).is_some());
+            if has_suffix_ordinals && !adds_legacy_set {
                 self.ordinal_terms.retain(|sel, _| {
                     !matches!(sel.0, OrdinalTerm::Ordinal | OrdinalTerm::Mod100(..))
                 });
@@ -702,6 +809,86 @@ mod merge_tests {
             ),
             Some("s.")
         );
+    }
+
+    fn parse_terms(terms: &str) -> Locale {
+        Locale::parse(&format!(
+            r#"<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="en-US"><terms>{}</terms></locale>"#,
+            terms
+        ))
+        .unwrap()
+    }
+
+    fn suffix(l: &Locale, n: u32) -> Option<String> {
+        l.get_ordinal_suffix(n, Gender::Neuter).map(String::from)
+    }
+
+    #[test]
+    fn whole_number_matches_only_the_exact_number() {
+        let l = parse_terms(
+            r#"<term name="ordinal">o</term>
+               <term name="ordinal-01" match="whole-number">A</term>
+               <term name="ordinal-12" match="whole-number">B</term>"#,
+        );
+        assert_eq!(suffix(&l, 1).as_deref(), Some("A"));
+        assert_eq!(suffix(&l, 101).as_deref(), Some("o"));
+        assert_eq!(suffix(&l, 12).as_deref(), Some("B"));
+        assert_eq!(suffix(&l, 112).as_deref(), Some("o"));
+    }
+
+    #[test]
+    fn legacy_ordinals_when_no_ordinal_term() {
+        let l = parse_terms(
+            r#"<term name="ordinal-01">a</term><term name="ordinal-02">b</term>
+               <term name="ordinal-03">c</term><term name="ordinal-04">d</term>"#,
+        );
+        let got: Vec<_> = [1, 2, 3, 4, 10, 11, 12, 13, 21, 22, 23, 101, 111, 112]
+            .iter()
+            .map(|&n| suffix(&l, n).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            ["a", "b", "c", "d", "d", "d", "d", "d", "a", "b", "c", "a", "d", "d"]
+        );
+        // with `ordinal` defined the 1.0.1 scheme applies: 5 has no matching term
+        let l = parse_terms(
+            r#"<term name="ordinal">o</term><term name="ordinal-01">a</term>
+               <term name="ordinal-02">b</term><term name="ordinal-03">c</term>
+               <term name="ordinal-04">d</term>"#,
+        );
+        assert_eq!(suffix(&l, 5).as_deref(), Some("o"));
+        assert_eq!(suffix(&l, 4).as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn complete_legacy_set_merges_into_inherited_ordinals() {
+        // citeproc-js only resets inherited ordinals when `ordinal` is redefined
+        let mut base = Locale::parse(EN_US).unwrap();
+        base.merge(&parse_terms(
+            r#"<term name="ordinal-01">a</term><term name="ordinal-02">b</term>
+               <term name="ordinal-03">c</term><term name="ordinal-04">d</term>"#,
+        ));
+        assert_eq!(suffix(&base, 5).as_deref(), Some("th"));
+        assert_eq!(suffix(&base, 1).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn long_ordinal_without_term_is_none() {
+        let l = parse_terms(r#"<term name="long-ordinal-02">second</term>"#);
+        assert_eq!(l.get_long_ordinal_term(2, Gender::Neuter), Some("second"));
+        assert_eq!(l.get_long_ordinal_term(4, Gender::Neuter), None);
+        assert_eq!(l.get_long_ordinal_term(11, Gender::Neuter), None);
+    }
+
+    #[test]
+    fn ordinal_text_terms_resolve_by_name() {
+        let l = Locale::parse(EN_US).unwrap();
+        let get = |t| l.get_text_term(TextTermSelector::Ordinal(t), false);
+        assert_eq!(get(OrdinalTerm::Ordinal), Some("th"));
+        assert_eq!(get(OrdinalTerm::Mod100(1, OrdinalMatch::LastDigit)), Some("st"));
+        assert_eq!(get(OrdinalTerm::Mod100(11, OrdinalMatch::LastTwoDigits)), Some("th"));
+        assert_eq!(get(OrdinalTerm::LongOrdinal03), Some("third"));
+        assert_eq!(get(OrdinalTerm::Mod100(4, OrdinalMatch::LastDigit)), None);
     }
 
     #[test]

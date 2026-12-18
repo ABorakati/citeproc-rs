@@ -550,16 +550,14 @@ impl FromNode for Layout {
 }
 
 impl TextTermSelector {
-    fn from_term_and_form<E, FRT, FRTE, TO>(
+    fn from_term_and_form<E, FRT, FRTE>(
         term: &AnyTermName,
         read_term_form: FRT,
         read_term_form_extended: FRTE,
-        throw_ordinal: TO,
     ) -> Result<Self, E>
     where
         FRT: Fn() -> Result<TermForm, E>,
         FRTE: Fn() -> Result<TermFormExtended, E>,
-        TO: Fn() -> E,
     {
         use self::terms::AnyTermName::*;
         match *term {
@@ -596,14 +594,13 @@ impl TextTermSelector {
                 t,
                 read_term_form_extended()?,
             ))),
-            Ordinal(_) => Err(throw_ordinal()),
+            Ordinal(t) => Ok(TextTermSelector::Ordinal(t)),
         }
     }
 
     pub fn from_term_form_unwrap(term: &str, form: Option<&str>, features: &Features) -> Self {
         let term =
             AnyTermName::get_attr(term, features).expect("Could not parse input term as a term.");
-        let ordinal = || panic!("ordinal terms not accessible");
         if let Some(form) = form {
             let term_form = || {
                 Ok(TermForm::get_attr(form, features)
@@ -613,14 +610,13 @@ impl TextTermSelector {
                 Ok(TermFormExtended::get_attr(form, features)
                     .expect("Could not parse input term as a term."))
             };
-            TextTermSelector::from_term_and_form(&term, term_form, term_form_extended, ordinal)
+            TextTermSelector::from_term_and_form::<(), _, _>(&term, term_form, term_form_extended)
                 .unwrap()
         } else {
-            TextTermSelector::from_term_and_form(
+            TextTermSelector::from_term_and_form::<(), _, _>(
                 &term,
                 || Ok(Default::default()),
                 || Ok(Default::default()),
-                ordinal,
             )
             .unwrap()
         }
@@ -635,7 +631,6 @@ impl FromNode for TextTermSelector {
             &term,
             || TermForm::from_node(node, info),
             || TermFormExtended::from_node(node, info),
-            || InvalidCsl::new(node, "you cannot render an ordinal term directly").into(),
         )?)
     }
 }
@@ -974,7 +969,8 @@ impl ConditionParser {
         }
 
         let cond = ConditionParser {
-            match_type: attribute_optional_forgiving(node, "match", info),
+            // citeproc-js throws on an unknown `match` (`state.fun.match[this.match] is not a function`).
+            match_type: attribute_optional(node, "match", info)?,
             jurisdiction: attribute_option(node, "jurisdiction", info)?,
             subjurisdictions: attribute_option_int(node, "subjurisdictions")?,
             context: attribute_option_forgiving(node, "context", info),
@@ -1022,7 +1018,8 @@ impl ConditionParser {
 
 impl FromNode for Conditions {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        let match_type = attribute_optional_forgiving(node, "match", info);
+        // citeproc-js throws on an unknown `match` (`state.fun.match[this.match] is not a function`).
+        let match_type = attribute_optional(node, "match", info)?;
         let conds = node
             .children()
             .filter(|n| n.has_tag_name("condition"))
@@ -1194,17 +1191,29 @@ impl FromNode for TextCase {
     }
 }
 
+/// Reads the `form` of a `<date-part>`. citeproc-js throws (`CSL.Util.Dates[name][form] is not a
+/// function`) for a form that the part does not define, and treats an empty `form=""` like an
+/// absent one, so an unknown value is a style error here as well.
+fn date_part_form<T: GetAttribute>(node: &Node, info: &ParseInfo) -> Result<Option<T>, InvalidCsl> {
+    if node.attribute("form") == Some("") {
+        return Ok(None);
+    }
+    attribute_option(node, "form", info)
+}
+
 impl DatePart {
     fn from_node_dp(node: &Node, full: bool, info: &ParseInfo) -> FromNodeResult<Self> {
         let name: DatePartName = attribute_required(node, "name", info)?;
         let has_explicit_strip_periods = node.has_attribute("strip-periods");
         let (form, has_explicit_form) = match name {
             DatePartName::Year => {
-                let opt: Option<YearForm> = attribute_option_forgiving(node, "form", info);
+                // long, short, numeric (zero-padded, accepted by citeproc-js only) and imperial
+                // (CSL-M). `numeric-leading-zeros`, `ordinal` and unknown values are errors.
+                let opt: Option<YearForm> = date_part_form(node, info)?;
                 (DatePartForm::Year(opt.unwrap_or_default()), opt.is_some())
             }
             DatePartName::Month => {
-                let opt: Option<MonthForm> = attribute_option_forgiving(node, "form", info);
+                let opt: Option<MonthForm> = date_part_form(node, info)?;
                 (
                     DatePartForm::Month(
                         opt.unwrap_or_default(),
@@ -1214,7 +1223,14 @@ impl DatePart {
                 )
             }
             DatePartName::Day => {
-                let opt: Option<DayForm> = attribute_option_forgiving(node, "form", info);
+                // Leniency: citeproc-js aliases the non-spec `form="long"` of a day to `numeric`
+                // (`CSL.Util.Dates.day["long"] = day.numeric`, :19523), so it is accepted and
+                // rendered as `numeric`. `short`, `imperial` and unknown values are errors.
+                let opt: Option<DayForm> = if node.attribute("form") == Some("long") {
+                    Some(DayForm::Numeric)
+                } else {
+                    date_part_form(node, info)?
+                };
                 (DatePartForm::Day(opt.unwrap_or_default()), opt.is_some())
             }
         };

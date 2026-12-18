@@ -661,3 +661,90 @@ fn compiled_cond_set_and_bit_indices() {
     }
 }
 
+fn style_with_layout(layout: &str) -> String {
+    format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"><info><title>t</title><id>t</id><updated>2020-01-01T00:00:00+00:00</updated></info><citation><layout>{}</layout></citation></style>"#,
+        layout
+    )
+}
+
+#[test]
+fn unknown_match_value_is_a_style_error() {
+    // citeproc-js throws `state.fun.match[this.match] is not a function`.
+    for m in ["some", "", "Any", "ALL"] {
+        let body = format!(
+            r#"<choose><if type="book" match="{}"><text value="y"/></if></choose>"#,
+            m
+        );
+        assert!(
+            Style::parse_for_test(&style_with_layout(&body), None).is_err(),
+            "if match={:?}",
+            m
+        );
+        let body = format!(
+            r#"<choose><if><conditions match="{}"><condition type="book"/></conditions><text value="y"/></if></choose>"#,
+            m
+        );
+        assert!(
+            Style::parse_for_test(&style_with_layout(&body), None).is_err(),
+            "conditions match={:?}",
+            m
+        );
+    }
+    for m in ["any", "all", "none", "nand"] {
+        let body = format!(
+            r#"<choose><if type="book" match="{}"><text value="y"/></if></choose>"#,
+            m
+        );
+        Style::parse_for_test(&style_with_layout(&body), None)
+            .unwrap_or_else(|e| panic!("match={:?} rejected: {:?}", m, e));
+    }
+}
+
+#[test]
+fn date_part_form_values_follow_citeproc_js() {
+    let parse = |name: &str, form: &str| {
+        let body = format!(
+            r#"<date variable="issued"><date-part name="{}" form="{}"/></date>"#,
+            name, form
+        );
+        Style::parse_for_test(&style_with_layout(&body), None)
+    };
+    // (part, form, accepted by citeproc-js)
+    let table: &[(&str, &str, bool)] = &[
+        ("day", "numeric", true),
+        ("day", "numeric-leading-zeros", true),
+        ("day", "ordinal", true),
+        ("day", "long", true), // lenient: citeproc-js aliases it to numeric
+        ("day", "short", false),
+        ("day", "imperial", false),
+        ("day", "foo", false),
+        ("day", "", true),
+        ("month", "long", true),
+        ("month", "short", true),
+        ("month", "numeric", true),
+        ("month", "numeric-leading-zeros", true),
+        ("month", "ordinal", false),
+        ("month", "imperial", false),
+        ("month", "foo", false),
+        ("month", "", true),
+        ("year", "long", true),
+        ("year", "short", true),
+        ("year", "numeric", true), // lenient: citeproc-js zero-pads to four digits
+        ("year", "imperial", true),
+        ("year", "numeric-leading-zeros", false),
+        ("year", "ordinal", false),
+        ("year", "foo", false),
+        ("year", "", true),
+    ];
+    for (name, form, ok) in table {
+        assert_eq!(
+            parse(name, form).is_ok(),
+            *ok,
+            "<date-part name={:?} form={:?}>",
+            name,
+            form
+        );
+    }
+}
+

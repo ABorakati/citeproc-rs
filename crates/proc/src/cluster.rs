@@ -1353,6 +1353,56 @@ fn trailing_formatted_flattens_blob(
     }
 }
 
+/// True if the numeric blob a cite ends with is not merged into an affix or a neighbouring
+/// numeric blob. citeproc-js (`CSL.Output.Queue.prototype.renderBlobs`, :5632-5640) folds the
+/// `prefix`/`suffix` of a group whose only child is the number into that number's blob, and a
+/// number that directly follows another `NumericBlob` (the year-suffix) in the same group is part
+/// of that run; in both cases the blob is no longer a live successor and the following year-suffix
+/// is joined with the splice delimiter instead of `year-suffix-delimiter`.
+fn cite_ends_with_isolated_numeric<O: OutputFormat>(cite: &CiteInCluster<O>, fmt: &Markup) -> bool {
+    use citeproc_io::output::markup::Content;
+    let Some(flat) = cite.gen4.tree_ref().flatten(fmt, None) else {
+        return false;
+    };
+    // Walk down the last-child chain, remembering for every level whether the child is alone.
+    fn walk(blobs: &[citeproc_io::output::markup::Blob]) -> Option<bool> {
+        let last = blobs.last()?;
+        if last.num.is_some() {
+            return Some(last.prefix.is_empty() && last.suffix.is_empty() && last.lead.is_empty());
+        }
+        let Content::Blobs(kids) = &last.content else {
+            return Some(false);
+        };
+        let inner = walk(kids)?;
+        if !inner {
+            return Some(false);
+        }
+        if kids.len() == 1 {
+            // Single child: the group's affixes are folded into the number.
+            Some(last.prefix.is_empty() && last.suffix.is_empty() && last.lead.is_empty())
+        } else {
+            Some(true)
+        }
+    }
+    // The nearest level with several children decides whether the number follows another
+    // numeric blob.
+    fn nearest_multi(blobs: &[citeproc_io::output::markup::Blob]) -> Option<bool> {
+        let (last, before) = blobs.split_last()?;
+        if last.num.is_none() {
+            if let Content::Blobs(kids) = &last.content {
+                if let Some(r) = nearest_multi(kids) {
+                    return Some(r);
+                }
+            }
+        }
+        if blobs.len() > 1 {
+            return Some(!before.last().map_or(false, |b| b.has_numeric));
+        }
+        None
+    }
+    walk(&flat).unwrap_or(false) && nearest_multi(&flat).unwrap_or(true)
+}
+
 fn cite_ends_with_bare_numeric<O: OutputFormat>(cite: &CiteInCluster<O>, fmt: &Markup) -> bool {
     if cite.cite.has_suffix() {
         return false;
@@ -1665,7 +1715,12 @@ pub(crate) fn collapse_cites<O: OutputFormat<Output = SmartString>>(
                     for i in 0..year_run.len().saturating_sub(1) {
                         let prev_live = !year_run[i].cite.has_suffix()
                             && if year_run[i].has_locator {
+                                // citeproc-js keeps `year-suffix-delimiter` after a locator
+                                // only for the first cite of a year run, or when the number
+                                // stands alone (see `cite_ends_with_isolated_numeric`);
+                                // otherwise the splice delimiter follows: `2000a–c, d, p. 5, e,f`.
                                 cite_ends_with_bare_numeric(&year_run[i], fmt)
+                                    && (i == 0 || cite_ends_with_isolated_numeric(&year_run[i], fmt))
                             } else if i > 0 {
                                 true
                             } else {
@@ -4083,5 +4138,58 @@ mod phase4_cluster_sort_tests {
             "[Anon. 2001, vol. 1, para. 4, Anon. 2018, vol. 2, sec. 5]"
         );
     }
-}
 
+    #[test]
+    fn year_suffix_run_after_a_later_cite_with_locator_uses_the_splice_delimiter() {
+        // citeproc-js: `(Doe 2000a–c, d, p. 5, e,f)`. The cite `d` carries a locator and breaks
+        // the run, so `e` follows with the cite-group delimiter `, ` and not with
+        // `year-suffix-delimiter`; the run `e,f` goes on with `year-suffix-delimiter`.
+        let mut db = MockProcessor::new();
+        db.set_style_text(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <citation collapse="year-suffix-ranged" year-suffix-delimiter="," disambiguate-add-year-suffix="true">
+    <layout prefix="(" suffix=")" delimiter=", ">
+      <group delimiter=" ">
+        <names variable="author"><name form="short"/></names>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+      <group prefix=", p. "><text variable="locator"/></group>
+    </layout>
+  </citation>
+</style>"#,
+        );
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        let refs = ids
+            .iter()
+            .map(|id| {
+                let mut r = Reference::empty((*id).into(), CslType::Book);
+                r.name.insert(NameVariable::Author, vec![person("Doe", "J")]);
+                r.ordinary.insert(Variable::Title, id.to_uppercase().into());
+                r.date
+                    .insert(DateVariable::Issued, DateOrRange::Single(Date::new(2000, 0, 0)));
+                r
+            })
+            .collect();
+        db.insert_references(refs);
+        let cites = ids
+            .iter()
+            .map(|id| {
+                let mut c = Cite::basic(*id);
+                if *id == "d" {
+                    c.locators = Some(Locators::Single(Locator {
+                        locator: NumberLike::Str("5".into()),
+                        loc_type: LocatorType::Page,
+                    }));
+                }
+                c
+            })
+            .collect();
+        db.init_clusters(vec![(ClusterId::new(1), ClusterNumber::InText(1), cites)]);
+        db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+        assert_eq!(
+            db.built_cluster(ClusterId::new(1)).as_str(),
+            "(Doe 2000a\u{2013}c, d, p. 5, e,f)"
+        );
+    }
+}

@@ -7,7 +7,8 @@
 //! Layout (`[u8; 8]`, `#[repr(align(8))]`):
 //! - Inline (`len <= 7`): `bytes[0] = ((len as u8) << 1) | 1`, `bytes[1..1 + len]` hold UTF-8 bytes,
 //!   remaining trailing bytes are zeroed. Zero locks, zero heap allocation.
-//! - Interned (`len >= 8`): `bytes[0] = 0`, `bytes[1..4] = 0`, `bytes[4..8] = id.to_le_bytes()`, where `id`
+//! - Interned (`len >= 8`): the whole 8 bytes are `((id as u64) << 1).to_le_bytes()`, i.e. tag bit 0
+//!   (the low bit of `bytes[0]`) is 0 and `id` occupies bits 1..33 of the little-endian u64. `id`
 //!   indexes a two-level lock-free `OnceLock` slab directory (`4096 * 4096` slots max).
 
 use crate::fast_hash::{FastHasher, FnvHashMap};

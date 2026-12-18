@@ -99,8 +99,18 @@ impl Lang {
         }
     }
     fn inline_iter(&self) -> InlineIter {
+        // A language-only locale such as `de` resolves to its primary dialect `de-DE` (spec,
+        // Locale Fallback step 1; `CSL.localeResolve` in citeproc-js), so inline `<locale>`s for
+        // `de-DE` apply before those for bare `de`.
+        let start = match self {
+            Lang::Iso(lang, None) => match primary_dialect_country(lang) {
+                Some(Some(primary)) => Lang::Iso(lang.clone(), Some(primary)),
+                _ => self.clone(),
+            },
+            _ => self.clone(),
+        };
         InlineIter {
-            current: Some(self.clone()),
+            current: Some(start),
         }
     }
 
@@ -131,7 +141,12 @@ fn test_inline_iter() {
         de_at.inline_iter().collect::<Vec<_>>(),
         &[de_at, de_de.clone(), de.clone()]
     );
-    assert_eq!(de_de.inline_iter().collect::<Vec<_>>(), &[de_de, de]);
+    assert_eq!(
+        de_de.inline_iter().collect::<Vec<_>>(),
+        &[de_de.clone(), de.clone()]
+    );
+    // a bare language resolves to its primary dialect first
+    assert_eq!(de.inline_iter().collect::<Vec<_>>(), &[de_de, de]);
 }
 
 #[test]

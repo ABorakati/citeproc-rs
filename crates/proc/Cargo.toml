@@ -28,3 +28,7 @@ rayon = { version = "1.4.1", optional = true }
 [dev-dependencies]
 env_logger = "0.7.1"
 pretty_assertions = "0.6.1"
+
+[lints.rust]
+# `cfg(kani)` gates the Kani bounded-model-checking harnesses (`cargo kani`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

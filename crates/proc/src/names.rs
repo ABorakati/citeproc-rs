@@ -71,7 +71,15 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
     let name_part_space = name_part_space(&db.default_lang());
     let get_name_ir = move |(var, label_var, value): (NameVariable, NameVariable, Vec<Name>)| {
         // fullstyles_APA.txt
-        let all_same_family_name = disamb::all_same_family_name(&value);
+        // Keep in step with `db::ref_person_names`, which only records the matching global
+        // result for the `primary-name*` rules; for every other rule the flag would send the
+        // lookup to a map that is never filled, so the primary name would never be expanded
+        // globally (`all-names-with-initials`: [Roe, Jim Peter], [Roe, John] stayed `Roe, J. Roe`).
+        let all_same_family_name = matches!(
+            style.citation.givenname_disambiguation_rule,
+            csl::GivenNameDisambiguationRule::PrimaryName
+                | csl::GivenNameDisambiguationRule::PrimaryNameWithInitials
+        ) && disamb::all_same_family_name(&value);
         let ratchets = value
             .into_iter()
             .enumerate()
@@ -272,7 +280,8 @@ pub(crate) fn sort_strings_for_names(
             }
         }
     }
-    if out.is_empty() {
+    // A name that contributes only empty slots has no sort key at all.
+    if out.iter().all(|s| s.is_empty()) {
         None
     } else {
         Some(out)
@@ -610,6 +619,13 @@ impl<'c, O: OutputFormat> NameIR<O> {
         name_tokens
     }
 
+    /// The number of names currently rendered (`et-al` truncation and `disambiguate-add-names`
+    /// bumps included).
+    pub(crate) fn visible_name_count(&self, fmt: &O, pos: Position) -> usize {
+        self.one_name_var(&self.names_inheritance.name, fmt)
+            .visible_name_count(pos, self.disamb_names.len())
+    }
+
     pub fn one_name_var<'a>(&self, name_el: &'a NameEl, fmt: &'a O) -> OneNameVar<'a, O> {
         OneNameVar {
             fmt,
@@ -936,6 +952,16 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         }
     }
 
+    /// How many of `name_count` names this variable renders in position `pos` (before any
+    /// `et-al-use-last` ellipsis tail), i.e. `name_count` unless `et-al` truncates the list.
+    pub(crate) fn visible_name_count(&self, pos: Position, name_count: usize) -> usize {
+        if self.et_al_enabled(pos) && name_count >= self.ea_min(pos) {
+            self.ea_use_first(pos).min(name_count)
+        } else {
+            name_count
+        }
+    }
+
     #[inline]
     pub(crate) fn et_al_enabled(&self, pos: Position) -> bool {
         if pos == Position::First {
@@ -1071,7 +1097,15 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                         .name_el
                         .delimiter_precedes_last
                         .unwrap_or(DelimiterPrecedes::Contextual);
+                    // With `et-al-min="2"` citeproc-js clamps the names before the ellipsis to
+                    // `et-al-min - 2 = 0` (:13051-13053) and so renders only the last name,
+                    // dropping the first one (a citeproc-js bug, see
+                    // docs/citeproc-js-differences.md). We keep that first name and follow the
+                    // spec: name delimiter, ellipsis, last name (`J. Smith, … B. Gates`). For
+                    // `et-al-min` >= 3 citeproc-js's output is kept byte for byte.
+                    let js_drops_first = self.name_el.et_al_min.unwrap_or(0) <= 2;
                     let delim_before_ellipsis = ea_use_first >= 2
+                        || js_drops_first
                         || match dpl {
                             DelimiterPrecedes::Always => true,
                             DelimiterPrecedes::AfterInvertedName => {
@@ -1247,6 +1281,10 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
                     stripped = SmartString::from(stripped.trim_start_matches(is_punc));
                 }
                 out.push(stripped);
+            } else {
+                // citeproc-js keeps the empty slot (`node_key.js`, the four name-part keys are
+                // always present), so a name without particle sorts before one with it.
+                out.push(SmartString::new());
             }
         }
     }
@@ -1698,6 +1736,10 @@ impl<B> NameTokenBuilt<B> {
 
 use self::ord::{get_display_order, get_sort_order, DisplayOrdering, NamePartToken};
 
+#[cfg(any(kani, test))]
+#[path = "kani_name_order.rs"]
+mod kani_name_order;
+
 #[allow(dead_code)]
 mod ord {
     //! Latin here means latin or cyrillic.
@@ -1744,6 +1786,20 @@ mod ord {
         demote: DNDP,
         is_sort_key: bool,
     ) -> DisplayOrdering {
+        if is_sort_key {
+            // citeproc-js `_renderOnePersonalName` (citeproc_commonjs.js:13807-13828): the
+            // non-latin branches, then `sort_key_flag`, all come before (and so ignore)
+            // `name-as-sort-order`. `demote` is the effective option (sort-only already mapped
+            // to display-and-sort by the caller).
+            return match (latin, long, demote) {
+                (false, true, _) => SORT_KEY_NON_LATIN_LONG,
+                (false, false, _) => SORT_KEY_NON_LATIN_SHORT,
+                (true, true, DNDP::Never) => SORT_KEY_LONG_NEVER,
+                (true, true, _) => SORT_KEY_LONG_DEMOTED,
+                (true, false, DNDP::Never) => LATIN_SHORT,
+                (true, false, _) => LATIN_SHORT_NASO_DEMOTED,
+            };
+        }
         match (latin, long, naso, demote) {
             (false, long, ..) => {
                 if long {
@@ -1753,9 +1809,7 @@ mod ord {
                 }
             }
             (true, false, naso, demote) => {
-                if is_sort_key && demote != DNDP::Never {
-                    LATIN_SHORT_DEMOTED
-                } else if !is_sort_key && naso && demote == DNDP::DisplayAndSort {
+                if naso && demote == DNDP::DisplayAndSort {
                     LATIN_SHORT_NASO_DEMOTED
                 } else {
                     LATIN_SHORT
@@ -1809,8 +1863,34 @@ mod ord {
     /// [Fontaine], [La] (short-form with name-as-sort-order and demote-non-dropping-particle="display-and-sort")
     static LATIN_SHORT_NASO_DEMOTED: DisplayOrdering =
         &[Family, SortSeparator, NonDroppingParticle];
-    /// [Fontaine] (short-form sort key with demote-non-dropping-particle != never)
-    static LATIN_SHORT_DEMOTED: DisplayOrdering = &[Family];
+    /// Sort-key orders, from the `sort_key_flag` branch (citeproc_commonjs.js:13817-13828).
+    /// demote="never": `join([join([join([ndp, family], nbsp), dp], " "), given], sep)`, then suffix.
+    /// [La] [Fontaine] [de], [Jean], [III]
+    static SORT_KEY_LONG_NEVER: DisplayOrdering = &[
+        FamilyDropped,
+        Space,
+        DroppingParticle,
+        SortSeparator,
+        Given,
+        SortSeparator,
+        Suffix,
+    ];
+    /// otherwise: family, then `join([given, dp, ndp], " ")`, then suffix.
+    /// [Fontaine], [Jean] [de] [La], [III]
+    static SORT_KEY_LONG_DEMOTED: DisplayOrdering = &[
+        Family,
+        SortSeparator,
+        Given,
+        Space,
+        DroppingParticle,
+        Space,
+        NonDroppingParticle,
+        SortSeparator,
+        Suffix,
+    ];
+    /// non-latin (citeproc_commonjs.js:13811): `join([ndp, family, given], "")`
+    static SORT_KEY_NON_LATIN_LONG: DisplayOrdering = &[NonDroppingParticle, Family, Given];
+    static SORT_KEY_NON_LATIN_SHORT: DisplayOrdering = &[NonDroppingParticle, Family];
 
     /// [La Fontaine] [de] [Jean] [III]
     static LATIN_SORT_NEVER: SortOrdering = &[
@@ -3598,6 +3678,43 @@ mod phase3_names_tests {
             "Abbott, Amara"
         );
     }
+
+    #[test]
+    fn et_al_use_last_with_one_name_and_min_two_keeps_first_name_and_delimiter() {
+        // `et-al-min="2" et-al-use-first="1" et-al-use-last="true"` with three names. The
+        // specification gives `J. Smith, … B. Gates`; citeproc-js drops the first name
+        // (docs/citeproc-js-differences.md). With `et-al-min="3"` citeproc-js's
+        // `J. Smith … B. Gates` is kept.
+        let render = |min: u32| {
+            let mut db = MockProcessor::new();
+            let mut r = Reference::empty("r1".into(), CslType::Book);
+            r.name.insert(
+                NameVariable::Author,
+                vec![person("Smith", "J."), person("Jones", "T."), person("Gates", "B.")],
+            );
+            db.insert_references(vec![r]);
+            db.set_style_text(&format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+            <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+              <citation>
+                <layout>
+                  <names variable="author">
+                    <name initialize-with=". " et-al-min="{}" et-al-use-first="1" et-al-use-last="true"/>
+                  </names>
+                </layout>
+              </citation>
+            </style>"#,
+                min
+            ));
+            db.init_clusters(vec![(
+                ClusterId::new(1),
+                ClusterNumber::InText(1),
+                vec![Cite::basic("r1")],
+            )]);
+            db.set_clusters_ordered(Arc::new(vec![ClusterId::new(1)]));
+            db.built_cluster(ClusterId::new(1)).to_string()
+        };
+        assert_eq!(render(2), "J. Smith, \u{2026} B. Gates");
+        assert_eq!(render(3), "J. Smith \u{2026} B. Gates");
+    }
 }
-
-
