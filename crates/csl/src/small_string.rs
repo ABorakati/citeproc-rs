@@ -2,47 +2,135 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! A string that stores up to 22 bytes inline: most of the engine's strings are tiny (", ").
-//! The inline layout, a byte array and a length, is the one proved memory safe in Rattle.
+//! A string that stores up to 23 bytes inline (11 on 32-bit targets): most of the engine's strings
+//! are tiny (", ").
 //!
-//! It is 24 bytes, as a `String` is: a longer string is a boxed `String`. With 23 inline bytes and
-//! an unboxed `String` it was 32 bytes, and the engine 10% slower.
+//! Like the smartstring crate's, it is as large as a `String`, and a longer string is a pointer, a
+//! length and a capacity in the same bytes. The two are told apart by the last byte. That is the
+//! capacity's most significant one, whose top bit is never set in a `String` (a capacity is at most
+//! `isize::MAX`). So a `String` moves in and out without a copy.
 
 use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::iter::FromIterator;
-use std::ops::{Add, Deref, RangeBounds};
+use std::mem::{size_of, ManuallyDrop};
+use std::ops::{Add, Deref, DerefMut, RangeBounds};
 
-const MAX_INLINE: usize = 22;
+const WORDS: usize = 3;
+const MAX_INLINE: usize = WORDS * size_of::<usize>() - 1;
+/// Set in the last byte of an inline string, whose other bits are its length.
+const INLINE: u8 = 0x80;
 
 #[derive(Clone, Copy)]
-struct InlineBuf {
-    /// `bytes[..len]` is UTF-8.
+#[repr(C)]
+struct Inline {
+    /// `bytes[..len]` is UTF-8, and the rest is zero.
     bytes: [u8; MAX_INLINE],
-    len: u8,
+    /// `INLINE | len`
+    tag: u8,
 }
 
-impl InlineBuf {
-    const EMPTY: InlineBuf = InlineBuf {
-        bytes: [0; MAX_INLINE],
-        len: 0,
-    };
+/// The parts of a `String`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Heap {
+    ptr: *mut u8,
+    len: usize,
+    /// Little-endian on every target, so that its most significant byte is the last one.
+    cap_le: usize,
+}
+
+/// Every byte of each field is initialized, and any bytes are a valid `words` or `inline`.
+#[repr(C)]
+union Repr {
+    inline: Inline,
+    heap: Heap,
+    words: [usize; WORDS],
+}
+
+const _: () = assert!(size_of::<Repr>() == size_of::<String>());
+
+pub struct SmartString(Repr);
+
+// SAFETY: it owns its bytes, as the `String` that `Heap` came from does.
+unsafe impl Send for SmartString {}
+// SAFETY: as above, and `&SmartString` only reads.
+unsafe impl Sync for SmartString {}
+
+/// A heap string as a `String`, whose parts are written back at the end, also after a panic.
+struct HeapGuard<'a> {
+    heap: &'a mut Heap,
+    string: ManuallyDrop<String>,
+}
+
+impl Deref for HeapGuard<'_> {
+    type Target = String;
+
+    #[inline]
+    fn deref(&self) -> &String {
+        &self.string
+    }
+}
+
+impl DerefMut for HeapGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.string
+    }
+}
+
+impl Drop for HeapGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        *self.heap = Heap::parts(&mut self.string);
+    }
+}
+
+impl Heap {
+    /// The caller gives up `s`, or leaves these parts unused.
+    #[inline]
+    fn parts(s: &mut ManuallyDrop<String>) -> Heap {
+        Heap {
+            ptr: s.as_mut_ptr(),
+            len: s.len(),
+            cap_le: s.capacity().to_le(),
+        }
+    }
+
+    /// # Safety
+    /// The parts are those of a live `String`, and only one owner uses the result.
+    #[inline]
+    unsafe fn string(self) -> String {
+        // SAFETY: the caller's promise.
+        unsafe { String::from_raw_parts(self.ptr, self.len, usize::from_le(self.cap_le)) }
+    }
+}
+
+enum Edit<'a> {
+    Inline(&'a mut Inline),
+    Heap(HeapGuard<'a>),
+}
+
+impl Inline {
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.tag & !INLINE)
+    }
 
     #[inline]
     fn as_str(&self) -> &str {
-        // SAFETY: `len <= MAX_INLINE` and `bytes[..len]` is UTF-8: it is only ever written with
+        // SAFETY: `len() <= MAX_INLINE` and `bytes[..len()]` is UTF-8: it is only written with
         // whole `str`s, and cut or moved at character boundaries.
-        unsafe { std::str::from_utf8_unchecked(&self.bytes[..usize::from(self.len)]) }
+        unsafe { std::str::from_utf8_unchecked(self.bytes.get_unchecked(..self.len())) }
     }
 
     /// Writes `s` at `at`, a character boundary, moving what follows. False if it doesn't fit.
     #[inline]
     fn try_insert(&mut self, at: usize, s: &str) -> bool {
-        let len = usize::from(self.len);
-        let new_len = len + s.len();
-        if new_len > MAX_INLINE {
+        let len = self.len();
+        if s.len() > MAX_INLINE - len {
             return false;
         }
         if at != len {
@@ -50,78 +138,114 @@ impl InlineBuf {
             self.bytes.copy_within(at..len, at + s.len());
         }
         self.bytes[at..at + s.len()].copy_from_slice(s.as_bytes());
-        self.len = new_len as u8;
+        self.tag += s.len() as u8;
         true
     }
-}
 
-#[derive(Clone)]
-enum Repr {
-    Inline(InlineBuf),
-    Heap(Box<String>),
+    /// Removes the bytes from `start` to `end`, both character boundaries.
+    #[inline]
+    fn remove(&mut self, start: usize, end: usize) {
+        let len = self.len();
+        assert!(start <= end);
+        assert!(self.as_str().is_char_boundary(start) && self.as_str().is_char_boundary(end));
+        self.bytes.copy_within(end..len, start);
+        let new_len = len - (end - start);
+        self.bytes[new_len..len].fill(0);
+        self.tag = INLINE | new_len as u8;
+    }
 }
-
-#[derive(Clone)]
-pub struct SmartString(Repr);
 
 impl SmartString {
     #[inline]
     pub const fn new() -> Self {
-        SmartString(Repr::Inline(InlineBuf::EMPTY))
+        SmartString(Repr {
+            inline: Inline {
+                bytes: [0; MAX_INLINE],
+                tag: INLINE,
+            },
+        })
+    }
+
+    #[inline]
+    fn is_inline(&self) -> bool {
+        // SAFETY: any bytes are a valid `inline`.
+        unsafe { self.0.inline.tag & INLINE != 0 }
+    }
+
+    #[inline]
+    fn from_heap(s: String) -> Self {
+        SmartString(Repr {
+            heap: Heap::parts(&mut ManuallyDrop::new(s)),
+        })
     }
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        match &self.0 {
-            Repr::Inline(buf) => buf.as_str(),
-            Repr::Heap(s) => s,
+        if self.is_inline() {
+            // SAFETY: the tag says that this is the field in use.
+            unsafe { self.0.inline.as_str() }
+        } else {
+            // SAFETY: as above, and the parts are those of a live `String`, borrowed with `self`.
+            unsafe {
+                let heap = self.0.heap;
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(heap.ptr, heap.len))
+            }
         }
     }
 
-    /// Moves to the heap, with room for `additional` more bytes.
+    #[inline]
+    fn edit(&mut self) -> Edit<'_> {
+        if self.is_inline() {
+            // SAFETY: the tag says that this is the field in use.
+            Edit::Inline(unsafe { &mut self.0.inline })
+        } else {
+            // SAFETY: as above. The guard has the only borrow, and writes back what it changes.
+            let heap = unsafe { &mut self.0.heap };
+            let string = ManuallyDrop::new(unsafe { heap.string() });
+            Edit::Heap(HeapGuard { heap, string })
+        }
+    }
+
+    /// Moves an inline string to the heap with `s` inserted at `at`.
     #[cold]
-    fn spill(&mut self, additional: usize) -> &mut String {
-        if let Repr::Inline(buf) = &self.0 {
-            let inline = buf.as_str();
-            let mut s = String::with_capacity((inline.len() + additional).max(2 * MAX_INLINE));
-            s.push_str(inline);
-            self.0 = Repr::Heap(Box::new(s));
-        }
-        match &mut self.0 {
-            Repr::Heap(s) => s,
-            Repr::Inline(_) => unreachable!(),
-        }
+    fn spill(&mut self, at: usize, s: &str) {
+        let inline = self.as_str();
+        let mut heap = String::with_capacity((inline.len() + s.len()).max(2 * MAX_INLINE));
+        heap.push_str(&inline[..at]);
+        heap.push_str(s);
+        heap.push_str(&inline[at..]);
+        *self = SmartString::from_heap(heap);
     }
 
     #[inline]
     pub fn push_str(&mut self, s: &str) {
-        match &mut self.0 {
-            Repr::Heap(heap) => heap.push_str(s),
-            Repr::Inline(buf) => {
-                if !buf.try_insert(usize::from(buf.len), s) {
-                    self.spill(s.len()).push_str(s);
+        match self.edit() {
+            Edit::Heap(mut heap) => return heap.push_str(s),
+            Edit::Inline(inline) => {
+                let len = inline.len();
+                if inline.try_insert(len, s) {
+                    return;
                 }
             }
         }
+        self.spill(self.len(), s);
     }
 
     #[inline]
     pub fn push(&mut self, c: char) {
-        match &mut self.0 {
-            Repr::Heap(heap) => heap.push(c),
-            Repr::Inline(_) => self.push_str(c.encode_utf8(&mut [0; 4])),
-        }
+        self.push_str(c.encode_utf8(&mut [0; 4]));
     }
 
     pub fn insert_str(&mut self, at: usize, s: &str) {
-        match &mut self.0 {
-            Repr::Heap(heap) => heap.insert_str(at, s),
-            Repr::Inline(buf) => {
-                if !buf.try_insert(at, s) {
-                    self.spill(s.len()).insert_str(at, s);
+        match self.edit() {
+            Edit::Heap(mut heap) => return heap.insert_str(at, s),
+            Edit::Inline(inline) => {
+                if inline.try_insert(at, s) {
+                    return;
                 }
             }
         }
+        self.spill(at, s);
     }
 
     pub fn insert(&mut self, at: usize, c: char) {
@@ -129,12 +253,12 @@ impl SmartString {
     }
 
     pub fn truncate(&mut self, new_len: usize) {
-        match &mut self.0 {
-            Repr::Heap(heap) => heap.truncate(new_len),
-            Repr::Inline(buf) => {
-                if new_len < usize::from(buf.len) {
-                    assert!(buf.as_str().is_char_boundary(new_len));
-                    buf.len = new_len as u8;
+        match self.edit() {
+            Edit::Heap(mut heap) => heap.truncate(new_len),
+            Edit::Inline(inline) => {
+                let len = inline.len();
+                if new_len < len {
+                    inline.remove(new_len, len);
                 }
             }
         }
@@ -142,13 +266,9 @@ impl SmartString {
 
     /// Removes the first `count` bytes, which end at a character boundary.
     pub fn remove_front(&mut self, count: usize) {
-        match &mut self.0 {
-            Repr::Heap(heap) => drop(heap.drain(..count)),
-            Repr::Inline(buf) => {
-                assert!(buf.as_str().is_char_boundary(count));
-                buf.bytes.copy_within(count..usize::from(buf.len), 0);
-                buf.len -= count as u8;
-            }
+        match self.edit() {
+            Edit::Heap(mut heap) => drop(heap.drain(..count)),
+            Edit::Inline(inline) => inline.remove(0, count),
         }
     }
 
@@ -167,7 +287,10 @@ impl SmartString {
             .chars()
             .next()
             .expect("cannot remove a char from the end of a string");
-        self.replace_range(at..at + c.len_utf8(), "");
+        match self.edit() {
+            Edit::Heap(mut heap) => drop(heap.drain(at..at + c.len_utf8())),
+            Edit::Inline(inline) => inline.remove(at, at + c.len_utf8()),
+        }
         c
     }
 
@@ -181,6 +304,30 @@ impl SmartString {
         let mut s = String::from(self.as_str());
         s.replace_range(range, with);
         *self = SmartString::from(s);
+    }
+}
+
+impl Clone for SmartString {
+    #[inline]
+    fn clone(&self) -> Self {
+        if self.is_inline() {
+            // SAFETY: the tag says that this is the field in use, and it owns nothing.
+            SmartString(Repr {
+                inline: unsafe { self.0.inline },
+            })
+        } else {
+            SmartString::from_heap(self.as_str().to_owned())
+        }
+    }
+}
+
+impl Drop for SmartString {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.is_inline() {
+            // SAFETY: the parts are those of a live `String`, and nothing uses `self` after this.
+            drop(unsafe { self.0.heap.string() });
+        }
     }
 }
 
@@ -218,12 +365,14 @@ impl From<&str> for SmartString {
     #[inline]
     fn from(s: &str) -> Self {
         if s.len() <= MAX_INLINE {
-            let mut buf = InlineBuf::EMPTY;
-            buf.bytes[..s.len()].copy_from_slice(s.as_bytes());
-            buf.len = s.len() as u8;
-            SmartString(Repr::Inline(buf))
+            let mut bytes = [0; MAX_INLINE];
+            bytes[..s.len()].copy_from_slice(s.as_bytes());
+            let tag = INLINE | s.len() as u8;
+            SmartString(Repr {
+                inline: Inline { bytes, tag },
+            })
         } else {
-            SmartString(Repr::Heap(Box::new(s.to_owned())))
+            SmartString::from_heap(s.to_owned())
         }
     }
 }
@@ -234,7 +383,7 @@ impl From<String> for SmartString {
         if s.len() <= MAX_INLINE {
             SmartString::from(s.as_str())
         } else {
-            SmartString(Repr::Heap(Box::new(s)))
+            SmartString::from_heap(s)
         }
     }
 }
@@ -256,9 +405,11 @@ impl From<Cow<'_, str>> for SmartString {
 
 impl From<SmartString> for String {
     fn from(s: SmartString) -> Self {
-        match s.0 {
-            Repr::Inline(buf) => buf.as_str().to_owned(),
-            Repr::Heap(s) => *s,
+        if s.is_inline() {
+            s.as_str().to_owned()
+        } else {
+            // SAFETY: the parts are those of a live `String`, which `s` doesn't drop.
+            unsafe { ManuallyDrop::new(s).0.heap.string() }
         }
     }
 }
@@ -331,7 +482,12 @@ impl Add<&str> for SmartString {
 impl PartialEq for SmartString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        if self.is_inline() && other.is_inline() {
+            // SAFETY: any bytes are valid `words`. Those after an inline string are zero.
+            unsafe { self.0.words == other.0.words }
+        } else {
+            self.as_str() == other.as_str()
+        }
     }
 }
 
@@ -451,35 +607,94 @@ impl<'de> serde::Deserialize<'de> for SmartString {
 
 #[cfg(test)]
 mod tests {
-    use super::SmartString;
+    use super::{SmartString, MAX_INLINE};
 
-    /// Every edit, across the inline limit, matches the same edit of a `String`.
+    /// Random edits, across the inline limit, match the same edits of a `String`.
     #[test]
     fn edits_match_string() {
-        for base in ["", "a", "é, ", "twenty-two bytes long!", "twenty-three bytes long", "ééééééééééé and more"] {
-            for add in ["", "x", "’", "a longer tail that does not fit inline"] {
-                let boundaries = base.char_indices().map(|(i, _)| i).chain([base.len()]);
-                for at in boundaries {
-                    let mut ours = SmartString::from(base);
-                    let mut theirs = String::from(base);
-                    ours.insert_str(at, add);
-                    theirs.insert_str(at, add);
-                    assert_eq!(ours.as_str(), theirs);
-                    assert_eq!(ours.split_off(at).as_str(), theirs.split_off(at));
-                    assert_eq!(ours.as_str(), theirs);
-                    ours.push_str(add);
-                    theirs.push_str(add);
-                    assert_eq!(ours.pop(), theirs.pop());
+        let pieces = [
+            "",
+            "x",
+            ", ",
+            "é",
+            "’s",
+            "日本",
+            "twenty-three bytes long",
+            "a tail that never fits inline",
+        ];
+        let mut seed = 0x9e37_79b9_u32;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % below
+        };
+        let mut ours = SmartString::new();
+        let mut theirs = String::new();
+        for _ in 0..50_000 {
+            let boundaries: Vec<usize> = theirs
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([theirs.len()])
+                .collect();
+            let at = boundaries[random(boundaries.len())];
+            let piece = pieces[random(pieces.len())];
+            match random(12) {
+                0 | 1 => {
+                    ours.push_str(piece);
+                    theirs.push_str(piece);
+                }
+                2 => {
+                    ours.insert_str(at, piece);
+                    theirs.insert_str(at, piece);
+                }
+                3 => {
+                    ours.truncate(at);
+                    theirs.truncate(at);
+                }
+                4 => {
+                    ours.remove_front(at);
+                    theirs.drain(..at);
+                }
+                5 => assert_eq!(ours.pop(), theirs.pop()),
+                6 if at < theirs.len() => assert_eq!(ours.remove(at), theirs.remove(at)),
+                7 => assert_eq!(ours.split_off(at).as_str(), theirs.split_off(at)),
+                8 => {
+                    ours.replace_range(at.., piece);
+                    theirs.replace_range(at.., piece);
+                }
+                9 => ours = SmartString::from(String::from(ours)),
+                10 => ours = ours.clone(),
+                _ => {
                     ours.push('é');
                     theirs.push('é');
-                    assert_eq!(ours.remove(0), theirs.remove(0));
-                    assert_eq!(ours.as_str(), theirs);
-                    let front = theirs.chars().next().map_or(0, char::len_utf8);
-                    ours.remove_front(front);
-                    theirs.drain(..front);
-                    assert_eq!(ours.as_str(), theirs);
                 }
             }
+            assert_eq!(ours.as_str(), theirs);
+            // Equal text is equal whatever was there before, and wherever it is stored.
+            assert!(ours == SmartString::from(theirs.as_str()));
+            assert!(ours != SmartString::from(format!("{theirs}\0")));
+        }
+    }
+
+    #[test]
+    fn inline_limit() {
+        for len in [0, 1, MAX_INLINE - 1, MAX_INLINE, MAX_INLINE + 1, 100] {
+            let text = "a".repeat(len);
+            let s = SmartString::from(text.as_str());
+            assert_eq!(s.is_inline(), len <= MAX_INLINE);
+            assert_eq!(s.as_str(), text);
+        }
+    }
+
+    /// A panic in an edit leaves the string as it was.
+    #[test]
+    fn panic_in_an_edit() {
+        for text in ["é", "é, with a tail that never fits inline"] {
+            let mut s = SmartString::from(text);
+            let edit = std::panic::AssertUnwindSafe(|| s.insert_str(1, "x"));
+            assert!(std::panic::catch_unwind(edit).is_err());
+            assert_eq!(s.as_str(), text);
         }
     }
 }
