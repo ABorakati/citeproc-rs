@@ -47,94 +47,113 @@ pub struct NumberPart {
     pub is_range_start: bool,
 }
 
+/// Return the longest-first locator label slice matching the first byte of `s`.
 /// Complete `citeproc-js` locator label abbreviation table (`LOCATOR_LABELS_REGEXP`,
 /// `STATUTE_SUBDIV_STRINGS`, `LOCATOR_LABELS_MAP`) extended with standard plural and
-/// symbol variants (`secs.`, `s.`, `ss.`, `paras.`, `chap.`, `chaps.`, `vols.`, `bks.`,
-/// `figs.`, `fols.`, `ll.`, `nn.`, `nos.`, `pts.`, `sub verbo`, `s.v.`, `s.vv.`, `v.`,
-/// `vv.`, `cols.`, `arts.`, `apps.`, `§`, `§§`, `¶`, `¶¶`).
-const LOCATOR_LABELS: &[(&str, &str)] = &[
-    // Multi-word / symbol forms (matched longest-first in scanner)
-    ("sub verbo", "sub-verbo"),
-    ("bibliog.", "bibliography"),
-    ("subpara.", "subparagraph"),
-    ("subdiv.", "subdivision"),
-    ("subsec.", "subsection"),
-    ("amend.", "amendment"),
-    ("annot.", "annotation"),
-    ("chaps.", "chapter"),
-    ("illus.", "illustration"),
-    ("intro.", "introduction"),
-    ("paras.", "paragraph"),
-    ("princ.", "principle"),
-    ("sched.", "schedule"),
-    ("subch.", "subchapter"),
-    ("apps.", "appendix"),
-    ("arts.", "article-locator"),
-    ("chap.", "chapter"),
-    ("cols.", "column"),
-    ("dept.", "department"),
-    ("figs.", "figure"),
-    ("fols.", "folio"),
-    ("hypo.", "hypothetical"),
-    ("para.", "paragraph"),
-    ("pmbl.", "preamble"),
-    ("s.vv.", "sub-verbo"),
-    ("secs.", "section"),
-    ("supp.", "supplement"),
-    ("vols.", "volume"),
-    ("add.", "addendum"),
-    ("app.", "appendix"),
-    ("art.", "article-locator"),
-    ("bks.", "book"),
-    ("cmt.", "comment"),
-    ("col.", "column"),
-    ("dec.", "decision"),
-    ("div.", "division"),
-    ("fig.", "figure"),
-    ("fld.", "field"),
-    ("fol.", "folio"),
-    ("nos.", "issue"),
-    ("pts.", "part"),
-    ("pub.", "publication"),
-    ("s.v.", "sub-verbo"),
-    ("sec.", "section"),
-    ("ser.", "series"),
-    ("svv.", "sub-verbo"),
-    ("tbl.", "table"),
-    ("tit.", "title-locator"),
-    ("vol.", "volume"),
-    ("vrs.", "verse"),
-    ("bk.", "book"),
-    ("ch.", "chapter"),
-    ("cl.", "clause"),
-    ("ex.", "example"),
-    ("ll.", "line"),
-    ("nn.", "note"),
-    ("no.", "issue"),
-    ("op.", "opus"),
-    ("pp.", "page"),
-    ("pt.", "part"),
-    ("rn.", "randnummer"),
-    ("ss.", "section"),
-    ("sv.", "sub-verbo"),
-    ("vv.", "verse"),
-    ("l.", "line"),
-    ("n.", "note"),
-    ("p.", "page"),
-    ("r.", "rule"),
-    ("s.", "section"),
-    ("v.", "verse"),
-    ("§§", "section"),
-    ("§", "section"),
-    ("¶¶", "paragraph"),
-    ("¶", "paragraph"),
-];
+/// symbol variants.
+#[inline]
+fn locator_labels_for_byte(b: u8) -> &'static [(&'static str, &'static str)] {
+    match b {
+        b'a' => &[
+            ("amend.", "amendment"),
+            ("annot.", "annotation"),
+            ("apps.", "appendix"),
+            ("arts.", "article-locator"),
+            ("add.", "addendum"),
+            ("app.", "appendix"),
+            ("art.", "article-locator"),
+        ],
+        b'b' => &[
+            ("bibliog.", "bibliography"),
+            ("bks.", "book"),
+            ("bk.", "book"),
+        ],
+        b'c' => &[
+            ("chaps.", "chapter"),
+            ("chap.", "chapter"),
+            ("cols.", "column"),
+            ("cmt.", "comment"),
+            ("col.", "column"),
+            ("ch.", "chapter"),
+            ("cl.", "clause"),
+        ],
+        b'd' => &[
+            ("dept.", "department"),
+            ("dec.", "decision"),
+            ("div.", "division"),
+        ],
+        b'e' => &[("ex.", "example")],
+        b'f' => &[
+            ("figs.", "figure"),
+            ("fols.", "folio"),
+            ("fig.", "figure"),
+            ("fld.", "field"),
+            ("fol.", "folio"),
+        ],
+        b'h' => &[("hypo.", "hypothetical")],
+        b'i' => &[("illus.", "illustration"), ("intro.", "introduction")],
+        b'l' => &[("ll.", "line"), ("l.", "line")],
+        b'n' => &[
+            ("nos.", "issue"),
+            ("nn.", "note"),
+            ("no.", "issue"),
+            ("n.", "note"),
+        ],
+        b'o' => &[("op.", "opus")],
+        b'p' => &[
+            ("paras.", "paragraph"),
+            ("princ.", "principle"),
+            ("para.", "paragraph"),
+            ("pmbl.", "preamble"),
+            ("pts.", "part"),
+            ("pub.", "publication"),
+            ("pp.", "page"),
+            ("pt.", "part"),
+            ("p.", "page"),
+        ],
+        b'r' => &[("rn.", "randnummer"), ("r.", "rule")],
+        b's' => &[
+            ("sub verbo", "sub-verbo"),
+            ("subpara.", "subparagraph"),
+            ("subdiv.", "subdivision"),
+            ("subsec.", "subsection"),
+            ("sched.", "schedule"),
+            ("subch.", "subchapter"),
+            ("s.vv.", "sub-verbo"),
+            ("secs.", "section"),
+            ("supp.", "supplement"),
+            ("s.v.", "sub-verbo"),
+            ("sec.", "section"),
+            ("ser.", "series"),
+            ("svv.", "sub-verbo"),
+            ("ss.", "section"),
+            ("sv.", "sub-verbo"),
+            ("s.", "section"),
+        ],
+        b't' => &[("tbl.", "table"), ("tit.", "title-locator")],
+        b'v' => &[
+            ("vols.", "volume"),
+            ("vol.", "volume"),
+            ("vrs.", "verse"),
+            ("vv.", "verse"),
+            ("v.", "verse"),
+        ],
+        0xC2 => &[
+            ("§§", "section"),
+            ("§", "section"),
+            ("¶¶", "paragraph"),
+            ("¶", "paragraph"),
+        ],
+        _ => &[],
+    }
+}
 
 /// Look up a locator label abbreviation or symbol (e.g., `"p."`, `"pp."`, `"sec."`,
 /// `"chap."`, `"sub verbo"`, `"s.v."`, `"§"`, `"¶"`) and return its canonical CSL term name.
 pub fn lookup_locator_label(abbrev: &str) -> Option<&'static str> {
     let trimmed = abbrev.trim();
-    for &(key, term) in LOCATOR_LABELS {
+    let &first = trimmed.as_bytes().first()?;
+    for &(key, term) in locator_labels_for_byte(first) {
         if key == trimmed {
             return Some(term);
         }
@@ -155,11 +174,16 @@ fn normalize_default_label(label: &str) -> String {
 /// Check if `s` starts with a recognized locator label followed by a valid boundary
 /// (whitespace for word/dotted abbreviations; whitespace or alphanumeric for `§`/`¶` symbols).
 /// Returns `(raw_label, canonical_term, rest_after_label_and_ws)`.
+#[inline]
 fn match_leading_locator_label(s: &str) -> Option<(&'static str, &'static str, &str)> {
-    for &(key, term) in LOCATOR_LABELS {
-        if let Some(rest) = s.strip_prefix(key) {
-            let is_symbol = matches!(key, "§" | "§§" | "¶" | "¶¶");
-            if is_symbol {
+    let &first = s.as_bytes().first()?;
+    let candidates = locator_labels_for_byte(first);
+    if candidates.is_empty() {
+        return None;
+    }
+    if first == 0xC2 {
+        for &(key, term) in candidates {
+            if let Some(rest) = s.strip_prefix(key) {
                 // Symbols may be followed by whitespace or directly by a number/letter (e.g. `§10` or `§ 10`).
                 if rest.is_empty() {
                     continue;
@@ -171,7 +195,11 @@ fn match_leading_locator_label(s: &str) -> Option<(&'static str, &'static str, &
                         return Some((key, term, trimmed_rest));
                     }
                 }
-            } else {
+            }
+        }
+    } else {
+        for &(key, term) in candidates {
+            if let Some(rest) = s.strip_prefix(key) {
                 // Dotted/word abbreviations must be followed by at least one whitespace character
                 // and non-empty content.
                 if let Some(first_ch) = rest.chars().next() {
