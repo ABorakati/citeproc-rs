@@ -174,7 +174,7 @@ impl Disambiguation<Markup> for Names {
                     }
                     return (RefIR::Edge(None), GroupVars::Missing);
                 }
-                return (RefIR::Seq(std::rc::Rc::new(seq)), GroupVars::Important);
+                return (RefIR::seq(seq), GroupVars::Important);
             }
         }
 
@@ -427,7 +427,7 @@ impl Disambiguation<Markup> for Names {
             return (RefIR::Edge(None), GroupVars::Missing);
         }
 
-        (RefIR::Seq(std::rc::Rc::new(seq)), GroupVars::Important)
+        (RefIR::seq(seq), GroupVars::Important)
     }
 }
 

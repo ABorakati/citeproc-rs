@@ -74,6 +74,10 @@ impl Default for RefIR {
     }
 }
 
+pub(crate) const FLAG_HAS_EXPLICIT_YSH: u8 = 1 << 0;
+pub(crate) const FLAG_HAS_PLAIN_YSH: u8 = 1 << 1;
+pub(crate) const FLAG_HAS_EDGES: u8 = 1 << 2;
+
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct RefIrSeq {
     pub contents: Vec<RefIR>,
@@ -83,9 +87,52 @@ pub struct RefIrSeq {
     pub quotes: Option<LocalizedQuotes>,
     pub text_case: TextCase,
     pub should_inherit_delim: bool,
+    pub(crate) flags: u8,
+}
+
+impl RefIrSeq {
+    #[inline]
+    pub(crate) fn recompute_flags(&mut self) {
+        let mut flags = 0u8;
+        for item in &self.contents {
+            flags |= item.flags();
+        }
+        self.flags = flags;
+    }
 }
 
 impl RefIR {
+    #[inline]
+    pub(crate) fn seq(mut seq: RefIrSeq) -> Self {
+        seq.recompute_flags();
+        RefIR::Seq(Rc::new(seq))
+    }
+
+    #[inline]
+    pub(crate) fn flags(&self) -> u8 {
+        match self {
+            RefIR::Edge(None) => 0,
+            RefIR::Edge(Some(EdgeData::YearSuffixExplicit)) => {
+                FLAG_HAS_EDGES | FLAG_HAS_EXPLICIT_YSH
+            }
+            RefIR::Edge(Some(EdgeData::YearSuffixPlain)) => FLAG_HAS_EDGES | FLAG_HAS_PLAIN_YSH,
+            RefIR::Edge(Some(_)) => FLAG_HAS_EDGES,
+            RefIR::Name(_, nfa) => {
+                if nfa.is_empty() {
+                    0
+                } else {
+                    FLAG_HAS_EDGES
+                }
+            }
+            RefIR::Seq(seq) => seq.flags,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_edges(&self) -> bool {
+        (self.flags() & FLAG_HAS_EDGES) != 0
+    }
+
     pub fn debug(&self, db: &dyn IrDatabase) -> String {
         match self {
             RefIR::Edge(Some(e)) => format!("{:?}", e),
@@ -192,14 +239,11 @@ impl RefIR {
                 }
             }
             RefIR::Seq(seq) => {
-                if !seq
-                    .contents
-                    .iter()
-                    .any(|ch| ch.contains_ysh(ysh_explicit_edge, ysh_plain_edge))
-                {
+                if (seq.flags & (FLAG_HAS_EXPLICIT_YSH | FLAG_HAS_PLAIN_YSH)) == 0 {
                     return;
                 }
-                for ir in Rc::make_mut(seq).contents.iter_mut() {
+                let seq_mut = Rc::make_mut(seq);
+                for ir in seq_mut.contents.iter_mut() {
                     ir.visit_ysh_first_pass(
                         ysh_explicit_edge,
                         ysh_plain_edge,
@@ -208,6 +252,7 @@ impl RefIR {
                         saw_plain,
                     );
                 }
+                seq_mut.recompute_flags();
             }
             RefIR::Name(_, _) => {}
         }
@@ -220,11 +265,21 @@ impl RefIR {
         match self {
             RefIR::Edge(ref mut opt_e) if opt_e.as_ref() == Some(ysh_edge) => callback(opt_e),
             RefIR::Seq(seq) => {
-                if !seq.contents.iter().any(|ch| ch.contains_edge(ysh_edge)) {
+                if *ysh_edge == EdgeData::YearSuffixPlain {
+                    if (seq.flags & FLAG_HAS_PLAIN_YSH) == 0 {
+                        return false;
+                    }
+                } else if *ysh_edge == EdgeData::YearSuffixExplicit {
+                    if (seq.flags & FLAG_HAS_EXPLICIT_YSH) == 0 {
+                        return false;
+                    }
+                } else if !seq.contents.iter().any(|ch| ch.contains_edge(ysh_edge)) {
                     return false;
                 }
-                for ir in Rc::make_mut(seq).contents.iter_mut() {
+                let seq_mut = Rc::make_mut(seq);
+                for ir in seq_mut.contents.iter_mut() {
                     if ir.visit_ysh(ysh_edge, callback) {
+                        seq_mut.recompute_flags();
                         return true;
                     }
                 }

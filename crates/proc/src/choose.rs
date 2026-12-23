@@ -244,6 +244,7 @@ fn flatten_nested_choose_ref_ir(ir: &mut RefIR) {
             }
         }
         seq.contents = flattened;
+        seq.recompute_flags();
     }
 }
 

@@ -1679,7 +1679,7 @@ pub(crate) fn ref_ir_can_be_empty(
         RefIR::Edge(Some(e)) => explicit_ys && matches!(e, EdgeData::YearSuffixPlain),
         RefIR::Name(_, nfa) => nfa_can_match_empty(nfa),
         RefIR::Seq(seq) => {
-            if !seq.contents.iter().any(ref_ir_has_edges) {
+            if !ir.has_edges() {
                 return true;
             }
             if let Some(a) = seq.affixes.as_ref() {
@@ -1740,7 +1740,7 @@ fn extract_first_edges_from_ref_ir(
             false
         }
         RefIR::Seq(seq) => {
-            if !seq.contents.iter().any(ref_ir_has_edges) {
+            if !ir.has_edges() {
                 return true;
             }
             let effective_delim = override_delim
@@ -1891,13 +1891,9 @@ pub fn graph_with_stack(
     spot
 }
 
+#[inline]
 fn ref_ir_has_edges(ir: &RefIR) -> bool {
-    match ir {
-        RefIR::Edge(None) => false,
-        RefIR::Edge(Some(_)) => true,
-        RefIR::Name(_, nfa) => !nfa.is_empty(),
-        RefIR::Seq(seq) => seq.contents.iter().any(ref_ir_has_edges),
-    }
+    ir.has_edges()
 }
 
 pub fn add_to_graph(
@@ -1915,7 +1911,7 @@ pub fn add_to_graph(
             to
         }
         RefIR::Seq(ref seq) => {
-            if !seq.contents.iter().any(ref_ir_has_edges) {
+            if !ir.has_edges() {
                 return spot;
             }
             let RefIrSeq {
@@ -1927,6 +1923,7 @@ pub fn add_to_graph(
                 // TODO: use these
                 quotes: _,
                 text_case: _,
+                flags: _,
             } = **seq;
             let affixes = affixes.as_ref();
             let mkedge = |s: &str| {

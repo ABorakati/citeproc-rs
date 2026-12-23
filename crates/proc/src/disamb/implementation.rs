@@ -73,9 +73,9 @@ fn ref_sequence_with_stack<'c>(
         seq.formatting = own_formatting;
         if implicit_conditional {
             let is_empty = seq.contents.is_empty();
-            overall_gv.implicit_conditional(RefIR::Seq(std::rc::Rc::new(seq)), is_empty)
+            overall_gv.implicit_conditional(RefIR::seq(seq), is_empty)
         } else {
-            (RefIR::Seq(std::rc::Rc::new(seq)), overall_gv)
+            (RefIR::seq(seq), overall_gv)
         }
     };
     if implicit_conditional
@@ -263,7 +263,7 @@ impl Disambiguation<Markup> for Element {
                                         quotes: renderer.quotes_if(text.quotes),
                                         ..Default::default()
                                     };
-                                    (RefIR::Seq(std::rc::Rc::new(seq)), GroupVars::Important)
+                                    (RefIR::seq(seq), GroupVars::Important)
                                 })
                                 .unwrap_or((RefIR::Edge(None), GroupVars::Missing));
                         }
@@ -315,7 +315,7 @@ impl Disambiguation<Markup> for Element {
                                 quotes: renderer.quotes_if(text.quotes),
                                 ..Default::default()
                             };
-                            return (RefIR::Seq(std::rc::Rc::new(seq)), gv);
+                            return (RefIR::seq(seq), gv);
                         }
                         return (RefIR::Edge(None), GroupVars::Plain);
                     }
@@ -347,7 +347,7 @@ impl Disambiguation<Markup> for Element {
                                 quotes: renderer.quotes_if(text.quotes),
                                 ..Default::default()
                             };
-                            return (RefIR::Seq(std::rc::Rc::new(seq)), GroupVars::Plain);
+                            return (RefIR::seq(seq), GroupVars::Plain);
                         }
                         return (RefIR::Edge(None), GroupVars::Plain);
                     }
