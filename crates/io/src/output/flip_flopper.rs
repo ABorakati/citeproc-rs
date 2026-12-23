@@ -17,6 +17,13 @@ use crate::output::{FormatCmd, LocalizedQuotes};
 use smallvec::{smallvec, SmallVec};
 use std::borrow::Cow;
 
+/// How deep the tags and quotes of one field string may nest; a pair further in stays literal
+/// text. citeproc-js has no limit, but the passes over the finished tree (and its clone and drop)
+/// recurse once per level, and a stack overflow cannot be caught. 64 is far above real titles
+/// (under 10) and fits the 2 MiB default thread stack at least four times over, debug build
+/// included (see `nesting_tests`).
+const MAX_NESTING: usize = 64;
+
 /// `CSL.ROMANESQUE_REGEXP` (JS:705), one character.
 pub(crate) fn is_romanesque(c: char) -> bool {
     matches!(c,
@@ -496,11 +503,14 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
     }
     // _doppelString: a quote that follows an opener directly gets a forced space (JS:21446-21455)
     let mut forced: SmallVec<[bool; 8]> = SmallVec::new();
+    // The positions of those tags, ascending
+    let mut forced_tags: SmallVec<[usize; 4]> = SmallVec::new();
     for i in 0..tags.len() - 1 {
         if reg.opener(tags[i]).is_some() {
             if strings[i + 1].is_empty() && (tags[i + 1] == "\"" || tags[i + 1] == "'") {
                 tags[i + 1] = if tags[i + 1] == "\"" { " \"" } else { " '" };
                 forced.push(true);
+                forced_tags.push(i + 1);
             } else {
                 forced.push(false);
             }
@@ -595,17 +605,49 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
         }
         tags[pos] = "";
     }
-    // Neutralized tags merge the strings around them (JS:21707-21713)
-    for i in (0..tags.len()).rev() {
-        if tags[i].is_empty() {
-            tags.remove(i);
-            nocase.remove(i);
-            let next = strings.remove(i + 1);
-            if !next.is_empty() {
-                strings[i].to_mut().push_str(&next);
+    // The tags left are balanced pairs. Those beyond `MAX_NESTING` become text too, which
+    // bounds the depth of the tree built below and so of everything done with it.
+    if tags.len() > 2 * MAX_NESTING {
+        let mut depth = 0usize;
+        for i in 0..tags.len() {
+            let tag = tags[i];
+            if tag.is_empty() {
+                continue;
+            }
+            let level = if reg.opener(tag).is_some() {
+                depth += 1;
+                depth
+            } else {
+                depth -= 1;
+                depth + 1
+            };
+            if level > MAX_NESTING {
+                // without the space `_doppelString` forced in front of a quote
+                let added = usize::from(forced_tags.binary_search(&i).is_ok());
+                prepend_cow(&mut strings[i + 1], &tag[added..]);
+                tags[i] = "";
             }
         }
     }
+    // Neutralized tags merge the strings around them (JS:21707-21713), in one pass: removing
+    // them one by one is quadratic in the number of tags.
+    let mut kept = 0;
+    for i in 0..tags.len() {
+        let next = std::mem::take(&mut strings[i + 1]);
+        if tags[i].is_empty() {
+            if !next.is_empty() {
+                strings[kept].to_mut().push_str(&next);
+            }
+        } else {
+            tags[kept] = tags[i];
+            nocase[kept] = nocase[i];
+            kept += 1;
+            strings[kept] = next;
+        }
+    }
+    tags.truncate(kept);
+    nocase.truncate(kept);
+    strings.truncate(kept + 1);
     // Sniff the outer quote form and add the leading spaces (JS:21714-21728)
     let mut quote_form_seen = false;
     let mut double_outer = true; // ` "`: outer "true"
@@ -751,6 +793,41 @@ mod tests {
         assert_eq!(render("rock 'n' roll"), "rock \u{201c}n\u{201d} roll");
         assert_eq!(render("O'Brien"), "O\u{2019}Brien");
         assert_eq!(render("d\u{2019}\"q\""), "d\u{2019}\"q\"");
+    }
+
+    /// Nested tags and quotes come out as text past `MAX_NESTING`, on the stack of a spawned
+    /// thread and with no text lost.
+    #[test]
+    fn nesting_tests() {
+        fn run(depth: usize) {
+            let fmt = Markup::test_html();
+            let cases = [("<b><i>", "</i></b>"), ("\u{201c}", "\u{201d}"), ("\"", "\"")];
+            for (open, close) in cases {
+                let pairs = if open == "<b><i>" { (depth + 1) / 2 } else { depth };
+                let input = format!("{}x{}", open.repeat(pairs), close.repeat(pairs));
+                let build = fmt.ingest(&input, &IngestOptions::default());
+                let out = fmt.output(build.clone(), false);
+                assert_eq!(out.matches('x').count(), 1);
+                // every opening and closing mark is there, as markup or as text
+                if open == "<b><i>" {
+                    // an element (bold, or the span that flips it off) or the escaped tag
+                    let elements = (2 * pairs).min(MAX_NESTING);
+                    assert_eq!(out.matches('<').count(), 2 * elements, "at {}", depth);
+                    let literal = out.matches("&#60;").count();
+                    assert_eq!(literal, 2 * (2 * pairs - elements), "at {}", depth);
+                } else {
+                    let marks = out.matches(|c| matches!(c, '"' | '\u{2018}'..='\u{201d}'));
+                    let entities = out.matches("&#34;").count();
+                    assert_eq!(marks.count() + entities, 2 * pairs, "{:?} at {}", open, depth);
+                }
+            }
+        }
+        // a quarter of the 2 MiB default stack holds the cap, debug build included
+        let at_cap = std::thread::Builder::new().stack_size(512 * 1024);
+        at_cap.spawn(|| run(MAX_NESTING)).unwrap().join().unwrap();
+        let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
+        let deep = || [10, MAX_NESTING, MAX_NESTING + 1, 100_000].iter().for_each(|&d| run(d));
+        thread.spawn(deep).unwrap().join().unwrap();
     }
 
     #[test]
