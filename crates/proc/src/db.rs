@@ -510,8 +510,15 @@ pub(crate) fn ref_dfa(db: &dyn IrDatabase, key: Atom) -> Option<Arc<Dfa>> {
     }
 }
 
+/// In a large library of an ibid style most references end up needing their DFA, which the pruned
+/// runs behind the first edges would be computed twice for, so take the edges from the DFA there.
+/// In a small one few references can clash, and `is_unambiguous` then never asks for their DFAs.
+/// Either way gives the same output: the edges only choose which DFAs to try.
+const EAGER_DFA_PARTICIPANTS: usize = 32;
+
 pub(crate) fn ref_first_edges_of(db: &dyn IrDatabase, key: Atom) -> crate::disamb::FirstEdges {
-    if db.style_direct_deps().0.has_ibid {
+    if db.disamb_participants().len() >= EAGER_DFA_PARTICIPANTS && db.style_direct_deps().0.has_ibid
+    {
         return db
             .ref_dfa(key)
             .map_or_else(Default::default, |d| d.first_edges());
