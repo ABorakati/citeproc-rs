@@ -9,6 +9,7 @@ use csl::{
     NameForm, Names, Position, Style,
 };
 use csl::FnvHashMap;
+use std::hash::{Hash, Hasher};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -463,7 +464,7 @@ impl DisambName {
 
 /// A name, with enough context to perform global name disambiguation.
 /// Created mainly with `crate::db::all_person_names`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisambNameData {
     /// The reference the name appears in
     pub(crate) ref_id: Atom,
@@ -483,6 +484,32 @@ pub struct DisambNameData {
     /// first of a bunch of the same last names.
     /// Just stores the result of calling `crate::disamb::all_same_family_name`.
     pub(crate) all_same_family_name: bool,
+}
+
+// `el`, a whole `cs:name` element, costs more to hash than the rest together and there are few
+// per name, so the hashes here leave it to `==`.
+impl Hash for DisambNameData {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.ref_id.hash(state);
+        self.var.hash(state);
+        self.value.hash(state);
+        self.primary.hash(state);
+    }
+}
+
+/// One name as one `cs:name` element renders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameKey {
+    pub(crate) el: NameEl,
+    pub(crate) person: PersonName,
+    pub(crate) primary: bool,
+}
+
+impl Hash for NameKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.person.hash(state);
+        self.primary.hash(state);
+    }
 }
 
 /// fullstyles_APA.txt
@@ -885,7 +912,8 @@ impl NameVariantMatcher {
 /// `(ref_id, var, NameEl, PersonName)` occurrence through Salsa's global `disamb_name` lock.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GlobalNameDisamb {
-    pub by_name: FnvHashMap<(NameEl, PersonName, bool), NameDisambPass>,
+    /// By name; then the element and primacy, so that a look-up copies neither.
+    pub by_name: FnvHashMap<PersonName, Vec<(NameEl, bool, NameDisambPass)>>,
     pub same_family_overrides: FnvHashMap<(Atom, NameVariable, NameEl, PersonName), NameDisambPass>,
 }
 
@@ -902,8 +930,10 @@ impl GlobalNameDisamb {
                 .copied()
         } else {
             self.by_name
-                .get(&(data.el.clone(), data.value.clone(), data.primary))
-                .copied()
+                .get(&data.value)?
+                .iter()
+                .find(|(el, primary, _)| *primary == data.primary && *el == data.el)
+                .map(|&(_, _, pass)| pass)
         }
     }
 }
@@ -1078,8 +1108,14 @@ pub fn global_name_disamb_passes(db: &dyn IrDatabase) -> Arc<GlobalNameDisamb> {
                 }
             }
             if best_pass > NameDisambPass::Initial {
-                out.by_name
-                    .insert((orig.el.clone(), orig.value.clone(), orig.primary), best_pass);
+                let entries = out.by_name.entry(orig.value.clone()).or_default();
+                match entries
+                    .iter_mut()
+                    .find(|(el, primary, _)| *primary == orig.primary && *el == orig.el)
+                {
+                    Some(entry) => entry.2 = best_pass,
+                    None => entries.push((orig.el.clone(), orig.primary, best_pass)),
+                }
             }
         }
 
@@ -1154,7 +1190,7 @@ pub fn disambiguated_person_names(
         let per_ref = db.ref_person_names(ref_id.clone());
         for orig in per_ref.iter() {
             if let Some(best_pass) = global.get(orig) {
-                let dn_id = db.disamb_name(orig.clone());
+                  let dn_id = db.disamb_name(orig);
                 results.insert(dn_id, best_pass);
             }
         }

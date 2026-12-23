@@ -173,7 +173,7 @@ pub trait IrDatabase:
 
     /// Per-name lookup wrapper over [`global_name_disamb_passes`] so editing one author only
     /// invalidates cites/bib entries whose own global disambiguation pass actually changed.
-    fn disambiguated_person_name(&self, id: DisambName) -> Option<NameDisambPass>;
+    fn disambiguated_person_name(&self, data: &DisambNameData) -> Option<NameDisambPass>;
 
     /// The DisambNameData here correspond to "global identity" -- so each DisambName points to
     /// exactly one Ref/NameEl/Variable/PersonName. Even if there are two identical NameEls
@@ -181,7 +181,7 @@ pub trait IrDatabase:
     /// disambiguation done.
     ///
     /// After global disambiguation, any modifications to DisambNameData are stored within the IR.
-    fn disamb_name(&self, e: DisambNameData) -> DisambName;
+    fn disamb_name(&self, e: &DisambNameData) -> DisambName;
     fn lookup_disamb_name(&self, id: DisambName) -> DisambNameData;
 
     // Sorting
@@ -449,14 +449,6 @@ pub(crate) fn all_person_names(db: &dyn IrDatabase) -> Arc<Vec<DisambNameData>> 
         collector.extend(per_ref.iter().cloned());
     }
     Arc::new(collector)
-}
-
-pub(crate) fn disambiguated_person_name(
-    db: &dyn IrDatabase,
-    id: DisambName,
-) -> Option<NameDisambPass> {
-    let data = id.lookup(db);
-    db.global_name_disamb_passes().get(&data)
 }
 
 pub(crate) fn has_multiple_disamb_participants(db: &dyn IrDatabase) -> bool {

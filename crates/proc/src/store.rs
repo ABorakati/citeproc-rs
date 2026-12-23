@@ -45,6 +45,7 @@ use std::convert::TryFrom;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
+use crate::disamb::names::NameKey;
 #[doc(hidden)]
 pub use crate::disamb::names::{GlobalNameDisamb, NameDisambPass, NameVariantMatcher, RefNameIR};
 #[doc(hidden)]
@@ -319,8 +320,6 @@ fn record_unbounded() {
 // Stage 1: Style / Locale Epoch
 // ---------------------------------------------------------------------------
 
-type VariantKey = (Name, PersonName, bool);
-
 struct StyleEpoch {
     #[allow(dead_code)]
     epoch_id: u64,
@@ -341,7 +340,7 @@ struct StyleEpoch {
     branch_runs: OnceLock<Arc<FreeCondSets>>,
     parsed_locales: RwLock<FnvHashMap<LocaleSource, Option<Arc<Locale>>>>,
     merged_locales: RwLock<FnvHashMap<Lang, Arc<Locale>>>,
-    rendered_name_variants: [RwLock<FnvHashMap<VariantKey, Arc<SmallVec<[EdgeData; 3]>>>>; SHARD_COUNT],
+    rendered_name_variants: [RwLock<FnvHashMap<NameKey, Arc<SmallVec<[EdgeData; 3]>>>>; SHARD_COUNT],
     name_variant_matchers: [RwLock<FnvHashMap<DisambName, Arc<NameVariantMatcher>>>; SHARD_COUNT],
 }
 
@@ -373,11 +372,9 @@ impl StyleEpoch {
 }
 
 #[inline]
-fn hash_variant_key(el: &Name, person: &PersonName, primary: bool) -> usize {
+fn hash_variant_key(key: &NameKey) -> usize {
     let mut h = FnvHasher::default();
-    el.hash(&mut h);
-    person.hash(&mut h);
-    primary.hash(&mut h);
+    key.hash(&mut h);
     (h.finish() as usize) & SHARD_MASK
 }
 
@@ -556,21 +553,22 @@ impl RawKey for DisambName {
 }
 
 impl<T: Clone + Eq + Hash, K: RawKey> ConcInterner<T, K> {
-    fn intern(&self, item: T) -> K {
+    /// Borrows the item, so that only the first sight of it pays for a copy.
+    fn intern(&self, item: &T) -> K {
         {
             let r = self.inner.read();
-            if let Some(&id) = r.map.get(&item) {
+            if let Some(&id) = r.map.get(item) {
                 return id;
             }
         }
         let mut w = self.inner.write();
-        if let Some(&id) = w.map.get(&item) {
+        if let Some(&id) = w.map.get(item) {
             return id;
         }
         let raw = u32::try_from(w.vec.len()).expect("interner overflowed u32");
         let id = K::from_u32(raw);
         w.vec.push(item.clone());
-        w.map.insert(item, id);
+        w.map.insert(item.clone(), id);
         id
     }
 
@@ -1721,7 +1719,7 @@ impl IrStore {
 
     #[inline]
     pub fn cite(&self, data: CiteData) -> CiteId {
-        self.cite_interner.intern(data)
+        self.cite_interner.intern(&data)
     }
 
     #[inline]
@@ -2870,9 +2868,12 @@ impl IrStore {
         primary: bool,
     ) -> Arc<SmallVec<[EdgeData; 3]>> {
         let epoch = self.style_epoch_ref();
-        let shard_idx = hash_variant_key(&el, &person, primary);
-        let shard = &epoch.rendered_name_variants[shard_idx];
-        let key = (el, person, primary);
+        let key = NameKey {
+            el,
+            person,
+            primary,
+        };
+        let shard = &epoch.rendered_name_variants[hash_variant_key(&key)];
         {
             let r = shard.read();
             if let Some(cached) = r.get(&key) {
@@ -2881,7 +2882,7 @@ impl IrStore {
         }
         let val = {
             let _pause = PauseRecorderGuard::enter();
-            rendered_name_variants(db, key.0.clone(), key.1.clone(), key.2)
+            rendered_name_variants(db, key.el.clone(), key.person.clone(), key.primary)
         };
         let mut w = shard.write();
         Arc::clone(w.entry(key).or_insert(val))
@@ -2995,9 +2996,8 @@ impl IrStore {
     pub fn disambiguated_person_name(
         &self,
         db: &dyn IrDatabase,
-        id: DisambName,
+        data: &DisambNameData,
     ) -> Option<NameDisambPass> {
-        let data = self.lookup_disamb_name(id);
         let (nonce, present) = self.ref_nonce_if_present(&data.ref_id);
         let global = self.global_name_disamb_passes_paused(db);
         let gfp = if present {
@@ -3006,11 +3006,11 @@ impl IrStore {
             0
         };
         record_matched_ref(&data.ref_id, nonce, gfp);
-        global.get(&data)
+        global.get(data)
     }
 
     #[inline]
-    pub fn disamb_name(&self, e: DisambNameData) -> DisambName {
+    pub fn disamb_name(&self, e: &DisambNameData) -> DisambName {
         self.disamb_name_interner.intern(e)
     }
 
@@ -3799,11 +3799,11 @@ macro_rules! delegate_ir_database {
             }
             fn disambiguated_person_name(
                 &self,
-                id: $crate::disamb::DisambName,
+                data: &$crate::disamb::DisambNameData,
             ) -> Option<$crate::store::NameDisambPass> {
-                self.$field.disambiguated_person_name(self, id)
+                self.$field.disambiguated_person_name(self, data)
             }
-            fn disamb_name(&self, e: $crate::disamb::DisambNameData) -> $crate::disamb::DisambName {
+            fn disamb_name(&self, e: &$crate::disamb::DisambNameData) -> $crate::disamb::DisambName {
                 self.$field.disamb_name(e)
             }
             fn lookup_disamb_name(

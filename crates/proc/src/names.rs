@@ -42,10 +42,10 @@ impl<B> DisambNameRatchet<B> {
             primary,
             all_same_family_name: all_same_family_name && name_el.form == Some(NameForm::Short),
         };
-        let id = db.disamb_name(data.clone());
+        let id = db.disamb_name(&data);
         // test disambiguate_AndreaEg2 decided that we shouldn't do this in RefIR mode.
         if advance_to_global {
-            if let Some(global_pass) = db.disambiguated_person_name(id) {
+            if let Some(global_pass) = db.disambiguated_person_name(&data) {
                 data.apply_upto_pass(global_pass);
                 // optimise: should apply pass to the ratchet's iterator as well
             }
