@@ -152,10 +152,17 @@ impl Disambiguation<Markup> for Names {
         };
 
         if let (Some(cache), Some(key)) = (ctx.name_nfa_cache, cache_key.as_ref()) {
-            if let Some(cached) = cache.borrow().get(key) {
-                for (rnir, nfa) in cached {
-                    seq.contents.push(RefIR::Name(rnir.clone(), nfa.clone()));
+            // `<substitute>` below may add to the cache, so the borrow must end here
+            let hit = match cache.borrow().get(key) {
+                Some(cached) => {
+                    for (rnir, nfa) in cached {
+                        seq.contents.push(RefIR::Name(rnir.clone(), nfa.clone()));
+                    }
+                    true
                 }
+                None => false,
+            };
+            if hit {
                 state.maybe_suppress_name_vars(&self.variables);
                 if seq.contents.is_empty() {
                     if let Some(subst) = self.substitute.as_ref() {

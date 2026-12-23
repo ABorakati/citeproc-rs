@@ -1,0 +1,100 @@
+>>===== MODE =====>>
+citation
+<<===== MODE =====<<
+
+>>===== RESULT =====>>
+One
+Two; Jane Smith
+<<===== RESULT =====<<
+
+>>===== CITATION-ITEMS =====>>
+[
+  [
+    {
+      "id": "i1"
+    }
+  ],
+  [
+    {
+      "id": "i2"
+    },
+    {
+      "id": "i1"
+    }
+  ]
+]
+<<===== CITATION-ITEMS =====<<
+
+>>===== CSL =====>>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <info>
+    <id />
+    <title />
+    <updated>2026-12-23T00:00:00+00:00</updated>
+  </info>
+  <macro name="author-short">
+    <choose>
+      <if type="bill hearing legal_case legislation regulation treaty" />
+      <else>
+        <names>
+          <substitute>
+            <names variable="author" />
+          </substitute>
+        </names>
+      </else>
+    </choose>
+  </macro>
+  <macro name="citation-notes-shortened-author-title">
+    <group>
+      <choose>
+        <if match="any" variable="part-number volume">
+          <text macro="citation-notes-shortened-author-title-item" />
+        </if>
+      </choose>
+    </group>
+  </macro>
+  <macro name="citation-notes-shortened-author-title-item">
+    <group>
+      <group>
+        <text macro="author-short" />
+      </group>
+    </group>
+  </macro>
+  <citation disambiguate-add-names="true">
+    <layout delimiter="; ">
+      <choose>
+        <if position="ibid ibid-with-locator" />
+        <else-if position="subsequent">
+          <text macro="citation-notes-shortened-author-title" />
+          <text macro="citation-notes-shortened-author-title" />
+        </else-if>
+        <else>
+          <text variable="title" />
+        </else>
+      </choose>
+    </layout>
+  </citation>
+</style>
+<<===== CSL =====<<
+
+>>===== INPUT =====>>
+[
+  {
+    "id": "i1",
+    "type": "article-journal",
+    "title": "One",
+    "volume": "12",
+    "author": [
+      {
+        "family": "Smith",
+        "given": "Jane"
+      }
+    ]
+  },
+  {
+    "id": "i2",
+    "type": "book",
+    "title": "Two"
+  }
+]
+<<===== INPUT =====<<
