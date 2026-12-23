@@ -1859,13 +1859,20 @@ impl FromNode for Features {
     const CHILD_DESC: &'static str = "features";
 }
 
-/// Maximum element nesting depth accepted in style/locale XML. Real-world CSL styles nest a
-/// few dozen levels at most; the cap stops pathological input from overflowing the stack in
-/// the recursive `FromNode` conversion (and later in rendering).
+/// Maximum element nesting depth accepted in style/locale XML. Real-world CSL styles nest at
+/// most 19 levels; kept at 128 (6.7x) because 20x (380) overflows a 2 MiB debug stack in the
+/// recursive `FromNode` conversion.
 pub const MAX_XML_NESTING_DEPTH: usize = 128;
 
-/// Maximum length of a chain of macros calling macros. Rendering recurses once per macro call.
-pub const MAX_MACRO_CALL_DEPTH: usize = 128;
+/// Maximum length of a chain of macros calling macros. Real-world CSL styles nest at most 12
+/// calls deep; 256 is >20x that while stopping pathological chains from overflowing the stack.
+pub const MAX_MACRO_CALL_DEPTH: usize = 256;
+
+/// Maximum worst-case expanded element count across a style's citation, bibliography, in-text
+/// layouts, and sort keys (taking the max across mutually exclusive `<choose>` branches).
+/// Real-world CSL styles reach at most 2,784 total; 65,536 is >23x that while rejecting
+/// exponential macro-doubling DAGs before rendering can exhaust memory.
+pub const MAX_EXPANDED_ELEMENTS: u64 = 65_536;
 
 /// Returns an error if any element in the document under `root` is nested deeper than
 /// [`MAX_XML_NESTING_DEPTH`]. Iterative, so it is itself safe on arbitrarily deep input.
@@ -1924,10 +1931,11 @@ fn macro_refs(elements: &[Element]) -> Vec<&SmartString> {
 }
 
 /// Detects macro cycles (`a -> a`, `a -> b -> a`, ...) and over-long macro call chains.
-/// Returns the offending macro name and a human-readable message.
+/// On success, returns the macros in topological post-order (every callee before its callers).
+/// On error, returns the offending macro name and a human-readable message.
 fn check_macro_graph(
     macros: &FnvHashMap<SmartString, Vec<Element>>,
-) -> Result<(), (SmartString, String)> {
+) -> Result<Vec<SmartString>, (SmartString, String)> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         OnPath,
@@ -1948,6 +1956,7 @@ fn check_macro_graph(
 
     let mut marks: FnvHashMap<&SmartString, Mark> =
         FnvHashMap::with_capacity_and_hasher(names.len(), Default::default());
+    let mut post_order: Vec<SmartString> = Vec::with_capacity(names.len());
     for &start in &names {
         if marks.contains_key(start) {
             continue;
@@ -1990,12 +1999,187 @@ fn check_macro_graph(
                     ));
                 }
                 marks.insert(name, Mark::Done(depth));
+                post_order.push(name.clone());
                 path.pop();
                 if let Some(parent) = path.last_mut() {
                     parent.2 = parent.2.max(depth);
                 }
             }
         }
+    }
+    Ok(post_order)
+}
+
+/// Computes the worst-case expanded element count of `elements`, substituting precomputed
+/// counts from `macro_counts` and taking the max across mutually exclusive `<choose>` branches.
+/// Iterative with saturating `u64` arithmetic.
+fn expanded_element_count(
+    elements: &[Element],
+    macro_counts: &FnvHashMap<SmartString, u64>,
+) -> u64 {
+    enum Frame<'a> {
+        Seq(&'a [Element], usize, u64),
+        Choose {
+            choose: &'a Choose,
+            branch_idx: usize,
+            max_branch: u64,
+        },
+    }
+
+    let mut stack = vec![Frame::Seq(elements, 0, 0)];
+    loop {
+        let mut push = None;
+        let finished = match stack.last_mut().unwrap() {
+            Frame::Seq(slice, idx, acc) => {
+                if let Some(el) = slice.get(*idx) {
+                    *idx += 1;
+                    match el {
+                        Element::Text(t) => {
+                            let extra = match &t.source {
+                                TextSource::Macro(m) => macro_counts.get(m).copied().unwrap_or(0),
+                                _ => 0,
+                            };
+                            *acc = acc.saturating_add(1u64.saturating_add(extra));
+                        }
+                        Element::Label(_) | Element::Number(_) | Element::Date(_) => {
+                            *acc = acc.saturating_add(1);
+                        }
+                        Element::Group(g) => {
+                            push = Some(Frame::Seq(&g.elements, 0, 1));
+                        }
+                        Element::Names(n) => {
+                            if let Some(subst) = &n.substitute {
+                                push = Some(Frame::Seq(&subst.0, 0, 1));
+                            } else {
+                                *acc = acc.saturating_add(1);
+                            }
+                        }
+                        Element::Choose(c) => {
+                            push = Some(Frame::Choose {
+                                choose: c,
+                                branch_idx: 0,
+                                max_branch: 0,
+                            });
+                        }
+                    }
+                    None
+                } else {
+                    Some(*acc)
+                }
+            }
+            Frame::Choose {
+                choose,
+                branch_idx,
+                max_branch,
+            } => {
+                let i = *branch_idx;
+                *branch_idx += 1;
+                if i == 0 {
+                    push = Some(Frame::Seq(&choose.0 .1, 0, 0));
+                    None
+                } else if i <= choose.1.len() {
+                    push = Some(Frame::Seq(&choose.1[i - 1].1, 0, 0));
+                    None
+                } else if i == choose.1.len() + 1 {
+                    push = Some(Frame::Seq(&choose.2 .0, 0, 0));
+                    None
+                } else {
+                    Some(1u64.saturating_add(*max_branch))
+                }
+            }
+        };
+
+        if let Some(frame) = push {
+            stack.push(frame);
+        } else if let Some(val) = finished {
+            stack.pop();
+            match stack.last_mut() {
+                Some(Frame::Seq(_, _, acc)) => *acc = acc.saturating_add(val),
+                Some(Frame::Choose { max_branch, .. }) => *max_branch = (*max_branch).max(val),
+                None => return val,
+            }
+        }
+    }
+}
+
+fn expanded_sort_count(sort: &Sort, macro_counts: &FnvHashMap<SmartString, u64>) -> u64 {
+    let mut total = 0u64;
+    for key in &sort.keys {
+        let extra = match &key.sort_source {
+            SortSource::Macro(m) => macro_counts.get(m).copied().unwrap_or(0),
+            _ => 0,
+        };
+        total = total.saturating_add(1u64.saturating_add(extra));
+    }
+    total
+}
+
+/// Checks that the expanded element count of citation, bibliography, in-text layouts, and
+/// their sort keys does not exceed [`MAX_EXPANDED_ELEMENTS`]. Memoized per macro in
+/// topological order so the check runs in linear time.
+fn check_macro_expansion(
+    macros: &FnvHashMap<SmartString, Vec<Element>>,
+    post_order: &[SmartString],
+    citation: &Citation,
+    bibliography: Option<&Bibliography>,
+    intext: Option<&InText>,
+) -> Result<(), (&'static str, String)> {
+    let mut macro_counts: FnvHashMap<SmartString, u64> =
+        FnvHashMap::with_capacity_and_hasher(post_order.len(), Default::default());
+    for name in post_order {
+        let count = expanded_element_count(&macros[name], &macro_counts);
+        macro_counts.insert(name.clone(), count);
+    }
+
+    let mut total = 0u64;
+    let mut add = |tag: &'static str, n: u64| -> Result<(), (&'static str, String)> {
+        total = total.saturating_add(n);
+        if total > MAX_EXPANDED_ELEMENTS {
+            Err((
+                tag,
+                format!(
+                    "style expands to more than {} elements (reached at least {} in `<{}>`)",
+                    MAX_EXPANDED_ELEMENTS, total, tag
+                ),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    add(
+        "citation",
+        expanded_element_count(&citation.layout.elements, &macro_counts),
+    )?;
+    for loc in &citation.locale_layouts {
+        add(
+            "citation",
+            expanded_element_count(&loc.elements, &macro_counts),
+        )?;
+    }
+    if let Some(sort) = &citation.sort {
+        add("citation", expanded_sort_count(sort, &macro_counts))?;
+    }
+    if let Some(bib) = bibliography {
+        add(
+            "bibliography",
+            expanded_element_count(&bib.layout.elements, &macro_counts),
+        )?;
+        for loc in &bib.locale_layouts {
+            add(
+                "bibliography",
+                expanded_element_count(&loc.elements, &macro_counts),
+            )?;
+        }
+        if let Some(sort) = &bib.sort {
+            add("bibliography", expanded_sort_count(sort, &macro_counts))?;
+        }
+    }
+    if let Some(it) = intext {
+        add(
+            "intext",
+            expanded_element_count(&it.layout.elements, &macro_counts),
+        )?;
     }
     Ok(())
 }
@@ -2094,23 +2278,45 @@ impl Style {
             }
         }
 
-        if let Err((name, message)) = check_macro_graph(&macros) {
-            let macro_node = node
-                .children()
-                .find(|c| c.has_tag_name("macro") && c.exact_attribute("name") == Some(name.as_str()))
-                .unwrap_or(*node);
-            errors.push(InvalidCsl::new(&macro_node, message));
-        }
+        let macro_order = match check_macro_graph(&macros) {
+            Ok(order) => order,
+            Err((name, message)) => {
+                let macro_node = node
+                    .children()
+                    .find(|c| {
+                        c.has_tag_name("macro") && c.exact_attribute("name") == Some(name.as_str())
+                    })
+                    .unwrap_or(*node);
+                errors.push(InvalidCsl::new(&macro_node, message));
+                Vec::new()
+            }
+        };
 
         if !errors.is_empty() {
             return Err(CslError(errors));
         }
 
         let mut citation = citation?;
+        let mut bibliography = bibliography?;
+        let mut intext = intext?;
+
+        if let Err((tag, message)) = check_macro_expansion(
+            &macros,
+            &macro_order,
+            &citation,
+            bibliography.as_ref(),
+            intext.as_ref(),
+        ) {
+            let err_node = node
+                .children()
+                .find(|c| c.has_tag_name(tag))
+                .unwrap_or(*node);
+            return Err(CslError(vec![InvalidCsl::new(&err_node, message)]));
+        }
+
         for el in &mut citation.layout.elements {
             strip_nested_display(el, false);
         }
-        let mut bibliography = bibliography?;
         if let Some(ref mut bib) = bibliography {
             // Mirror citeproc-js (`util_substitute.js:69-97`):
             // - Only top-level layout children (`render_nesting_level === 0`, descending through
@@ -2122,7 +2328,6 @@ impl Style {
                 strip_nested_display(el, allow_top_level_display);
             }
         }
-        let mut intext = intext?;
         if let Some(ref mut it) = intext {
             for el in &mut it.layout.elements {
                 strip_nested_display(el, false);
