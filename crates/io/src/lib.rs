@@ -60,7 +60,37 @@ use csl::TextCase;
 
 pub type SmartString = smartstring::alias::String;
 pub(crate) type String = smartstring::alias::String;
-pub type SmartCow<'a> = cervine::Cow<'a, String, str>;
+
+/// A borrowed `str` or an owned [`SmartString`]. `std::borrow::Cow` can't own a type other than
+/// `str::Owned`.
+pub enum SmartCow<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+impl SmartCow<'_> {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, SmartCow::Borrowed(_))
+    }
+
+    pub fn into_owned(self) -> SmartString {
+        match self {
+            SmartCow::Borrowed(s) => String::from(s),
+            SmartCow::Owned(s) => s,
+        }
+    }
+}
+
+impl std::ops::Deref for SmartCow<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            SmartCow::Borrowed(s) => s,
+            SmartCow::Owned(s) => s,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct IngestOptions {

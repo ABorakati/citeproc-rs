@@ -23,8 +23,6 @@ log = "0.4.11"
 # a lot of our strings are tiny (", ")
 smartstring = { version = "1.0.1", features = ["serde" ] }
 # smallstr = { version = "0.1.0", path = "../../smallstr", features = ["serde", "union"] }
-# a Cow that can hold a smartstring
-cervine = { version = "0.0.6", features = ["serde" ] }
 ucd-trie = "0.1.3"
 url = "2.2.2"
 percent-encoding = "2.1.0"
