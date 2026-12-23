@@ -4,22 +4,48 @@
 
 //! Strict classical Roman numeral formatting and parsing (range `1..=3999`).
 
-use roman_numerals_rs::RomanNumeral;
+const NUMERALS: [(u32, &str, &str); 13] = [
+    (1000, "M", "m"),
+    (900, "CM", "cm"),
+    (500, "D", "d"),
+    (400, "CD", "cd"),
+    (100, "C", "c"),
+    (90, "XC", "xc"),
+    (50, "L", "l"),
+    (40, "XL", "xl"),
+    (10, "X", "x"),
+    (9, "IX", "ix"),
+    (5, "V", "v"),
+    (4, "IV", "iv"),
+    (1, "I", "i"),
+];
+
+fn format(mut n: u32, upper: bool) -> Option<String> {
+    if !(1..=3999).contains(&n) {
+        return None;
+    }
+    let mut out = String::new();
+    for &(value, capitals, small) in &NUMERALS {
+        while n >= value {
+            n -= value;
+            out.push_str(if upper { capitals } else { small });
+        }
+    }
+    Some(out)
+}
 
 /// Format a positive integer as a lowercase Roman numeral (`1..=3999`).
 ///
 /// Returns `None` for `0` or values greater than `3999`.
 pub fn to_roman_lower(n: u32) -> Option<String> {
-    let roman = RomanNumeral::try_from(n).ok()?;
-    Some(roman.to_lowercase())
+    format(n, false)
 }
 
 /// Format a positive integer as an uppercase Roman numeral (`1..=3999`).
 ///
 /// Returns `None` for `0` or values greater than `3999`.
 pub fn to_roman_upper(n: u32) -> Option<String> {
-    let roman = RomanNumeral::try_from(n).ok()?;
-    Some(roman.to_uppercase())
+    format(n, true)
 }
 
 /// Parse a strictly well-formed classical Roman numeral (`1..=3999`).
@@ -30,16 +56,23 @@ pub fn to_roman_upper(n: u32) -> Option<String> {
 /// (e.g. `"IIII"`, `"VV"`, `"IC"`), and ordinary words (e.g. `"DIM"`, `"MID"`,
 /// `"CIVIL"`, `"VIVID"`).
 pub fn parse_roman(s: &str) -> Option<u32> {
-    if s.is_empty() {
+    // The longest numeral, MMMDCCCLXXXVIII, has 15 letters.
+    if s.is_empty() || s.len() > 15 {
         return None;
     }
-    let roman: RomanNumeral = s.parse().ok()?;
-    let val = u32::from(roman.as_u16());
-    if !(1..=3999).contains(&val) {
-        return None;
+    let upper = s.as_bytes()[0].is_ascii_uppercase();
+    let folded = s.to_ascii_uppercase();
+    let mut rest = folded.as_str();
+    let mut value = 0;
+    for &(numeral, capitals, _) in &NUMERALS {
+        while let Some(tail) = rest.strip_prefix(capitals) {
+            value += numeral;
+            rest = tail;
+        }
     }
-    if roman.to_uppercase() == s || roman.to_lowercase() == s {
-        Some(val)
+    // Only the canonical spelling of the value, in one case, is accepted.
+    if rest.is_empty() && format(value, upper).as_deref() == Some(s) {
+        Some(value)
     } else {
         None
     }
