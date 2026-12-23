@@ -1,10 +1,9 @@
-use once_cell::sync::OnceCell;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Once,
+    sync::{LazyLock, Once},
 };
 
 mod csl_data;
@@ -35,13 +34,13 @@ fn setup() {
 
 const CSL_DATA_SCHEMA: &str = include_str!("./csl-data.json");
 
-static SCHEMA: OnceCell<CslDataSchema> = OnceCell::new();
+static SCHEMA: LazyLock<CslDataSchema> = LazyLock::new(|| {
+    let jd = &mut serde_json::Deserializer::from_str(CSL_DATA_SCHEMA);
+    let result: Result<CslDataSchema, _> = serde_path_to_error::deserialize(jd);
+    result.expect("could not parse CslDataSchema")
+});
 fn get_schema() -> &'static CslDataSchema {
-    SCHEMA.get_or_init(|| {
-        let jd = &mut serde_json::Deserializer::from_str(CSL_DATA_SCHEMA);
-        let result: Result<CslDataSchema, _> = serde_path_to_error::deserialize(jd);
-        result.expect("could not parse CslDataSchema")
-    })
+    &SCHEMA
 }
 
 /// Test that this JSON parses as a Reference, and run check function on it.
@@ -401,7 +400,6 @@ fn each_date() {
 #[test]
 fn test_date_combos() {
     setup();
-    use itertools::Itertools;
     type Map = serde_json::Map<String, Value>;
     let properties = get_schema().date_schemas_properties();
     let keys = properties.keys().map(String::as_str).collect::<Vec<_>>();
@@ -474,27 +472,32 @@ fn test_date_combos() {
     // the later one. (But should test separately.)
     let mut buffer = vec![0u8; 0];
     let mut map = Map::new();
-    for i in 0..keys.len() {
-        for combo in Itertools::combinations(keys.iter().cloned(), i) {
-            map.clear();
-            buffer.clear();
-            buffer.extend_from_slice(br#"{ "id": 1, "issued": "#);
-            log::info!("testing combo: {:?}", combo);
-            for &key in &combo {
-                map.insert(key.into(), get_useful(key));
-            }
+    // Every subset but the full one, one bit per key.
+    for mask in 0..(1u32 << keys.len()) - 1 {
+        let combo: Vec<&str> = keys
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, &key)| key)
+            .collect();
+        map.clear();
+        buffer.clear();
+        buffer.extend_from_slice(br#"{ "id": 1, "issued": "#);
+        log::info!("testing combo: {:?}", combo);
+        for &key in &combo {
+            map.insert(key.into(), get_useful(key));
+        }
 
-            serde_json::to_writer(&mut buffer, &map).unwrap();
-            buffer.extend_from_slice(b" }");
-            let utf8 = std::str::from_utf8(&buffer[..]).unwrap();
-            log::info!("combo got: {}", utf8);
-            let parsed: Reference = serde_json::from_reader(&buffer[..])
-                .unwrap_or_else(|e| panic!("did not parse {} -> {}", utf8, e));
+        serde_json::to_writer(&mut buffer, &map).unwrap();
+        buffer.extend_from_slice(b" }");
+        let utf8 = std::str::from_utf8(&buffer[..]).unwrap();
+        log::info!("combo got: {}", utf8);
+        let parsed: Reference = serde_json::from_reader(&buffer[..])
+            .unwrap_or_else(|e| panic!("did not parse {} -> {}", utf8, e));
 
-            let keys = mk_set(&combo);
-            if let Some(test) = tests.get(&keys) {
-                assert_eq!(parsed.date.get(&Issued), test.as_ref())
-            }
+        let keys = mk_set(&combo);
+        if let Some(test) = tests.get(&keys) {
+            assert_eq!(parsed.date.get(&Issued), test.as_ref())
         }
     }
 }
