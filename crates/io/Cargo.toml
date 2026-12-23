@@ -18,10 +18,6 @@ citeproc-unicode = { path = "../unicode" }
 citeproc-parse = { path = "../parse" }
 serde = { version = "1.0.116", features = ["derive", "rc"] }
 log = "0.4.11"
-# stores short (<=23 byte) strings inline
-# a lot of our strings are tiny (", ")
-smartstring = { version = "1.0.1", features = ["serde" ] }
-# smallstr = { version = "0.1.0", path = "../../smallstr", features = ["serde", "union"] }
 smallvec = "1.4.2"
 
 [dev-dependencies]

@@ -16,12 +16,11 @@ repository = "https://github.com/cormacrelf/citeproc-rs"
 
 [features]
 default = []
-serde1 = ["serde", "smartstring/serde"]
+serde1 = ["serde"]
 
 [dependencies]
 roxmltree = "0.21"
 log = "0.4.11"
-smartstring = "1.0.1"
 
 [dependencies.serde]
 version = "1.0"

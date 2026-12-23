@@ -6,7 +6,8 @@
 
 //! Describes the `<style>` element and all its children, and parses it from an XML tree.
 
-pub use smartstring::alias::String as SmartString;
+mod small_string;
+pub use small_string::SmartString;
 pub mod atom;
 pub use atom::Atom;
 

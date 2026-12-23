@@ -450,36 +450,15 @@ pub trait TrimInPlace {
 }
 impl TrimInPlace for String {
     fn trim_in_place(self: &'_ mut Self) {
-        let (start, len): (*const u8, usize) = {
-            let self_trimmed: &str = self.trim();
-            (self_trimmed.as_ptr(), self_trimmed.len())
-        };
-        if len == self.len() {
-            return;
-        }
-        // Safety: src and dst here are both valid for len * size_of::<u8>() bytes.
-        // Logic-wise, this copy allows copying between overlapping regions.
-        // It's essentially libc's memmove.
-        unsafe {
-            core::ptr::copy(start, self.as_bytes_mut().as_mut_ptr(), len);
-        }
-        self.truncate(len);
+        self.trim_end_in_place();
+        self.trim_start_in_place();
     }
     fn trim_start_in_place(self: &'_ mut Self) -> usize {
-        let old_len = self.len();
-        let (start, new_len): (*const u8, usize) = {
-            let self_trimmed: &str = self.trim_start();
-            (self_trimmed.as_ptr(), self_trimmed.len())
-        };
-        if new_len == self.len() {
-            return 0;
+        let trimmed = self.len() - self.trim_start().len();
+        if trimmed > 0 {
+            self.remove_front(trimmed);
         }
-        // See trim_in_place's unsafe block
-        unsafe {
-            core::ptr::copy(start, self.as_bytes_mut().as_mut_ptr(), new_len);
-        }
-        self.truncate(new_len);
-        return old_len - new_len;
+        trimmed
     }
     fn trim_end_in_place(self: &'_ mut Self) -> usize {
         // Nothing special here.

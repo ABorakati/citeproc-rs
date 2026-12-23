@@ -58,8 +58,8 @@ use csl::TextCase;
 // type Sixteen = smallstr::SmallString<[u8; 16]>;
 // type TwentyFour = smallstr::SmallString<[u8; 24]>;
 
-pub type SmartString = smartstring::alias::String;
-pub(crate) type String = smartstring::alias::String;
+pub use csl::SmartString;
+pub(crate) type String = csl::SmartString;
 
 /// A borrowed `str` or an owned [`SmartString`]. `std::borrow::Cow` can't own a type other than
 /// `str::Owned`.
