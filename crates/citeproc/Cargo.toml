@@ -42,7 +42,7 @@ test-allocator-dlmalloc = []
 [dependencies]
 csl = { path = "../csl", features = ["serde1"] }
 citeproc-io = { path = "../io" }
-citeproc-proc = { path = "../proc" }
+citeproc-proc = { path = "../proc", default-features = false }
 citeproc-db = { path = "../db" }
 citeproc-locales = { path = "../locales", optional = true }
 
