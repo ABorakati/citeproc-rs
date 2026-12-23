@@ -38,7 +38,7 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
             url,
             trailing_slash,
             in_attr,
-            |b, s| write!(b, "{}", rtf_escape_url_in_attr(s)),
+            write_escaped_rtf_url_in_attr,
             |b, s| {
                 escape_rtf_smart_into(s, b);
                 Ok(())
@@ -276,45 +276,21 @@ fn rtf_escape(s: &str) -> RtfEscaper<'_> {
     RtfEscaper(s)
 }
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
-
-/// The standard URL set is here: https://url.spec.whatwg.org/#fragment-percent-encode-set
-/// But for RTF, you apparently have to be much more aggressive.
-const PERCENT_ENCODABLE: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'\'')
-    .add(b'%')
-    .add(b'\\')
-    .add(b'<')
-    .add(b'>')
-    .add(b'[')
-    .add(b']')
-    .add(b'\\')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
-const RE_ENCODE_URL: &AsciiSet = &PERCENT_ENCODABLE.remove(b'%');
-
-struct RtfUrlEscaper<'a>(&'a str);
-
-impl fmt::Display for RtfUrlEscaper<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        utf8_percent_encode(self.0, RE_ENCODE_URL).fmt(f)
+/// Percent-encodes a URL for RTF, which needs a much more aggressive set than the standard
+/// <https://url.spec.whatwg.org/#fragment-percent-encode-set>. `%` is left alone, so an encoded
+/// URL isn't encoded twice.
+pub(crate) fn write_escaped_rtf_url_in_attr(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    for byte in s.bytes() {
+        match byte {
+            // controls, space, DEL and non-ASCII
+            0..=b' ' | 0x7f.. => write!(out, "%{byte:02X}")?,
+            b'"' | b'\'' | b'\\' | b'<' | b'>' | b'[' | b']' | b'^' | b'`' | b'{' | b'|' | b'}' => {
+                write!(out, "%{byte:02X}")?
+            }
+            _ => out.write_char(char::from(byte))?,
+        }
     }
-}
-
-fn rtf_escape_url_in_attr(s: &str) -> RtfUrlEscaper<'_> {
-    RtfUrlEscaper(s)
-}
-
-pub(crate) fn write_escaped_rtf_url_in_attr(
-    out: &mut std::string::String,
-    s: &str,
-) -> fmt::Result {
-    write!(out, "{}", rtf_escape_url_in_attr(s))
+    Ok(())
 }
 
 #[cfg(test)]

@@ -125,7 +125,6 @@ dependencies = [
  "itertools 0.9.0",
  "log",
  "once_cell",
- "percent-encoding",
  "pretty_assertions",
  "serde",
  "serde_derive",
