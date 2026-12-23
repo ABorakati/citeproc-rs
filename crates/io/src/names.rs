@@ -66,15 +66,37 @@ impl PartialEq for PersonName {
 impl Eq for PersonName {}
 
 impl std::hash::Hash for PersonName {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.family.hash(state);
-        self.given.hash(state);
-        self.non_dropping_particle.hash(state);
-        self.dropping_particle.hash(state);
-        self.suffix.hash(state);
-        self.static_particles.hash(state);
-        self.comma_suffix.hash(state);
-        self.is_latin_cyrillic.hash(state);
+        let mask: u8 = ((self.family.is_some() as u8) << 0)
+            | ((self.given.is_some() as u8) << 1)
+            | ((self.non_dropping_particle.is_some() as u8) << 2)
+            | ((self.dropping_particle.is_some() as u8) << 3)
+            | ((self.suffix.is_some() as u8) << 4)
+            | ((self.static_particles as u8) << 5)
+            | ((self.comma_suffix as u8) << 6)
+            | ((self.is_latin_cyrillic as u8) << 7);
+        state.write_u8(mask);
+        if let Some(s) = &self.family {
+            state.write(s.as_bytes());
+            state.write_u8(0xff);
+        }
+        if let Some(s) = &self.given {
+            state.write(s.as_bytes());
+            state.write_u8(0xff);
+        }
+        if let Some(s) = &self.non_dropping_particle {
+            state.write(s.as_bytes());
+            state.write_u8(0xff);
+        }
+        if let Some(s) = &self.dropping_particle {
+            state.write(s.as_bytes());
+            state.write_u8(0xff);
+        }
+        if let Some(s) = &self.suffix {
+            state.write(s.as_bytes());
+            state.write_u8(0xff);
+        }
     }
 }
 

@@ -181,17 +181,53 @@ enum Kind {
 }
 
 /// An entry of `_nestingData`.
+#[derive(Clone, Copy)]
 struct Opener<'a> {
     key: &'a str,
     kind: Kind,
     closer: &'a str,
 }
 
+const BASE_OPENERS: [Opener<'static>; 12] = [
+    Opener { key: "<span class=\"nocase\">", kind: Kind::NoCase, closer: "</span>" },
+    Opener { key: "<span class=\"nodecor\">", kind: Kind::NoDecor, closer: "</span>" },
+    Opener {
+        key: "<span style=\"font-variant:small-caps;\">",
+        kind: Kind::Format(FormatCmd::FontVariantSmallCaps),
+        closer: "</span>",
+    },
+    Opener { key: "<sc>", kind: Kind::Format(FormatCmd::FontVariantSmallCaps), closer: "</sc>" },
+    Opener { key: "<i>", kind: Kind::Format(FormatCmd::FontStyleItalic), closer: "</i>" },
+    Opener { key: "<b>", kind: Kind::Format(FormatCmd::FontWeightBold), closer: "</b>" },
+    Opener { key: "<sup>", kind: Kind::Format(FormatCmd::VerticalAlignmentSuperscript), closer: "</sup>" },
+    Opener { key: "<sub>", kind: Kind::Format(FormatCmd::VerticalAlignmentSubscript), closer: "</sub>" },
+    Opener { key: " \"", kind: Kind::DoubleQuote, closer: "\"" },
+    Opener { key: " '", kind: Kind::SingleQuote, closer: "'" },
+    Opener { key: "(\"", kind: Kind::DoubleQuote, closer: "\"" },
+    Opener { key: "('", kind: Kind::SingleQuote, closer: "'" },
+];
+
+const BASE_CLOSERS: [&'static str; 8] = [
+    "</span>", "</sc>", "</i>", "</b>", "</sup>", "</sub>", "\"", "'",
+];
+
+const BASE_FIRST_BYTE_MASK: [u64; 4] = [
+    (1u64 << (b'<' as u32))
+        | (1u64 << (b' ' as u32))
+        | (1u64 << (b'(' as u32))
+        | (1u64 << (b'"' as u32))
+        | (1u64 << (b'\'' as u32)),
+    0,
+    0,
+    0,
+];
+
 /// `_nestingData`, `_tagRex` and the quote form (`_setOuterQuoteForm`) of one `processTags` run.
 struct Registry<'a> {
-    openers: SmallVec<[Opener<'a>; 14]>,
-    /// The alternatives of `_tagRex.matchAll`: openers, then closers (JS:21343-21369).
-    alts: SmallVec<[&'a str; 24]>,
+    extra_openers: [Option<Opener<'a>>; 2],
+    extra_openers_len: usize,
+    extra_closers: [&'a str; 2],
+    extra_closers_len: usize,
     /// 256-bit bitmap of the first byte of every non-empty `alt`.
     first_byte_mask: [u64; 4],
 }
@@ -199,33 +235,25 @@ struct Registry<'a> {
 impl<'a> Registry<'a> {
     /// JS:21173-21369.
     fn new(quotes: &'a LocalizedQuotes) -> Registry<'a> {
-        let mut openers: SmallVec<[Opener<'a>; 14]> = SmallVec::new();
+        let mut extra_openers: [Option<Opener<'a>>; 2] = [None, None];
+        let mut extra_openers_len = 0usize;
+        let mut extra_closers: [&'a str; 2] = ["", ""];
+        let mut extra_closers_len = 0usize;
+        let mut first_byte_mask = BASE_FIRST_BYTE_MASK;
+
+        let straight = |s: &str| matches!(s, " \"" | " '" | "\"" | "'");
         let mut add = |key: &'a str, kind: Kind, closer: &'a str| {
             let opener = Opener { key, kind, closer };
-            // an object property: a repeated key replaces the entry
-            match openers.iter_mut().find(|o| o.key == key) {
-                Some(slot) => *slot = opener,
-                None => openers.push(opener),
+            if extra_openers_len > 0 && extra_openers[0].unwrap().key == key {
+                extra_openers[0] = Some(opener);
+            } else {
+                extra_openers[extra_openers_len] = Some(opener);
+                extra_openers_len += 1;
+            }
+            if let Some(&b) = key.as_bytes().first() {
+                first_byte_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
         };
-        add("<span class=\"nocase\">", Kind::NoCase, "</span>");
-        add("<span class=\"nodecor\">", Kind::NoDecor, "</span>");
-        add(
-            "<span style=\"font-variant:small-caps;\">",
-            Kind::Format(FormatCmd::FontVariantSmallCaps),
-            "</span>",
-        );
-        add("<sc>", Kind::Format(FormatCmd::FontVariantSmallCaps), "</sc>");
-        add("<i>", Kind::Format(FormatCmd::FontStyleItalic), "</i>");
-        add("<b>", Kind::Format(FormatCmd::FontWeightBold), "</b>");
-        add("<sup>", Kind::Format(FormatCmd::VerticalAlignmentSuperscript), "</sup>");
-        add("<sub>", Kind::Format(FormatCmd::VerticalAlignmentSubscript), "</sub>");
-        add(" \"", Kind::DoubleQuote, "\"");
-        add(" '", Kind::SingleQuote, "'");
-        add("(\"", Kind::DoubleQuote, "\"");
-        add("('", Kind::SingleQuote, "'");
-        // If the locale uses straight quotes, they are not registered again (JS:21292-21304).
-        let straight = |s: &str| matches!(s, " \"" | " '" | "\"" | "'");
         let (open, close) = (quotes.outer.0.as_ref(), quotes.outer.1.as_ref());
         if !open.is_empty() && !close.is_empty() && !straight(open) {
             add(open, Kind::LocaleOuter, close);
@@ -234,64 +262,133 @@ impl<'a> Registry<'a> {
         if !open.is_empty() && !close.is_empty() && !straight(open) {
             add(open, Kind::LocaleInner, close);
         }
-        let mut alts: SmallVec<[&'a str; 24]> = SmallVec::with_capacity(openers.len() + 8);
-        let mut first_byte_mask = [0u64; 4];
-        for o in &openers {
-            alts.push(o.key);
-            if let Some(&b) = o.key.as_bytes().first() {
-                first_byte_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
-            }
-        }
-        let openers_len = openers.len();
-        for o in &openers {
-            let closer = o.closer;
-            if !alts[openers_len..].contains(&closer) {
-                alts.push(closer);
+        for i in 0..extra_openers_len {
+            let closer = extra_openers[i].unwrap().closer;
+            if !BASE_CLOSERS.contains(&closer)
+                && !extra_closers[..extra_closers_len].contains(&closer)
+            {
+                extra_closers[extra_closers_len] = closer;
+                extra_closers_len += 1;
                 if let Some(&b) = closer.as_bytes().first() {
                     first_byte_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
                 }
             }
         }
         Registry {
-            openers,
-            alts,
+            extra_openers,
+            extra_openers_len,
+            extra_closers,
+            extra_closers_len,
             first_byte_mask,
         }
     }
 
     #[inline]
-    fn opener(&self, tag: &str) -> Option<&Opener<'a>> {
-        self.openers.iter().find(|o| o.key == tag)
+    fn opener(&self, tag: &str) -> Option<Opener<'a>> {
+        // Check extra_openers first so a locale key replacing a base key wins.
+        for i in 0..self.extra_openers_len {
+            let o = self.extra_openers[i].unwrap();
+            if o.key == tag {
+                return Some(o);
+            }
+        }
+        for &o in &BASE_OPENERS {
+            if o.key == tag {
+                return Some(o);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn match_alt(&self, tail: &str) -> Option<&'a str> {
+        let b = tail.as_bytes()[0];
+        if b == b'<' {
+            for &o in &BASE_OPENERS[..8] {
+                if tail.starts_with(o.key) {
+                    return Some(o.key);
+                }
+            }
+        } else if b == b' ' {
+            if tail.starts_with(" \"") {
+                return Some(" \"");
+            }
+            if tail.starts_with(" '") {
+                return Some(" '");
+            }
+        } else if b == b'(' {
+            if tail.starts_with("(\"") {
+                return Some("(\"");
+            }
+            if tail.starts_with("('") {
+                return Some("('");
+            }
+        }
+        for i in 0..self.extra_openers_len {
+            let key = self.extra_openers[i].unwrap().key;
+            if !key.is_empty() && tail.starts_with(key) {
+                return Some(key);
+            }
+        }
+        if b == b'<' {
+            for &c in &BASE_CLOSERS[..6] {
+                if tail.starts_with(c) {
+                    return Some(c);
+                }
+            }
+        } else if b == b'"' {
+            return Some("\"");
+        } else if b == b'\'' {
+            return Some("'");
+        }
+        for i in 0..self.extra_closers_len {
+            let c = self.extra_closers[i];
+            if !c.is_empty() && tail.starts_with(c) {
+                return Some(c);
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn prepend_cow(s: &mut Cow<'_, str>, prefix: &str) {
+    if prefix.is_empty() {
+        return;
+    }
+    match s {
+        Cow::Borrowed("") => *s = Cow::Owned(std::string::String::from(prefix)),
+        Cow::Borrowed(b) => {
+            let mut owned = std::string::String::with_capacity(prefix.len() + b.len());
+            owned.push_str(prefix);
+            owned.push_str(b);
+            *s = Cow::Owned(owned);
+        }
+        Cow::Owned(owned) => owned.insert_str(0, prefix),
     }
 }
 
 /// `_tagRex.matchAll` and `_tagRex.splitAll`: the strings between the tags, and the tags.
 /// Note: when `tags` is empty, `strings` is left empty since `process_tags` returns `None` immediately.
-fn tokenize(
-    s: &str,
-    reg: &Registry<'_>,
-) -> (
-    SmallVec<[std::string::String; 8]>,
-    SmallVec<[std::string::String; 8]>,
-) {
-    let mut strings: SmallVec<[std::string::String; 8]> = SmallVec::new();
-    let mut tags: SmallVec<[std::string::String; 8]> = SmallVec::new();
+fn tokenize<'s, 'q>(
+    s: &'s str,
+    reg: &Registry<'q>,
+) -> (SmallVec<[Cow<'s, str>; 8]>, SmallVec<[&'q str; 8]>) {
+    let mut strings: SmallVec<[Cow<'s, str>; 8]> = SmallVec::new();
+    let mut tags: SmallVec<[&'q str; 8]> = SmallVec::new();
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut start = 0;
     let mut i = 0;
-    'scan: while i < len {
+    while i < len {
         let b = bytes[i];
         if (reg.first_byte_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0 {
-            let tail = &s[i..];
-            for &alt in &reg.alts {
-                if !alt.is_empty() && tail.starts_with(alt) {
-                    strings.push(s[start..i].to_string());
-                    tags.push(alt.to_string());
-                    i += alt.len();
-                    start = i;
-                    continue 'scan;
-                }
+            if let Some(alt) = reg.match_alt(&s[i..]) {
+                strings.push(Cow::Borrowed(&s[start..i]));
+                tags.push(alt);
+                i += alt.len();
+                start = i;
+                continue;
             }
         }
         if b < 0x80 {
@@ -301,7 +398,7 @@ fn tokenize(
         }
     }
     if !tags.is_empty() {
-        strings.push(s[start..].to_string());
+        strings.push(Cow::Borrowed(&s[start..]));
     }
     (strings, tags)
 }
@@ -400,9 +497,9 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
     // _doppelString: a quote that follows an opener directly gets a forced space (JS:21446-21455)
     let mut forced: SmallVec<[bool; 8]> = SmallVec::new();
     for i in 0..tags.len() - 1 {
-        if reg.opener(&tags[i]).is_some() {
+        if reg.opener(tags[i]).is_some() {
             if strings[i + 1].is_empty() && (tags[i + 1] == "\"" || tags[i + 1] == "'") {
-                tags[i + 1].insert(0, ' ');
+                tags[i + 1] = if tags[i + 1] == "\"" { " \"" } else { " '" };
                 forced.push(true);
             } else {
                 forced.push(false);
@@ -417,16 +514,16 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
     let mut nocase: SmallVec<[bool; 8]> = smallvec![false; tags.len()];
     let mut nesting: SmallVec<[State<'_>; 8]> = SmallVec::new();
     for i in 0..tags.len() {
-        let tag = tags[i].clone();
-        if let Some(apostrophe) = apostrophe_force(&tag, &strings[i + 1]) {
-            strings[i + 1].insert_str(0, apostrophe);
-            tags[i].clear();
+        let tag = tags[i];
+        if let Some(apostrophe) = apostrophe_force(tag, &strings[i + 1]) {
+            prepend_cow(&mut strings[i + 1], apostrophe);
+            tags[i] = "";
             continue;
         }
         let mut info;
         loop {
             // _pushNestingState (JS:21422-21428)
-            info = if let Some(op) = reg.opener(&tag) {
+            info = if let Some(op) = reg.opener(tag) {
                 // _tryOpen (JS:21371-21393). The opener expression of a quote matches every
                 // tag; the one of any other tag matches every opener.
                 nesting.push(State {
@@ -452,16 +549,18 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
             };
             match info {
                 Some(Info::Fix(fixtag)) => {
-                    if reg.opener(&tag).is_none() && tag == "'" {
-                        strings[i + 1].insert_str(0, "\u{2019}");
-                        tags[i].clear();
+                    if reg.opener(tag).is_none() && tag == "'" {
+                        prepend_cow(&mut strings[i + 1], "\u{2019}");
+                        tags[i] = "";
                     } else {
-                        let mut failed = tags[fixtag].clone();
+                        let mut failed = tags[fixtag];
                         if forced_at(fixtag as isize - 1) {
-                            failed.remove(0);
+                            if let Some(ch) = failed.chars().next() {
+                                failed = &failed[ch.len_utf8()..];
+                            }
                         }
-                        strings[fixtag + 1].insert_str(0, &failed);
-                        tags[fixtag].clear();
+                        prepend_cow(&mut strings[fixtag + 1], failed);
+                        tags[fixtag] = "";
                     }
                     if !nesting.is_empty() {
                         if tag != "'" {
@@ -482,19 +581,19 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
             }
         }
         if let Some(Info::Fix(_)) = info {
-            strings[i + 1].insert_str(0, &tags[i]);
-            tags[i].clear();
+            prepend_cow(&mut strings[i + 1], tags[i]);
+            tags[i] = "";
         }
     }
     // Stray tags are neutralized here (JS:21694-21706)
     while let Some(state) = nesting.pop() {
         let pos = state.pos;
         if tags[pos] == " '" || tags[pos] == "'" {
-            strings[pos + 1].insert_str(0, " \u{2019}");
+            prepend_cow(&mut strings[pos + 1], " \u{2019}");
         } else {
-            strings[pos + 1].insert_str(0, &tags[pos]);
+            prepend_cow(&mut strings[pos + 1], tags[pos]);
         }
-        tags[pos].clear();
+        tags[pos] = "";
     }
     // Neutralized tags merge the strings around them (JS:21707-21713)
     for i in (0..tags.len()).rev() {
@@ -502,7 +601,9 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
             tags.remove(i);
             nocase.remove(i);
             let next = strings.remove(i + 1);
-            strings[i].push_str(&next);
+            if !next.is_empty() {
+                strings[i].to_mut().push_str(&next);
+            }
         }
     }
     // Sniff the outer quote form and add the leading spaces (JS:21714-21728)
@@ -516,7 +617,7 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
         }
         let this_index = js_index;
         js_index += 1;
-        let tag = tags[i].as_str();
+        let tag = tags[i];
         if matches!(tag, " \"" | " '" | "(\"" | "('") {
             if !quote_form_seen {
                 // _setOuterQuoteForm (JS:21306-21315)
@@ -527,7 +628,7 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
             }
             if !forced_at(this_index - 1) {
                 if let Some(ch) = tag.chars().next() {
-                    strings[i].push(ch);
+                    strings[i].to_mut().push(ch);
                 }
             }
         }
@@ -578,11 +679,11 @@ pub(crate) fn process_tags(blob: &str, quotes: &LocalizedQuotes) -> Option<Vec<M
         add_styling(&mut stack, &strings[0], None);
     }
     for i in 0..tags.len() {
-        let text = strings[i + 1].as_str();
+        let text = strings[i + 1].as_ref();
         if !nocase[i] {
             strip_budget.set(0);
         }
-        if let Some(op) = reg.opener(&tags[i]) {
+        if let Some(op) = reg.opener(tags[i]) {
             add_styling(&mut stack, text, Some(op.kind));
         } else {
             // popStyling

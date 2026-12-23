@@ -199,6 +199,7 @@ fn decorations_from_formatting(f: Formatting) -> smallvec::SmallVec<[Decor; 2]> 
     decs
 }
 
+#[inline]
 fn add_decors(blob: &mut Blob, decs: impl IntoIterator<Item = Decor>) {
     blob.decorations.extend(decs);
     if blob.decorations.len() > 1 {
@@ -206,48 +207,73 @@ fn add_decors(blob: &mut Blob, decs: impl IntoIterator<Item = Decor>) {
     }
 }
 
-/// Puts `decs` on the blob when `build` is a single blob that does not carry a decoration of the
-/// same name yet (one citeproc-js token carries them all), and on a new level otherwise.
-fn decorate_build(
-    build: MarkupBuild,
+/// Puts `decs` on the blob in place when `build` is a single mergeable blob, or wraps in a new
+/// level otherwise.
+#[inline]
+fn decorate_build_in_place(
+    build: &mut MarkupBuild,
     decs: smallvec::SmallVec<[Decor; 2]>,
     first_blob: bool,
-) -> MarkupBuild {
+) {
     if build.is_empty() || (decs.is_empty() && !first_blob) {
-        return build;
+        return;
     }
-    let mut build = build;
     // A link blob is the inner `groupblob` of citeproc-js (citeproc_commonjs.js:15669-15700): the
     // other decorations are on the level around it, not on it.
     let mergeable = build.len() == 1
-        && !build[0].decorations.iter().any(|d| matches!(d, Decor::Link(_)))
-        && !decs.iter().any(|d| {
-            let name = d.name_value().0;
-            build[0].decorations.iter().any(|o| o.name_value().0 == name)
-        })
+        && (build[0].decorations.is_empty()
+            || (!build[0].decorations.iter().any(|d| matches!(d, Decor::Link(_)))
+                && !decs.iter().any(|d| {
+                    let name = d.name_value().0;
+                    build[0].decorations.iter().any(|o| o.name_value().0 == name)
+                })))
         && !(first_blob && build[0].first_blob);
     if !mergeable {
-        build = smallvec::smallvec![Blob::level(build.into_vec())];
+        let taken = std::mem::take(build);
+        build.push(Blob::level(taken.into_vec()));
     }
     add_decors(&mut build[0], decs);
     if first_blob {
         build[0].first_blob = true;
     }
-    build
 }
 
-/// Sets the affixes on the blob when `build` is a single blob without them, and on a new level
-/// otherwise.
-fn set_affixes(build: MarkupBuild, prefix: &str, suffix: &str) -> MarkupBuild {
-    if build.is_empty() || (prefix.is_empty() && suffix.is_empty()) {
-        return build;
+/// Puts a single decoration on `build` in place without constructing an intermediate `SmallVec`.
+#[inline]
+fn decorate_one_in_place(build: &mut MarkupBuild, decor: Decor) {
+    if build.is_empty() {
+        return;
     }
-    let mut build = build;
+    let name = decor.name_value().0;
+    let mergeable = build.len() == 1
+        && (build[0].decorations.is_empty()
+            || !build[0]
+                .decorations
+                .iter()
+                .any(|o| matches!(o, Decor::Link(_)) || o.name_value().0 == name));
+    if !mergeable {
+        let taken = std::mem::take(build);
+        build.push(Blob::level(taken.into_vec()));
+    }
+    build[0].decorations.push(decor);
+    if build[0].decorations.len() > 1 {
+        build[0].decorations.sort_by_key(Decor::sequence);
+    }
+}
+
+/// Sets the affixes on the blob in place when `build` is a single blob without them, and on a new
+/// level otherwise.
+#[inline]
+fn set_affixes_in_place(build: &mut MarkupBuild, prefix: &str, suffix: &str) {
+    if build.is_empty() || (prefix.is_empty() && suffix.is_empty()) {
+        return;
+    }
     let mergeable = build.len() == 1
         && (prefix.is_empty() || build[0].prefix.is_empty())
         && (suffix.is_empty() || build[0].suffix.is_empty());
     if !mergeable {
-        build = smallvec::smallvec![Blob::level(build.into_vec())];
+        let taken = std::mem::take(build);
+        build.push(Blob::level(taken.into_vec()));
     }
     if !prefix.is_empty() {
         build[0].prefix = prefix.into();
@@ -255,7 +281,6 @@ fn set_affixes(build: MarkupBuild, prefix: &str, suffix: &str) -> MarkupBuild {
     if !suffix.is_empty() {
         build[0].suffix = suffix.into();
     }
-    build
 }
 
 /// The blobs a `MicroNode` list becomes: the child blobs `FlipFlopper.processTags` builds
@@ -556,13 +581,13 @@ impl OutputFormat for Markup {
     }
 
     #[inline]
-    fn with_format(&self, a: Self::Build, f: Option<Formatting>) -> Self::Build {
-        match f {
-            Some(f) if f != Formatting::default() => {
-                decorate_build(a, decorations_from_formatting(f), false)
+    fn with_format(&self, mut a: Self::Build, f: Option<Formatting>) -> Self::Build {
+        if let Some(f) = f {
+            if f != Formatting::default() {
+                decorate_build_in_place(&mut a, decorations_from_formatting(f), false);
             }
-            _ => a,
         }
+        a
     }
 
     #[inline]
@@ -590,15 +615,15 @@ impl OutputFormat for Markup {
     }
 
     #[inline]
-    fn quoted(&self, b: Self::Build, quotes: LocalizedQuotes) -> Self::Build {
-        decorate_build(
-            b,
-            smallvec::smallvec![Decor::Quotes {
+    fn quoted(&self, mut b: Self::Build, quotes: LocalizedQuotes) -> Self::Build {
+        decorate_one_in_place(
+            &mut b,
+            Decor::Quotes {
                 inner: false,
                 localized: Box::new(quotes),
-            }],
-            false,
-        )
+            },
+        );
+        b
     }
 
     /// Marks the last blob of `b` as a `CSL.NumericBlob` (citeproc_commonjs.js:18669-18711).
@@ -622,22 +647,26 @@ impl OutputFormat for Markup {
     #[inline]
     fn affixed_quoted(
         &self,
-        b: Self::Build,
+        mut b: Self::Build,
         affixes: Option<&Affixes>,
         quotes: Option<LocalizedQuotes>,
     ) -> Self::Build {
         if b.is_empty() {
             return b;
         }
-        let b = if let Some(lq) = quotes {
-            self.quoted(b, lq)
-        } else {
-            b
-        };
-        match affixes {
-            Some(a) => set_affixes(b, &a.prefix, &a.suffix),
-            None => b,
+        if let Some(lq) = quotes {
+            decorate_one_in_place(
+                &mut b,
+                Decor::Quotes {
+                    inner: false,
+                    localized: Box::new(lq),
+                },
+            );
         }
+        if let Some(a) = affixes {
+            set_affixes_in_place(&mut b, &a.prefix, &a.suffix);
+        }
+        b
     }
 
     #[inline]
@@ -723,8 +752,7 @@ impl OutputFormat for Markup {
 
     #[inline]
     fn append_suffix(&self, pre_and_content: &mut Self::Build, suffix: &str) {
-        let taken = std::mem::take(pre_and_content);
-        *pre_and_content = set_affixes(taken, "", suffix);
+        set_affixes_in_place(pre_and_content, "", suffix);
     }
 
     #[inline]
