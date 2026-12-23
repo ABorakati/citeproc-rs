@@ -342,10 +342,29 @@ fn format_locator_segment_value(
     }
 }
 
+/// Whether the text of `seg` ends in one of the joiners that `processNumber` splits a field at
+/// (`joinerMatchRex`, citeproc_commonjs.js:20187-20194).
+fn ends_with_joiner(seg: &citeproc_parse::number::LocatorSegment, locale: &Locale) -> bool {
+    let separator = seg.separator.trim_end();
+    let tail = if separator.is_empty() {
+        seg.value.trim_end()
+    } else {
+        separator
+    };
+    tail.ends_with([',', ';', '&', '-', '\u{2013}'])
+        || tail
+            .split_whitespace()
+            .last()
+            .map_or(false, |word| word == "and" || Some(word) == locale.and_term(None))
+}
+
 /// Format a locator string containing embedded locator labels (e.g. `"vol. 1, fol. 186, 8 April 1544"`,
 /// `"art. 105-110"`, `"10 para. 1-6"`, `"ch. 10 para. 1-6"`).
 ///
 /// Returns `None` if `raw` contains no explicit embedded locator labels.
+///
+/// For the `locator` variable `prf` is the style's `page-range-format`, not gated on the cite's
+/// label: citeproc-js decides range by range, from the label the range stands under.
 pub fn format_embedded_locator(
     raw: &str,
     locale: &Locale,
@@ -367,6 +386,14 @@ pub fn format_embedded_locator(
         .filter(|s| is_effective_embedded_label(s))
         .and_then(|s| s.label.as_deref());
 
+    // citeproc-js collapses a locator range only under `p.`, spelled so (`checkPage`,
+    // citeproc_commonjs.js:20620-20623): `pp.` or `ch.` leaves it in full. A locator that
+    // starts without a label gets `p.` when the cite's label is `page` (:20234-20252).
+    let mut under_p = default_loc_type == LocatorType::Page;
+    // `origLabel` (:20391-20404): the label that opens a joiner-delimited chunk. A range keeps
+    // collapsing under a second label of a chunk that `p.` opened (`p. 5 vol. 10-12`).
+    let mut chunk_under_p = under_p;
+
     for (idx, seg) in segs.iter().enumerate() {
         let seg_is_effective = is_effective_embedded_label(seg);
         let seg_is_symbol = seg.explicit_label && !seg_is_effective;
@@ -380,14 +407,19 @@ pub fn format_embedded_locator(
             default_loc_type
         };
 
-        // Apply page-range-format ONLY to page segments (not article/chapter/paragraph/etc.).
-        let seg_prf = if (idx == 0 && !seg_is_effective)
-            || (seg_is_effective && seg.label.as_deref() == Some("page"))
-        {
-            prf
+        if seg_is_effective {
+            under_p = seg.raw_label.as_deref().map(str::trim) == Some("p.");
+            if idx == 0 || ends_with_joiner(&segs[idx - 1], locale) {
+                chunk_under_p = under_p;
+            }
+        }
+        let collapses = if variable == NumberVariable::Locator {
+            under_p || chunk_under_p
         } else {
-            None
+            (idx == 0 && !seg_is_effective)
+                || (seg_is_effective && seg.label.as_deref() == Some("page"))
         };
+        let seg_prf = if collapses { prf } else { None };
 
         // Per citeproc-js (util_number.js:580), numeric form (ordinal/roman) applies only
         // to the master label group, not secondary embedded segments.

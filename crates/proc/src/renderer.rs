@@ -297,7 +297,12 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
                 val.verbatim(),
                 locale,
                 number.variable,
-                prf,
+                // A range under an embedded `p.` collapses whatever the cite's label is.
+                if number.variable == NumberVariable::Locator {
+                    self.ctx.style().page_range_format
+                } else {
+                    prf
+                },
                 number.form,
                 loc_type,
                 csl::TermForm::Short,

@@ -1,0 +1,84 @@
+>>===== MODE =====>>
+citation
+<<===== MODE =====<<
+
+>>===== RESULT =====>>
+chap. 2, pp. 10–12
+chap. 2, pp. 10–2
+pp. 10–2, pp. 20–22
+pp. 10–2
+pp. 10–2
+p. 5 vols. 10–2
+<<===== RESULT =====<<
+
+>>===== CITATION-ITEMS =====>>
+[
+  [
+    {
+      "id": "ITEM-1",
+      "locator": "ch. 2, pp. 10-12"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-2",
+      "locator": "ch. 2, p. 10-12"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-2",
+      "locator": "10-12, pp. 20-22"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-1",
+      "locator": "p. 10-12"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-2",
+      "locator": "10-12"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-2",
+      "locator": "p. 5 vol. 10-12"
+    }
+  ]
+]
+<<===== CITATION-ITEMS =====<<
+
+>>===== CSL =====>>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text" page-range-format="minimal">
+  <info>
+    <id/>
+    <title/>
+    <updated>2026-12-23T00:00:00+00:00</updated>
+  </info>
+  <citation>
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <label variable="locator" form="short"/>
+        <text variable="locator"/>
+      </group>
+    </layout>
+  </citation>
+</style>
+<<===== CSL =====<<
+
+>>===== INPUT =====>>
+[
+  {
+    "id": "ITEM-1",
+    "type": "legislation"
+  },
+  {
+    "id": "ITEM-2",
+    "type": "book"
+  }
+]
+<<===== INPUT =====<<
