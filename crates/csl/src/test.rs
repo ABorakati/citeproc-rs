@@ -546,6 +546,152 @@ fn shared_acyclic_macros_are_accepted() {
 }
 
 #[test]
+fn doubling_macro_dag_is_rejected() {
+    let mut macros = String::new();
+    for i in 0..20 {
+        let name = if i == 0 {
+            "a".to_string()
+        } else {
+            format!("d{}", i)
+        };
+        macros.push_str(&format!(
+            r#"<macro name="{}"><group><text macro="d{}"/><text macro="d{}"/></group></macro>"#,
+            name,
+            i + 1,
+            i + 1
+        ));
+    }
+    macros.push_str(r#"<macro name="d20"><text variable="title"/></macro>"#);
+    let xml = style_with_macros(&macros);
+    let msg = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || parse_err_message(&xml))
+        .unwrap()
+        .join()
+        .expect("no stack overflow / panic");
+    assert!(msg.contains("expands to more than"), "{}", msg);
+}
+
+#[test]
+fn long_macro_chain_and_deep_groups_are_rejected_on_2mib_stack() {
+    let mut macros = String::new();
+    for i in 0..5_000 {
+        let name = if i == 0 {
+            "a".to_string()
+        } else {
+            format!("m{}", i)
+        };
+        if i + 1 < 5_000 {
+            macros.push_str(&format!(
+                r#"<macro name="{}"><text macro="m{}"/></macro>"#,
+                name,
+                i + 1
+            ));
+        } else {
+            macros.push_str(&format!(
+                r#"<macro name="{}"><text value="x"/></macro>"#,
+                name
+            ));
+        }
+    }
+    let chain_xml = style_with_macros(&macros);
+    let chain_msg = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || parse_err_message(&chain_xml))
+        .unwrap()
+        .join()
+        .expect("no stack overflow / panic");
+    assert!(chain_msg.contains("nested macro calls"), "{}", chain_msg);
+
+    let depth = 5_000;
+    let group_xml = format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"><citation><layout>{}<text value="x"/>{}</layout></citation></style>"#,
+        "<group>".repeat(depth),
+        "</group>".repeat(depth)
+    );
+    let group_msg = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || parse_err_message(&group_xml))
+        .unwrap()
+        .join()
+        .expect("no stack overflow / panic");
+    assert!(group_msg.contains("nested too deeply"), "{}", group_msg);
+}
+
+#[test]
+fn style_with_20x_depth_and_saturation_handles_cleanly() {
+    // Sort-key macro DAG that doubles 100 times (saturates u64).
+    let mut macros = String::new();
+    for i in 0..100 {
+        macros.push_str(&format!(
+            r#"<macro name="s{}"><group><text macro="s{}"/><text macro="s{}"/></group></macro>"#,
+            i,
+            i + 1,
+            i + 1
+        ));
+    }
+    macros.push_str(r#"<macro name="s100"><text variable="title"/></macro>"#);
+    let sort_xml = format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+            {}
+            <citation><sort><key macro="s0"/></sort><layout><text variable="title"/></layout></citation>
+        </style>"#,
+        macros
+    );
+    let msg = parse_err_message(&sort_xml);
+    assert!(msg.contains("expands to more than"), "{}", msg);
+
+    // Unused doubling macro DAG should not break parsing a normal style.
+    let unused_xml = format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+            {}
+            <citation><layout><text variable="title"/></layout></citation>
+        </style>"#,
+        macros
+    );
+    Style::parse_for_test(&unused_xml, None).expect("unused doubling macros parse without overflow");
+
+    // Verify styles just under the XML and macro depth limits still parse on a 2 MiB debug stack.
+    let deep_groups = MAX_XML_NESTING_DEPTH - 4; // account for <style><citation><layout> + <text>
+    let deep_xml = format!(
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"><citation><layout>{}<text value="x"/>{}</layout></citation></style>"#,
+        "<group>".repeat(deep_groups),
+        "</group>".repeat(deep_groups)
+    );
+    let mut chain = String::new();
+    for i in 0..MAX_MACRO_CALL_DEPTH {
+        let name = if i == 0 {
+            "a".to_string()
+        } else {
+            format!("m{}", i)
+        };
+        if i + 1 < MAX_MACRO_CALL_DEPTH {
+            chain.push_str(&format!(
+                r#"<macro name="{}"><text macro="m{}"/></macro>"#,
+                name,
+                i + 1
+            ));
+        } else {
+            chain.push_str(&format!(
+                r#"<macro name="{}"><text value="x"/></macro>"#,
+                name
+            ));
+        }
+    }
+    let deep_macro_xml = style_with_macros(&chain);
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            Style::parse_for_test(&deep_xml, None).expect("XML just under limit parses");
+            Style::parse_for_test(&deep_macro_xml, None)
+                .expect("macro chain just under limit parses");
+        })
+        .unwrap()
+        .join()
+        .expect("no stack overflow on 2 MiB debug stack");
+}
+
+#[test]
 fn overlong_macro_chain_is_rejected() {
     let n = MAX_MACRO_CALL_DEPTH + 5;
     let mut macros = String::new();
