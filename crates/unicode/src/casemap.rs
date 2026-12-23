@@ -2,18 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Locale-aware Unicode case conversion (ICU4X 2.x) and `citeproc-js` v2.4.63
+//! Locale-aware Unicode case conversion and `citeproc-js` v2.4.63
 //! CSL `text-case` transformations.
 
 use std::borrow::Cow;
 
-use icu_casemap::options::TitlecaseOptions;
-use icu_casemap::{CaseMapper, CaseMapperBorrowed, TitlecaseMapper, TitlecaseMapperBorrowed};
-use icu_locale::LanguageIdentifier;
-use unicode_segmentation::UnicodeSegmentation;
-
-const CASE_MAPPER: CaseMapperBorrowed<'static> = CaseMapper::new();
-const TITLECASE_MAPPER: TitlecaseMapperBorrowed<'static> = TitlecaseMapper::new();
+use crate::case::{self, CaseLocale};
 
 /// Default English stop-words matching `citeproc-js` v2.4.63 `CSL.SKIP_WORDS`
 /// (`src/load.js`), deduplicated and sorted lexicographically for binary search.
@@ -229,7 +223,7 @@ impl StopWords {
             .into_iter()
             .map(|w| {
                 let s = w.into();
-                s.trim().to_lowercase()
+                case::lowercase(s.trim(), CaseLocale::Root).into_owned()
             })
             .filter(|w| !w.is_empty())
             .collect();
@@ -322,36 +316,22 @@ impl<'a> TextCaseOptions<'a> {
     }
 }
 
-/// Parse a BCP-47 language tag leniently into an ICU4X [`LanguageIdentifier`].
-/// Never panics; unknown/malformed tags fall back to [`LanguageIdentifier::UNKNOWN`].
-fn parse_lang_id(locale: Option<&str>) -> LanguageIdentifier {
+/// The case rules of a BCP-47 language tag, read leniently. Never panics;
+/// unknown/malformed tags get the root rules. Only the primary subtag matters:
+/// whether or not the rest of the tag parses, it is the language or nothing is.
+fn parse_lang_id(locale: Option<&str>) -> CaseLocale {
     let Some(raw) = locale else {
-        return LanguageIdentifier::UNKNOWN;
+        return CaseLocale::Root;
     };
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return LanguageIdentifier::UNKNOWN;
+    let primary = trimmed.split(['-', '_', ' ', '\t']).next().unwrap_or("");
+    let mut code = [0u8; 2];
+    if primary.len() != 2 {
+        return CaseLocale::Root;
     }
-
-    let normalized = if trimmed.contains('_') {
-        Cow::Owned(trimmed.replace('_', "-"))
-    } else {
-        Cow::Borrowed(trimmed)
-    };
-
-    if let Ok(id) = LanguageIdentifier::try_from_str(normalized.as_ref()) {
-        return id;
-    }
-
-    if let Some(primary) = normalized.split(['-', ' ', '\t']).next() {
-        if !primary.is_empty() {
-            if let Ok(id) = LanguageIdentifier::try_from_str(primary) {
-                return id;
-            }
-        }
-    }
-
-    LanguageIdentifier::UNKNOWN
+    code.copy_from_slice(primary.as_bytes());
+    code.make_ascii_lowercase();
+    CaseLocale::of_language(&code)
 }
 
 /// Returns `true` if `locale` is English (`"en"`, `"en-US"`, `"en_GB"`, etc.)
@@ -369,45 +349,50 @@ pub fn is_english_locale(locale: Option<&str>) -> bool {
 }
 
 #[inline]
-fn is_turkic(lang: &LanguageIdentifier) -> bool {
-    matches!(lang.language.as_str(), "tr" | "az")
+fn is_turkic(lang: CaseLocale) -> bool {
+    lang == CaseLocale::Turkish
 }
 
-/// Locale-aware uppercase conversion via ICU4X [`CaseMapper`].
+/// Locale-aware uppercase conversion by the full Unicode mappings.
 ///
 /// Handles locale-specific mappings such as Turkish `i -> İ`, `ı -> I`,
 /// Lithuanian soft-dotted `i`, and German `ß -> SS`.
 pub fn to_uppercase<'a>(s: &'a str, locale: Option<&str>) -> Cow<'a, str> {
     let lang = parse_lang_id(locale);
-    if s.is_ascii() && !is_turkic(&lang) {
+    if s.is_ascii() && !is_turkic(lang) {
         if !s.as_bytes().iter().any(u8::is_ascii_lowercase) {
             return Cow::Borrowed(s);
         }
         return Cow::Owned(s.to_ascii_uppercase());
     }
-    CASE_MAPPER.uppercase_to_string(s, &lang)
+    case::uppercase(s, lang)
 }
 
-/// Locale-aware lowercase conversion via ICU4X [`CaseMapper`].
+/// Locale-aware lowercase conversion by the full Unicode mappings.
 ///
 /// Handles locale-specific mappings such as Turkish `I -> ı`, `İ -> i`,
 /// Greek final sigma `ΟΣ -> ος`, and Lithuanian combining accents.
 pub fn to_lowercase<'a>(s: &'a str, locale: Option<&str>) -> Cow<'a, str> {
     let lang = parse_lang_id(locale);
-    if s.is_ascii() && !is_turkic(&lang) {
+    if s.is_ascii() && !is_turkic(lang) {
         if !s.as_bytes().iter().any(u8::is_ascii_uppercase) {
             return Cow::Borrowed(s);
         }
         return Cow::Owned(s.to_ascii_lowercase());
     }
-    CASE_MAPPER.lowercase_to_string(s, &lang)
+    case::lowercase(s, lang)
 }
 
-/// Locale-aware Unicode titlecase of a single segment via ICU4X
-/// [`TitlecaseMapper`] (handles Dutch `ij -> IJ`, Turkish `i -> İ`, etc.).
+/// Locale-aware Unicode titlecase of a single segment (handles Dutch `ij -> IJ`, Turkish `i -> İ`, etc.).
 pub fn to_titlecase<'a>(s: &'a str, locale: Option<&str>) -> Cow<'a, str> {
     let lang = parse_lang_id(locale);
-    TITLECASE_MAPPER.titlecase_segment_to_string(s, &lang, TitlecaseOptions::default())
+    case::titlecase(s, lang)
+}
+
+/// Full Unicode case folding; `turkic` selects the dotted and dotless i of
+/// Turkish and Azeri.
+pub fn to_foldcase(s: &str, turkic: bool) -> Cow<'_, str> {
+    case::fold(s, turkic)
 }
 
 /// Transform a single plain-text string according to `mode` and `options`.
@@ -450,10 +435,10 @@ pub fn transform_chunks(
                 .iter()
                 .map(|c| match c {
                     CaseChunk::Text(s) => {
-                        if s.is_ascii() && !is_turkic(&lang) {
+                        if s.is_ascii() && !is_turkic(lang) {
                             s.to_ascii_lowercase()
                         } else {
-                            CASE_MAPPER.lowercase_to_string(s, &lang).into_owned()
+                            case::lowercase(s, lang).into_owned()
                         }
                     }
                     CaseChunk::Protected(s) => (*s).to_owned(),
@@ -465,10 +450,10 @@ pub fn transform_chunks(
                 .iter()
                 .map(|c| match c {
                     CaseChunk::Text(s) => {
-                        if s.is_ascii() && !is_turkic(&lang) {
+                        if s.is_ascii() && !is_turkic(lang) {
                             s.to_ascii_uppercase()
                         } else {
-                            CASE_MAPPER.uppercase_to_string(s, &lang).into_owned()
+                            case::uppercase(s, lang).into_owned()
                         }
                     }
                     CaseChunk::Protected(s) => (*s).to_owned(),
@@ -489,7 +474,7 @@ pub fn transform_chunks(
 
     let mut state = EngineState {
         mode,
-        lang: &lang,
+        lang,
         stop_words: options.stop_words.as_ref(),
         is_first: true,
         after_punct: false,
@@ -599,10 +584,10 @@ pub fn transform_chunks(
                     if utf16_len(word) > 1
                         && options
                             .stop_words
-                            .contains(lowercase_word(word, &lang).as_ref())
+                            .contains(lowercase_word(word, lang).as_ref())
                     {
                         let mut capitalised = word.to_owned();
-                        capitalise_word_in_place(&mut capitalised, &lang);
+                        capitalise_word_in_place(&mut capitalised, lang);
                         let mut out = String::with_capacity(text.len());
                         out.push_str(&text[..start]);
                         out.push_str(&capitalised);
@@ -758,7 +743,7 @@ struct QuoteFrame {
 
 struct EngineState<'a> {
     mode: TextCaseMode,
-    lang: &'a LanguageIdentifier,
+    lang: CaseLocale,
     stop_words: &'a StopWords,
     is_first: bool,
     after_punct: bool,
@@ -903,21 +888,14 @@ fn is_lone_greek_letter(word: &str) -> bool {
     if word.len() != 2 || word.is_ascii() {
         return false;
     }
-    let mut graphemes = word.graphemes(true);
-    let Some(first) = graphemes.next() else {
-        return false;
-    };
-    if graphemes.next().is_some() {
-        return false;
-    }
-    let mut chars = first.chars();
-    matches!(chars.next(), Some('\u{0370}'..='\u{03FF}')) && chars.next().is_none()
+    // Two bytes that aren't ASCII are one character.
+    matches!(word.chars().next(), Some('\u{0370}'..='\u{03FF}'))
 }
 
 /// Exact port of `citeproc-js` `_capitalise(word)`:
 /// Uppercases the first Unicode scalar of `word` (after any leading whitespace)
-/// using ICU4X locale-aware uppercase, EXCEPT for lone Greek letters.
-fn capitalise_word(word: &str, lang: &LanguageIdentifier) -> String {
+/// using the locale-aware uppercase mapping, EXCEPT for lone Greek letters.
+fn capitalise_word(word: &str, lang: CaseLocale) -> String {
     if word.is_ascii() && !is_turkic(lang) {
         let trimmed_start = word.trim_start();
         if trimmed_start.is_empty() {
@@ -925,7 +903,7 @@ fn capitalise_word(word: &str, lang: &LanguageIdentifier) -> String {
         }
         let idx = word.len() - trimmed_start.len();
         let mut out = word.to_owned();
-        out[idx..idx + 1].make_ascii_uppercase();
+        uppercase_ascii_at(&mut out, idx);
         return out;
     }
     let trimmed_start = word.trim_start();
@@ -939,7 +917,7 @@ fn capitalise_word(word: &str, lang: &LanguageIdentifier) -> String {
     };
     let first_str = &trimmed_start[..first.len_utf8()];
     let rest = chars.as_str();
-    let upper = CASE_MAPPER.uppercase_to_string(first_str, lang);
+    let upper = case::uppercase(first_str, lang);
     let mut out = String::with_capacity(leading_ws.len() + upper.len() + rest.len());
     out.push_str(leading_ws);
     out.push_str(&upper);
@@ -947,13 +925,20 @@ fn capitalise_word(word: &str, lang: &LanguageIdentifier) -> String {
     out
 }
 
+/// Uppercases the ASCII byte of `word` at `idx`.
+fn uppercase_ascii_at(word: &mut String, idx: usize) {
+    let mut bytes = core::mem::take(word).into_bytes();
+    bytes[idx].make_ascii_uppercase();
+    *word = String::from_utf8(bytes).expect("an ASCII letter stays UTF-8");
+}
+
 #[inline]
-fn capitalise_word_in_place(word: &mut String, lang: &LanguageIdentifier) {
+fn capitalise_word_in_place(word: &mut String, lang: CaseLocale) {
     if word.is_ascii() && !is_turkic(lang) {
         let trimmed_start = word.trim_start();
         if !trimmed_start.is_empty() {
             let idx = word.len() - trimmed_start.len();
-            word[idx..idx + 1].make_ascii_uppercase();
+            uppercase_ascii_at(word, idx);
         }
         return;
     }
@@ -971,7 +956,7 @@ fn utf16_len(word: &str) -> usize {
 }
 
 #[inline]
-fn lowercase_word<'a>(word: &'a str, lang: &LanguageIdentifier) -> Cow<'a, str> {
+fn lowercase_word<'a>(word: &'a str, lang: CaseLocale) -> Cow<'a, str> {
     if word.is_ascii() && !is_turkic(lang) {
         if word.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(word.to_ascii_lowercase())
@@ -979,7 +964,7 @@ fn lowercase_word<'a>(word: &'a str, lang: &LanguageIdentifier) -> Cow<'a, str> 
             Cow::Borrowed(word)
         }
     } else {
-        CASE_MAPPER.lowercase_to_string(word, lang)
+        case::lowercase(word, lang)
     }
 }
 
@@ -1556,14 +1541,9 @@ mod tests {
             "\u{03b1}\u{03b2}",
             "\u{00e9}",
         ] {
-            let mut graphemes = sample.graphemes(true);
-            let ref_lone_greek = match (graphemes.next(), graphemes.next()) {
-                (Some(first), None) => {
-                    let mut chars = first.chars();
-                    matches!(chars.next(), Some('\u{0370}'..='\u{03FF}')) && chars.next().is_none()
-                }
-                _ => false,
-            };
+            let mut chars = sample.chars();
+            let ref_lone_greek = matches!(chars.next(), Some('\u{0370}'..='\u{03FF}'))
+                && chars.next().is_none();
             assert_eq!(
                 is_lone_greek_letter(sample),
                 ref_lone_greek,
@@ -1572,7 +1552,7 @@ mod tests {
             );
         }
 
-        // Direct parity of ASCII fast paths vs ICU4X CaseMapper across locales and words
+        // Direct parity of ASCII fast paths vs the full mappings across locales and words
         let locales = [
             None,
             Some("en-US"),
@@ -1604,22 +1584,22 @@ mod tests {
             for w in words {
                 assert_eq!(
                     to_uppercase(w, loc).as_ref(),
-                    CASE_MAPPER.uppercase_to_string(w, &lang).as_ref(),
+                    case::uppercase(w, lang).as_ref(),
                     "to_uppercase mismatch for {:?} loc={:?}",
                     w,
                     loc
                 );
                 assert_eq!(
                     to_lowercase(w, loc).as_ref(),
-                    CASE_MAPPER.lowercase_to_string(w, &lang).as_ref(),
+                    case::lowercase(w, lang).as_ref(),
                     "to_lowercase mismatch for {:?} loc={:?}",
                     w,
                     loc
                 );
 
                 assert_eq!(
-                    lowercase_word(w, &lang).as_ref(),
-                    CASE_MAPPER.lowercase_to_string(w, &lang).as_ref(),
+                    lowercase_word(w, lang).as_ref(),
+                    case::lowercase(w, lang).as_ref(),
                     "lowercase_word mismatch for {:?} loc={:?}",
                     w,
                     loc
@@ -1633,20 +1613,19 @@ mod tests {
                     } else {
                         let mut chars = trimmed_start.chars();
                         let first = chars.next().unwrap();
-                        let upper = CASE_MAPPER
-                            .uppercase_to_string(&trimmed_start[..first.len_utf8()], &lang);
+                        let upper = case::uppercase(&trimmed_start[..first.len_utf8()], lang);
                         format!("{}{}{}", leading_ws, upper, chars.as_str())
                     }
                 };
                 assert_eq!(
-                    capitalise_word(w, &lang),
+                    capitalise_word(w, lang),
                     ref_cap,
                     "capitalise_word mismatch for {:?} loc={:?}",
                     w,
                     loc
                 );
                 let mut in_place = w.to_owned();
-                capitalise_word_in_place(&mut in_place, &lang);
+                capitalise_word_in_place(&mut in_place, lang);
                 assert_eq!(in_place, ref_cap);
             }
         }

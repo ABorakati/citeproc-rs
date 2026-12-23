@@ -1,0 +1,24 @@
+# Generates crates/unicode/src/tables.rs from the data of ICU4X and unicode-segmentation, at the
+# versions Cargo.lock pins. To update the Unicode or CLDR data, `cargo update`, then run from this
+# folder:
+#   cargo run --release
+[workspace]
+
+[package]
+name = "unidata"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+icu_casemap = "2"
+icu_collator = "2"
+icu_collator_data = "2"
+icu_collections = "2"
+icu_locale = "2"
+icu_locale_fallback = { version = "2", features = ["compiled_data"] }
+icu_normalizer = "2"
+icu_properties = "2"
+icu_provider = { version = "2", features = ["baked"] }
+zerovec = "0.11"
+# for its tables.rs, read from the registry
+unicode-segmentation = "=1.13.3"

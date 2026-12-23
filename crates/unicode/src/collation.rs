@@ -2,18 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Locale-aware Unicode Collation Algorithm (UCA) sorting via ICU4X 2.x, plus
-//! BCE/CE sort-year key encoding.
+//! Locale-aware Unicode Collation Algorithm (UCA) sorting with ICU4X's
+//! algorithm and CLDR data, plus BCE/CE sort-year key encoding.
 
 use core::hash::{BuildHasherDefault, Hasher};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use icu_collator::options::{AlternateHandling, CollatorOptions, MaxVariable, Strength};
-use icu_collator::preferences::CollationNumericOrdering;
-use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
-use icu_locale::Locale;
+use crate::coll::{self, Collator};
+use crate::locale::{parse_locale, Locale};
 
 #[derive(Default)]
 struct CollatorFxHasher(u64);
@@ -65,7 +63,7 @@ const MAX_COLLATOR_CACHE_ENTRIES: usize = 128;
 
 type CollatorCache = HashMap<
     (String, CollationOptions),
-    Arc<CollatorBorrowed<'static>>,
+    Arc<Collator>,
     BuildHasherDefault<CollatorFxHasher>,
 >;
 
@@ -86,16 +84,6 @@ pub enum CollationStrength {
     /// Base letters, diacritics, and case. Corresponds to ECMA-402
     /// `sensitivity: "variant"`.
     Tertiary,
-}
-
-impl From<CollationStrength> for Strength {
-    fn from(s: CollationStrength) -> Self {
-        match s {
-            CollationStrength::Primary => Strength::Primary,
-            CollationStrength::Secondary => Strength::Secondary,
-            CollationStrength::Tertiary => Strength::Tertiary,
-        }
-    }
 }
 
 /// Configuration options for [`LocaleCollator`].
@@ -142,7 +130,7 @@ impl CollationOptions {
 /// to the root (`und`) collation.
 #[derive(Clone)]
 pub struct LocaleCollator {
-    inner: Arc<CollatorBorrowed<'static>>,
+    inner: Arc<Collator>,
 }
 
 impl std::fmt::Debug for LocaleCollator {
@@ -168,7 +156,7 @@ impl LocaleCollator {
     /// Invalid or unrecognized locale tags fall back cleanly without panicking.
     pub fn with_options(locale: &str, options: CollationOptions) -> Self {
         let parsed = parse_locale_fallback(locale);
-        let cache_key = (parsed.to_string(), options);
+        let cache_key = (cache_text(&parsed), options);
         let cache_lock = COLLATOR_CACHE.get_or_init(|| Mutex::new(CollatorCache::default()));
 
         {
@@ -180,19 +168,18 @@ impl LocaleCollator {
             }
         }
 
-        let icu_opts = to_icu_options(options);
-        let prefs = to_icu_prefs(&parsed, options);
-
+        let build = |locale: &Locale| {
+            coll::collator(
+                locale,
+                options.strength,
+                options.ignore_punctuation,
+                options.numeric,
+            )
+        };
         let built = Arc::new(
-            Collator::try_new(prefs, icu_opts)
-                .or_else(|_| {
-                    let fallback = Locale::UNKNOWN;
-                    Collator::try_new(to_icu_prefs(&fallback, options), icu_opts)
-                })
-                .or_else(|_| {
-                    Collator::try_new(CollatorPreferences::default(), CollatorOptions::default())
-                })
-                .expect("ICU4X compiled root collation data must be present"),
+            build(&parsed)
+                .or_else(|| build(&Locale::default()))
+                .expect("the root collation data is complete"),
         );
 
         let mut guard = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -312,11 +299,11 @@ impl CollationSortKey {
         SORT_KEY_SCRATCH.with(|cell| {
             if let Ok(mut buf) = cell.try_borrow_mut() {
                 buf.clear();
-                let _ = collator.inner.write_sort_key_to(s, &mut *buf);
+                collator.inner.write_sort_key(s, &mut buf);
                 Self::from_raw_bytes(&buf)
             } else {
                 let mut buf = Vec::new();
-                let _ = collator.inner.write_sort_key_to(s, &mut buf);
+                collator.inner.write_sort_key(s, &mut buf);
                 Self::from_raw_bytes(&buf)
             }
         })
@@ -360,26 +347,14 @@ impl AsRef<[u8]> for CollationSortKey {
     }
 }
 
-fn to_icu_options(options: CollationOptions) -> CollatorOptions {
-    let mut icu_opts = CollatorOptions::default();
-    icu_opts.strength = Some(options.strength.into());
-    if options.ignore_punctuation {
-        icu_opts.alternate_handling = Some(AlternateHandling::Shifted);
-        icu_opts.max_variable = Some(MaxVariable::Punctuation);
-    } else {
-        icu_opts.alternate_handling = Some(AlternateHandling::NonIgnorable);
+/// What of `locale` can change the collator.
+fn cache_text(locale: &Locale) -> String {
+    let mut text = locale.id.to_text();
+    for keyword in [&locale.collation, &locale.case_first] {
+        text.push('+');
+        text.push_str(keyword.as_deref().unwrap_or(""));
     }
-    icu_opts
-}
-
-fn to_icu_prefs(locale: &Locale, options: CollationOptions) -> CollatorPreferences {
-    let mut prefs = CollatorPreferences::from(locale);
-    prefs.numeric_ordering = Some(if options.numeric {
-        CollationNumericOrdering::True
-    } else {
-        CollationNumericOrdering::False
-    });
-    prefs
+    text
 }
 
 /// Parse a BCP-47 locale string leniently (accepting `_` separators, trimming
@@ -387,7 +362,7 @@ fn to_icu_prefs(locale: &Locale, options: CollationOptions) -> CollatorPreferenc
 pub(crate) fn parse_locale_fallback(raw: &str) -> Locale {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Locale::UNKNOWN;
+        return Locale::default();
     }
 
     let normalized = if trimmed.contains('_') {
@@ -396,20 +371,20 @@ pub(crate) fn parse_locale_fallback(raw: &str) -> Locale {
         trimmed.to_owned()
     };
 
-    if let Ok(loc) = Locale::try_from_str(&normalized) {
+    if let Some(loc) = parse_locale(&normalized) {
         return loc;
     }
 
     // Try just the primary language subtag before '-', '_', or whitespace.
     if let Some(primary) = normalized.split(['-', ' ', '\t']).next() {
         if !primary.is_empty() {
-            if let Ok(loc) = Locale::try_from_str(primary) {
+            if let Some(loc) = parse_locale(primary) {
                 return loc;
             }
         }
     }
 
-    Locale::UNKNOWN
+    Locale::default()
 }
 
 /// Encode a signed astronomical/historical year into a fixed-format sort key

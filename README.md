@@ -15,8 +15,8 @@ across desktop and WebAssembly targets.
   single-threaded `wasm32-unknown-unknown`.
 - **63 bundled CSL locales** — embedded via `citeproc-locales` (default `bundled-locales` feature)
   with primary-dialect fallback and optional caller overrides.
-- **Pure-Rust Unicode** — ICU4X (`icu_collator` / `icu_casemap` / `icu_locale`) for locale-aware
-  sorting, case mapping, title/sentence case, and Roman numerals.
+- **Pure-Rust Unicode** — locale-aware sorting and case mapping (ICU4X's algorithms over generated
+  CLDR tables, see `scripts/unidata`), title/sentence case, and Roman numerals.
 - **HTML, Plain text, and RTF output** — including Zotero-compatible `citeproc-js` output queue
   punctuation, flip-flop formatting, and RTF escaping.
 - **Three API layers** — a `citeproc-js`-compatible [`Engine`](#high-level-engine-api), a panic-safe
@@ -239,7 +239,7 @@ fn session_example(style_xml: String) -> Result<(), citeproc::ZincError> {
 | `citeproc` | `crates/citeproc` | Public `Engine`, `zinc` facade / `ZincDocSession`, and low-level `Processor` |
 | `csl` | `crates/csl` | CSL 1.0.2 and CSL-M XML parser, locale model, validation types, and precompiled 256-bit `<choose>` condition masks (`CompiledCondSet`) |
 | `citeproc-locales` | `crates/locales` | 63 bundled official CSL locale XML files and primary-dialect resolution |
-| `citeproc-unicode` | `crates/unicode` | Pure-Rust ICU4X collation (with cached `CollationSortKey`), locale-aware case folding, title/sentence case (with non-Turkic ASCII fast paths), and Roman numerals |
+| `citeproc-unicode` | `crates/unicode` | Pure-Rust CLDR collation (with cached `CollationSortKey`), locale-aware case folding, title/sentence case (with non-Turkic ASCII fast paths), and Roman numerals |
 | `citeproc-parse` | `crates/parse` | Pure-Rust ports of `citeproc-js` page-range, numeric/locator, raw date/EDTF, and name-particle parsers |
 | `citeproc-io` | `crates/io` | CSL-JSON types (`Reference`, `Cite`, `Name`, `DateOrRange`), isolated SIMD escaping/UTF-16/orthography kernels (`crates/io/src/simd.rs`), `SmallVec` `MarkupBuild`, `O(1)` subtree `has_numeric`, and streaming output queue & zero-alloc flip-flopper (HTML, Plain, RTF) |
 | `citeproc-db` | `crates/db` | `Send + Sync` incremental database traits (`StyleDatabase`, `LocaleDatabase`, `CiteDatabase`) and locale/style resolution |

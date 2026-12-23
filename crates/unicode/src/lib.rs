@@ -3,7 +3,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 //! Pure-Rust Unicode utilities for `citeproc-rs`:
-//! - [`collation`]: Locale-aware UCA collation (ICU4X 2.x) and BCE/CE year sort-key encoding
+//! - [`collation`]: Locale-aware UCA collation (CLDR data) and BCE/CE year sort-key encoding
 //! - [`casemap`]: Locale-aware case mapping and `citeproc-js` v2.4.63 CSL text-case transformations
 //! - [`roman`]: Strict Roman numeral formatting and parsing
 //! - [`romanesque`]: Zero-regex Romanesque script predicates matching `citeproc-js`
@@ -12,6 +12,16 @@ pub mod casemap;
 pub mod collation;
 pub mod roman;
 pub mod romanesque;
+
+mod case;
+mod coll;
+mod locale;
+mod props;
+mod smallbuf;
+#[rustfmt::skip]
+mod tables;
+mod trie;
+mod words;
 
 pub use casemap::{
     is_english_locale, to_lowercase, to_titlecase, to_uppercase, transform_chunks, transform_str,
@@ -56,16 +66,13 @@ pub fn is_punctuation(c: char) -> bool {
                 | b'}'
         );
     }
-    icu_properties::props::GeneralCategoryGroup::Punctuation.contains(
-        icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new().get(c),
-    )
+    props::Properties::of(c).is_punctuation()
 }
 
 /// Returns `true` iff `s` contains at most one UAX #29 word segment.
 #[inline]
 pub fn has_at_most_one_word(s: &str) -> bool {
-    use unicode_segmentation::UnicodeSegmentation;
-    s.unicode_words().nth(1).is_none()
+    !words::has_two_words(s)
 }
 
 #[cfg(test)]
@@ -74,12 +81,9 @@ mod tests {
 
     #[test]
     fn ascii_and_unicode_punctuation_classification() {
-        let punc_map =
-            icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
         for code in 0u8..=127 {
             let c = code as char;
-            let expected = icu_properties::props::GeneralCategoryGroup::Punctuation
-                .contains(punc_map.get(c));
+            let expected = props::Properties::of(c).is_punctuation();
             assert_eq!(is_punctuation(c), expected, "ASCII {:?}", c);
         }
         assert!(is_punctuation('\u{2019}'));
