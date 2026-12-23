@@ -30,16 +30,8 @@ impl<'a> MarkupWriter for PlainWriter<'a> {
         self.dest.push_str(text);
     }
 
-    fn write_url(&mut self, url: &url::Url, trailing_slash: bool, in_attr: bool) {
-        super::write_url(
-            self.dest,
-            url,
-            trailing_slash,
-            in_attr,
-            |b, s| Ok(b.push_str(s)),
-            |b, s| Ok(b.push_str(s)),
-        )
-        .unwrap()
+    fn write_url_in_attr(&mut self, url: &str) {
+        self.dest.push_str(url);
     }
 
     fn stack_preorder(&mut self, stack: &[FormatCmd]) {

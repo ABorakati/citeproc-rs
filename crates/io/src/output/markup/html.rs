@@ -9,7 +9,6 @@ use crate::output::superscript::citeproc_js_superscript;
 use crate::output::FormatCmd;
 use crate::String;
 use core::fmt::{self, Write};
-use url::Url;
 
 #[derive(Debug)]
 pub struct HtmlWriter<'a> {
@@ -62,19 +61,8 @@ impl<'a> MarkupWriter for HtmlWriter<'a> {
         }
     }
 
-    fn write_url(&mut self, url: &Url, trailing_slash: bool, in_attr: bool) {
-        super::write_url(
-            self.dest,
-            url,
-            trailing_slash,
-            in_attr,
-            |b, s| write!(b, "{}", escape_html_attribute(s)),
-            |b, s| {
-                escape_html_smart_into(s, b);
-                Ok(())
-            },
-        )
-        .unwrap()
+    fn write_url_in_attr(&mut self, url: &str) {
+        write!(self.dest, "{}", escape_html_attribute(url)).unwrap()
     }
 }
 
@@ -338,7 +326,7 @@ fn escape_html(text: &str) -> HtmlEscaper<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::output::links::{is_safe_url_scheme, try_link_affixed_opt, try_link_doi_wrapped};
+    use crate::output::links::{try_link_affixed, try_link_doi_wrapped};
     use crate::output::markup::Markup;
     use crate::output::OutputFormat;
     use csl::{Affixes, Variable};
@@ -388,20 +376,10 @@ mod tests {
 
     #[test]
     fn test_safe_url_schemes_only() {
-        assert!(is_safe_url_scheme("http"));
-        assert!(is_safe_url_scheme("https"));
-        assert!(is_safe_url_scheme("ftp"));
-        assert!(is_safe_url_scheme("mailto"));
-        assert!(!is_safe_url_scheme("javascript"));
-        assert!(!is_safe_url_scheme("data"));
-        assert!(!is_safe_url_scheme("vbscript"));
-        assert!(!is_safe_url_scheme("gopher"));
-        assert!(!is_safe_url_scheme("tel"));
-
         // A DOI with a javascript: scheme is only ever the tail of an https://doi.org/ URL
         match try_link_doi_wrapped("javascript:alert(1)", None).unwrap().0 {
             crate::output::links::Link::Doi { url, .. } => {
-                assert_eq!(url.as_str(), "https://doi.org/javascript:alert(1)")
+                assert_eq!(url, "https://doi.org/javascript:alert(1)")
             }
             _ => unreachable!(),
         }
@@ -409,14 +387,16 @@ mod tests {
         // Safe URL gets wrapped in <a>, unsafe scheme renders as plain text
         let fmt = Markup::html();
         let (safe_link, _) =
-            try_link_affixed_opt(Variable::URL, "https://example.com", None).unwrap();
+            try_link_affixed(Variable::URL, "https://Example.com", None).unwrap();
         assert_eq!(
             fmt.output(fmt.link(safe_link), false),
-            r#"<a href="https://example.com/">https://example.com</a>"#
+            r#"<a href="https://Example.com">https://Example.com</a>"#
         );
 
-        let (unsafe_link, _) =
-            try_link_affixed_opt(Variable::URL, "gopher://example.com", None).unwrap();
+        // A link built by hand gets no anchor either.
+        let unsafe_link = crate::output::links::Link::Url {
+            url: "gopher://example.com".into(),
+        };
         assert_eq!(
             fmt.output(fmt.link(unsafe_link), false),
             "gopher://example.com"
@@ -432,10 +412,17 @@ mod tests {
         // URL with query `&` must escape `&` in both href attribute and visible text
         // (visible text as citeproc-js's text_escape does)
         let (url_link, _) =
-            try_link_affixed_opt(Variable::URL, "https://example.com/?a=1&b=2", None).unwrap();
+            try_link_affixed(Variable::URL, "https://example.com/?a=1&b=2", None).unwrap();
         assert_eq!(
             fmt.output(fmt.link(url_link), false),
             r#"<a href="https://example.com/?a=1&amp;b=2">https://example.com/?a=1&#38;b=2</a>"#
+        );
+
+        let (quoted, _) =
+            try_link_affixed(Variable::URL, "https://a.example/\"<i>'", None).unwrap();
+        assert_eq!(
+            fmt.output(fmt.link(quoted), false),
+            r#"<a href="https://a.example/&quot;&lt;i&gt;&#x27;">https://a.example/"&#60;i&#62;'</a>"#
         );
 
         // DOI with `&` must escape `&` in both href and visible link text (in_attr: false)

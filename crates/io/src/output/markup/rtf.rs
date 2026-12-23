@@ -32,19 +32,8 @@ impl<'a> MarkupWriter for RtfWriter<'a> {
         escape_rtf_smart_into(text, self.dest);
     }
 
-    fn write_url(&mut self, url: &url::Url, trailing_slash: bool, in_attr: bool) {
-        super::write_url(
-            self.dest,
-            url,
-            trailing_slash,
-            in_attr,
-            write_escaped_rtf_url_in_attr,
-            |b, s| {
-                escape_rtf_smart_into(s, b);
-                Ok(())
-            },
-        )
-        .unwrap();
+    fn write_url_in_attr(&mut self, url: &str) {
+        write_escaped_rtf_url_in_attr(self.dest, url).unwrap();
     }
 
     fn stack_preorder(&mut self, stack: &[FormatCmd]) {
@@ -338,25 +327,10 @@ mod test {
             r"https://google.com/?\uc0\u8221{}\uc0\u215{}\{\}\\\{\\hello\}"
         );
 
-        let fmt_url = |url_str: &str, in_attr: bool| {
-            let mut dest = String::new();
-            let url = url::Url::parse(url_str).unwrap();
-            RtfWriter::new(&mut dest, Default::default()).write_url(
-                &url,
-                url_str.ends_with('/'),
-                in_attr,
-            );
-            dest
-        };
-
-        let crunchy_valid_url = r#"https://google.com/"hi{\}"_?attr\=[]"#;
-        // apparently backslashes are normalised to a forward slash in the url lirary if it's not in
-        // the query string, so the first %5C can be replaced with a /
-        // assert_eq!(&fmt_url(crunchy_valid_url, true), "https://google.com/%22hi%7B%5C%7D%22_?attr%5C=%5B%5D")
-        assert_eq!(
-            &fmt_url(crunchy_valid_url, true),
-            "https://google.com/%22hi%7B/%7D%22_?attr%5C=%5B%5D"
-        )
+        let mut dest = String::new();
+        RtfWriter::new(&mut dest, Default::default())
+            .write_url_in_attr(r#"https://google.com/"hi{\}"_?attr\=[]"#);
+        assert_eq!(&dest, "https://google.com/%22hi%7B%5C%7D%22_?attr%5C=%5B%5D")
     }
 
     #[test]

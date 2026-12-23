@@ -1,28 +1,18 @@
 use crate::String;
-use csl::{Affixes, Variable};
-use url::Url;
+use csl::{is_web_url, Affixes, Variable};
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub enum Link {
-    /// handles a full valid url only
-    Url { url: Url, trailing_slash: bool },
+    /// The value of a URL variable, as given: it is both the `href` and the text.
+    Url { url: String },
     /// A DOI as citeproc-js wraps it when `wrap_url_and_doi` is on: `url` is the `href` of the
     /// `@DOI` decoration and `text` the text inside the anchor (`try_link_doi_wrapped`).
-    Doi { url: Url, text: String },
+    Doi { url: String, text: String },
     /// e.g. a DOI that only puts the full url in a link.
     /// The url is an optional addition, if we are rendering anchors.
-    Id { url: Url, id: String },
+    Id { url: String, id: String },
     // TODO: allow internal linking (e.g. first-reference-note-number)
     // Href(String),
-}
-
-impl Link {
-    fn url(url: Url, orig: &str) -> Self {
-        Self::Url {
-            url,
-            trailing_slash: orig.ends_with("/"),
-        }
-    }
 }
 
 fn trim_affixes(
@@ -40,34 +30,20 @@ fn trim_affixes(
     ))
 }
 
-/// Returns a parsed link, and (if necessary) rewritten Affixes with e.g. https://doi.org/ removed
+/// Returns a link, and (if necessary) rewritten Affixes with e.g. https://doi.org/ removed.
+/// `None` if the variable takes no link, or the value is not safe to link to ([is_web_url]).
 ///
 /// The affixes returned will be None if it was not necessary to rewrite them.
 pub fn try_link_affixed(
     var: Variable,
     value: &str,
     affixes: Option<&Affixes>,
-) -> Result<Option<(Link, Option<Affixes>)>, url::ParseError> {
-    match var {
-        Variable::PMID => Pmid::parse(value, affixes).map(Some),
-        Variable::PMCID => Pmcid::parse(value, affixes).map(Some),
-        Variable::URL => Url::parse(value).map(|url| Some((Link::url(url, value), None))),
-        _ => return Ok(None),
-    }
-}
-
-/// Same as [try_link_affixed], but logs any url parsing error.
-pub fn try_link_affixed_opt(
-    var: Variable,
-    value: &str,
-    affixes: Option<&Affixes>,
 ) -> Option<(Link, Option<Affixes>)> {
-    match try_link_affixed(var, value, affixes) {
-        Ok(pair) => pair,
-        Err(e) => {
-            warn!("invalid url due to {}: {}", e, value);
-            None
-        }
+    match var {
+        Variable::PMID => Pmid::parse(value, affixes),
+        Variable::PMCID => Pmcid::parse(value, affixes),
+        Variable::URL => is_web_url(value).then(|| (Link::Url { url: value.into() }, None)),
+        _ => None,
     }
 }
 
@@ -184,19 +160,14 @@ pub fn try_link_doi_wrapped(
     } else {
         format!("{}{}", DOI_ORG, text)
     };
-    let url = Url::parse(&href).ok()?;
-    if !is_safe_url_scheme(url.scheme()) {
+    if !is_web_url(&href) {
         return None;
     }
-    Some((Link::Doi { url, text: text.into() }, new_affixes))
-}
-
-/// Returns `true` only for safe linkable URL schemes (`http`, `https`, `ftp`, `mailto`).
-pub fn is_safe_url_scheme(scheme: &str) -> bool {
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http" | "https" | "ftp" | "mailto"
-    )
+    let link = Link::Doi {
+        url: href.into(),
+        text: text.into(),
+    };
+    Some((link, new_affixes))
 }
 
 trait LinkId {
@@ -205,16 +176,16 @@ trait LinkId {
     const CANONICAL_HTTPS: &'static str;
     fn trim_start(s: &str) -> &str;
     fn trim_end_https(s: &str) -> Option<(&str, &'static str)>;
-    fn parse(
-        s: &str,
-        affixes: Option<&Affixes>,
-    ) -> Result<(Link, Option<Affixes>), url::ParseError> {
+    fn parse(s: &str, affixes: Option<&Affixes>) -> Option<(Link, Option<Affixes>)> {
         let trimmed_id = Self::trim_start(s);
-        let url = Url::parse(Self::CANONICAL_HTTPS)?;
-        let url = url.join(trimmed_id)?;
-        if !is_safe_url_scheme(url.scheme()) {
-            return Err(url::ParseError::RelativeUrlWithoutBase);
-        }
+        // The value may already be a URL, of another site.
+        let url = if is_web_url(trimmed_id) {
+            String::from(trimmed_id)
+        } else {
+            let mut url = String::from(Self::CANONICAL_HTTPS);
+            url.push_str(&encode_doi_for_url(trimmed_id));
+            url
+        };
 
         // If we do strip `https://...` / `http://...` out of the affixes, then something like this
         // would break if we turned off link_anchors:
@@ -235,7 +206,7 @@ trait LinkId {
             }
             None => (trimmed_id.into(), None),
         };
-        Ok((Link::Id { url, id }, overridden))
+        Some((Link::Id { url, id }, overridden))
     }
 }
 
@@ -330,7 +301,7 @@ mod tests {
         assert_eq!(af.unwrap().prefix, "DOI: ");
         match link {
             Link::Doi { url, text } => {
-                assert_eq!(url.as_str(), "https://doi.org/10.1/a%3Cb");
+                assert_eq!(url, "https://doi.org/10.1/a%3Cb");
                 assert_eq!(text, "https://doi.org/10.1/a%3Cb");
             }
             _ => unreachable!(),
@@ -340,6 +311,39 @@ mod tests {
         match link {
             Link::Doi { text, .. } => assert_eq!(text, "https://example.org/x"),
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn only_web_urls_are_linked_and_as_given() {
+        for unsafe_url in [
+            "javascript:alert(1)",
+            " javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "\u{1}javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html,x",
+            "//evil",
+            " https://a.example",
+            "https://a.example/\n",
+            "https:/a.example",
+            "gopher://a.example",
+        ] {
+            assert_eq!(try_link_affixed(Variable::URL, unsafe_url, None), None);
+        }
+        for url in ["HTTPS://Ex.Example", "ftp://a/b c", "mailto:a@b.example"] {
+            let link = Link::Url { url: url.into() };
+            assert_eq!(
+                try_link_affixed(Variable::URL, url, None),
+                Some((link, None))
+            );
+        }
+        match try_link_affixed(Variable::PMID, "javascript:a b", None) {
+            Some((Link::Id { url, .. }, _)) => assert_eq!(
+                url,
+                "https://www.ncbi.nlm.nih.gov/pubmed/javascript:a%20b"
+            ),
+            other => panic!("{:?}", other),
         }
     }
 }

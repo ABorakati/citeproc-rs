@@ -32,7 +32,6 @@ use serde::Serialize;
 use std::fmt;
 use std::marker::PhantomData;
 use std::str::FromStr;
-use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp {
@@ -276,19 +275,31 @@ impl Serialize for Timestamp {
     }
 }
 
-/// The spec says URI in a great many places, but suggests that these be actual URLs. We attempt to parse them as URLs so we can emit warnings when they're not.
+/// Whether `s` is safe to make a link of: it starts with `http://`, `https://`, `ftp://` or
+/// `mailto:` (in any case) and holds no ASCII control character, which browsers would strip.
+pub fn is_web_url(s: &str) -> bool {
+    ["http://", "https://", "ftp://", "mailto:"]
+        .iter()
+        .any(|scheme| {
+            s.len() >= scheme.len()
+                && s.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+        })
+        && !s.bytes().any(|b| b.is_ascii_control())
+}
+
+/// The spec says URI in a great many places, but suggests that these be actual URLs. We tell the two apart by their start, and keep the text as written either way.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(untagged))]
 pub enum Uri {
-    Url(Url),
+    Url(String),
     Identifier(String),
 }
 
 impl Uri {
     fn parse(s: &str) -> Self {
-        if let Ok(url) = Url::parse(s) {
-            Uri::Url(url)
+        if is_web_url(s) {
+            Uri::Url(s.to_owned())
         } else {
             Uri::Identifier(s.to_owned())
         }

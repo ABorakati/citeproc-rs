@@ -147,7 +147,7 @@ impl OutputFormat for SortStringFormat {
 
     fn link(&self, link: Link) -> Self::Build {
         match link {
-            Link::Url { url, .. } | Link::Id { url, .. } => {
+            Link::Url { url } | Link::Id { url, .. } => {
                 smart_format!("{}", url)
             }
             Link::Doi { text, .. } => smart_format!("{}", text),

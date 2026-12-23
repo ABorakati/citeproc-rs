@@ -10,10 +10,9 @@ use super::queue::{purge_and_prepare, Adjust, BlobRenderer, Queue};
 use super::{FormatCmd, LocalizedQuotes, OutputFormat};
 use crate::IngestOptions;
 use csl::{
-    Affixes, DisplayMode, FontStyle, FontVariant, FontWeight, Formatting, TextCase,
+    is_web_url, Affixes, DisplayMode, FontStyle, FontVariant, FontWeight, Formatting, TextCase,
     TextDecoration, VerticalAlignment,
 };
-use url::Url;
 
 mod rtf;
 use self::rtf::RtfWriter;
@@ -684,12 +683,9 @@ impl OutputFormat for Markup {
         // citeproc-js builds no link at all unless it wraps URLs in anchors (`@URL`/`@DOI`
         // decorations, citeproc_commonjs.js:15660-15700): the text is an ordinary leaf.
         let url = match &link {
-            Link::Url { url, .. } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
+            Link::Url { url } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
         };
-        if !matches!(self, Markup::Plain(_))
-            && self.options().link_anchors
-            && allow_url_scheme(url.scheme())
-        {
+        if !matches!(self, Markup::Plain(_)) && self.options().link_anchors && is_web_url(url) {
             blob.decorations.push(Decor::Link(Box::new(link)));
         }
         smallvec::smallvec![blob]
@@ -907,18 +903,18 @@ impl BlobRenderer for Markup {
                     return false;
                 }
                 let url = match link.as_ref() {
-                    Link::Url { url, .. } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
+                    Link::Url { url } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
                 };
-                if !allow_url_scheme(url.scheme()) {
-                    warn!(
-                        "refusing to render url anchor for scheme {} on url {}",
-                        url.scheme(),
-                        url
-                    );
+                if !is_web_url(url) {
+                    warn!("refusing to render url anchor for url {:?}", url.as_str());
                     return false;
                 }
                 out.push_str(a_href);
-                write_url_in_attr_std(out, url, is_html);
+                if is_html {
+                    let _ = self::html::write_escaped_html_attribute(out, url);
+                } else {
+                    let _ = self::rtf::write_escaped_rtf_url_in_attr(out, url);
+                }
                 out.push_str(href_close);
                 true
             }
@@ -1018,25 +1014,21 @@ impl Markup {
 
     /// The text of a link: its URL, or the id of a link that is not rendered as an anchor.
     fn link_text(&self, link: &Link) -> std::string::String {
-        let mut dest = String::new();
-        match link {
-            Link::Url {
-                url,
-                trailing_slash,
-            } => PlainWriter::new(&mut dest, self.options()).write_url(url, *trailing_slash, false),
-            Link::Doi { text, .. } => dest.push_str(text),
+        let text = match link {
+            Link::Url { url } => url,
+            Link::Doi { text, .. } => text,
             Link::Id { id, url } => {
                 if !matches!(self, Markup::Plain(_))
                     && self.options().link_anchors
-                    && allow_url_scheme(url.scheme())
+                    && is_web_url(url)
                 {
-                    PlainWriter::new(&mut dest, self.options()).write_url(url, false, false);
+                    url
                 } else {
-                    dest.push_str(id);
+                    id
                 }
             }
-        }
-        dest.to_string()
+        };
+        text.to_string()
     }
 
     /// The anchor around a link's text, where the format has one and the scheme is safe.
@@ -1054,21 +1046,17 @@ impl Markup {
             return s;
         }
         let url = match link {
-            Link::Url { url, .. } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
+            Link::Url { url } | Link::Id { url, .. } | Link::Doi { url, .. } => url,
         };
-        if !allow_url_scheme(url.scheme()) {
-            warn!(
-                "refusing to render url anchor for scheme {} on url {}",
-                url.scheme(),
-                url
-            );
+        if !is_web_url(url) {
+            warn!("refusing to render url anchor for url {:?}", url.as_str());
             return s;
         }
         let mut dest = String::new();
         dest.push_str(a_href);
         match self {
-            Markup::Html(options) => HtmlWriter::new(&mut dest, *options).write_url(url, false, true),
-            Markup::Rtf(options) => RtfWriter::new(&mut dest, *options).write_url(url, false, true),
+            Markup::Html(options) => HtmlWriter::new(&mut dest, *options).write_url_in_attr(url),
+            Markup::Rtf(options) => RtfWriter::new(&mut dest, *options).write_url_in_attr(url),
             Markup::Plain(_) => {}
         }
         dest.push_str(href_close);
@@ -1322,9 +1310,8 @@ impl Markup {
 
 pub trait MarkupWriter {
     fn write_escaped(&mut self, text: &str);
-    /// Write a url; if outside an `href` attribute, modify the output slightly (remove trailing slash
-    /// if not desired).
-    fn write_url(&mut self, url: &Url, trailing_slash: bool, in_attr: bool);
+    /// Write a url inside an `href` attribute.
+    fn write_url_in_attr(&mut self, url: &str);
     fn buf(&mut self) -> &mut String;
     fn write_raw(&mut self, s: &str) {
         self.buf().push_str(s)
@@ -1378,67 +1365,10 @@ fn tag_stack(formatting: Formatting, display: Option<DisplayMode>) -> Vec<Format
     stack
 }
 
-use core::fmt::{self, Write};
-
-thread_local! {
-    static ESC_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
-    static STD_ESC_BUF: std::cell::RefCell<std::string::String> =
-        std::cell::RefCell::new(std::string::String::new());
-}
-
-fn write_url_in_attr_std(out: &mut std::string::String, url: &Url, is_html: bool) {
-    STD_ESC_BUF.with(|tls_buf| {
-        let mut tls_buf = tls_buf.borrow_mut();
-        tls_buf.clear();
-        let _ = write!(tls_buf, "{}", url);
-        if is_html {
-            let _ = self::html::write_escaped_html_attribute(out, &tls_buf);
-        } else {
-            let _ = self::rtf::write_escaped_rtf_url_in_attr(out, &tls_buf);
-        }
-    });
-}
-
-/// Write a url; if outside an `href` attribute, modify the output slightly (remove trailing slash
-/// if not desired).
-fn write_url(
-    f: &mut String,
-    url: &Url,
-    trailing_slash: bool,
-    in_attr: bool,
-    escape_in_attribute: for<'tls> fn(&mut String, &'tls str) -> fmt::Result,
-    escape: for<'tls> fn(&mut String, &'tls str) -> fmt::Result,
-) -> fmt::Result {
-    ESC_BUF.with(|tls_buf| {
-        let mut tls_buf = tls_buf.borrow_mut();
-        tls_buf.clear();
-        write!(tls_buf, "{}", url)?;
-        if in_attr {
-            escape_in_attribute(f, &tls_buf)?;
-        } else {
-            // outside the href, be faithful to the user's intention re any
-            // trailing slash or absence thereof.
-            // normally, Url will write a trailing slash for "special" https://
-            // etc schemes, in line with WHATWG URL.
-            if url.has_host() && matches!(url.scheme(), "https" | "http") {
-                if !trailing_slash && tls_buf.ends_with('/') {
-                    tls_buf.pop();
-                }
-            }
-            escape(f, &tls_buf)?;
-        }
-        Ok(())
-    })
-}
-
-fn allow_url_scheme(scheme: &str) -> bool {
-    super::links::is_safe_url_scheme(scheme)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::links::{try_link_affixed_opt, try_link_doi_wrapped};
+    use crate::output::links::{try_link_affixed, try_link_doi_wrapped};
     use csl::Variable;
 
     #[test]
@@ -1623,13 +1553,12 @@ mod tests {
             }),
         });
         let (url_link, _) =
-            try_link_affixed_opt(Variable::URL, "https://example.com/?a=1&b=2", None).unwrap();
+            try_link_affixed(Variable::URL, "https://example.com/?a=1&b=2", None).unwrap();
         decors.push(Decor::Link(Box::new(url_link)));
         let (doi_link, _) = try_link_doi_wrapped("10.1000/a&b[1]", None).unwrap();
         decors.push(Decor::Link(Box::new(doi_link)));
         decors.push(Decor::Link(Box::new(Link::Url {
-            url: Url::parse("javascript:alert(1)").unwrap(),
-            trailing_slash: false,
+            url: "javascript:alert(1)".into(),
         })));
         decors.push(Decor::NoDecor);
         decors.push(Decor::NoCase);

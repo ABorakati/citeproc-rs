@@ -776,7 +776,7 @@ impl<'c, O: OutputFormat, I: OutputFormat> Renderer<'c, O, I> {
             let linked = if var == Variable::DOI {
                 citeproc_io::output::links::try_link_doi_wrapped(string, affixes)
             } else {
-                citeproc_io::output::links::try_link_affixed_opt(var, string, affixes)
+                citeproc_io::output::links::try_link_affixed(var, string, affixes)
             };
             if let Some((link, fixed_af)) = linked {
                 return (fmt.link(link), fixed_af);
@@ -1633,7 +1633,7 @@ mod phase4_renderer_tests {
 
         assert_eq!(
             db.built_cluster(ClusterId::new(1)).as_str(),
-            "anon. | <a href=\"https://example.org/\">https://example.org</a> | WHO/EMP/2020.1 | Guidance on data sharing"
+            "anon. | <a href=\"https://example.org\">https://example.org</a> | WHO/EMP/2020.1 | Guidance on data sharing"
         );
         let bib = db.get_bibliography_map();
         assert_eq!(
