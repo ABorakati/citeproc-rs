@@ -16,8 +16,7 @@ markup = []
 csl = { path = "../csl", features = ["serde1"] }
 citeproc-unicode = { path = "../unicode" }
 citeproc-parse = { path = "../parse" }
-serde = { version = "1.0.116", features = ["rc"] }
-serde_derive = "1.0.116"
+serde = { version = "1.0.116", features = ["derive", "rc"] }
 log = "0.4.11"
 # stores short (<=23 byte) strings inline
 # a lot of our strings are tiny (", ")

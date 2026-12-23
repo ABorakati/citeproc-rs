@@ -5,7 +5,7 @@
 // Copyright © 2020 Corporation for Digital Scholarship
 
 use csl::FnvHashMap;
-use serde_derive::Deserialize;
+use serde::Deserialize;
 use std::sync::Arc;
 
 /// A symbol that identifies a cluster; a newtyped u32. This corresponds to an interned string
