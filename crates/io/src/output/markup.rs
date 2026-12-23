@@ -6,7 +6,7 @@
 
 use super::links::Link;
 use super::micro_html::MicroNode;
-use super::queue::{purge_empty_blobs, snapshot_numeric, Adjust, BlobRenderer, Queue};
+use super::queue::{purge_and_prepare, Adjust, BlobRenderer, Queue};
 use super::{FormatCmd, LocalizedQuotes, OutputFormat};
 use crate::IngestOptions;
 use csl::{
@@ -492,7 +492,7 @@ impl OutputFormat for Markup {
     #[inline]
     fn group(
         &self,
-        nodes: Vec<Self::Build>,
+        mut nodes: Vec<Self::Build>,
         delimiter: &str,
         formatting: Option<Formatting>,
     ) -> Self::Build {
@@ -501,11 +501,11 @@ impl OutputFormat for Markup {
             return MarkupBuild::new();
         }
         let mut children = Vec::with_capacity(cap);
-        for mut n in nodes {
+        for n in nodes.iter_mut() {
             if n.len() == 1 {
                 children.push(n.pop().unwrap());
             } else if !n.is_empty() {
-                children.extend(n);
+                children.extend(n.drain(..));
             }
         }
         let mut blob = Blob::level(children);
@@ -1103,22 +1103,34 @@ impl Markup {
             }
         }
 
+        let mut has_pending = false;
         for root in roots.iter_mut() {
-            root.settle_lead();
+            if root.settle_lead_and_check_pending() {
+                has_pending = true;
+            }
         }
         let base = decorations_from_formatting(context);
-        flip_flop::resolve(&mut roots, &base);
-        for root in roots.iter_mut() {
-            purge_empty_blobs(root);
+        if has_pending {
+            flip_flop::resolve_known_pending(&mut roots, &base);
         }
-        for root in roots.iter_mut() {
-            snapshot_numeric(root);
-        }
-        let pre = if dumping { roots.clone() } else { Vec::new() };
         let adjust = Adjust::new(punctuation_in_quote.unwrap_or(false));
-        for root in roots.iter_mut() {
-            adjust.run(root);
-        }
+        let pre = if dumping {
+            let mut hqs = Vec::with_capacity(roots.len());
+            for root in roots.iter_mut() {
+                hqs.push(purge_and_prepare(root));
+            }
+            let snapshot = roots.clone();
+            for (root, hq) in roots.iter_mut().zip(hqs) {
+                adjust.run_with_quotes(root, hq);
+            }
+            snapshot
+        } else {
+            for root in roots.iter_mut() {
+                let hq = purge_and_prepare(root);
+                adjust.run_with_quotes(root, hq);
+            }
+            Vec::new()
+        };
         let mut queue = Queue::new(self, &base, in_citation);
         let out = queue.render(&roots);
         if dumping {
@@ -1163,28 +1175,48 @@ impl Markup {
     /// reach numeric blobs as `splice_prefix` (see `Queue::render_cites`).
     pub fn output_cites(
         &self,
-        cites: Vec<CiteRoot>,
+        mut cites: Vec<CiteRoot>,
         context: Formatting,
         punctuation_in_quote: bool,
     ) -> String {
         let layout = decorations_from_formatting(context);
         let adjust = Adjust::new(punctuation_in_quote);
         let dumping = Self::blob_dump_path().is_some();
+        if !dumping
+            && !cites
+                .iter()
+                .any(|c| matches!(c.root.decorations.first(), Some(Decor::NoCase)))
+        {
+            for cite in cites.iter_mut() {
+                if cite.root.settle_lead_and_check_pending() {
+                    flip_flop::resolve_single_known_pending(&mut cite.root, &layout);
+                }
+                let hq = purge_and_prepare(&mut cite.root);
+                adjust.run_with_quotes(&mut cite.root, hq);
+            }
+            let mut queue = Queue::new(self, &layout, true);
+            return queue.render_cite_roots(&cites).into();
+        }
         let mut prepared: Vec<(Vec<Blob>, std::string::String)> = Vec::with_capacity(cites.len());
         let mut dumps = Vec::new();
         for cite in cites {
             let mut roots = vec![cite.root];
+            let mut has_pending = false;
             for root in roots.iter_mut() {
-                root.settle_lead();
+                if root.settle_lead_and_check_pending() {
+                    has_pending = true;
+                }
             }
-            flip_flop::resolve(&mut roots, &layout);
+            if has_pending {
+                flip_flop::resolve_known_pending(&mut roots, &layout);
+            }
+            let mut hqs = Vec::with_capacity(roots.len());
             for root in roots.iter_mut() {
-                purge_empty_blobs(root);
-                snapshot_numeric(root);
+                hqs.push(purge_and_prepare(root));
             }
             let pre = if dumping { roots.clone() } else { Vec::new() };
-            for root in roots.iter_mut() {
-                adjust.run(root);
+            for (root, hq) in roots.iter_mut().zip(hqs) {
+                adjust.run_with_quotes(root, hq);
             }
             if dumping {
                 dumps.push((pre, roots.clone()));

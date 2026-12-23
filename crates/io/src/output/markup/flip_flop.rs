@@ -305,12 +305,15 @@ fn has_pending_tags(blobs: &[Blob]) -> bool {
     false
 }
 
-/// Resolves the pending tags of every blob under `roots` against `layout`, the decorations
-/// around the whole render (`layout_decorations`). Pending `NoCase` levels are removed.
-pub fn resolve(roots: &mut Vec<Blob>, layout: &[Decor]) {
-    if !has_pending_tags(roots) {
-        return;
-    }
+/// Resolves a single non-`NoCase` root known to contain pending tags.
+pub fn resolve_single_known_pending(root: &mut Blob, layout: &[Decor]) {
+    let env = DecorEnv::from_layout(layout);
+    let nocase = visit(root, env);
+    debug_assert!(!nocase);
+}
+
+/// Resolves the pending tags of `roots` when the caller already verified pending tags exist.
+pub fn resolve_known_pending(roots: &mut Vec<Blob>, layout: &[Decor]) {
     let env = DecorEnv::from_layout(layout);
     let has_root_nocase = roots
         .iter()
@@ -334,6 +337,16 @@ pub fn resolve(roots: &mut Vec<Blob>, layout: &[Decor]) {
         }
         *roots = out;
     }
+}
+
+/// Resolves the pending tags of every blob under `roots` against `layout`, the decorations
+/// around the whole render (`layout_decorations`). Pending `NoCase` levels are removed.
+#[allow(dead_code)]
+pub fn resolve(roots: &mut Vec<Blob>, layout: &[Decor]) {
+    if !has_pending_tags(roots) {
+        return;
+    }
+    resolve_known_pending(roots, layout);
 }
 
 fn is_pending(d: &Decor) -> bool {

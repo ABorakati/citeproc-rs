@@ -332,6 +332,29 @@ impl Blob {
         }
     }
 
+    /// Joins `lead` to `prefix` across the subtree and returns whether any node carries an
+    /// unresolved flip-flop decoration (`Tag`, `TextQuote`, `NoDecor`, `NoCase`).
+    pub fn settle_lead_and_check_pending(&mut self) -> bool {
+        if let Some(lead) = self.lead.take() {
+            self.prefix.push_str(&lead);
+        }
+        let mut pending = !self.decorations.is_empty()
+            && self.decorations.iter().any(|d| {
+                matches!(
+                    d,
+                    Decor::Tag(_) | Decor::TextQuote { .. } | Decor::NoDecor | Decor::NoCase
+                )
+            });
+        if let Content::Blobs(v) = &mut self.content {
+            for b in v {
+                if b.settle_lead_and_check_pending() {
+                    pending = true;
+                }
+            }
+        }
+        pending
+    }
+
     /// Joins `lead` to `prefix` (the token's prefix, then the moved punctuation).
     pub fn settle_lead(&mut self) {
         if let Some(lead) = self.lead.take() {
@@ -504,17 +527,33 @@ impl Blob {
 // Character tables. JS:5783-5864
 // ---------------------------------------------------------------------------------------------
 
+#[inline(always)]
 fn first(s: &str) -> Option<char> {
-    s.chars().next()
+    let bytes = s.as_bytes();
+    let &b = bytes.first()?;
+    if b < 0x80 {
+        Some(b as char)
+    } else {
+        s.chars().next()
+    }
 }
+#[inline(always)]
 fn last(s: &str) -> Option<char> {
-    s.chars().next_back()
+    let bytes = s.as_bytes();
+    let &b = bytes.last()?;
+    if b < 0x80 {
+        Some(b as char)
+    } else {
+        s.chars().next_back()
+    }
 }
+#[inline]
 fn drop_first(s: &mut String) {
     if !s.is_empty() {
         s.remove(0);
     }
 }
+#[inline]
 fn prepend(s: &mut String, c: &str) {
     s.insert_str(0, c);
 }
@@ -558,18 +597,22 @@ fn ltor(first: char, second: char) -> Option<&'static str> {
 }
 
 /// `PUNCT[c]`: the keys of `LtoR_MAP`.
+#[inline(always)]
 fn is_punct(c: Option<char>) -> bool {
     matches!(c, Some('!' | '?' | '.' | ':' | ',' | ';'))
 }
 /// `PUNCT_OR_SPACE[c]`: also space and no-break space (JS:5854-5855).
+#[inline(always)]
 fn is_punct_or_space(c: Option<char>) -> bool {
-    is_punct(c) || matches!(c, Some(' ' | '\u{a0}'))
+    matches!(c, Some('!' | '?' | '.' | ':' | ',' | ';' | ' ' | '\u{a0}'))
 }
 /// `SWAP_IN[c]`: the keys of `LtoR_MAP` not in `NO_SWAP_IN` (`;` and `:`).
+#[inline(always)]
 fn is_swap_in(c: Option<char>) -> bool {
     matches!(c, Some('!' | '?' | '.' | ','))
 }
 /// `SWAP_OUT[c]`: the keys of `LtoR_MAP` not in `NO_SWAP_OUT` (`.`, `!` and `?`).
+#[inline(always)]
 fn is_swap_out(c: Option<char>) -> bool {
     matches!(c, Some(':' | ',' | ';'))
 }
@@ -738,6 +781,59 @@ pub fn snapshot_numeric(blob: &mut Blob) {
     }
 }
 
+/// `CSL.Output.Queue.purgeEmptyBlobs` (JS:5753-5772) merged with `snapshot_numeric` and
+/// quote detection. Returns `true` iff any surviving node carries a `Quotes` or `TextQuote`
+/// decoration (allowing `Adjust::fix` to be skipped when `false`).
+pub fn purge_and_prepare(parent: &mut Blob) -> bool {
+    purge_and_prepare_inner(parent, false)
+}
+
+fn purge_and_prepare_inner(parent: &mut Blob, inside_num: bool) -> bool {
+    let is_num = parent.num.is_some();
+    let child_inside_num = inside_num || is_num;
+    let mut has_quotes = !parent.decorations.is_empty()
+        && parent
+            .decorations
+            .iter()
+            .any(|d| matches!(d, Decor::Quotes { .. } | Decor::TextQuote { .. }));
+    if let Content::Blobs(v) = &mut parent.content {
+        if v.is_empty() {
+            parent.has_numeric = is_num;
+        } else {
+            let mut any_num = false;
+            let mut write = 0usize;
+            let len = v.len();
+            for read in 0..len {
+                let child_quotes = purge_and_prepare_inner(&mut v[read], child_inside_num);
+                if !v[read].is_empty() {
+                    if v[read].has_numeric || v[read].num.is_some() {
+                        any_num = true;
+                    }
+                    if child_quotes {
+                        has_quotes = true;
+                    }
+                    if write != read {
+                        v.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            if write != len {
+                v.truncate(write);
+            }
+            parent.has_numeric = is_num || any_num;
+        }
+    }
+    if !inside_num {
+        if let Some(info) = &mut parent.num {
+            if info.rendered.is_none() {
+                info.rendered = Some(parent.content.clone());
+            }
+        }
+    }
+    has_quotes
+}
+
 /// `CSL.Output.Queue.purgeEmptyBlobs`. JS:5753-5772.
 pub fn purge_empty_blobs(parent: &mut Blob) {
     if let Content::Blobs(v) = &mut parent.content {
@@ -746,13 +842,22 @@ pub fn purge_empty_blobs(parent: &mut Blob) {
             return;
         }
         let mut any_num = false;
-        for i in (0..v.len()).rev() {
-            purge_empty_blobs(&mut v[i]);
-            if v[i].is_empty() {
-                v.remove(i);
-            } else if v[i].has_numeric || v[i].num.is_some() {
-                any_num = true;
+        let mut write = 0usize;
+        let len = v.len();
+        for read in 0..len {
+            purge_empty_blobs(&mut v[read]);
+            if !v[read].is_empty() {
+                if v[read].has_numeric || v[read].num.is_some() {
+                    any_num = true;
+                }
+                if write != read {
+                    v.swap(write, read);
+                }
+                write += 1;
             }
+        }
+        if write != len {
+            v.truncate(write);
         }
         parent.has_numeric = parent.num.is_some() || any_num;
     }
@@ -772,12 +877,23 @@ impl Adjust {
         self.fix(root);
     }
 
+    /// Like [`Adjust::run`], skipping `fix` when the tree has no quote decorations.
+    #[inline]
+    pub fn run_with_quotes(&self, root: &mut Blob, has_quotes: bool) {
+        self.upward(root);
+        self.leftward(root);
+        self.downward(root);
+        if has_quotes {
+            self.fix(root);
+        }
+    }
+
     /// `upward`. JS:6022-6076.
     pub fn upward(&self, parent: &mut Blob) {
         match &parent.content {
             Content::Text(t) => {
                 // Terminus if no blobs
-                if !t.is_empty() {
+                if !t.is_empty() && !parent.suffix.is_empty() {
                     let c = first(&parent.suffix);
                     if is_punct(c) && c == last(t) {
                         drop_first(&mut parent.suffix);
@@ -802,39 +918,46 @@ impl Adjust {
             Content::Text(_) => return,
         };
         let n = kids.len();
+        let p_delim_last = if !p_delim.is_empty() {
+            let c = last(p_delim.as_str());
+            if is_punct_or_space(c) { c } else { None }
+        } else {
+            None
+        };
         for i in (0..n).rev() {
             self.upward(&mut kids[i]);
             let child = &mut kids[i];
-            if i == 0 {
+            if i == 0 && !child.prefix.is_empty() {
                 // Remove leading space on first-position child node prefix if there is a
                 // trailing space on the node prefix above
-                if last(p_prefix) == Some(' ') && first(&child.prefix) == Some(' ') {
+                let mut child_char = first(&child.prefix);
+                if child_char == Some(' ') && last(p_prefix) == Some(' ') {
                     drop_first(&mut child.prefix);
+                    child_char = first(&child.prefix);
                 }
                 // Migrate leading punctuation or space on a first-position prefix upward
-                let child_char = first(&child.prefix);
-                if !parent_decorations && is_punct_or_space(child_char) && p_prefix.is_empty() {
+                if !parent_decorations && p_prefix.is_empty() && is_punct_or_space(child_char) {
                     p_prefix.push(child_char.unwrap());
                     drop_first(&mut child.prefix);
                 }
             }
-            if i == n - 1 {
+            if i == n - 1 && !parent_decorations && !child.suffix.is_empty() {
                 // Migrate trailing space ONLY on a last-position suffix upward, controlling
                 // for duplicates
-                let child_char = last(&child.suffix);
-                if !parent_decorations && child_char == Some(' ') {
-                    if first(p_suffix) != child_char {
+                if last(&child.suffix) == Some(' ') {
+                    if first(p_suffix) != Some(' ') {
                         p_suffix.insert(0, ' ');
                     }
                     child.suffix.pop();
                 }
             }
-            if !p_delim.is_empty() && i > 0 {
-                // Remove leading space on mid-position child node prefix if there is a trailing
-                // space on delimiter above
-                let p_delim_last = last(p_delim.as_str());
-                if is_punct_or_space(p_delim_last) && p_delim_last == first(&child.prefix) {
-                    drop_first(&mut child.prefix);
+            if i > 0 {
+                if let Some(d_last) = p_delim_last {
+                    // Remove leading space on mid-position child node prefix if there is a trailing
+                    // space on delimiter above
+                    if !child.prefix.is_empty() && first(&child.prefix) == Some(d_last) {
+                        drop_first(&mut child.prefix);
+                    }
                 }
             }
         }
@@ -854,17 +977,20 @@ impl Adjust {
                 let (left, right) = kids.split_at_mut(i + 1);
                 let child = &mut left[i];
                 let sibling = &mut right[0];
-                let sibling_char = first(&sibling.prefix);
-                let has_decorations =
-                    blob_has_decorations(child, false) || blob_has_decorations(sibling, false);
-                if !has_decorations && is_punct(sibling_char) {
-                    let suffix_and_prefix_match = sibling_char == last(&child.suffix);
-                    let suffix_and_field_match = child.suffix.is_empty()
-                        && matches!(&child.content, Content::Text(t) if last(t) == sibling_char);
-                    if !suffix_and_prefix_match && !suffix_and_field_match {
-                        merge_chars(&mut child.suffix, &mut sibling.prefix, false);
-                    } else {
-                        drop_first(&mut sibling.prefix);
+                if !sibling.prefix.is_empty() {
+                    let sibling_char = first(&sibling.prefix);
+                    if is_punct(sibling_char)
+                        && !blob_has_decorations(child, false)
+                        && !blob_has_decorations(sibling, false)
+                    {
+                        let suffix_and_prefix_match = sibling_char == last(&child.suffix);
+                        let suffix_and_field_match = child.suffix.is_empty()
+                            && matches!(&child.content, Content::Text(t) if last(t) == sibling_char);
+                        if !suffix_and_prefix_match && !suffix_and_field_match {
+                            merge_chars(&mut child.suffix, &mut sibling.prefix, false);
+                        } else {
+                            drop_first(&mut sibling.prefix);
+                        }
                     }
                 }
             }
@@ -876,7 +1002,7 @@ impl Adjust {
         match &parent.content {
             Content::Text(t) => {
                 // Terminus if no blobs
-                if !t.is_empty() {
+                if !t.is_empty() && !parent.suffix.is_empty() {
                     let c = first(&parent.suffix);
                     if is_punct(c) && c == last(t) {
                         drop_first(&mut parent.suffix);
@@ -899,82 +1025,97 @@ impl Adjust {
         };
         let n = kids.len();
         // If there is a leading swappable character on delimiter, copy it to suffixes
-        if let Some(delim_char) = first(p_delim.as_str()).filter(|c| is_punct(Some(*c))) {
-            for i in (0..n - 1).rev() {
-                let child = &mut kids[i];
-                if last(&child.suffix) != Some(delim_char) {
-                    child.suffix.push(delim_char);
+        if !p_delim.is_empty() {
+            let dc = first(p_delim.as_str());
+            if let Some(delim_char) = dc {
+                if is_punct(Some(delim_char)) {
+                    for i in (0..n - 1).rev() {
+                        let child = &mut kids[i];
+                        if last(&child.suffix) != Some(delim_char) {
+                            child.suffix.push(delim_char);
+                        }
+                    }
+                    p_delim.drop_first();
                 }
             }
-            p_delim.drop_first();
         }
+        let p_delim_empty = p_delim.is_empty();
+        let p_delim_first_punct_or_space = if !p_delim_empty {
+            let c = first(p_delim.as_str());
+            if is_punct_or_space(c) { c } else { None }
+        } else {
+            None
+        };
         // back-to-front, top-first
         for i in (0..n).rev() {
-            let child_decorations = blob_has_decorations(&kids[i], true);
-            let child_is_number = blob_is_number(&kids[i]);
+            let mut child_decorations: u8 = 0;
+            let mut child_is_number: u8 = 0;
 
             if i == n - 1 {
                 let child = &mut kids[i];
-                let parent_char = first(p_suffix);
-                let mut allow_migration = false;
-                if is_punct(parent_char) {
-                    allow_migration =
-                        blob_has_descendant_merging_punctuation(parent_char.unwrap(), child);
-                    if !allow_migration && self.punct_in_quote {
-                        allow_migration = blob_has_descendant_quotes(child);
+                if !p_suffix.is_empty() {
+                    let parent_char = first(p_suffix);
+                    if let Some(pc) = parent_char {
+                        if is_punct(Some(pc)) {
+                            let mut allow_migration =
+                                blob_has_descendant_merging_punctuation(pc, child);
+                            if !allow_migration && self.punct_in_quote {
+                                allow_migration = blob_has_descendant_quotes(child);
+                            }
+                            if allow_migration && !blob_ends_in_number(child) {
+                                match &mut child.content {
+                                    Content::Text(t) => merge_chars(t, p_suffix, false),
+                                    Content::Blobs(_) => {
+                                        merge_chars(&mut child.suffix, p_suffix, false)
+                                    }
+                                }
+                                if first(p_suffix) == Some('.') {
+                                    child.suffix.push('.');
+                                    drop_first(p_suffix);
+                                }
+                            }
+                        }
                     }
-                }
-                if allow_migration && is_punct(parent_char) && !blob_ends_in_number(child) {
-                    match &mut child.content {
-                        Content::Text(t) => merge_chars(t, p_suffix, false),
-                        Content::Blobs(_) => merge_chars(&mut child.suffix, p_suffix, false),
-                    }
-                    if first(p_suffix) == Some('.') {
-                        child.suffix.push('.');
+                    if first(p_suffix) == Some(' ') && last(&child.suffix) == Some('\u{a0}') {
                         drop_first(p_suffix);
                     }
                 }
-                if last(&child.suffix) == Some('\u{a0}') && first(p_suffix) == Some(' ') {
-                    drop_first(p_suffix);
-                }
                 // More duplicates control
-                if is_punct_or_space(first(&child.suffix)) {
-                    if matches!(&child.content, Content::Text(t) if last(t) == first(&child.suffix))
-                    {
-                        // Remove parent punctuation of it duplicates the last character of a
-                        // field
-                        drop_first(&mut child.suffix);
-                    }
-                    if last(&child.suffix) == first(p_suffix) {
-                        // Remove duplicate punctuation on child suffix
-                        p_suffix.pop();
+                if !child.suffix.is_empty() {
+                    let cs_first = first(&child.suffix);
+                    if is_punct_or_space(cs_first) {
+                        if matches!(&child.content, Content::Text(t) if last(t) == cs_first) {
+                            drop_first(&mut child.suffix);
+                        }
+                        if !p_suffix.is_empty() && last(&child.suffix) == first(p_suffix) {
+                            p_suffix.pop();
+                        }
                     }
                 }
                 // Squash dupes: matchLastChar(parent, parent.strings.suffix.slice(0,1))
-                let squash = {
+                if !p_suffix.is_empty() {
                     let c = first(p_suffix);
-                    if !is_punct(c) {
-                        false
-                    } else {
-                        match kids.last() {
+                    if is_punct(c) {
+                        let squash = match kids.last() {
                             Some(child) => match last(&child.suffix) {
                                 None => match_last_char(child, c),
-                                Some(_) => last(&child.suffix) == c,
+                                Some(sc) => Some(sc) == c,
                             },
                             None => false,
+                        };
+                        if squash {
+                            drop_first(p_suffix);
                         }
                     }
-                };
-                if squash {
-                    drop_first(p_suffix);
                 }
-            } else if !p_delim.is_empty() {
+            } else if !p_delim_empty {
                 // Remove trailing space on mid-position child node suffix if there is a leading
                 // space on delimiter above
-                let child = &mut kids[i];
-                let p_delim_first = first(p_delim.as_str());
-                if is_punct_or_space(p_delim_first) && p_delim_first == last(&child.suffix) {
-                    child.suffix.pop();
+                if let Some(d_first) = p_delim_first_punct_or_space {
+                    let child = &mut kids[i];
+                    if !child.suffix.is_empty() && last(&child.suffix) == Some(d_first) {
+                        child.suffix.pop();
+                    }
                 }
             } else {
                 // Otherwise it's a sibling. We don't care about moving spaces here, just
@@ -982,20 +1123,44 @@ impl Adjust {
                 let (left, right) = kids.split_at_mut(i + 1);
                 let child = &mut left[i];
                 let sibling = &mut right[0];
-                if !blob_is_number(child)
-                    && !child_decorations
-                    && is_punct_or_space(last(&child.suffix))
-                    && last(&child.suffix) == first(&sibling.prefix)
-                {
-                    drop_first(&mut sibling.prefix);
+                if !child.suffix.is_empty() && !sibling.prefix.is_empty() {
+                    let cs_last = last(&child.suffix);
+                    if is_punct_or_space(cs_last) && cs_last == first(&sibling.prefix) {
+                        if child_is_number == 0 {
+                            child_is_number = if blob_is_number(child) { 2 } else { 1 };
+                        }
+                        if child_is_number == 1 {
+                            if child_decorations == 0 {
+                                child_decorations =
+                                    if blob_has_decorations(child, true) { 2 } else { 1 };
+                            }
+                            if child_decorations == 1 {
+                                drop_first(&mut sibling.prefix);
+                            }
+                        }
+                    }
                 }
             }
             // If field content ends with swappable punctuation, suppress swappable punctuation
             // in style suffix.
             let child = &mut kids[i];
-            if !child_is_number && !child_decorations && is_punct(first(&child.suffix)) {
-                if let Content::Text(t) = &mut child.content {
-                    merge_chars(t, &mut child.suffix, false);
+            if !child.suffix.is_empty()
+                && matches!(child.content, Content::Text(_))
+                && is_punct(first(&child.suffix))
+            {
+                if child_is_number == 0 {
+                    child_is_number = if blob_is_number(child) { 2 } else { 1 };
+                }
+                if child_is_number == 1 {
+                    if child_decorations == 0 {
+                        child_decorations =
+                            if blob_has_decorations(child, true) { 2 } else { 1 };
+                    }
+                    if child_decorations == 1 {
+                        if let Content::Text(t) = &mut child.content {
+                            merge_chars(t, &mut child.suffix, false);
+                        }
+                    }
                 }
             }
             self.downward(&mut kids[i]);
@@ -1549,6 +1714,88 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
                 true
             }
         }
+    }
+
+    /// Fast in-place cluster render directly from `&[CiteRoot]` (zero per-cite `Vec<Blob>` or
+    /// splice `String` allocations).
+    pub fn render_cite_roots(
+        &mut self,
+        cites: &[crate::output::markup::CiteRoot],
+    ) -> std::string::String {
+        if cites.iter().all(|c| !blob_has_numeric(&c.root)) {
+            let mut out = std::string::String::with_capacity(cites.len() * 32 + 64);
+            let mut anc: Vec<Ancestor> = Vec::with_capacity(16);
+            for (pos, cite) in cites.iter().enumerate() {
+                let checkpoint = out.len();
+                if pos > 0 && !cite.splice.is_empty() {
+                    self.renderer.escape_into(&cite.splice, &mut out);
+                }
+                let cite_start = out.len();
+                self.stream_roots(std::slice::from_ref(&cite.root), &mut anc, &mut out);
+                if out.len() == cite_start {
+                    out.truncate(checkpoint);
+                }
+            }
+            return out;
+        }
+        let mut objects: Vec<Item> = Vec::new();
+        let mut piece_buf = std::string::String::new();
+        let mut anc: Vec<Ancestor> = Vec::with_capacity(16);
+        for (pos, cite) in cites.iter().enumerate() {
+            let roots = std::slice::from_ref(&cite.root);
+            let splice = cite.splice.as_str();
+            if !blob_has_numeric(&cite.root) {
+                piece_buf.clear();
+                if pos > 0 && !splice.is_empty() {
+                    self.renderer.escape_into(splice, &mut piece_buf);
+                }
+                let cite_start = piece_buf.len();
+                anc.clear();
+                self.stream_roots(roots, &mut anc, &mut piece_buf);
+                if piece_buf.len() > cite_start {
+                    objects.push(Item::Str(std::mem::take(&mut piece_buf)));
+                } else {
+                    piece_buf.clear();
+                }
+                continue;
+            }
+            anc.clear();
+            let mut composite = self.string(roots, None, &mut anc);
+            let mut buffer: Vec<Item> = Vec::new();
+            composite.reverse();
+            if let Some(compie) = composite.pop() {
+                buffer.push(compie);
+            }
+            let llen = composite.len();
+            for ppos in 0..llen {
+                if let Some(Item::Str(s)) = composite.get(ppos) {
+                    buffer.push(Item::Str(format!("{}{}", self.renderer.escape(splice), s)));
+                    continue;
+                }
+                if let Some(compie) = composite.pop() {
+                    buffer.push(compie);
+                }
+            }
+            if buffer.len() > 1 && matches!(buffer[0], Item::Num(_)) {
+                let s = self.render_items(&mut buffer, "");
+                buffer = vec![Item::Str(s)];
+            }
+            if let Some(first) = buffer.first_mut() {
+                match first {
+                    Item::Str(s) => {
+                        if pos > 0 {
+                            s.insert_str(0, &self.renderer.escape(splice));
+                        }
+                    }
+                    Item::Num(n) => {
+                        n.blob.num.as_mut().unwrap().splice_prefix =
+                            if pos > 0 { cite.splice.clone() } else { String::new() };
+                    }
+                }
+            }
+            objects.extend(buffer);
+        }
+        self.render_items(&mut objects, "")
     }
 
     /// The cluster fold of `getCitationCluster`: renders each cite root with `Queue.string`,
