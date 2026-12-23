@@ -157,6 +157,22 @@ fn missing_info() {
     );
 }
 
+/// A DTD is accepted, and another namespace's attribute never stands in for an unprefixed one.
+#[test]
+fn dtd_and_foreign_namespace_attributes() {
+    let plain = r#"<style version="1.0.1" class="in-text">
+        <citation><layout><text variable="title" /></layout></citation>
+    </style>"#;
+    let decorated = r#"<!DOCTYPE style>
+    <style xmlns:q="u" version="1.0.1" class="in-text">
+        <citation><layout><text q:value="x" q:term="page" variable="title" /></layout></citation>
+    </style>"#;
+    assert_eq!(
+        format!("{:?}", Style::parse_for_test(decorated, None).unwrap()),
+        format!("{:?}", Style::parse_for_test(plain, None).unwrap()),
+    );
+}
+
 #[test]
 fn wrong_tag_name() {
     assert_snapshot_err!(

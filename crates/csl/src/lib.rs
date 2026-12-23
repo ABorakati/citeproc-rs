@@ -136,6 +136,16 @@ use roxmltree::{Children, Node};
 
 use roxmltree::Document;
 use std::str::FromStr;
+
+/// Parses XML, accepting a DTD (roxmltree rejects one unless asked to).
+pub(crate) fn parse_xml(xml: &str) -> Result<Document<'_>, roxmltree::Error> {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    Document::parse_with_options(xml, options)
+}
+
 impl FromStr for Style {
     type Err = StyleError;
     fn from_str(xml: &str) -> Result<Self, Self::Err> {
@@ -162,7 +172,7 @@ impl Style {
         } else {
             xml
         };
-        let doc = Document::parse(xml_str)?;
+        let doc = parse_xml(xml_str)?;
         let node = &doc.root_element();
         check_nesting_depth(node)?;
 
@@ -237,7 +247,7 @@ impl Style {
 
 impl Info {
     pub fn parse_from_style(xml: &str) -> Result<Self, StyleError> {
-        let doc = Document::parse(xml)?;
+        let doc = parse_xml(xml)?;
         let node = &doc.root_element();
         let parse_info = ParseInfo::default();
         let mut errors = Vec::new();
@@ -423,8 +433,8 @@ impl FromNode for SortKey {
 
 impl FromNode for SortSource {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        let macro_ = node.attribute("macro");
-        let variable = node.attribute("variable");
+        let macro_ = node.exact_attribute("macro");
+        let variable = node.exact_attribute("variable");
         let err = "<key> must have either a `macro` or `variable` attribute";
         match (macro_, variable) {
             (Some(mac), None) => {
@@ -525,8 +535,7 @@ impl FromNode for Layout {
             .filter(|n| n.is_element())
             .map(|el| Element::from_node(&el, info))
             .partition_results()?;
-        let locale = node
-            .attribute("locale")
+        let locale = node.exact_attribute("locale")
             .map(|s| {
                 s.split_whitespace()
                     .filter_map(|tok| match Lang::get_attr(tok, &info.features) {
@@ -651,10 +660,10 @@ impl FromNode for LabelElement {
 
 impl FromNode for TextElement {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        let macro_ = node.attribute("macro");
-        let value = node.attribute("value");
-        let variable = node.attribute("variable");
-        let term = node.attribute("term");
+        let macro_ = node.exact_attribute("macro");
+        let value = node.exact_attribute("value");
+        let variable = node.exact_attribute("variable");
+        let term = node.exact_attribute("term");
         let invalid = "<text> without a `variable`, `macro`, `term` or `value` is invalid";
 
         let source = match (macro_, value, variable, term) {
@@ -799,7 +808,7 @@ fn parse_cond_list<T: GetAttribute>(
     known: &mut Vec<T>,
     unknown: &mut Vec<Atom>,
 ) {
-    if let Some(raw) = node.attribute(attr) {
+    if let Some(raw) = node.exact_attribute(attr) {
         for tok in raw.split_whitespace() {
             match T::get_attr(tok, &info.features) {
                 Ok(val) => known.push(val),
@@ -816,7 +825,7 @@ fn parse_cond_date_list(
     known: &mut Vec<DateVariable>,
     custom_conditions: &mut Vec<(Atom, Atom)>,
 ) {
-    if let Some(raw) = node.attribute(attr) {
+    if let Some(raw) = node.exact_attribute(attr) {
         for tok in raw.split_whitespace() {
             match DateVariable::get_attr(tok, &info.features) {
                 Ok(val) => known.push(val),
@@ -827,13 +836,13 @@ fn parse_cond_date_list(
 }
 
 fn parse_cond_strings(node: &Node, attr: &str) -> Vec<SmartString> {
-    node.attribute(attr)
+    node.exact_attribute(attr)
         .map(|s| s.split_whitespace().map(SmartString::from).collect())
         .unwrap_or_default()
 }
 
 fn parse_cond_bool(node: &Node, attr: &str) -> Option<bool> {
-    node.attribute(attr).map(|v| match v {
+    node.exact_attribute(attr).map(|v| match v {
         "false" => false,
         "true" => true,
         other => {
@@ -1195,7 +1204,7 @@ impl FromNode for TextCase {
 /// function`) for a form that the part does not define, and treats an empty `form=""` like an
 /// absent one, so an unknown value is a style error here as well.
 fn date_part_form<T: GetAttribute>(node: &Node, info: &ParseInfo) -> Result<Option<T>, InvalidCsl> {
-    if node.attribute("form") == Some("") {
+    if node.exact_attribute("form") == Some("") {
         return Ok(None);
     }
     attribute_option(node, "form", info)
@@ -1204,7 +1213,7 @@ fn date_part_form<T: GetAttribute>(node: &Node, info: &ParseInfo) -> Result<Opti
 impl DatePart {
     fn from_node_dp(node: &Node, full: bool, info: &ParseInfo) -> FromNodeResult<Self> {
         let name: DatePartName = attribute_required(node, "name", info)?;
-        let has_explicit_strip_periods = node.has_attribute("strip-periods");
+        let has_explicit_strip_periods = node.has_exact_attribute("strip-periods");
         let (form, has_explicit_form) = match name {
             DatePartName::Year => {
                 // long, short, numeric (zero-padded, accepted by citeproc-js only) and imperial
@@ -1226,7 +1235,7 @@ impl DatePart {
                 // Leniency: citeproc-js aliases the non-spec `form="long"` of a day to `numeric`
                 // (`CSL.Util.Dates.day["long"] = day.numeric`, :19523), so it is accepted and
                 // rendered as `numeric`. `short`, `imperial` and unknown values are errors.
-                let opt: Option<DayForm> = if node.attribute("form") == Some("long") {
+                let opt: Option<DayForm> = if node.exact_attribute("form") == Some("long") {
                     Some(DayForm::Numeric)
                 } else {
                     date_part_form(node, info)?
@@ -1293,7 +1302,7 @@ impl FromNode for LocalizedDate {
 
 impl FromNode for BodyDate {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        if node.has_attribute("form") {
+        if node.has_exact_attribute("form") {
             Ok(BodyDate::Local(LocalizedDate::from_node(node, info)?))
         } else {
             Ok(BodyDate::Indep(IndependentDate::from_node(node, info)?))
@@ -1316,7 +1325,7 @@ impl FromNode for Element {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         match node.tag_name().name() {
             "text" => Ok(Element::Text(TextElement::from_node(node, info)?)),
-            "label" => match node.attribute("variable") {
+            "label" => match node.exact_attribute("variable") {
                 Some(v) if NumberVariable::get_attr(v, &info.features).is_ok() => {
                     Ok(Element::Label(LabelElement::from_node(node, info)?))
                 }
@@ -1329,7 +1338,7 @@ impl FromNode for Element {
                     Ok(empty_group())
                 }
             },
-            "number" => match node.attribute("variable") {
+            "number" => match node.exact_attribute("variable") {
                 Some(v) if NumberVariable::get_attr(v, &info.features).is_ok() => {
                     Ok(Element::Number(NumberElement::from_node(node, info)?))
                 }
@@ -1351,7 +1360,7 @@ impl FromNode for Element {
             "alternative-text" => Ok(empty_group()),
             "names" => Ok(Element::Names(Arc::new(Names::from_node(node, info)?))),
             "choose" => Ok(choose_el(node, info)?),
-            "date" => match node.attribute("variable") {
+            "date" => match node.exact_attribute("variable") {
                 Some(v) if DateVariable::get_attr(v, &info.features).is_ok() => {
                     Ok(Element::Date(Arc::new(BodyDate::from_node(node, info)?)))
                 }
@@ -1379,7 +1388,7 @@ impl FromNode for MacroMap {
             .filter(|n| n.is_element())
             .map(|el| Element::from_node(&el, info))
             .collect();
-        let name = match node.attribute("name") {
+        let name = match node.exact_attribute("name") {
             Some(n) => n,
             None => {
                 return Err(InvalidCsl::new(node, "<macro> must have a `name` attribute.").into());
@@ -1402,7 +1411,7 @@ struct MacroHeader {
 
 impl FromNode for MacroHeader {
     fn from_node(node: &Node, _info: &ParseInfo) -> FromNodeResult<Self> {
-        let name = match node.attribute("name") {
+        let name = match node.exact_attribute("name") {
             Some(n) => n,
             None => {
                 return Err(InvalidCsl::new(node, "<macro> must have a `name` attribute.").into());
@@ -1464,8 +1473,7 @@ impl FromNode for Names {
             }
         }
 
-        let variables = node
-            .attribute("variable")
+        let variables = node.exact_attribute("variable")
             .map(|s| {
                 s.split_whitespace()
                     .filter_map(|tok| match NameVariable::get_attr(tok, &info.features) {
@@ -1498,8 +1506,8 @@ impl FromNode for Names {
 impl FromNode for Institution {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         use crate::style::InstitutionUseFirst::*;
-        let uf = node.attribute("use-first");
-        let suf = node.attribute("substitute-use-first");
+        let uf = node.exact_attribute("use-first");
+        let suf = node.exact_attribute("substitute-use-first");
         let use_first = match (uf, suf) {
             (Some(_), _) => Some(Normal(attribute_int(node, "use-first", 1)?)),
             (None, Some(_)) => Some(Substitute(attribute_int(node, "substitute-use-first", 1)?)),
@@ -1512,7 +1520,7 @@ impl FromNode for Institution {
             .map(|el| InstitutionPart::from_node(&el, info))
             .partition_results()?;
 
-        let and = match node.attribute("and") {
+        let and = match node.exact_attribute("and") {
             Some("none") | None => None,
             Some(_) => attribute_option_forgiving(node, "and", info),
         };
@@ -1542,7 +1550,7 @@ impl FromNode for InstitutionPart {
 
 impl FromNode for InstitutionPartName {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
-        match node.attribute("name") {
+        match node.exact_attribute("name") {
             Some("long") => Ok(InstitutionPartName::Long(bool::attribute_default_val(
                 node, "if-short", info, false,
             )?)),
@@ -1569,7 +1577,7 @@ impl FromNode for Name {
                     .filter(move |el| {
                         el.is_element()
                             && el.has_tag_name("name-part")
-                            && el.attribute("name") == Some(val)
+                            && el.exact_attribute("name") == Some(val)
                     })
                     .map(|el| NamePart::from_node(&el, info))
                     .filter_map(|np| np.ok())
@@ -1837,7 +1845,7 @@ impl FromNode for Features {
         let input = node
             .children()
             .filter(|n| n.is_element() && n.has_tag_name("feature"))
-            .filter_map(|el| el.attribute("name"));
+            .filter_map(|el| el.exact_attribute("name"));
         read_features_into(input, &mut features)
             .map_err(|s| InvalidCsl::new(node, &format!("Unrecognised feature flag `{}`", s)))?;
         Ok(features)
@@ -2086,7 +2094,7 @@ impl Style {
         if let Err((name, message)) = check_macro_graph(&macros) {
             let macro_node = node
                 .children()
-                .find(|c| c.has_tag_name("macro") && c.attribute("name") == Some(name.as_str()))
+                .find(|c| c.has_tag_name("macro") && c.exact_attribute("name") == Some(name.as_str()))
                 .unwrap_or(*node);
             errors.push(InvalidCsl::new(&macro_node, message));
         }

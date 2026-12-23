@@ -4,6 +4,7 @@
 //
 // Copyright © 2018 Corporation for Digital Scholarship
 
+use super::attr::ExactAttribute;
 use super::variables::*;
 use roxmltree::Node;
 use std::num::ParseIntError;
@@ -261,7 +262,7 @@ impl InvalidCsl {
     }
 
     pub fn bad_int(node: &Node, attr: &str, uav: &ParseIntError) -> Self {
-        let at = node.attribute_node(attr).unwrap();
+        let at = node.exact_attribute_node(attr).unwrap();
         let range = at.range();
         InvalidCsl {
             range,
@@ -277,7 +278,7 @@ impl InvalidCsl {
 
     pub fn attr_val(node: &Node, attr: impl Into<ExpName>, uav: &str) -> Self {
         let attr = attr.into();
-        let at = node.attribute_node(attr).unwrap();
+        let at = node.exact_attribute_node(attr).unwrap();
         let range = at.range();
         InvalidCsl {
             range,
@@ -318,7 +319,7 @@ impl InvalidCsl {
         needed: NeedVarType,
         got: Option<AnyVariable>,
     ) -> Self {
-        let at = node.attribute_node(attr).unwrap();
+        let at = node.exact_attribute_node(attr).unwrap();
         let range = at.range();
         let (message, hint, severity) = needed.hint(attr, uav, got);
         InvalidCsl {

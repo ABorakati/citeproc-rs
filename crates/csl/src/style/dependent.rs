@@ -10,7 +10,7 @@ use crate::error::{CslError, InvalidCsl, StyleError};
 use crate::from_node::*;
 use crate::info::ParentLink;
 use crate::{Bibliography, CslVersionReq, Features, Lang, Locale, StyleClass};
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 /// A stripped-down version of `Style` that can also represent a dependent style.
 /// Use this to determine whether a string of XML is a dependent or independent style, and to get
@@ -51,7 +51,7 @@ impl StyleMeta {
     /// Parses an XML string. It will successfully parse a valid dependent or independent style,
     /// but will not validate the `cs:citation` (etc) on an independent style.
     pub fn parse(xml: &str) -> Result<Self, StyleError> {
-        let doc = Document::parse(xml)?;
+        let doc = crate::parse_xml(xml)?;
         let node = &doc.root_element();
         let parse_info = ParseInfo::default();
         let meta = StyleMeta::from_node(node, &parse_info)?;

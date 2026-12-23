@@ -19,7 +19,7 @@ default = []
 serde1 = ["serde", "smartstring/serde", "url/serde"]
 
 [dependencies]
-roxmltree = "0.13.0"
+roxmltree = "0.21"
 log = "0.4.11"
 smartstring = "1.0.1"
 parking_lot = "0.12"

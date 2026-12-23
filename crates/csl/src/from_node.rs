@@ -142,15 +142,11 @@ where
         Self::filter_attribute(a.name())
     }
     fn is_on_node<'a>(node: &'a Node) -> bool {
-        node.attributes()
-            .iter()
-            .find(|a| Self::filter_attribute_full(a))
-            != None
+        node.attributes().any(|a| Self::filter_attribute_full(&a))
     }
     #[allow(dead_code)]
     fn relevant_attrs<'a>(node: &'a Node) -> Vec<String> {
         node.attributes()
-            .iter()
             .filter(|a| Self::filter_attribute_full(a))
             .map(|a| String::from(a.name()))
             .collect()

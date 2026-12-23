@@ -11,7 +11,7 @@ use crate::variables::NumberVariable;
 use crate::{attr::*, Atom, CslError, Severity};
 use crate::{AttrChecker, FromNode, FromNodeResult, ParseInfo, SmartString};
 use crate::FnvHashMap;
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 use std::str::FromStr;
 
 mod lang;
@@ -96,7 +96,7 @@ impl Locale {
         } else {
             xml
         };
-        let doc = Document::parse(xml_str)?;
+        let doc = crate::parse_xml(xml_str)?;
         crate::check_nesting_depth(&doc.root_element())?;
         let info = ParseInfo::default();
         let locale = Locale::from_node(&doc.root_element(), &info)?;
@@ -251,8 +251,7 @@ enum TermEl {
 impl FromNode for TermEl {
     fn from_node(node: &Node, info: &ParseInfo) -> FromNodeResult<Self> {
         use crate::terms::AnyTermName::*;
-        let raw_name = node
-            .attribute("name")
+        let raw_name = node.exact_attribute("name")
             .ok_or_else(|| InvalidCsl::missing(node, "name"))?;
         let content = TermPlurality::from_node(node, info)?;
         let name = match AnyTermName::get_attr(raw_name, &info.features) {

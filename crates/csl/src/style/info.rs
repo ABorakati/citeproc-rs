@@ -642,7 +642,7 @@ impl FromNode for CitationFormat {
         Ok(attribute_required(node, "citation-format", info)?)
     }
     fn select_child(node: &Node) -> bool {
-        node.has_tag_name("category") && node.has_attribute("citation-format")
+        node.has_tag_name("category") && node.has_exact_attribute("citation-format")
     }
     const CHILD_DESC: &'static str = "category citation-format=\"...\"";
 }
@@ -652,7 +652,7 @@ impl FromNode for Category {
         Ok(attribute_required(node, "field", info)?)
     }
     fn select_child(node: &Node) -> bool {
-        node.has_tag_name("category") && node.has_attribute("field")
+        node.has_tag_name("category") && node.has_exact_attribute("field")
     }
     const CHILD_DESC: &'static str = "category field=\"...\"";
 }
@@ -666,7 +666,7 @@ impl FromNode for Link {
         })
     }
     fn select_child(node: &Node) -> bool {
-        node.has_tag_name("link") && node.attribute("rel") != Some("independent-parent")
+        node.has_tag_name("link") && node.exact_attribute("rel") != Some("independent-parent")
     }
     const CHILD_DESC: &'static str = "link";
 }
@@ -679,7 +679,7 @@ impl FromNode for ParentLink {
         })
     }
     fn select_child(node: &Node) -> bool {
-        node.has_tag_name("link") && node.attribute("rel") == Some("independent-parent")
+        node.has_tag_name("link") && node.exact_attribute("rel") == Some("independent-parent")
     }
     const CHILD_DESC: &'static str = "link rel=\"independent-parent\"";
 }

@@ -6,7 +6,7 @@
 
 use crate::error::{ExpName, InvalidCsl, NeedVarType, UnknownAttributeValue};
 use crate::{Features, ParseInfo, SmartString};
-use roxmltree::Node;
+use roxmltree::{Attribute, ExpandedName, Node};
 use std::fmt;
 use std::str::FromStr;
 
@@ -38,6 +38,36 @@ pub trait IntoEnumIterator: Sized {
     fn iter() -> Self::Iterator;
 }
 
+/// Attribute lookup by exact name: a plain name only finds an unprefixed attribute.
+///
+/// CSL attributes are unprefixed. Since roxmltree 0.21, `Node::attribute("a")` also finds another
+/// namespace's `a` (such as `xml:a` or `foo:a`), so use these instead.
+pub(crate) trait ExactAttribute<'a, 'input: 'a> {
+    fn exact_attribute_node<'n, 'm>(
+        &self,
+        name: impl Into<ExpandedName<'n, 'm>>,
+    ) -> Option<Attribute<'a, 'input>>;
+
+    fn exact_attribute<'n, 'm>(&self, name: impl Into<ExpandedName<'n, 'm>>) -> Option<&'a str> {
+        self.exact_attribute_node(name).map(|a| a.value())
+    }
+
+    fn has_exact_attribute<'n, 'm>(&self, name: impl Into<ExpandedName<'n, 'm>>) -> bool {
+        self.exact_attribute_node(name).is_some()
+    }
+}
+
+impl<'a, 'input> ExactAttribute<'a, 'input> for Node<'a, 'input> {
+    fn exact_attribute_node<'n, 'm>(
+        &self,
+        name: impl Into<ExpandedName<'n, 'm>>,
+    ) -> Option<Attribute<'a, 'input>> {
+        let name = name.into();
+        self.attributes()
+            .find(|a| a.name() == name.name() && a.namespace() == name.namespace())
+    }
+}
+
 pub trait GetAttribute
 where
     Self: Sized,
@@ -53,7 +83,7 @@ pub(crate) trait GetAttributeExtensions: GetAttribute {
         info: &ParseInfo,
     ) -> Result<Option<Self>, InvalidCsl> {
         let attr = attr.into();
-        match node.attribute(attr.clone()) {
+        match node.exact_attribute(attr.clone()) {
             Some(a) => match Self::get_attr(a, &info.features) {
                 Ok(val) => Ok(Some(val)),
                 Err(e) => Err(InvalidCsl::attr_val(node, attr, &e.value)),
@@ -128,7 +158,7 @@ pub(crate) fn attribute_int(
     attr: &'static str,
     default: u32,
 ) -> Result<u32, InvalidCsl> {
-    match node.attribute(attr) {
+    match node.exact_attribute(attr) {
         Some(s) => {
             let parsed = u32::from_str_radix(s.trim(), 10);
             parsed.map_err(|e| InvalidCsl::bad_int(node, attr, &e))
@@ -141,7 +171,7 @@ pub(crate) fn attribute_option_int(
     node: &Node,
     attr: &'static str,
 ) -> Result<Option<u32>, InvalidCsl> {
-    match node.attribute(attr) {
+    match node.exact_attribute(attr) {
         Some(s) => {
             let parsed = u32::from_str_radix(s.trim(), 10);
             parsed
@@ -153,7 +183,7 @@ pub(crate) fn attribute_option_int(
 }
 
 pub(crate) fn attribute_string(node: &Node, attr: &'static str) -> String {
-    node.attribute(attr)
+    node.exact_attribute(attr)
         .map(String::from)
         .unwrap_or_else(|| String::from(""))
 }
@@ -164,7 +194,7 @@ pub(crate) fn attribute_required<T: GetAttribute>(
     info: &ParseInfo,
 ) -> Result<T, InvalidCsl> {
     let attr = attr.into();
-    match node.attribute(attr) {
+    match node.exact_attribute(attr) {
         Some(a) => match T::get_attr(a, &info.features) {
             Ok(val) => Ok(val),
             Err(e) => Err(InvalidCsl::attr_val(node, attr, &e.value)),
@@ -181,7 +211,7 @@ pub(crate) fn attribute_var_type<T: GetAttribute>(
     need: NeedVarType,
     info: &ParseInfo,
 ) -> Result<T, InvalidCsl> {
-    match node.attribute(attr) {
+    match node.exact_attribute(attr) {
         Some(a) => match T::get_attr(a, &info.features) {
             Ok(val) => Ok(val),
             Err(e) => Err(InvalidCsl::wrong_var_type(
@@ -215,7 +245,7 @@ pub(crate) fn attribute_option_forgiving<T: GetAttribute>(
     info: &ParseInfo,
 ) -> Option<T> {
     let attr = attr.into();
-    match node.attribute(attr) {
+    match node.exact_attribute(attr) {
         Some(a) => match T::get_attr(a, &info.features) {
             Ok(val) => Some(val),
             Err(_) => {
@@ -256,7 +286,7 @@ pub(crate) fn attribute_array_var<T: GetAttribute>(
     need: NeedVarType,
     info: &ParseInfo,
 ) -> Result<Vec<T>, InvalidCsl> {
-    match node.attribute(attr) {
+    match node.exact_attribute(attr) {
         Some(array) => {
             let split: Result<Vec<_>, _> = array
                 .split(' ')
@@ -284,7 +314,7 @@ pub(crate) fn attribute_array<T: GetAttribute>(
     attr: &'static str,
     info: &ParseInfo,
 ) -> Result<Vec<T>, InvalidCsl> {
-    match node.attribute(attr) {
+    match node.exact_attribute(attr) {
         Some(array) => {
             let split: Result<Vec<_>, _> = array
                 .split(' ')
