@@ -121,6 +121,15 @@ fn has_joining_punctuation(s: &str) -> bool {
 }
 
 impl<'a, O: OutputFormat> OneNameVar<'a, O> {
+    /// A name part's text as it prints.
+    pub(super) fn stripped<'s>(&self, text: &'s str) -> std::borrow::Cow<'s, str> {
+        if self.strip_periods && text.contains('.') {
+            text.replace('.', "").into()
+        } else {
+            text.into()
+        }
+    }
+
     fn leaf(
         &self,
         part: &Option<NamePart>,
@@ -128,10 +137,13 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
         is_english: bool,
         locale: Option<&csl::Atom>,
     ) -> Option<Piece<O>> {
-        let text = text.filter(|t| !t.is_empty())?;
+        let text = self.stripped(text?);
+        if text.is_empty() {
+            return None;
+        }
         Piece::new(
             self.fmt,
-            self.format_with_part(part, text, is_english, locale),
+            self.format_with_part(part, &text, is_english, locale),
         )
     }
 
@@ -161,9 +173,10 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
 
     /// `_nameSuffix` (JS:14102-14123): a final `.` leaves the text and joins the leaf suffix.
     fn suffix_leaf(&self, suffix: &str) -> Option<Piece<O>> {
-        let (text, period) = match suffix.strip_suffix('.') {
+        let stripped = self.stripped(suffix);
+        let (text, period) = match stripped.strip_suffix('.') {
             Some(text) => (text, "."),
-            None => (suffix, ""),
+            None => (stripped.as_ref(), ""),
         };
         let build = self
             .fmt

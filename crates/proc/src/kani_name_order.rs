@@ -398,6 +398,7 @@ mod tests {
             initialize_with_hyphen: true,
             style_tracks_position: false,
             name_part_space: " ",
+            strip_periods: false,
             fmt,
         }
     }

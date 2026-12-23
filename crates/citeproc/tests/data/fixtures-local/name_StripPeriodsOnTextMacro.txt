@@ -1,0 +1,163 @@
+>>===== MODE =====>>
+citation
+<<===== MODE =====<<
+
+>>===== RESULT =====>>
+F M St John Jr, A B vd Berg, and Ma de Cruz 2000
+US Dept of Data 2000
+J Doe, A Roe, et al 2000; J Doe, D Loe, et al 2000
+<<===== RESULT =====<<
+
+>>===== CITATION-ITEMS =====>>
+[
+  [
+    {
+      "id": "ITEM-1"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-2"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-3"
+    },
+    {
+      "id": "ITEM-4"
+    }
+  ]
+]
+<<===== CITATION-ITEMS =====<<
+
+>>===== CSL =====>>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+  <info>
+    <id/>
+    <title/>
+    <updated>2026-12-23T00:00:00+00:00</updated>
+  </info>
+  <macro name="stripped">
+    <names variable="author">
+      <name initialize-with=". " and="text" et-al-min="4" et-al-use-first="1"/>
+      <et-al term="et-al"/>
+    </names>
+  </macro>
+  <citation disambiguate-add-names="true" disambiguate-add-givenname="true">
+    <layout delimiter="; ">
+      <text macro="stripped" strip-periods="true"/>
+      <date variable="issued" prefix=" ">
+        <date-part name="year"/>
+      </date>
+    </layout>
+  </citation>
+</style>
+<<===== CSL =====<<
+
+>>===== INPUT =====>>
+[
+  {
+    "id": "ITEM-1",
+    "type": "book",
+    "author": [
+      {
+        "family": "St. John",
+        "given": "Fiona M.",
+        "suffix": "Jr."
+      },
+      {
+        "family": "Berg",
+        "given": "A.B.",
+        "non-dropping-particle": "v.d."
+      },
+      {
+        "family": "Cruz",
+        "given": "Ma.",
+        "dropping-particle": "de."
+      }
+    ],
+    "issued": {
+      "date-parts": [
+        [
+          2000
+        ]
+      ]
+    }
+  },
+  {
+    "id": "ITEM-2",
+    "type": "book",
+    "author": [
+      {
+        "literal": "U.S. Dept. of Data"
+      }
+    ],
+    "issued": {
+      "date-parts": [
+        [
+          2000
+        ]
+      ]
+    }
+  },
+  {
+    "id": "ITEM-3",
+    "type": "book",
+    "author": [
+      {
+        "family": "Doe",
+        "given": "J."
+      },
+      {
+        "family": "Roe",
+        "given": "A."
+      },
+      {
+        "family": "Poe",
+        "given": "B."
+      },
+      {
+        "family": "Coe",
+        "given": "C."
+      }
+    ],
+    "issued": {
+      "date-parts": [
+        [
+          2000
+        ]
+      ]
+    }
+  },
+  {
+    "id": "ITEM-4",
+    "type": "book",
+    "author": [
+      {
+        "family": "Doe",
+        "given": "J."
+      },
+      {
+        "family": "Loe",
+        "given": "D."
+      },
+      {
+        "family": "Poe",
+        "given": "B."
+      },
+      {
+        "family": "Coe",
+        "given": "C."
+      }
+    ],
+    "issued": {
+      "date-parts": [
+        [
+          2000
+        ]
+      ]
+    }
+  }
+]
+<<===== INPUT =====<<

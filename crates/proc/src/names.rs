@@ -103,6 +103,11 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
                         is_latin_cyrillic,
                     } => {
                         warn!("literal names should be normalised into family-only");
+                        let literal = if state.strip_periods() {
+                            citeproc_io::lazy::lazy_replace_char_owned(literal, '.', "")
+                        } else {
+                            literal
+                        };
                         DisambNameRatchet::Literal {
                             literal: fmt.text_node(literal, None),
                             is_latin_cyrillic,
@@ -136,7 +141,7 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
                 };
                 (s, b)
             });
-        NameIR::new(
+        let mut nir = NameIR::new(
             ctx,
             ni,
             var,
@@ -146,7 +151,9 @@ pub fn to_individual_name_irs<'a, O: OutputFormat, I: OutputFormat>(
             etal_term,
             locale.and_term(None).map(|x| x.into()),
             name_part_space,
-        )
+        );
+        nir.strip_periods = state.strip_periods();
+        nir
     };
 
     // If multiple variables are selected (separated by single spaces, see example below), each
@@ -242,6 +249,7 @@ pub(crate) fn sort_strings_for_names(
         initialize_with_hyphen: style.initialize_with_hyphen,
         style_tracks_position: style.tracks_position,
         name_part_space: name_part_space(&db.default_lang()),
+        strip_periods: false,
         fmt: &fmt,
     };
     let mut out = Vec::new();
@@ -635,6 +643,7 @@ impl<'c, O: OutputFormat> NameIR<O> {
             initialize_with_hyphen: self.initialize_with_hyphen,
             style_tracks_position: self.style_tracks_position,
             name_part_space: self.name_part_space,
+            strip_periods: self.strip_periods,
         }
     }
 
@@ -939,6 +948,9 @@ pub struct OneNameVar<'a, O: OutputFormat> {
     pub style_tracks_position: bool,
     /// The space between name particles and the family name: see [`name_part_space`].
     pub name_part_space: &'static str,
+    /// Rendering under `<text macro="..." strip-periods="true">`: citeproc-js drops every period
+    /// of a name part (`_stripPeriods`, JS:14023-14033).
+    pub strip_periods: bool,
     pub fmt: &'a O,
 }
 
@@ -1354,7 +1366,8 @@ impl<'a, O: OutputFormat> OneNameVar<'a, O> {
             text_decoration: family_fmt.text_decoration.or(name_fmt.text_decoration),
             vertical_alignment: None,
         };
-        let literal = pn.family.as_deref().unwrap_or("");
+        let stripped = self.stripped(pn.family.as_deref().unwrap_or(""));
+        let literal = stripped.as_ref();
         let options = IngestOptions {
             not_serious: true,
             is_english,
@@ -2234,6 +2247,7 @@ mod phase3_names_tests {
                 initialize_with_hyphen: true,
                 style_tracks_position: false,
                 name_part_space,
+                strip_periods: false,
                 fmt: &fmt,
             };
             let built = runner.render_person_name(&pn, false);

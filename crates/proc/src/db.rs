@@ -1849,6 +1849,7 @@ fn expand_one_name_ir_with_matchers(
                         &fmt,
                         nps,
                         Formatting::default(),
+                        false,
                     );
                     let key = ratchet.data.family_match_key();
                     let mut min = name_ambiguity_number(&edge, key.as_ref(), slot);
@@ -1864,6 +1865,7 @@ fn expand_one_name_ir_with_matchers(
                                 &fmt,
                                 nps,
                                 Formatting::default(),
+                                false,
                             );
                             let new_count = name_ambiguity_number(&edge, key.as_ref(), slot);
                             if new_count < min {

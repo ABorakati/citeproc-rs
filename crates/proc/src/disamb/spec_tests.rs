@@ -57,7 +57,7 @@ fn render(style: &Style, fmt: &Markup, nps: &'static str, el: &NameEl, primary: 
         primary,
         all_same_family_name: false,
     }
-    .single_name_edge_with(style, fmt, nps, Formatting::default())
+    .single_name_edge_with(style, fmt, nps, Formatting::default(), false)
 }
 
 /// The spec ladder for a name element, as the list of levels *after* the starting rendering.
@@ -157,6 +157,7 @@ fn spec_given_name_ladder_exhaustive() {
                             &fmt,
                             nps,
                             Formatting::default(),
+                            false,
                         ));
                         let mut observed = vec![];
                         let mut iter: SingleNameDisambIter = data.disamb_iter(rule);
@@ -170,6 +171,7 @@ fn spec_given_name_ladder_exhaustive() {
                                 &fmt,
                                 nps,
                                 Formatting::default(),
+                                false,
                             ));
                             observed.push(lvl);
                         }

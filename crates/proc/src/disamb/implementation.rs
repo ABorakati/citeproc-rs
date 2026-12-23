@@ -138,7 +138,7 @@ impl Disambiguation<Markup> for Element {
         state: &mut IrState,
         stack: Formatting,
     ) -> (RefIR, GroupVars) {
-        let renderer = Renderer::refr(ctx);
+        let renderer = Renderer::refr(ctx).with_strip_periods(state.strip_periods());
         let fmt = ctx.format;
         match self {
             // TODO: keep track of which empty variables caused GroupVars to not render, if
@@ -434,6 +434,10 @@ impl Disambiguation<Markup> for Element {
                     if !state.push_macro(name) {
                         return (RefIR::Edge(None), GroupVars::Plain);
                     }
+                    // What the cite prints is stripped, so what it is matched against must be.
+                    if text.strip_periods {
+                        state.push_strip_periods();
+                    }
                     let (seq, group_vars) = ref_sequence_with_stack(
                         db,
                         state,
@@ -449,6 +453,9 @@ impl Disambiguation<Markup> for Element {
                             ..Default::default()
                         }),
                     );
+                    if text.strip_periods {
+                        state.pop_strip_periods();
+                    }
                     state.pop_macro(name);
 
                     if let (Some((mc, key)), Some(sup_before)) = (cache_key, suppressed_before) {

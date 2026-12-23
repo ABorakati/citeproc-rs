@@ -62,9 +62,10 @@ fn compute_expanded_person_edges(
     name_part_space: &'static str,
     mut dn: DisambNameData,
     stack: Formatting,
+    strip_periods: bool,
 ) -> SmallVec<[EdgeData; 4]> {
     let mut seen: SmallVec<[EdgeData; 4]> = SmallVec::new();
-    let first_edge = dn.single_name_edge_with(style, fmt, name_part_space, stack);
+    let first_edge = dn.single_name_edge_with(style, fmt, name_part_space, stack, strip_periods);
     seen.push(first_edge);
     if !style.citation.disambiguate_add_givenname {
         return seen;
@@ -72,7 +73,7 @@ fn compute_expanded_person_edges(
     let rule = style.citation.givenname_disambiguation_rule;
     for pass in dn.disamb_iter(rule) {
         dn.apply_upto_pass(pass);
-        let edge = dn.single_name_edge_with(style, fmt, name_part_space, stack);
+        let edge = dn.single_name_edge_with(style, fmt, name_part_space, stack, strip_periods);
         if !seen.contains(&edge) {
             seen.push(edge);
         }
@@ -179,9 +180,15 @@ impl Disambiguation<Markup> for Names {
         let name_part_space = crate::names::name_part_space(&db.default_lang());
         let and_term = locale.and_term(None).map(SmartString::from);
         let etal_term = locale.et_al_term(names_inheritance.et_al.as_ref());
-        let etal_term_ref = etal_term
-            .as_ref()
-            .map(|(a, b)| (SmartString::from(a.as_str()), b.clone()));
+        let etal_term_ref = etal_term.as_ref().map(|(a, b)| {
+            let term = SmartString::from(a.as_str());
+            let term = if state.strip_periods() {
+                citeproc_io::lazy::lazy_replace_char_owned(term, '.', "")
+            } else {
+                term
+            };
+            (term, b.clone())
+        });
         let mut runner = OneNameVar {
             name_el: &names_inheritance.name,
             bump_name_count: 0,
@@ -190,6 +197,7 @@ impl Disambiguation<Markup> for Names {
             initialize_with_hyphen: style.initialize_with_hyphen,
             style_tracks_position: style.tracks_position,
             name_part_space,
+            strip_periods: state.strip_periods(),
         };
 
         let gen = GenericContext::<Markup, Markup>::Ref(ctx);
@@ -315,6 +323,7 @@ impl Disambiguation<Markup> for Names {
                                         name_part_space,
                                         ratchet.data.clone(),
                                         name_stack,
+                                        runner.strip_periods,
                                     )
                                 });
                                 if variants.len() == 1 {
@@ -588,6 +597,7 @@ impl DisambNameData {
         fmt: &Markup,
         name_part_space: &'static str,
         stack: Formatting,
+        strip_periods: bool,
     ) -> EdgeData {
         let builder = OneNameVar {
             fmt,
@@ -597,6 +607,7 @@ impl DisambNameData {
             initialize_with_hyphen: style.initialize_with_hyphen,
             style_tracks_position: style.tracks_position,
             name_part_space,
+            strip_periods,
         };
         let built = builder.render_person_name(&self.value, !self.primary);
         let o = fmt.output_in_context(built, stack, None);
@@ -608,7 +619,7 @@ impl DisambNameData {
         let fmt = db.get_formatter();
         let style = db.style();
         let nps = crate::names::name_part_space(&db.default_lang());
-        self.single_name_edge_with(&style, &fmt, nps, stack)
+        self.single_name_edge_with(&style, &fmt, nps, stack, false)
     }
 
     fn disamb_iter(&self, rule: GNDR) -> SingleNameDisambIter {
@@ -845,12 +856,12 @@ impl NameVariantMatcher {
         let rule = style.citation.givenname_disambiguation_rule;
 
         let mut edges = SmallVec::new();
-        let edge = data.single_name_edge_with(style, fmt, name_part_space, Formatting::default());
+        let edge = data.single_name_edge_with(style, fmt, name_part_space, Formatting::default(), false);
         edges.push(edge);
         for pass in data.disamb_iter(rule) {
             data.apply_upto_pass(pass);
             let edge =
-                data.single_name_edge_with(style, fmt, name_part_space, Formatting::default());
+                data.single_name_edge_with(style, fmt, name_part_space, Formatting::default(), false);
             edges.push(edge);
         }
         NameVariantMatcher {
@@ -923,6 +934,7 @@ pub fn rendered_name_variants(
         &fmt,
         name_part_space,
         Formatting::default(),
+        false,
     ));
     for pass in tmp.disamb_iter(rule) {
         tmp.apply_upto_pass(pass);
@@ -931,6 +943,7 @@ pub fn rendered_name_variants(
             &fmt,
             name_part_space,
             Formatting::default(),
+            false,
         ));
     }
     Arc::new(es)
@@ -1241,6 +1254,8 @@ pub struct NameIR<O: OutputFormat> {
     pub style_tracks_position: bool,
     /// The space between name particles and the family name (`crate::names::name_part_space`).
     pub name_part_space: &'static str,
+    /// See [`crate::names::OneNameVar::strip_periods`].
+    pub strip_periods: bool,
     pub etal_term: Option<(SmartString, Option<Formatting>)>,
     pub and_term: Option<SmartString>,
     /// The output tree of this variable as of the last [`NameIR::intermediate_custom`] (see
@@ -1279,6 +1294,7 @@ where
             initialize_with_hyphen: style.initialize_with_hyphen,
             style_tracks_position: style.tracks_position,
             name_part_space,
+            strip_periods: false,
             etal_term,
             and_term,
             built_label,
