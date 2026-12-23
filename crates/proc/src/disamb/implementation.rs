@@ -73,9 +73,9 @@ fn ref_sequence_with_stack<'c>(
         seq.formatting = own_formatting;
         if implicit_conditional {
             let is_empty = seq.contents.is_empty();
-            overall_gv.implicit_conditional(RefIR::Seq(seq), is_empty)
+            overall_gv.implicit_conditional(RefIR::Seq(std::rc::Rc::new(seq)), is_empty)
         } else {
-            (RefIR::Seq(seq), overall_gv)
+            (RefIR::Seq(std::rc::Rc::new(seq)), overall_gv)
         }
     };
     if implicit_conditional
@@ -153,7 +153,9 @@ impl Disambiguation<Markup> for Element {
                 // has no XML formatting of its own (matching `IrSeq` in `choose.rs`), so
                 // clear `seq.formatting` to avoid emitting duplicate open/close tags.
                 if let RefIR::Seq(ref mut seq) = ir {
-                    seq.formatting = None;
+                    if seq.formatting.is_some() {
+                        std::rc::Rc::make_mut(seq).formatting = None;
+                    }
                 }
                 (ir, gv)
             }
@@ -261,7 +263,7 @@ impl Disambiguation<Markup> for Element {
                                         quotes: renderer.quotes_if(text.quotes),
                                         ..Default::default()
                                     };
-                                    (RefIR::Seq(seq), GroupVars::Important)
+                                    (RefIR::Seq(std::rc::Rc::new(seq)), GroupVars::Important)
                                 })
                                 .unwrap_or((RefIR::Edge(None), GroupVars::Missing));
                         }
@@ -313,7 +315,7 @@ impl Disambiguation<Markup> for Element {
                                 quotes: renderer.quotes_if(text.quotes),
                                 ..Default::default()
                             };
-                            return (RefIR::Seq(seq), gv);
+                            return (RefIR::Seq(std::rc::Rc::new(seq)), gv);
                         }
                         return (RefIR::Edge(None), GroupVars::Plain);
                     }
@@ -345,7 +347,7 @@ impl Disambiguation<Markup> for Element {
                                 quotes: renderer.quotes_if(text.quotes),
                                 ..Default::default()
                             };
-                            return (RefIR::Seq(seq), GroupVars::Plain);
+                            return (RefIR::Seq(std::rc::Rc::new(seq)), GroupVars::Plain);
                         }
                         return (RefIR::Edge(None), GroupVars::Plain);
                     }

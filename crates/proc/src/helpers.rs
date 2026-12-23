@@ -238,9 +238,9 @@ pub fn ref_sequence<'c>(
         seq.formatting = formatting;
         if implicit_conditional {
             let is_empty = seq.contents.is_empty();
-            overall_gv.implicit_conditional(RefIR::Seq(seq), is_empty)
+            overall_gv.implicit_conditional(RefIR::Seq(std::rc::Rc::new(seq)), is_empty)
         } else {
-            (RefIR::Seq(seq), overall_gv)
+            (RefIR::Seq(std::rc::Rc::new(seq)), overall_gv)
         }
     };
     if implicit_conditional

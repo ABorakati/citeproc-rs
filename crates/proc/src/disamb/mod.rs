@@ -1927,7 +1927,7 @@ pub fn add_to_graph(
                 // TODO: use these
                 quotes: _,
                 text_case: _,
-            } = *seq;
+            } = **seq;
             let affixes = affixes.as_ref();
             let mkedge = |s: &str| {
                 // Match `IrSeq::append_edges` (`ir.rs`), which emits an edge for every

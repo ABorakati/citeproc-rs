@@ -98,7 +98,7 @@ where
                         text_case: ir_seq.text_case,
                         ..Default::default()
                     };
-                    (RefIR::Seq(ref_seq), gv)
+                    (RefIR::Seq(std::rc::Rc::new(ref_seq)), gv)
                 }
                 _ => unreachable!(
                     "The date processing code only creates Rendered, YearSuffix and Seq."

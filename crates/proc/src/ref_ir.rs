@@ -9,6 +9,7 @@ use crate::disamb::SharedNfa;
 use crate::prelude::*;
 use citeproc_io::output::LocalizedQuotes;
 use csl::{Affixes, Formatting};
+use std::rc::Rc;
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -49,7 +50,7 @@ pub enum RefIR {
     ///     EdgeData::Output("</i>"),
     /// ])
     /// ```
-    Seq(RefIrSeq),
+    Seq(Rc<RefIrSeq>),
     // Could use this to apply a FreeCond set to a reference to create a path through the
     // constructed NFA.
     // See the module level documentation for `disamb`.
@@ -61,7 +62,7 @@ impl PartialEq for RefIR {
         match (self, other) {
             (RefIR::Edge(a), RefIR::Edge(b)) => a == b,
             (RefIR::Name(na, a), RefIR::Name(nb, b)) => na == nb && a == b,
-            (RefIR::Seq(a), RefIR::Seq(b)) => a == b,
+            (RefIR::Seq(a), RefIR::Seq(b)) => std::ptr::eq(a.as_ref(), b.as_ref()) || a == b,
             _ => false,
         }
     }
@@ -144,6 +145,25 @@ impl RefIR {
         }
     }
 
+    fn contains_ysh(&self, ysh_explicit_edge: &EdgeData, ysh_plain_edge: &EdgeData) -> bool {
+        match self {
+            RefIR::Edge(Some(e)) => e == ysh_explicit_edge || e == ysh_plain_edge,
+            RefIR::Edge(None) | RefIR::Name(_, _) => false,
+            RefIR::Seq(seq) => seq
+                .contents
+                .iter()
+                .any(|ch| ch.contains_ysh(ysh_explicit_edge, ysh_plain_edge)),
+        }
+    }
+
+    fn contains_edge(&self, target: &EdgeData) -> bool {
+        match self {
+            RefIR::Edge(Some(e)) => e == target,
+            RefIR::Edge(None) | RefIR::Name(_, _) => false,
+            RefIR::Seq(seq) => seq.contents.iter().any(|ch| ch.contains_edge(target)),
+        }
+    }
+
     fn visit_ysh_first_pass(
         &mut self,
         ysh_explicit_edge: &EdgeData,
@@ -172,7 +192,14 @@ impl RefIR {
                 }
             }
             RefIR::Seq(seq) => {
-                for ir in seq.contents.iter_mut() {
+                if !seq
+                    .contents
+                    .iter()
+                    .any(|ch| ch.contains_ysh(ysh_explicit_edge, ysh_plain_edge))
+                {
+                    return;
+                }
+                for ir in Rc::make_mut(seq).contents.iter_mut() {
                     ir.visit_ysh_first_pass(
                         ysh_explicit_edge,
                         ysh_plain_edge,
@@ -193,7 +220,10 @@ impl RefIR {
         match self {
             RefIR::Edge(ref mut opt_e) if opt_e.as_ref() == Some(ysh_edge) => callback(opt_e),
             RefIR::Seq(seq) => {
-                for ir in seq.contents.iter_mut() {
+                if !seq.contents.iter().any(|ch| ch.contains_edge(ysh_edge)) {
+                    return false;
+                }
+                for ir in Rc::make_mut(seq).contents.iter_mut() {
                     if ir.visit_ysh(ysh_edge, callback) {
                         return true;
                     }

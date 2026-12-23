@@ -229,12 +229,16 @@ fn flatten_nested_choose_ref_ir(ir: &mut RefIR) {
         if !has_nested {
             return;
         }
+        let seq = std::rc::Rc::make_mut(seq);
         let old = std::mem::take(&mut seq.contents);
         let mut flattened = Vec::with_capacity(old.len());
         for item in old {
             match item {
                 RefIR::Seq(inner) if is_bare_choose_ref_seq(&inner) => {
-                    flattened.extend(inner.contents);
+                    match std::rc::Rc::try_unwrap(inner) {
+                        Ok(s) => flattened.extend(s.contents),
+                        Err(rc) => flattened.extend(rc.contents.iter().cloned()),
+                    }
                 }
                 other => flattened.push(other),
             }
