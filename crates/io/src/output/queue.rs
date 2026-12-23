@@ -255,18 +255,15 @@ impl Blob {
 
 impl Decor {
     /// `[name, value]` of the JS decoration.
-    pub fn name_value(&self) -> (&'static str, std::string::String) {
+    #[inline]
+    pub fn name_value(&self) -> (&'static str, &'static str) {
         match self {
             Decor::Format(cmd) | Decor::Tag(cmd) => match format_name_value(*cmd) {
-                Some((n, v)) => (n, v.to_string()),
-                None => ("@display", "".to_string()),
+                Some((n, v)) => (n, v),
+                None => ("@display", ""),
             },
-            Decor::Quotes { inner, .. } => {
-                ("@quotes", if *inner { "inner" } else { "true" }.to_string())
-            }
-            Decor::TextQuote { inner, .. } => {
-                ("@quotes", if *inner { "inner" } else { "true" }.to_string())
-            }
+            Decor::Quotes { inner, .. } => ("@quotes", if *inner { "inner" } else { "true" }),
+            Decor::TextQuote { inner, .. } => ("@quotes", if *inner { "inner" } else { "true" }),
             Decor::Display(d) => (
                 "@display",
                 match d {
@@ -274,30 +271,41 @@ impl Decor {
                     DisplayMode::LeftMargin => "left-margin",
                     DisplayMode::RightInline => "right-inline",
                     DisplayMode::Indent => "indent",
-                }
-                .to_string(),
+                },
             ),
             Decor::Link(link) => match link.as_ref() {
-                Link::Url { .. } => ("@URL", "true".to_string()),
-                Link::Id { .. } | Link::Doi { .. } => ("@DOI", "true".to_string()),
+                Link::Url { .. } => ("@URL", "true"),
+                Link::Id { .. } | Link::Doi { .. } => ("@DOI", "true"),
             },
-            Decor::NoDecor => ("@class", "nodecor".to_string()),
-            Decor::NoCase => ("@class", "nocase".to_string()),
+            Decor::NoDecor => ("@class", "nodecor"),
+            Decor::NoCase => ("@class", "nocase"),
         }
     }
 
     /// The position of the decoration's name in `CSL.FORMAT_KEY_SEQUENCE` (JS:1078-1086), which
     /// is the order of a token's decorations.
+    #[inline]
     pub fn sequence(&self) -> u8 {
-        match self.name_value().0 {
-            "@strip-periods" => 0,
-            "@font-style" => 1,
-            "@font-variant" => 2,
-            "@font-weight" => 3,
-            "@text-decoration" => 4,
-            "@vertical-align" => 5,
-            "@quotes" => 6,
-            _ => 7,
+        match self {
+            Decor::Format(cmd) | Decor::Tag(cmd) => match cmd {
+                FormatCmd::FontStyleItalic
+                | FormatCmd::FontStyleOblique
+                | FormatCmd::FontStyleNormal => 1,
+                FormatCmd::FontVariantSmallCaps | FormatCmd::FontVariantNormal => 2,
+                FormatCmd::FontWeightBold
+                | FormatCmd::FontWeightNormal
+                | FormatCmd::FontWeightLight => 3,
+                FormatCmd::TextDecorationUnderline | FormatCmd::TextDecorationNone => 4,
+                FormatCmd::VerticalAlignmentSuperscript
+                | FormatCmd::VerticalAlignmentSubscript
+                | FormatCmd::VerticalAlignmentBaseline => 5,
+                FormatCmd::DisplayBlock
+                | FormatCmd::DisplayIndent
+                | FormatCmd::DisplayLeftMargin
+                | FormatCmd::DisplayRightInline => 7,
+            },
+            Decor::Quotes { .. } | Decor::TextQuote { .. } => 6,
+            Decor::Display(_) | Decor::Link(_) | Decor::NoDecor | Decor::NoCase => 7,
         }
     }
 }
@@ -374,7 +382,7 @@ impl Blob {
             out.push('[');
             json_str(out, n);
             out.push(',');
-            json_str(out, &v);
+            json_str(out, v);
             out.push(']');
         }
         out.push(']');
@@ -1512,11 +1520,18 @@ impl<'r, R: BlobRenderer> Queue<'r, R> {
     /// its `alldecor` (empty for a numeric blob), `anc` its ancestors, nearest last. The blob's
     /// `alldecor` holds the decorations of the ancestors that were there when it was pushed:
     /// see [`DecorScope`].
+    #[inline]
     fn is_orphan(&self, own: &[Decor], anc: &[Ancestor], extra: &[Decor], d: &Decor) -> bool {
-        let (name, value) = d.name_value();
-        if value != "normal" {
-            return false;
-        }
+        let name = match d {
+            Decor::Format(FormatCmd::FontStyleNormal) | Decor::Tag(FormatCmd::FontStyleNormal) => {
+                "@font-style"
+            }
+            Decor::Format(FormatCmd::FontWeightNormal)
+            | Decor::Tag(FormatCmd::FontWeightNormal) => "@font-weight",
+            Decor::Format(FormatCmd::FontVariantNormal)
+            | Decor::Tag(FormatCmd::FontVariantNormal) => "@font-variant",
+            _ => return false,
+        };
         let hit = |set: &[Decor]| {
             set.iter().any(|o| {
                 let (n, v) = o.name_value();

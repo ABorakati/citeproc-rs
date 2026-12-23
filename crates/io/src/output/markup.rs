@@ -105,10 +105,9 @@ pub struct MarkupBibMeta {
 }
 
 
-/// The decorations of a CSL `Formatting`, in the order of a citeproc-js token
-/// (`CSL.FORMAT_KEY_SEQUENCE`, citeproc_commonjs.js:1078-1086): font-style first.
-fn decorations_from_formatting(f: Formatting) -> smallvec::SmallVec<[Decor; 2]> {
-    let mut decs = smallvec::SmallVec::new();
+/// Appends the decorations of a CSL `Formatting` in `CSL.FORMAT_KEY_SEQUENCE` order.
+#[inline]
+fn push_formatting_decors(decs: &mut smallvec::SmallVec<[Decor; 2]>, f: Formatting) {
     match f.font_style {
         Some(FontStyle::Italic) => decs.push(Decor::Format(FormatCmd::FontStyleItalic)),
         Some(FontStyle::Oblique) => decs.push(Decor::Format(FormatCmd::FontStyleOblique)),
@@ -147,12 +146,21 @@ fn decorations_from_formatting(f: Formatting) -> smallvec::SmallVec<[Decor; 2]> 
         }
         None => {}
     }
+}
+
+/// The decorations of a CSL `Formatting`, in the order of a citeproc-js token
+/// (`CSL.FORMAT_KEY_SEQUENCE`, citeproc_commonjs.js:1078-1086): font-style first.
+fn decorations_from_formatting(f: Formatting) -> smallvec::SmallVec<[Decor; 2]> {
+    let mut decs = smallvec::SmallVec::new();
+    push_formatting_decors(&mut decs, f);
     decs
 }
 
 fn add_decors(blob: &mut Blob, decs: impl IntoIterator<Item = Decor>) {
     blob.decorations.extend(decs);
-    blob.decorations.sort_by_key(Decor::sequence);
+    if blob.decorations.len() > 1 {
+        blob.decorations.sort_by_key(Decor::sequence);
+    }
 }
 
 /// Puts `decs` on the blob when `build` is a single blob that does not carry a decoration of the
@@ -401,7 +409,7 @@ impl OutputFormat for Markup {
         }
         let mut blob = Blob::text(text);
         if let Some(f) = f {
-            add_decors(&mut blob, decorations_from_formatting(f));
+            push_formatting_decors(&mut blob.decorations, f);
         }
         smallvec::smallvec![blob]
     }
@@ -412,9 +420,11 @@ impl OutputFormat for Markup {
         let Some(mut out) = iter.next() else {
             return MarkupBuild::new();
         };
-        for n in iter {
+        for mut n in iter {
             if out.is_empty() {
                 out = n;
+            } else if n.len() == 1 {
+                out.push(n.pop().unwrap());
             } else if !n.is_empty() {
                 out.extend(n);
             }
@@ -423,9 +433,15 @@ impl OutputFormat for Markup {
     }
 
     #[inline]
-    fn join_delim(&self, mut a: Self::Build, delim: &str, b: Self::Build) -> Self::Build {
-        a.extend(self.plain(delim));
-        a.extend(b);
+    fn join_delim(&self, mut a: Self::Build, delim: &str, mut b: Self::Build) -> Self::Build {
+        if !delim.is_empty() {
+            a.push(Blob::text(delim));
+        }
+        if b.len() == 1 {
+            a.push(b.pop().unwrap());
+        } else if !b.is_empty() {
+            a.extend(b);
+        }
         a
     }
 
@@ -442,13 +458,19 @@ impl OutputFormat for Markup {
             return MarkupBuild::new();
         }
         let mut children = Vec::with_capacity(cap);
-        for n in nodes {
-            children.extend(n);
+        for mut n in nodes {
+            if n.len() == 1 {
+                children.push(n.pop().unwrap());
+            } else if !n.is_empty() {
+                children.extend(n);
+            }
         }
         let mut blob = Blob::level(children);
-        blob.delimiter = delimiter.into();
+        if !delimiter.is_empty() {
+            blob.delimiter = delimiter.into();
+        }
         if let Some(f) = formatting {
-            add_decors(&mut blob, decorations_from_formatting(f));
+            push_formatting_decors(&mut blob.decorations, f);
         }
         smallvec::smallvec![blob]
     }
