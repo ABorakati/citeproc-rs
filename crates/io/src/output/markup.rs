@@ -107,7 +107,10 @@ pub struct MarkupBibMeta {
 
 /// Appends the decorations of a CSL `Formatting` in `CSL.FORMAT_KEY_SEQUENCE` order.
 #[inline]
-fn push_formatting_decors(decs: &mut smallvec::SmallVec<[Decor; 2]>, f: Formatting) {
+fn push_formatting_decors_vec(decs: &mut Vec<Decor>, f: Formatting) {
+    if f == Formatting::default() {
+        return;
+    }
     match f.font_style {
         Some(FontStyle::Italic) => decs.push(Decor::Format(FormatCmd::FontStyleItalic)),
         Some(FontStyle::Oblique) => decs.push(Decor::Format(FormatCmd::FontStyleOblique)),
@@ -152,7 +155,47 @@ fn push_formatting_decors(decs: &mut smallvec::SmallVec<[Decor; 2]>, f: Formatti
 /// (`CSL.FORMAT_KEY_SEQUENCE`, citeproc_commonjs.js:1078-1086): font-style first.
 fn decorations_from_formatting(f: Formatting) -> smallvec::SmallVec<[Decor; 2]> {
     let mut decs = smallvec::SmallVec::new();
-    push_formatting_decors(&mut decs, f);
+    if f == Formatting::default() {
+        return decs;
+    }
+    match f.font_style {
+        Some(FontStyle::Italic) => decs.push(Decor::Format(FormatCmd::FontStyleItalic)),
+        Some(FontStyle::Oblique) => decs.push(Decor::Format(FormatCmd::FontStyleOblique)),
+        Some(FontStyle::Normal) => decs.push(Decor::Format(FormatCmd::FontStyleNormal)),
+        None => {}
+    }
+    match f.font_variant {
+        Some(FontVariant::SmallCaps) => {
+            decs.push(Decor::Format(FormatCmd::FontVariantSmallCaps))
+        }
+        Some(FontVariant::Normal) => decs.push(Decor::Format(FormatCmd::FontVariantNormal)),
+        None => {}
+    }
+    match f.font_weight {
+        Some(FontWeight::Bold) => decs.push(Decor::Format(FormatCmd::FontWeightBold)),
+        Some(FontWeight::Light) => decs.push(Decor::Format(FormatCmd::FontWeightLight)),
+        Some(FontWeight::Normal) => decs.push(Decor::Format(FormatCmd::FontWeightNormal)),
+        None => {}
+    }
+    match f.text_decoration {
+        Some(TextDecoration::Underline) => {
+            decs.push(Decor::Format(FormatCmd::TextDecorationUnderline))
+        }
+        Some(TextDecoration::None) => decs.push(Decor::Format(FormatCmd::TextDecorationNone)),
+        None => {}
+    }
+    match f.vertical_alignment {
+        Some(VerticalAlignment::Superscript) => {
+            decs.push(Decor::Format(FormatCmd::VerticalAlignmentSuperscript))
+        }
+        Some(VerticalAlignment::Subscript) => {
+            decs.push(Decor::Format(FormatCmd::VerticalAlignmentSubscript))
+        }
+        Some(VerticalAlignment::Baseline) => {
+            decs.push(Decor::Format(FormatCmd::VerticalAlignmentBaseline))
+        }
+        None => {}
+    }
     decs
 }
 
@@ -351,7 +394,7 @@ fn ingest_slow(input: &str, options: &IngestOptions) -> MarkupBuild {
         level.rich_leaf = true;
         level
     };
-    blob.lead = lead;
+    blob.lead = lead.into();
     smallvec::smallvec![blob]
 }
 
@@ -409,7 +452,7 @@ impl OutputFormat for Markup {
         }
         let mut blob = Blob::text(text);
         if let Some(f) = f {
-            push_formatting_decors(&mut blob.decorations, f);
+            push_formatting_decors_vec(&mut blob.decorations, f);
         }
         smallvec::smallvec![blob]
     }
@@ -467,10 +510,10 @@ impl OutputFormat for Markup {
         }
         let mut blob = Blob::level(children);
         if !delimiter.is_empty() {
-            blob.delimiter = delimiter.into();
+            blob.delimiter.set_str(delimiter);
         }
         if let Some(f) = formatting {
-            push_formatting_decors(&mut blob.decorations, f);
+            push_formatting_decors_vec(&mut blob.decorations, f);
         }
         smallvec::smallvec![blob]
     }
@@ -478,8 +521,10 @@ impl OutputFormat for Markup {
     #[inline]
     fn with_format(&self, a: Self::Build, f: Option<Formatting>) -> Self::Build {
         match f {
-            Some(f) => decorate_build(a, decorations_from_formatting(f), false),
-            None => a,
+            Some(f) if f != Formatting::default() => {
+                decorate_build(a, decorations_from_formatting(f), false)
+            }
+            _ => a,
         }
     }
 
@@ -1074,7 +1119,7 @@ impl Markup {
         for root in roots.iter_mut() {
             adjust.run(root);
         }
-        let mut queue = Queue::new(self, base.to_vec(), in_citation);
+        let mut queue = Queue::new(self, &base, in_citation);
         let out = queue.render(&roots);
         if dumping {
             Self::dump(&pre, &roots, &out);
@@ -1084,7 +1129,7 @@ impl Markup {
                 out.len() - out.trim_end_matches(' ').len()
             } else if roots_may_end_with_plain_space(&roots) {
                 let plain = Markup::Plain(self.options());
-                let mut q = Queue::new(&plain, base.into_vec(), in_citation);
+                let mut q = Queue::new(&plain, &base, in_citation);
                 let text = q.render(&roots);
                 text.len() - text.trim_end_matches(' ').len()
             } else {
@@ -1146,7 +1191,7 @@ impl Markup {
             }
             prepared.push((roots, cite.splice.to_string()));
         }
-        let mut queue = Queue::new(self, layout.into_vec(), true);
+        let mut queue = Queue::new(self, &layout, true);
         let out = queue.render_cites(&prepared);
         for (pre, post) in dumps {
             Self::dump(&pre, &post, &out);

@@ -17,7 +17,7 @@ use crate::output::queue::{format_name_value, Blob, Content, Decor, DecorScope};
 use crate::output::FormatCmd;
 use csl::{FontStyle, FontVariant, FontWeight, VerticalAlignment};
 
-pub type DecorList = smallvec::SmallVec<[Decor; 2]>;
+pub type DecorList = Vec<Decor>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttrKind {
@@ -451,7 +451,7 @@ fn resolve_one(decor: Decor, env: DecorEnv, child_env: &mut DecorEnv) -> DecorLi
                 other => other,
             };
             child_env.pending.record_format_front(resolved_cmd);
-            smallvec::smallvec![Decor::Format(resolved_cmd)]
+            vec![Decor::Format(resolved_cmd)]
         }
         Decor::TextQuote { inner, localized } => {
             // `TagReg.set` (JS:21461-21498): the value of `@quotes` around the text flips
@@ -462,7 +462,7 @@ fn resolve_one(decor: Decor, env: DecorEnv, child_env: &mut DecorEnv) -> DecorLi
                 Some(prev_inner) => !prev_inner,
             };
             child_env.pending.quotes_inner = Some(resolved_inner);
-            smallvec::smallvec![Decor::Quotes {
+            vec![Decor::Quotes {
                 inner: resolved_inner,
                 localized,
             }]
@@ -490,7 +490,7 @@ fn resolve_one(decor: Decor, env: DecorEnv, child_env: &mut DecorEnv) -> DecorLi
             decorations
         }
         Decor::NoCase => DecorList::new(),
-        other => smallvec::smallvec![other],
+        other => vec![other],
     }
 }
 
@@ -576,7 +576,9 @@ fn parens_with_state(blobs: &mut [Blob], state: &mut ParenFlipFlopper) {
     for blob in blobs {
         let is_link = blob.decorations.iter().any(|d| matches!(d, Decor::Link(_)));
         state.update_in_place(&mut blob.prefix);
-        state.update_in_place(&mut blob.lead);
+        if let Some(lead) = blob.lead.as_mut_string() {
+            state.update_in_place(lead);
+        }
         match &mut blob.content {
             Content::Text(t) => {
                 if !is_link {
