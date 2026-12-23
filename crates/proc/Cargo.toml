@@ -14,7 +14,6 @@ csl = { path = "../csl" }
 citeproc-io = { path = "../io" }
 citeproc-unicode = { path = "../unicode" }
 citeproc-parse = { path = "../parse" }
-indexmap = "2"
 citeproc-db = { path = "../db" }
 log = "0.4.11"
 smallvec = "1.4.2"

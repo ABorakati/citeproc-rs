@@ -15,15 +15,15 @@ use csl::Atom;
 
 use csl::FnvHashSet;
 
-use indexmap::set::IndexSet;
+use crate::KeySet;
 
 pub trait CiteDatabase: LocaleDatabase + StyleDatabase + Send + Sync {
     fn reference_input(&self, key: Atom) -> Arc<Reference>;
     fn set_reference_input(&mut self, key: Atom, refr: Arc<Reference>);
     fn reference(&self, key: Atom) -> Option<Arc<Reference>>;
 
-    fn all_keys(&self) -> Arc<IndexSet<Atom>>;
-    fn set_all_keys(&mut self, keys: Arc<IndexSet<Atom>>);
+    fn all_keys(&self) -> Arc<KeySet>;
+    fn set_all_keys(&mut self, keys: Arc<KeySet>);
 
     fn all_uncited(&self) -> Arc<Uncited>;
     fn set_all_uncited(&mut self, uncited: Arc<Uncited>);
@@ -51,14 +51,14 @@ pub trait CiteDatabase: LocaleDatabase + StyleDatabase + Send + Sync {
     fn ghost_cite(&self, ref_id: Atom) -> Arc<Cite<Markup>>;
 
     /// Filters out keys not in the library
-    fn cited_keys(&self) -> Arc<IndexSet<Atom>>;
+    fn cited_keys(&self) -> Arc<KeySet>;
 
     /// Cited reference IDs in first-appearance document order.
     fn cited_keys_ordered(&self) -> Arc<Vec<Atom>>;
 
     /// Equal to `all.intersection(cited U uncited)`
     /// Also represents "the refs that will be in the bibliography if we generate one"
-    fn disamb_participants(&self) -> Arc<IndexSet<Atom>>;
+    fn disamb_participants(&self) -> Arc<KeySet>;
 
     // All cite ids, in the order they are cited in the document
     fn all_cite_ids(&self) -> Arc<Vec<CiteId>>;
@@ -137,17 +137,17 @@ pub enum Uncited {
     All,
     /// A set of reference IDs, merged with the known references, to appear in the bibliography no
     /// matter what.
-    Enumerated(IndexSet<Atom>),
+    Enumerated(KeySet),
 }
 
 /// Default is to have no uncited references present in bibliography.
 impl Default for Uncited {
     fn default() -> Self {
-        Uncited::Enumerated(IndexSet::new())
+        Uncited::Enumerated(KeySet::new())
     }
 }
 
-pub fn compute_cited_keys(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
+pub fn compute_cited_keys(db: &dyn CiteDatabase) -> Arc<KeySet> {
     let ordered = db.cited_keys_ordered();
     Arc::new(ordered.iter().cloned().collect())
 }
@@ -167,20 +167,19 @@ pub fn compute_cited_keys_ordered(db: &dyn CiteDatabase) -> Arc<Vec<Atom>> {
     Arc::new(keys)
 }
 
-pub fn compute_disamb_participants(db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
+pub fn compute_disamb_participants(db: &dyn CiteDatabase) -> Arc<KeySet> {
     let cited = db.cited_keys();
     let all = db.all_keys();
     let uncited = db.all_uncited();
+    let mut merged = KeySet::clone(&cited);
     match &*uncited {
-        Uncited::All => Arc::new(cited.union(&all).cloned().collect()),
+        Uncited::All => merged.extend(all.iter().cloned()),
+        // make sure there are no keys we wouldn't recognise
         Uncited::Enumerated(specific) => {
-            let mut merged = IndexSet::with_capacity(cited.len() + specific.len());
-            merged.extend(cited.iter().cloned());
-            // make sure there are no keys we wouldn't recognise
-            merged.extend(specific.intersection(&all).cloned());
-            Arc::new(merged)
+            merged.extend(specific.iter().filter(|key| all.contains(key)).cloned())
         }
     }
+    Arc::new(merged)
 }
 
 pub fn compute_all_cite_ids(db: &dyn CiteDatabase) -> Arc<Vec<CiteId>> {

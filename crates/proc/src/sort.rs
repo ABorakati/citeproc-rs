@@ -352,8 +352,8 @@ pub fn sorted_refs(db: &dyn IrDatabase) -> Arc<(Vec<Atom>, FnvHashMap<Atom, BibN
         }
     }
     // "The rest" ie the uncited items
-    for id in disamb_participants.difference(&cited_keys) {
-        if !citation_numbers.contains_key(id) {
+    for id in disamb_participants.iter() {
+        if !cited_keys.contains(id) && !citation_numbers.contains_key(id) {
             preordered.push(id.clone());
             citation_numbers.insert(id.clone(), BibNumber::Uncited(i as u32));
             i += 1;

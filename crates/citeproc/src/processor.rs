@@ -13,7 +13,7 @@ use crate::api::{
 use citeproc_db::{CiteData, HasFetcher, Uncited};
 use citeproc_io::output::markup::FormatOptions;
 use citeproc_proc::{BibNumber, IrStore};
-use indexmap::set::IndexSet;
+use citeproc_db::KeySet;
 
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -485,7 +485,7 @@ impl Processor {
     }
 
     pub fn clear_references(&mut self) {
-        self.set_all_keys(Arc::new(IndexSet::new()));
+        self.set_all_keys(Arc::new(KeySet::new()));
         self.mark_bulk_dirty();
     }
 
@@ -532,7 +532,7 @@ impl Processor {
     }
 
     pub fn reset_references(&mut self, refs: Vec<Reference>) {
-        let keys: IndexSet<Atom> = refs.iter().map(|r| r.id.clone()).collect();
+        let keys: KeySet = refs.iter().map(|r| r.id.clone()).collect();
         for r in refs {
             self.set_reference_input(r.id.clone(), Arc::new(r));
         }
@@ -545,12 +545,12 @@ impl Processor {
             self.mark_bulk_dirty();
         }
         let keys = self.all_keys();
-        let mut new_keys: Option<IndexSet<Atom>> = None;
+        let mut new_keys: Option<KeySet> = None;
         for r in refs {
             let id = r.id.clone();
             if !keys.contains(&id) {
                 new_keys
-                    .get_or_insert_with(|| IndexSet::clone(&keys))
+                    .get_or_insert_with(|| KeySet::clone(&keys))
                     .insert(id.clone());
             }
             self.set_reference_input(id, Arc::new(r));
@@ -566,7 +566,7 @@ impl Processor {
         let needs_key = !keys.contains(&id);
         self.set_reference_input(id.clone(), Arc::new(refr));
         if needs_key {
-            let mut updated = IndexSet::clone(&keys);
+            let mut updated = KeySet::clone(&keys);
             updated.insert(id);
             self.set_all_keys(Arc::new(updated));
         }
@@ -574,7 +574,7 @@ impl Processor {
 
     pub fn remove_reference(&mut self, id: Atom) {
         let keys = self.all_keys();
-        let mut keys = IndexSet::clone(&keys);
+        let mut keys = KeySet::clone(&keys);
         keys.swap_remove(&id);
         self.set_all_keys(Arc::new(keys));
     }

@@ -38,7 +38,7 @@ use csl::locale::{Lang, Locale, LocaleSource};
 use csl::style::{Name, Style};
 use csl::{Atom, Collapse, GivenNameDisambiguationRule as GNDR, NameVariable, Position};
 use csl::{FnvHashMap, FnvHashSet, FnvHasher};
-use indexmap::set::IndexSet;
+use citeproc_db::KeySet;
 use csl::sync::RwLock;
 use std::cell::RefCell;
 use std::convert::TryFrom;
@@ -652,8 +652,8 @@ impl ClusterSlot {
 
 struct TopologyMemo {
     cited_keys_ordered: OnceLock<Arc<Vec<Atom>>>,
-    cited_keys: OnceLock<Arc<IndexSet<Atom>>>,
-    disamb_participants: OnceLock<Arc<IndexSet<Atom>>>,
+    cited_keys: OnceLock<Arc<KeySet>>,
+    disamb_participants: OnceLock<Arc<KeySet>>,
     has_multiple_disamb_participants: OnceLock<bool>,
     clusters_sorted: OnceLock<Arc<Vec<ClusterData>>>,
     all_cite_ids: OnceLock<Arc<Vec<CiteId>>>,
@@ -838,7 +838,7 @@ pub struct IrStore {
     // Stage 2 inputs & ref entries
     ref_entries: FnvHashMap<Atom, Arc<RefEntry>>,
     next_ref_nonce: u64,
-    all_keys: Arc<IndexSet<Atom>>,
+    all_keys: Arc<KeySet>,
     all_uncited: Arc<Uncited>,
     bibliography_no_sort: bool,
     suppress_trailing_punctuation: bool,
@@ -1617,12 +1617,12 @@ impl IrStore {
     }
 
     #[inline]
-    pub fn all_keys(&self) -> Arc<IndexSet<Atom>> {
+    pub fn all_keys(&self) -> Arc<KeySet> {
         Arc::clone(&self.all_keys)
     }
 
-    pub fn set_all_keys(&mut self, keys: Arc<IndexSet<Atom>>) {
-        // IndexSet PartialEq is order-insensitive for set membership, whereas IndexSet iteration order
+    pub fn set_all_keys(&mut self, keys: Arc<KeySet>) {
+        // KeySet PartialEq is order-insensitive for set membership, whereas KeySet iteration order
         // is deterministic when Uncited::All is used; compare both len & element order when small/same.
         if Arc::ptr_eq(&self.all_keys, &keys)
             || (self.all_keys.len() == keys.len()
@@ -1756,7 +1756,7 @@ impl IrStore {
         self.cite(CiteData::BibliographyGhost { cite })
     }
 
-    pub fn cited_keys(&self, db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
+    pub fn cited_keys(&self, db: &dyn CiteDatabase) -> Arc<KeySet> {
         Arc::clone(self.topology_memo_ref().cited_keys.get_or_init(|| {
             let _pause = PauseRecorderGuard::enter();
             cdb::compute_cited_keys(db)
@@ -1774,7 +1774,7 @@ impl IrStore {
         )
     }
 
-    pub fn disamb_participants(&self, db: &dyn CiteDatabase) -> Arc<IndexSet<Atom>> {
+    pub fn disamb_participants(&self, db: &dyn CiteDatabase) -> Arc<KeySet> {
         Arc::clone(
             self.topology_memo_ref()
                 .disamb_participants
@@ -3456,10 +3456,10 @@ macro_rules! delegate_ir_database {
             fn reference(&self, key: csl::Atom) -> Option<std::sync::Arc<citeproc_io::Reference>> {
                 self.$field.reference(key)
             }
-            fn all_keys(&self) -> std::sync::Arc<indexmap::set::IndexSet<csl::Atom>> {
+            fn all_keys(&self) -> std::sync::Arc<citeproc_db::KeySet> {
                 self.$field.all_keys()
             }
-            fn set_all_keys(&mut self, keys: std::sync::Arc<indexmap::set::IndexSet<csl::Atom>>) {
+            fn set_all_keys(&mut self, keys: std::sync::Arc<citeproc_db::KeySet>) {
                 self.$field.set_all_keys(keys);
             }
             fn all_uncited(&self) -> std::sync::Arc<citeproc_db::Uncited> {
@@ -3531,13 +3531,13 @@ macro_rules! delegate_ir_database {
             ) -> std::sync::Arc<citeproc_io::Cite<citeproc_io::output::markup::Markup>> {
                 self.$field.ghost_cite(self, ref_id)
             }
-            fn cited_keys(&self) -> std::sync::Arc<indexmap::set::IndexSet<csl::Atom>> {
+            fn cited_keys(&self) -> std::sync::Arc<citeproc_db::KeySet> {
                 self.$field.cited_keys(self)
             }
             fn cited_keys_ordered(&self) -> std::sync::Arc<Vec<csl::Atom>> {
                 self.$field.cited_keys_ordered(self)
             }
-            fn disamb_participants(&self) -> std::sync::Arc<indexmap::set::IndexSet<csl::Atom>> {
+            fn disamb_participants(&self) -> std::sync::Arc<citeproc_db::KeySet> {
                 self.$field.disamb_participants(self)
             }
             fn all_cite_ids(&self) -> std::sync::Arc<Vec<citeproc_db::CiteId>> {

@@ -3,11 +3,13 @@ extern crate log;
 
 mod cite;
 mod cluster;
+mod key_set;
 mod xml;
 
 pub use cite::*;
 use citeproc_io::output::markup::Markup;
 pub use cluster::*;
+pub use key_set::KeySet;
 pub use xml::*;
 
 pub fn safe_default(db: &mut (impl cite::CiteDatabase + xml::LocaleDatabase + xml::StyleDatabase)) {

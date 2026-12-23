@@ -14,4 +14,3 @@ csl = { path = "../csl" }
 citeproc-io = { path = "../io" }
 log = "0.4.11"
 serde = { version = "1.0.116", features = ["derive"] }
-indexmap = "2"
