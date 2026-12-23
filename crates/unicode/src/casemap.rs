@@ -257,6 +257,9 @@ impl StopWords {
 /// so the `.` in its `v.` and `vs.` entries matches any character: any two-letter word starting
 /// with `v` and any three-letter word starting with `vs` is a stop word. Reproduced for parity.
 fn matches_unescaped_dot(lower_word: &str) -> bool {
+    if !lower_word.starts_with('v') {
+        return false;
+    }
     let n = lower_word.chars().count();
     let no_newline = !lower_word.contains(['\n', '\r', '\u{2028}', '\u{2029}']);
     no_newline && ((n == 2 && lower_word.starts_with('v')) || (n == 3 && lower_word.starts_with("vs")))
@@ -480,7 +483,7 @@ pub fn transform_chunks(
         .iter()
         .map(|chunk| match chunk {
             CaseChunk::Text(s) => ChunkTokens::Text(split_tags(s)),
-            CaseChunk::Protected(s) => ChunkTokens::Protected((*s).to_owned()),
+            CaseChunk::Protected(s) => ChunkTokens::Protected(s),
         })
         .collect();
 
@@ -514,89 +517,67 @@ pub fn transform_chunks(
         let next_chunk_leading_tag = find_next_leading_tag(&tokenized, chunk_idx + 1);
 
         let seg_count = match &tokenized[chunk_idx] {
-            ChunkTokens::Text(d) => d.strings.len(),
+            ChunkTokens::Text(d) => d.len(),
             ChunkTokens::Protected(_) => 0,
         };
 
         for seg_idx in 0..seg_count {
-            // Process the tag immediately before this segment (for seg_idx > 0).
-            if seg_idx > 0 {
-                let tag = match &tokenized[chunk_idx] {
-                    ChunkTokens::Text(d) => d.tags[seg_idx - 1].clone(),
-                    ChunkTokens::Protected(_) => unreachable!(),
-                };
+            // The tag immediately before this segment (for seg_idx > 0).
+            let tag = match &tokenized[chunk_idx] {
+                ChunkTokens::Text(d) if seg_idx > 0 => d[seg_idx - 1].tag,
+                _ => "",
+            };
+            if matches!(tag, "!" | "?" | ":") {
+                state.after_punct = true;
+            }
 
-                if matches!(tag.as_str(), "!" | "?" | ":") {
-                    state.after_punct = true;
+            // Process segment first, then run quoteFix (matches citeproc-js
+            // formatters.js lines 127-142).
+            let following_tag = get_following_tag(
+                &tokenized[chunk_idx],
+                seg_idx,
+                next_chunk_leading_tag,
+            );
+            let (transformed, has_text) = match &tokenized[chunk_idx] {
+                ChunkTokens::Text(d) => {
+                    let text = d[seg_idx].text();
+                    let has_text = !text.trim().is_empty();
+                    let transformed = if has_text {
+                        process_segment(
+                            &mut state,
+                            text,
+                            chunk_idx,
+                            seg_idx,
+                            seg_idx == 0 && chunk_idx == 0,
+                            following_tag,
+                        )
+                    } else {
+                        None
+                    };
+                    (transformed, has_text)
                 }
-
-                // Process segment first, then run quoteFix (matches citeproc-js
-                // formatters.js lines 127-142).
-                let following_tag = get_following_tag(
-                    &tokenized[chunk_idx],
-                    seg_idx,
-                    next_chunk_leading_tag.as_deref(),
-                );
-                let seg_text = match &tokenized[chunk_idx] {
-                    ChunkTokens::Text(d) => d.strings[seg_idx].clone(),
-                    ChunkTokens::Protected(_) => unreachable!(),
-                };
-
-                let transformed = process_segment(
-                    &mut state,
-                    &seg_text,
-                    chunk_idx,
-                    seg_idx,
-                    false,
-                    following_tag.as_deref(),
-                );
-
+                ChunkTokens::Protected(_) => unreachable!(),
+            };
+            if transformed.is_some() {
                 if let ChunkTokens::Text(d) = &mut tokenized[chunk_idx] {
-                    d.strings[seg_idx] = transformed;
+                    d[seg_idx].changed = transformed;
                 }
+            }
 
-                // Quote state evaluation and orphan/apostrophe restoration.
+            // Quote state evaluation and orphan/apostrophe restoration. The
+            // leading string before the first tag has no tag to evaluate.
+            if seg_idx > 0 {
                 if let Some(restore_pos) =
-                    quote_fix(&mut state.quote_state, &tag, SegmentPos { chunk_idx, seg_idx })
+                    quote_fix(&mut state.quote_state, tag, SegmentPos { chunk_idx, seg_idx })
                 {
                     restore_first_char(&mut tokenized, restore_pos);
                     state.last_word_pos = None;
                 }
+            }
 
-                if !seg_text.trim().is_empty() {
-                    state.is_first = false;
-                    state.after_punct = false;
-                }
-
-                if !tag.is_empty() {
-                }
-            } else {
-                // seg_idx == 0: leading string before the first tag in this chunk.
-                let following_tag = get_following_tag(
-                    &tokenized[chunk_idx],
-                    0,
-                    next_chunk_leading_tag.as_deref(),
-                );
-                let seg_text = match &tokenized[chunk_idx] {
-                    ChunkTokens::Text(d) => d.strings[0].clone(),
-                    ChunkTokens::Protected(_) => unreachable!(),
-                };
-
-                if !seg_text.trim().is_empty() {
-                    let transformed = process_segment(
-                        &mut state,
-                        &seg_text,
-                        chunk_idx,
-                        0,
-                        chunk_idx == 0,
-                        following_tag.as_deref(),
-                    );
-                    if let ChunkTokens::Text(d) = &mut tokenized[chunk_idx] {
-                        d.strings[0] = transformed;
-                    }
-                    state.is_first = false;
-                    state.after_punct = false;
-                }
+            if has_text {
+                state.is_first = false;
+                state.after_punct = false;
             }
         }
     }
@@ -612,17 +593,23 @@ pub fn transform_chunks(
     if mode == TextCaseMode::Title {
         if let Some(last_pos) = state.last_word_pos {
             if let ChunkTokens::Text(d) = &mut tokenized[last_pos.chunk_idx] {
-                let mut words = split_words(&d.strings[last_pos.seg_idx]);
-                if let Some(last_word) = words.strings.get_mut(last_pos.word_idx) {
-                    if utf16_len(last_word) > 1
+                let segment = &mut d[last_pos.seg_idx];
+                let text = segment.text();
+                if let Some((start, word)) = words(text).nth(last_pos.word_idx) {
+                    if utf16_len(word) > 1
                         && options
                             .stop_words
-                            .contains(lowercase_word(last_word, &lang).as_ref())
+                            .contains(lowercase_word(word, &lang).as_ref())
                     {
-                        capitalise_word_in_place(last_word, &lang);
+                        let mut capitalised = word.to_owned();
+                        capitalise_word_in_place(&mut capitalised, &lang);
+                        let mut out = String::with_capacity(text.len());
+                        out.push_str(&text[..start]);
+                        out.push_str(&capitalised);
+                        out.push_str(&text[start + word.len()..]);
+                        segment.changed = Some(out);
                     }
                 }
-                d.strings[last_pos.seg_idx] = words.join();
             }
         }
     }
@@ -630,8 +617,8 @@ pub fn transform_chunks(
     tokenized
         .into_iter()
         .map(|ct| match ct {
-            ChunkTokens::Protected(s) => s,
-            ChunkTokens::Text(d) => d.join(),
+            ChunkTokens::Protected(s) => s.to_owned(),
+            ChunkTokens::Text(d) => join(&d),
         })
         .collect()
 }
@@ -640,45 +627,112 @@ pub fn transform_chunks(
 // Internal engine structures & helpers
 // ============================================================================
 
-enum ChunkTokens {
-    Text(Doppel),
-    Protected(String),
+enum ChunkTokens<'a> {
+    Text(Vec<Segment<'a>>),
+    Protected(&'a str),
 }
 
-struct Doppel {
-    strings: Vec<String>,
-    orig_strings: Vec<String>,
-    tags: Vec<String>,
+/// The text between two tags, and the tag that follows it.
+struct Segment<'a> {
+    original: &'a str,
+    /// The transformed text, if it differs.
+    changed: Option<String>,
+    /// Empty after the last segment, and where an apostrophe was glued on.
+    tag: &'a str,
 }
 
-impl Doppel {
-    fn join(&self) -> String {
-        let mut out = String::new();
-        for (i, s) in self.strings.iter().enumerate() {
-            out.push_str(s);
-            if let Some(tag) = self.tags.get(i) {
-                out.push_str(tag);
-            }
+impl Segment<'_> {
+    #[inline]
+    fn text(&self) -> &str {
+        match &self.changed {
+            Some(changed) => changed,
+            None => self.original,
         }
-        out
     }
 }
 
-struct WordDoppel {
-    strings: Vec<String>,
-    spaces: Vec<String>,
+fn join(segments: &[Segment<'_>]) -> String {
+    let mut len = 0;
+    for segment in segments {
+        len += segment.text().len() + segment.tag.len();
+    }
+    let mut out = String::with_capacity(len);
+    for segment in segments {
+        out.push_str(segment.text());
+        out.push_str(segment.tag);
+    }
+    out
 }
 
-impl WordDoppel {
-    fn join(&self) -> String {
-        let mut out = String::new();
-        for (i, s) in self.strings.iter().enumerate() {
-            out.push_str(s);
-            if let Some(sp) = self.spaces.get(i) {
-                out.push_str(sp);
+/// The words of a segment and where each starts: what is between runs of
+/// [`is_word_space`], so the first and the last may be empty.
+struct Words<'a> {
+    text: &'a str,
+    start: usize,
+    done: bool,
+}
+
+fn words(text: &str) -> Words<'_> {
+    Words {
+        text,
+        start: 0,
+        done: false,
+    }
+}
+
+impl<'a> Iterator for Words<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        if self.done {
+            return None;
+        }
+        let start = self.start;
+        let rest = &self.text[start..];
+        for (i, c) in rest.char_indices() {
+            if is_word_space(c) {
+                let after = &rest[i..];
+                let spaces = after
+                    .char_indices()
+                    .find(|(_, c)| !is_word_space(*c))
+                    .map_or(after.len(), |(at, _)| at);
+                self.start = start + i + spaces;
+                return Some((start, &rest[..i]));
             }
         }
-        out
+        self.done = true;
+        Some((start, rest))
+    }
+}
+
+/// A segment with some of its words replaced, copied only if one is.
+struct Rewrite<'a> {
+    text: &'a str,
+    out: String,
+    /// How much of `text` is in `out`.
+    copied: usize,
+}
+
+impl Rewrite<'_> {
+    fn replace(&mut self, start: usize, word: &str, with: &str) {
+        if word == with {
+            return;
+        }
+        if self.copied == 0 {
+            self.out.reserve(self.text.len());
+        }
+        self.out.push_str(&self.text[self.copied..start]);
+        self.out.push_str(with);
+        self.copied = start + word.len();
+    }
+
+    fn finish(mut self) -> Option<String> {
+        // A replaced word isn't empty, so anything replaced moves `copied`.
+        if self.copied == 0 {
+            return None;
+        }
+        self.out.push_str(&self.text[self.copied..]);
+        Some(self.out)
     }
 }
 
@@ -712,7 +766,7 @@ struct EngineState<'a> {
     last_word_pos: Option<WordPos>,
 }
 
-fn find_next_leading_tag(tokenized: &[ChunkTokens], start_idx: usize) -> Option<String> {
+fn find_next_leading_tag<'a>(tokenized: &[ChunkTokens<'a>], start_idx: usize) -> Option<&'a str> {
     for ct in tokenized.iter().skip(start_idx) {
         match ct {
             ChunkTokens::Protected(s) => {
@@ -721,12 +775,12 @@ fn find_next_leading_tag(tokenized: &[ChunkTokens], start_idx: usize) -> Option<
                 }
             }
             ChunkTokens::Text(d) => {
-                if d.strings.first().is_some_and(|s| !s.is_empty()) {
+                if d.first().is_some_and(|s| !s.text().is_empty()) {
                     return None;
                 }
-                if let Some(tag) = d.tags.first() {
-                    if !tag.is_empty() {
-                        return Some(tag.clone());
+                if let Some(segment) = d.first() {
+                    if !segment.tag.is_empty() {
+                        return Some(segment.tag);
                     }
                 }
             }
@@ -735,21 +789,21 @@ fn find_next_leading_tag(tokenized: &[ChunkTokens], start_idx: usize) -> Option<
     None
 }
 
-fn get_following_tag(
-    chunk: &ChunkTokens,
+fn get_following_tag<'a>(
+    chunk: &ChunkTokens<'a>,
     seg_idx: usize,
-    next_chunk_leading_tag: Option<&str>,
-) -> Option<String> {
+    next_chunk_leading_tag: Option<&'a str>,
+) -> Option<&'a str> {
     let ChunkTokens::Text(d) = chunk else {
         return None;
     };
-    if let Some(tag) = d.tags.get(seg_idx) {
-        if !tag.is_empty() {
-            return Some(tag.clone());
+    if let Some(segment) = d.get(seg_idx) {
+        if !segment.tag.is_empty() {
+            return Some(segment.tag);
         }
     }
-    if seg_idx + 1 == d.strings.len() {
-        return next_chunk_leading_tag.map(str::to_owned);
+    if seg_idx + 1 == d.len() {
+        return next_chunk_leading_tag;
     }
     None
 }
@@ -757,9 +811,15 @@ fn get_following_tag(
 /// Split a string by `citeproc-js` `tagDoppel` delimiter rules:
 /// `(?:\u2018|\u2019|\u201C|\u201D| "| '|"|'|[-\u2013\u2014/.,;?!:]|\[|\]|\(|\))`
 /// plus the apostrophe-glue rule from `util_processor.js` (`Doppeler`).
-fn split_tags(s: &str) -> Doppel {
-    let mut strings = Vec::new();
-    let mut tags = Vec::new();
+fn split_tags(s: &str) -> Vec<Segment<'_>> {
+    fn segment<'a>(original: &'a str, tag: &'a str) -> Segment<'a> {
+        Segment {
+            original,
+            changed: None,
+            tag,
+        }
+    }
+    let mut segments = Vec::new();
 
     let mut seg_start = 0;
     let mut i = 0;
@@ -769,8 +829,7 @@ fn split_tags(s: &str) -> Doppel {
         // Check 2-byte space + straight quote openers first (matching regex order).
         if bytes[i] == b' ' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'')
         {
-            strings.push(s[seg_start..i].to_owned());
-            tags.push(s[i..i + 2].to_owned());
+            segments.push(segment(&s[seg_start..i], &s[i..i + 2]));
             i += 2;
             seg_start = i;
             continue;
@@ -779,38 +838,29 @@ fn split_tags(s: &str) -> Doppel {
         let ch = s[i..].chars().next().expect("valid UTF-8 boundary");
         let ch_len = ch.len_utf8();
         if is_delimiter_tag_char(ch) {
-            strings.push(s[seg_start..i].to_owned());
-            tags.push(s[i..i + ch_len].to_owned());
+            segments.push(segment(&s[seg_start..i], &s[i..i + ch_len]));
             i += ch_len;
             seg_start = i;
         } else {
             i += ch_len;
         }
     }
-    strings.push(s[seg_start..].to_owned());
+    segments.push(segment(&s[seg_start..], ""));
 
     // Apostrophe glue fix from citeproc-js util_processor.js lines 133-143:
     // If a straight apostrophe "'" is immediately followed by a non-space char
     // (e.g. Shafi'i, don't, d'Doe), glue it onto the following string.
-    for idx in (0..tags.len()).rev() {
-        if tags[idx] == "'"
-            && !strings[idx + 1].is_empty()
-            && !strings[idx + 1].starts_with(' ')
-        {
-            let mut glued = String::with_capacity(1 + strings[idx + 1].len());
-            glued.push('\'');
-            glued.push_str(&strings[idx + 1]);
-            strings[idx + 1] = glued;
-            tags[idx].clear();
+    for idx in (0..segments.len() - 1).rev() {
+        let next = segments[idx + 1].original;
+        if segments[idx].tag == "'" && !next.is_empty() && !next.starts_with(' ') {
+            // `next` is a slice of `s` that starts right after the apostrophe.
+            let at = next.as_ptr() as usize - s.as_ptr() as usize - 1;
+            segments[idx + 1].original = &s[at..at + 1 + next.len()];
+            segments[idx].tag = "";
         }
     }
 
-    let orig_strings = strings.clone();
-    Doppel {
-        strings,
-        orig_strings,
-        tags,
-    }
+    segments
 }
 
 #[inline]
@@ -840,42 +890,9 @@ fn is_delimiter_tag_char(ch: char) -> bool {
     )
 }
 
-/// Split a segment on runs of Unicode whitespace (including U+00A0 NBSP and
-/// U+200B ZWSP, matching `citeproc-js` `wordDoppel`), preserving exact
-/// whitespace runs.
-fn split_words(s: &str) -> WordDoppel {
-    let mut strings = Vec::new();
-    let mut spaces = Vec::new();
-
-    let mut seg_start = 0;
-    let mut i = 0;
-
-    while i < s.len() {
-        let ch = s[i..].chars().next().expect("valid UTF-8 boundary");
-        if is_word_space(ch) {
-            strings.push(s[seg_start..i].to_owned());
-            let ws_start = i;
-            i += ch.len_utf8();
-            while i < s.len() {
-                let next_ch = s[i..].chars().next().expect("valid UTF-8 boundary");
-                if is_word_space(next_ch) {
-                    i += next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            spaces.push(s[ws_start..i].to_owned());
-            seg_start = i;
-        } else {
-            i += ch.len_utf8();
-        }
-    }
-    strings.push(s[seg_start..].to_owned());
-
-    WordDoppel { strings, spaces }
-}
-
 #[inline]
+/// Whether `ch` separates words, as in `citeproc-js` `wordDoppel`: Unicode
+/// whitespace (including U+00A0 NBSP) and U+200B ZWSP.
 fn is_word_space(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{200B}'
 }
@@ -966,6 +983,7 @@ fn lowercase_word<'a>(word: &'a str, lang: &LanguageIdentifier) -> Cow<'a, str> 
     }
 }
 
+/// The transformed segment, or `None` if it stays as it is.
 fn process_segment(
     state: &mut EngineState<'_>,
     seg: &str,
@@ -973,17 +991,16 @@ fn process_segment(
     seg_idx: usize,
     hyphen_applies: bool,
     following_tag: Option<&str>,
-) -> String {
-    if seg.trim().is_empty() {
-        return seg.to_owned();
-    }
-
-    let mut wordle = split_words(seg);
-    let words_len = wordle.strings.len();
+) -> Option<String> {
+    let mut rewrite = Rewrite {
+        text: seg,
+        out: String::new(),
+        copied: 0,
+    };
 
     match state.mode {
         TextCaseMode::Title => {
-            for (j, word) in wordle.strings.iter_mut().enumerate() {
+            for (j, (start, word)) in words(seg).enumerate() {
                 if word.is_empty() {
                     continue;
                 }
@@ -992,7 +1009,10 @@ fn process_segment(
                 // the string, see `process_segment` callers), else first word / after `!?:`.
                 let lower = lowercase_word(word, state.lang);
                 let is_stopword = state.stop_words.contains(lower.as_ref());
-                let before_hyphen = hyphen_applies && j + 1 == words_len && following_tag == Some("-");
+                // The last word ends where the segment does.
+                let before_hyphen = hyphen_applies
+                    && start + word.len() == seg.len()
+                    && following_tag == Some("-");
                 let capitalize = (utf16_len(word) > 1 && !is_stopword)
                     || before_hyphen
                     || state.is_first
@@ -1000,8 +1020,8 @@ fn process_segment(
 
                 // Preserve any word that already contains uppercase (e.g. iPhone,
                 // LaTeX, DNA, pH, UK, IS).
-                if capitalize && word.as_str() == lower.as_ref() {
-                    capitalise_word_in_place(word, state.lang);
+                if capitalize && word == lower.as_ref() {
+                    rewrite.replace(start, word, &capitalise_word(word, state.lang));
                 }
 
                 state.after_punct = false;
@@ -1017,65 +1037,40 @@ fn process_segment(
             // citeproc-js `sentence`: split on U+0020 only; the first non-empty word is
             // `_capitalise`d (no lowercasing, no preservation test), every later word is
             // lowercased wholesale, including acronyms and internal capitals.
-            let mut out = String::with_capacity(seg.len());
-            for (k, word) in seg.split(' ').enumerate() {
-                if k > 0 {
-                    out.push(' ');
+            let mut start = 0;
+            for word in seg.split(' ') {
+                if !word.is_empty() {
+                    if state.is_first {
+                        rewrite.replace(start, word, &capitalise_word(word, state.lang));
+                        state.is_first = false;
+                    } else {
+                        rewrite.replace(start, word, &lowercase_word(word, state.lang));
+                    }
                 }
-                if word.is_empty() {
-                    continue;
-                }
-                if state.is_first {
-                    out.push_str(&capitalise_word(word, state.lang));
-                    state.is_first = false;
-                } else {
-                    out.push_str(&lowercase_word(word, state.lang));
-                }
+                start += word.len() + 1;
             }
-            return out;
         }
         TextCaseMode::CapitalizeFirst => {
-            for word in &mut wordle.strings {
-                if word.is_empty() {
-                    continue;
-                }
-                if state.is_first {
-                    if word.is_ascii() && !is_turkic(state.lang) {
-                        if !word.as_bytes().iter().any(u8::is_ascii_uppercase) {
-                            capitalise_word_in_place(word, state.lang);
-                        }
-                    } else {
-                        let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
-                        if word.as_str() == lower.as_ref() {
-                            *word = capitalise_word(word, state.lang);
-                        }
+            if state.is_first {
+                if let Some((start, word)) = words(seg).find(|(_, word)| !word.is_empty()) {
+                    if lowercase_word(word, state.lang).as_ref() == word {
+                        rewrite.replace(start, word, &capitalise_word(word, state.lang));
                     }
                     state.is_first = false;
-                    break;
                 }
             }
         }
         TextCaseMode::CapitalizeAll => {
-            for word in &mut wordle.strings {
-                if word.is_empty() {
-                    continue;
-                }
-                if word.is_ascii() && !is_turkic(state.lang) {
-                    if !word.as_bytes().iter().any(u8::is_ascii_uppercase) {
-                        capitalise_word_in_place(word, state.lang);
-                    }
-                } else {
-                    let lower = CASE_MAPPER.lowercase_to_string(word, state.lang);
-                    if word.as_str() == lower.as_ref() {
-                        *word = capitalise_word(word, state.lang);
-                    }
+            for (start, word) in words(seg) {
+                if !word.is_empty() && lowercase_word(word, state.lang).as_ref() == word {
+                    rewrite.replace(start, word, &capitalise_word(word, state.lang));
                 }
             }
         }
         TextCaseMode::Lowercase | TextCaseMode::Uppercase => unreachable!(),
     }
 
-    wordle.join()
+    rewrite.finish()
 }
 
 /// Port of `citeproc-js` `quoteFix` / `pushQuoteState` / `tryOpen` / `tryClose`.
@@ -1130,19 +1125,18 @@ fn quote_fix(quote_state: &mut Vec<QuoteFrame>, tag: &str, pos: SegmentPos) -> O
     }
 }
 
-/// Restore the first character of `tokenized[pos.chunk_idx].strings[pos.seg_idx]`
-/// back to its original character from `orig_strings`.
-fn restore_first_char(tokenized: &mut [ChunkTokens], pos: SegmentPos) {
+/// Restore the first character of the segment at `pos` to its original one.
+fn restore_first_char(tokenized: &mut [ChunkTokens<'_>], pos: SegmentPos) {
     let Some(ChunkTokens::Text(d)) = tokenized.get_mut(pos.chunk_idx) else {
         return;
     };
-    let (Some(orig), Some(curr)) = (
-        d.orig_strings.get(pos.seg_idx),
-        d.strings.get_mut(pos.seg_idx),
-    ) else {
+    let Some(segment) = d.get_mut(pos.seg_idx) else {
         return;
     };
-    let Some(orig_ch) = orig.chars().next() else {
+    let Some(orig_ch) = segment.original.chars().next() else {
+        return;
+    };
+    let Some(curr) = &segment.changed else {
         return;
     };
     let Some(curr_ch) = curr.chars().next() else {
@@ -1152,7 +1146,7 @@ fn restore_first_char(tokenized: &mut [ChunkTokens], pos: SegmentPos) {
         let mut restored = String::with_capacity(orig_ch.len_utf8() + curr.len() - curr_ch.len_utf8());
         restored.push(orig_ch);
         restored.push_str(&curr[curr_ch.len_utf8()..]);
-        *curr = restored;
+        segment.changed = Some(restored);
     }
 }
 
