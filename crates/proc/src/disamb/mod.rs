@@ -1244,7 +1244,6 @@ pub fn create_direct_ref_nfa(
     };
 
     let mut unique_irs: Vec<RefIR> = Vec::new();
-    let mut unique_hashes: Vec<u64> = Vec::new();
     for &ys in year_suffix_opts {
         let mut ctx = base_ctx.clone();
         ctx.year_suffix = ys;
@@ -1260,13 +1259,8 @@ pub fn create_direct_ref_nfa(
                 Formatting::default(),
             );
             ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
-            let h = ir.structural_hash();
-            if !unique_hashes
-                .iter()
-                .enumerate()
-                .any(|(i, &eh)| eh == h && unique_irs[i] == ir)
-            {
-                unique_hashes.push(h);
+            // `==` stops at the first difference; hashing walked every new tree to its end.
+            if !unique_irs.contains(&ir) {
                 unique_irs.push(ir);
             }
         }
@@ -1482,7 +1476,6 @@ fn create_ref_ir_pruned_inner<O: OutputFormat>(
     let has_disamb_cond = db.style_has_disambiguate_cond();
     let cap = MAX_BRANCH_RUNS.min(tier1_specs.len() + tier2_specs.len());
     let mut vec: Vec<(FreeCond, RefIR)> = Vec::with_capacity(cap);
-    let mut seen_hashes: Vec<u64> = Vec::with_capacity(cap);
     let mut runs_exceeded = false;
     let mut raw_evals = 0usize;
 
@@ -1533,13 +1526,7 @@ fn create_ref_ir_pruned_inner<O: OutputFormat>(
                 Formatting::default(),
             );
             ir.keep_first_ysh(&ysh_explicit_edge, &ysh_plain_edge, &ysh_edge);
-            let h = ir.structural_hash();
-            if !seen_hashes
-                .iter()
-                .enumerate()
-                .any(|(i, &eh)| eh == h && vec[i].1 == ir)
-            {
-                seen_hashes.push(h);
+            if !vec.iter().any(|(_, seen)| *seen == ir) {
                 vec.push((fc, ir));
             }
         }

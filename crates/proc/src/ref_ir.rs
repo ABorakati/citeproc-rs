@@ -9,8 +9,6 @@ use crate::disamb::SharedNfa;
 use crate::prelude::*;
 use citeproc_io::output::LocalizedQuotes;
 use csl::{Affixes, Formatting};
-use csl::FnvHasher;
-use std::hash::{Hash, Hasher};
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -115,46 +113,6 @@ impl RefIR {
             RefIR::Seq(seq) => seq.contents.is_empty(),
             RefIR::Name(_rnir, nfa) => nfa.is_empty(),
             _ => false,
-        }
-    }
-
-    pub(crate) fn structural_hash(&self) -> u64 {
-        let mut hasher = FnvHasher::default();
-        self.hash_into(&mut hasher);
-        hasher.finish()
-    }
-
-    fn hash_into<H: Hasher>(&self, state: &mut H) {
-        match self {
-            RefIR::Edge(opt) => {
-                0u8.hash(state);
-                opt.hash(state);
-            }
-            RefIR::Name(rnir, nfa) => {
-                1u8.hash(state);
-                rnir.variable.hash(state);
-                rnir.disamb_name_ids.hash(state);
-                nfa.structural_hash(state);
-            }
-            RefIR::Seq(seq) => {
-                2u8.hash(state);
-                seq.contents.len().hash(state);
-                for ch in &seq.contents {
-                    ch.hash_into(state);
-                }
-                seq.formatting.hash(state);
-                if let Some(ref aff) = seq.affixes {
-                    true.hash(state);
-                    aff.prefix.hash(state);
-                    aff.suffix.hash(state);
-                } else {
-                    false.hash(state);
-                }
-                seq.delimiter.hash(state);
-                seq.quotes.is_some().hash(state);
-                (seq.text_case != TextCase::None).hash(state);
-                seq.should_inherit_delim.hash(state);
-            }
         }
     }
 

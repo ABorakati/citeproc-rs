@@ -1006,18 +1006,6 @@ impl Nfa {
         }
     }
 
-    pub(crate) fn structural_hash<H: Hasher>(&self, state: &mut H) {
-        self.graph.node_count().hash(state);
-        self.start.hash(state);
-        self.accepting.hash(state);
-        self.graph.edge_count().hash(state);
-        for e in self.graph.raw_edges() {
-            e.source().index().hash(state);
-            e.target().index().hash(state);
-            e.weight.hash(state);
-        }
-    }
-
     /// Simulates this NFA directly against a token stream (handling Output prefix splits just like
     /// `Dfa::accepts_data`), without running powerset construction.
     pub fn accepts_data(&self, data: &[EdgeData]) -> bool {
