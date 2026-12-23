@@ -244,6 +244,142 @@ impl From<String> for OptString {
     }
 }
 
+/// Compact 8-byte optional decoration list (boxed only when non-empty; inline up to 2 `Decor`s
+/// inside the single box allocation). Keeps `Blob` 16 bytes smaller and makes `Clone`/`Drop` a
+/// single null check on the ~85% of undecorated blobs.
+#[derive(Debug, Clone, Default)]
+pub struct DecorVec(Option<Box<smallvec::SmallVec<[Decor; 2]>>>);
+
+impl PartialEq for DecorVec {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for DecorVec {}
+
+impl DecorVec {
+    #[inline]
+    pub const fn new() -> Self {
+        DecorVec(None)
+    }
+
+    #[inline]
+    pub fn from_one(d: Decor) -> Self {
+        DecorVec(Some(Box::new(smallvec::smallvec![d])))
+    }
+
+    #[inline]
+    pub fn from_smallvec(v: smallvec::SmallVec<[Decor; 2]>) -> Self {
+        if v.is_empty() {
+            DecorVec(None)
+        } else {
+            DecorVec(Some(Box::new(v)))
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            None => true,
+            Some(v) => v.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            None => 0,
+            Some(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Decor] {
+        match &self.0 {
+            None => &[],
+            Some(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<&Decor> {
+        self.as_slice().first()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, Decor> {
+        self.as_slice().iter()
+    }
+
+    #[inline]
+    pub fn push(&mut self, d: Decor) {
+        match &mut self.0 {
+            Some(v) => v.push(d),
+            None => self.0 = Some(Box::new(smallvec::smallvec![d])),
+        }
+    }
+
+    #[inline]
+    pub fn extend<I: IntoIterator<Item = Decor>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
+        let Some(first) = it.next() else {
+            return;
+        };
+        let v = self
+            .0
+            .get_or_insert_with(|| Box::new(smallvec::SmallVec::new()));
+        v.push(first);
+        v.extend(it);
+    }
+
+    #[inline]
+    pub fn sort_by_key<K: Ord, F: FnMut(&Decor) -> K>(&mut self, f: F) {
+        if let Some(v) = &mut self.0 {
+            if v.len() > 1 {
+                v.sort_by_key(f);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn retain<F: FnMut(&Decor) -> bool>(&mut self, mut f: F) {
+        if let Some(v) = &mut self.0 {
+            v.retain(|d| f(d));
+            if v.is_empty() {
+                self.0 = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn take_first(&mut self) -> Option<Decor> {
+        let mut boxed = self.0.take()?;
+        let mut it = boxed.drain(..);
+        it.next()
+    }
+}
+
+impl std::ops::Deref for DecorVec {
+    type Target = [Decor];
+
+    #[inline]
+    fn deref(&self) -> &[Decor] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a DecorVec {
+    type Item = &'a Decor;
+    type IntoIter = std::slice::Iter<'a, Decor>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// A `CSL.Blob` or `CSL.NumericBlob`. JS:18608-18768.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blob {
@@ -253,7 +389,7 @@ pub struct Blob {
     /// `strings.suffix`
     pub suffix: String,
     /// `decorations`, in the order of the JS token (innermost first when rendering).
-    pub decorations: Vec<Decor>,
+    pub decorations: DecorVec,
     /// `strings.delimiter`
     pub delimiter: OptString,
     /// The leading terminal punctuation `Queue.append` moved from the text (JS:5336-5347). It
@@ -283,7 +419,7 @@ impl Blob {
             content: Content::Text(text.into()),
             prefix: String::new(),
             suffix: String::new(),
-            decorations: Vec::new(),
+            decorations: DecorVec::new(),
             delimiter: OptString::new(),
             lead: OptString::new(),
             num: None,
@@ -294,15 +430,14 @@ impl Blob {
         }
     }
 
-    /// A level holding `children`.
+    /// A level holding `children` with precomputed `has_numeric`.
     #[inline]
-    pub fn level(children: Vec<Blob>) -> Blob {
-        let has_numeric = children.iter().any(|c| c.has_numeric || c.num.is_some());
+    pub(crate) fn level_with_numeric(children: Vec<Blob>, has_numeric: bool) -> Blob {
         Blob {
             content: Content::Blobs(children),
             prefix: String::new(),
             suffix: String::new(),
-            decorations: Vec::new(),
+            decorations: DecorVec::new(),
             delimiter: OptString::new(),
             lead: OptString::new(),
             num: None,
@@ -311,6 +446,13 @@ impl Blob {
             scope: DecorScope::Descendants,
             has_numeric,
         }
+    }
+
+    /// A level holding `children`.
+    #[inline]
+    pub fn level(children: Vec<Blob>) -> Blob {
+        let has_numeric = children.iter().any(|c| c.has_numeric || c.num.is_some());
+        Blob::level_with_numeric(children, has_numeric)
     }
 
     pub fn is_leaf(&self) -> bool {

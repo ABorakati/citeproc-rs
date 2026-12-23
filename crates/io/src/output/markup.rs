@@ -27,7 +27,7 @@ use self::plain::PlainWriter;
 mod flip_flop;
 pub use self::flip_flop::ParenFlipFlopper;
 
-pub use super::queue::{Blob, Content, DecorScope, Decor, NumericInfo, Status};
+pub use super::queue::{Blob, Content, Decor, DecorScope, DecorVec, NumericInfo, Status};
 
 /// Stack-inline builder storage for [`Markup`] output (`0` or `1` blobs cover the common case).
 pub type MarkupBuild = smallvec::SmallVec<[Blob; 1]>;
@@ -107,7 +107,7 @@ pub struct MarkupBibMeta {
 
 /// Appends the decorations of a CSL `Formatting` in `CSL.FORMAT_KEY_SEQUENCE` order.
 #[inline]
-fn push_formatting_decors_vec(decs: &mut Vec<Decor>, f: Formatting) {
+fn push_formatting_decors_vec(decs: &mut DecorVec, f: Formatting) {
     if f == Formatting::default() {
         return;
     }
@@ -351,7 +351,20 @@ fn ingest_slow(input: &str, options: &IngestOptions) -> MarkupBuild {
     // (`Queue.append`). Affixes are attributes of a node, and numbers are rendered as
     // blobs; neither goes through it.
     if options.is_attribute {
-        let nodes = MicroNode::parse(input, options);
+        let mut nodes = MicroNode::parse(input, options);
+        if nodes.is_empty() {
+            return MarkupBuild::new();
+        }
+        if nodes.len() == 1 {
+            if let MicroNode::Text(t) = &nodes[0] {
+                if t.is_empty() {
+                    return MarkupBuild::new();
+                }
+                if let MicroNode::Text(t) = nodes.pop().unwrap() {
+                    return smallvec::smallvec![Blob::text(t)];
+                }
+            }
+        }
         let mut kids = Vec::new();
         micro_blobs(nodes, &mut kids);
         return match kids.len() {
@@ -377,6 +390,20 @@ fn ingest_slow(input: &str, options: &IngestOptions) -> MarkupBuild {
     options.apply_text_case_micro(&mut nodes);
     if nodes.is_empty() {
         return MarkupBuild::new();
+    }
+    if !tagged && nodes.len() == 1 {
+        if let MicroNode::Text(t) = &nodes[0] {
+            if t.is_empty() {
+                return MarkupBuild::new();
+            }
+            if let MicroNode::Text(t) = nodes.pop().unwrap() {
+                let mut blob = Blob::text(t);
+                if !lead.is_empty() {
+                    blob.lead = lead.into();
+                }
+                return smallvec::smallvec![blob];
+            }
+        }
     }
     let lead = String::from(lead);
     let mut kids = Vec::new();
@@ -501,14 +528,24 @@ impl OutputFormat for Markup {
             return MarkupBuild::new();
         }
         let mut children = Vec::with_capacity(cap);
+        let mut has_numeric = false;
         for n in nodes.iter_mut() {
             if n.len() == 1 {
-                children.push(n.pop().unwrap());
+                let c = n.pop().unwrap();
+                if c.has_numeric || c.num.is_some() {
+                    has_numeric = true;
+                }
+                children.push(c);
             } else if !n.is_empty() {
-                children.extend(n.drain(..));
+                for c in n.drain(..) {
+                    if c.has_numeric || c.num.is_some() {
+                        has_numeric = true;
+                    }
+                    children.push(c);
+                }
             }
         }
-        let mut blob = Blob::level(children);
+        let mut blob = Blob::level_with_numeric(children, has_numeric);
         if !delimiter.is_empty() {
             blob.delimiter.set_str(delimiter);
         }
