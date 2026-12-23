@@ -2687,6 +2687,63 @@ fn apply_add_names_counts_to_tree(
     changed_any
 }
 
+/// The cite as citeproc-js renders it to tell references apart (`CSL.getAmbiguousCite`,
+/// citeproc_commonjs.js:7909-7958): a bare subsequent cite of the same reference,
+/// whatever position and locator the real one has, disambiguated like any cite. Grouped sorting
+/// takes the author string from this form (:7281-7292). `None` if the reference is missing.
+pub(crate) fn ir_ambiguity_form(db: &dyn IrDatabase, id: CiteId) -> Option<IrGen> {
+    let style = db.style();
+    let locale = db.default_locale();
+    let cite = Cite::basic(id.lookup(db).ref_id.clone());
+    let refr = db.reference(cite.ref_id.clone())?;
+    let (names_delimiter, name_el) = db.name_info_citation();
+    let mut ctx = CiteContext {
+        reference: &refr,
+        format: db.get_formatter(),
+        cite_id: Some(id),
+        cite: &cite,
+        position: (Position::Subsequent, Some(1)),
+        disamb_pass: None,
+        style: &style,
+        locale: &locale,
+        bib_number: if db.style_cite_uses_citation_number() {
+            db.bib_number(id).map(|x| x.get())
+        } else {
+            None
+        },
+        in_bibliography: false,
+        names_delimiter,
+        name_citation: name_el,
+        sort_key: None,
+        year_suffix: None,
+        uses_explicit_year_suffix: Some(db.style_uses_explicit_year_suffix()),
+        quotes: db.default_localized_quotes(),
+        effective_locale: effective_locale_for(db, &refr),
+        is_english: crate::cite_context::compute_is_english(&style, &refr),
+        ref_var_masks: refr.present_var_masks(),
+    };
+    let mut state = IrState::new();
+    let mut arena = IrArena::with_capacity(32);
+    let root = style
+        .citation
+        .intermediate(db, &mut state, &ctx, &mut arena);
+    let mut irgen = IrGenCow::new(Arc::new(IrGen::new(IrTree::new(root, arena), state, false)));
+    if style.citation.disambiguate_add_names || style.citation.disambiguate_add_givenname {
+        irgen.update_is_ambiguous(db, &ctx);
+        irgen.disambiguate_add_names(db, &mut ctx);
+        irgen.disambiguate_add_given_name(db, &mut ctx);
+    }
+    if style.citation.disambiguate_add_givenname
+        && style.citation.givenname_disambiguation_rule == GNDR::ByCite
+    {
+        let levels = db.citation_givenname_levels(ctx.reference.id.clone());
+        if !levels.is_empty() {
+            apply_givenname_levels_to_tree(irgen.to_mut().tree_mut(), &ctx, &levels);
+        }
+    }
+    Some(Arc::unwrap_or_clone(irgen.into_arc()))
+}
+
 /// Starts with ir_gen0, and disambiguates through add_names and add_givenname
 pub(crate) fn ir_gen2_add_given_name(db: &dyn IrDatabase, id: CiteId) -> Arc<IrGen> {
     let style_check = db.style();

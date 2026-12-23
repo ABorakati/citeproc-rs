@@ -1283,20 +1283,8 @@ impl IrStore {
         let suppress_tp = self.suppress_trailing_punctuation;
         let style = &self.style;
         let is_citation_number_collapse = style.citation.collapse == Some(Collapse::CitationNumber);
-        let has_citation_sort = style
-            .citation
-            .sort
-            .as_ref()
-            .map_or(false, |s| !s.keys.is_empty());
-        let has_non_empty_cite_group = style
-            .citation
-            .cite_group_delimiter
-            .as_opt_str()
-            .map_or(false, |s| !s.is_empty());
-        let use_grouped_sort = has_citation_sort
-            && !is_citation_number_collapse
-            && ((style.class == csl::StyleClass::InText && style.citation.collapse.is_some())
-                || (has_non_empty_cite_group && style.class != csl::StyleClass::Note));
+        let use_grouped_sort =
+            sort::uses_grouped_sort(style, self.style_cite_uses_citation_number(db));
         let need_cnum = is_citation_number_collapse
             || self.style_cite_uses_citation_number(db)
             || (use_grouped_sort && self.style_cite_sort_uses_citation_number(db));
@@ -2463,20 +2451,8 @@ impl IrStore {
     pub fn built_cluster(&self, db: &dyn IrDatabase, cluster_id: ClusterId) -> Arc<MarkupOutput> {
         let style = &self.style;
         let is_citation_number_collapse = style.citation.collapse == Some(Collapse::CitationNumber);
-        let has_citation_sort = style
-            .citation
-            .sort
-            .as_ref()
-            .map_or(false, |s| !s.keys.is_empty());
-        let has_non_empty_cite_group = style
-            .citation
-            .cite_group_delimiter
-            .as_opt_str()
-            .map_or(false, |s| !s.is_empty());
-        let use_grouped_sort = has_citation_sort
-            && !is_citation_number_collapse
-            && ((style.class == csl::StyleClass::InText && style.citation.collapse.is_some())
-                || (has_non_empty_cite_group && style.class != csl::StyleClass::Note));
+        let use_grouped_sort =
+            sort::uses_grouped_sort(style, self.style_cite_uses_citation_number(db));
         let need_cnum = is_citation_number_collapse
             || self.style_cite_uses_citation_number(db)
             || (use_grouped_sort && self.style_cite_sort_uses_citation_number(db));

@@ -32,24 +32,13 @@ pub fn built_cluster_before_output(
         return ClusterBuild::plain(fmt, "");
     };
     let style = db.style();
-    let is_citation_number_collapse = style.citation.collapse == Some(Collapse::CitationNumber);
-    let has_citation_sort = style
-        .citation
-        .sort
-        .as_ref()
-        .map_or(false, |s| !s.keys.is_empty());
-    // Per citeproc-js (`node_citation.js:45-60`, `api_cite.js:297-346`), grouped sorting by
-    // disambiguated authorstring applies to non-numeric in-text styles with `collapse` (or
-    // non-note styles with non-empty `cite-group-delimiter`) when `<citation><sort>` is present.
     let has_non_empty_cite_group = style
         .citation
         .cite_group_delimiter
         .as_opt_str()
         .map_or(false, |s| !s.is_empty());
-    let use_grouped_sort = has_citation_sort
-        && !is_citation_number_collapse
-        && ((style.class == csl::StyleClass::InText && style.citation.collapse.is_some())
-            || (has_non_empty_cite_group && style.class != csl::StyleClass::Note));
+    let use_grouped_sort =
+        crate::sort::uses_grouped_sort(&style, db.style_cite_uses_citation_number());
     let cite_ids = if use_grouped_sort {
         db.cluster_cites(cluster_id)
     } else {

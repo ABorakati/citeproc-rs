@@ -724,6 +724,27 @@ pub fn cluster_data_sorted(db: &dyn IrDatabase, id: ClusterId) -> Option<Cluster
     })
 }
 
+/// Whether citeproc-js sorts the cites of a cluster grouped by author (`opt.grouped_sort`,
+/// citeproc_commonjs.js:9901-9907): an in-text style with `collapse`, or a style with a
+/// `cite-group-delimiter` that renders neither by position nor by citation number (note styles
+/// with a `cite-group-delimiter` are not grouped). Numeric collapsing sorts by number instead,
+/// and there is nothing to group without a `<sort>`.
+pub(crate) fn uses_grouped_sort(style: &csl::Style, cites_use_citation_number: bool) -> bool {
+    let citation = &style.citation;
+    let has_citation_sort = citation.sort.as_ref().map_or(false, |s| !s.keys.is_empty());
+    let has_cite_group = citation
+        .cite_group_delimiter
+        .as_opt_str()
+        .map_or(false, |s| !s.is_empty());
+    has_citation_sort
+        && citation.collapse != Some(Collapse::CitationNumber)
+        && ((style.class == csl::StyleClass::InText && citation.collapse.is_some())
+            || (has_cite_group
+                && style.class != csl::StyleClass::Note
+                && !style.tracks_position
+                && !cites_use_citation_number))
+}
+
 /// Performs citeproc-js grouped citation sorting (`node_citation.js:45-62`, `api_cite.js:306-346`)
 /// using the disambiguated rendered first-names `authorstring` of each cite.
 ///
@@ -755,25 +776,39 @@ pub(crate) fn grouped_sort_cluster(
 
     struct Entry {
         orig_idx: usize,
-        authorstring: SmartString,
+        /// `None` if the cite renders no names.
+        authorstring: Option<SmartString>,
         author_key: CollationSortKey,
         demoting: Option<Demoting>,
         anchor_step1_idx: usize,
         step1_pos: usize,
     }
 
+    // citeproc-js groups by the author string of the ambiguity form, not by the names each cite
+    // shows. They can only differ if the style renders by position.
+    let deps = db.style_direct_deps().0;
+    let by_ambiguity_form =
+        deps.pos_first_or_subsequent || deps.pos_any_fine || deps.uses_locator;
+
     let order: Vec<usize> = with_collator(&lang, |key_collator| {
         let mut entries: Vec<Entry> = irs
             .iter()
             .enumerate()
             .map(|(orig_idx, cite_in_cluster)| {
-                let tree = cite_in_cluster.gen4.tree_ref();
+                let ambiguity_form = if by_ambiguity_form {
+                    crate::db::ir_ambiguity_form(db, cite_in_cluster.cite_id)
+                } else {
+                    None
+                };
+                let tree = ambiguity_form
+                    .as_ref()
+                    .map_or_else(|| cite_in_cluster.gen4.tree_ref(), |gen| gen.tree_ref());
                 let authorstring = tree
                     .first_names_block()
                     .and_then(|node| tree.with_node(node).flatten(&plain_fmt, None))
                     .map(|flat| plain_fmt.output(flat, false))
-                    .unwrap_or_default();
-                let author_key = key_collator.sort_key(&authorstring);
+                    .filter(|s| !s.is_empty());
+                let author_key = key_collator.sort_key(authorstring.as_deref().unwrap_or(""));
                 let cite_id = cite_in_cluster.cite_id;
                 let demoting = db
                     .reference(cite_in_cluster.cite.ref_id.clone())
@@ -812,11 +847,11 @@ pub(crate) fn grouped_sort_cluster(
 
         // Pass 1: stably sort by [authorstring (dir0), ...citation sort keys]
         entries.sort_by(|a, b| {
-            let auth_ord = a.author_key.cmp(&b.author_key);
-            let auth_ord = if is_desc0 {
-                auth_ord.reverse()
-            } else {
-                auth_ord
+            // A cite without names has no author string: it goes last in either direction.
+            let auth_ord = match (&a.authorstring, &b.authorstring) {
+                (Some(_), Some(_)) if is_desc0 => b.author_key.cmp(&a.author_key),
+                (Some(_), Some(_)) => a.author_key.cmp(&b.author_key),
+                (a, b) => b.is_some().cmp(&a.is_some()),
             };
             auth_ord.then_with(|| compare_opt_demoting(a.demoting.as_ref(), b.demoting.as_ref()))
         });

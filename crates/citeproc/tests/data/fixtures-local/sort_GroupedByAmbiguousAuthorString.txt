@@ -1,0 +1,146 @@
+>>===== MODE =====>>
+citation
+<<===== MODE =====<<
+
+>>===== RESULT =====>>
+Brandt &#38; Ruiz p1
+Brandt &#38; Ruiz p2; Brandt et al. p1
+Brandt et al. p1; Zed p4p3
+<<===== RESULT =====<<
+
+>>===== CITATION-ITEMS =====>>
+[
+  [
+    {
+      "id": "ITEM-1",
+      "locator": "1"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-2",
+      "locator": "2"
+    },
+    {
+      "id": "ITEM-1",
+      "locator": "1"
+    }
+  ],
+  [
+    {
+      "id": "ITEM-3",
+      "locator": "3"
+    },
+    {
+      "id": "ITEM-4",
+      "locator": "4"
+    },
+    {
+      "id": "ITEM-1",
+      "locator": "1"
+    }
+  ]
+]
+<<===== CITATION-ITEMS =====<<
+
+>>===== CSL =====>>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+  <info>
+    <id/>
+    <title/>
+    <updated>2026-12-23T00:00:00+00:00</updated>
+  </info>
+  <macro name="year">
+    <date variable="issued">
+      <date-part name="year"/>
+    </date>
+  </macro>
+  <citation collapse="year">
+    <sort>
+      <key macro="year"/>
+    </sort>
+    <layout delimiter="; ">
+      <group delimiter=" ">
+        <names variable="author">
+          <name form="short" and="symbol" et-al-subsequent-min="2" et-al-subsequent-use-first="1"/>
+        </names>
+        <text variable="locator" prefix="p"/>
+      </group>
+    </layout>
+  </citation>
+</style>
+<<===== CSL =====<<
+
+>>===== INPUT =====>>
+[
+  {
+    "id": "ITEM-1",
+    "type": "book",
+    "title": "ITEM-1",
+    "issued": {
+      "date-parts": [
+        [
+          2020
+        ]
+      ]
+    },
+    "author": [
+      {
+        "family": "Brandt"
+      },
+      {
+        "family": "Ruiz"
+      }
+    ]
+  },
+  {
+    "id": "ITEM-2",
+    "type": "book",
+    "title": "ITEM-2",
+    "issued": {
+      "date-parts": [
+        [
+          2020
+        ]
+      ]
+    },
+    "author": [
+      {
+        "family": "Brandt"
+      },
+      {
+        "family": "Ruiz"
+      }
+    ]
+  },
+  {
+    "id": "ITEM-3",
+    "type": "book",
+    "title": "Untitled",
+    "issued": {
+      "date-parts": [
+        [
+          2020
+        ]
+      ]
+    }
+  },
+  {
+    "id": "ITEM-4",
+    "type": "book",
+    "title": "ITEM-4",
+    "issued": {
+      "date-parts": [
+        [
+          2020
+        ]
+      ]
+    },
+    "author": [
+      {
+        "family": "Zed"
+      }
+    ]
+  }
+]
+<<===== INPUT =====<<
