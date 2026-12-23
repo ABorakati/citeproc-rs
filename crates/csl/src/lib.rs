@@ -1865,14 +1865,20 @@ impl FromNode for Features {
 pub const MAX_XML_NESTING_DEPTH: usize = 128;
 
 /// Maximum length of a chain of macros calling macros. Real-world CSL styles nest at most 12
-/// calls deep; 256 is >20x that while stopping pathological chains from overflowing the stack.
-pub const MAX_MACRO_CALL_DEPTH: usize = 256;
+/// calls deep.
+pub const MAX_MACRO_CALL_DEPTH: usize = 128;
 
 /// Maximum worst-case expanded element count across a style's citation, bibliography, in-text
 /// layouts, and sort keys (taking the max across mutually exclusive `<choose>` branches).
 /// Real-world CSL styles reach at most 2,784 total; 65,536 is >23x that while rejecting
 /// exponential macro-doubling DAGs before rendering can exhaust memory.
 pub const MAX_EXPANDED_ELEMENTS: u64 = 65_536;
+
+/// Maximum nesting depth of elements once macros are expanded. Rendering recurses once per level,
+/// so neither the depth of the XML nor the length of a macro chain bounds the stack on its own.
+/// Real-world CSL styles reach at most 39. In a release build 100 fits a 1 MiB stack (the main
+/// thread's on Windows), whatever the elements are.
+pub const MAX_EXPANDED_DEPTH: u64 = 100;
 
 /// Returns an error if any element in the document under `root` is nested deeper than
 /// [`MAX_XML_NESTING_DEPTH`]. Iterative, so it is itself safe on arbitrarily deep input.
@@ -2010,113 +2016,90 @@ fn check_macro_graph(
     Ok(post_order)
 }
 
-/// Computes the worst-case expanded element count of `elements`, substituting precomputed
-/// counts from `macro_counts` and taking the max across mutually exclusive `<choose>` branches.
-/// Iterative with saturating `u64` arithmetic.
-fn expanded_element_count(
-    elements: &[Element],
-    macro_counts: &FnvHashMap<SmartString, u64>,
-) -> u64 {
-    enum Frame<'a> {
-        Seq(&'a [Element], usize, u64),
-        Choose {
-            choose: &'a Choose,
-            branch_idx: usize,
-            max_branch: u64,
-        },
+/// What elements amount to once their macros are expanded.
+#[derive(Clone, Copy, Default)]
+struct ExpandedSize {
+    elements: u64,
+    depth: u64,
+}
+
+impl ExpandedSize {
+    /// One element around `self`.
+    fn wrapped(self) -> Self {
+        ExpandedSize {
+            elements: self.elements.saturating_add(1),
+            depth: self.depth.saturating_add(1),
+        }
     }
 
-    let mut stack = vec![Frame::Seq(elements, 0, 0)];
-    loop {
-        let mut push = None;
-        let finished = match stack.last_mut().unwrap() {
-            Frame::Seq(slice, idx, acc) => {
-                if let Some(el) = slice.get(*idx) {
-                    *idx += 1;
-                    match el {
-                        Element::Text(t) => {
-                            let extra = match &t.source {
-                                TextSource::Macro(m) => macro_counts.get(m).copied().unwrap_or(0),
-                                _ => 0,
-                            };
-                            *acc = acc.saturating_add(1u64.saturating_add(extra));
-                        }
-                        Element::Label(_) | Element::Number(_) | Element::Date(_) => {
-                            *acc = acc.saturating_add(1);
-                        }
-                        Element::Group(g) => {
-                            push = Some(Frame::Seq(&g.elements, 0, 1));
-                        }
-                        Element::Names(n) => {
-                            if let Some(subst) = &n.substitute {
-                                push = Some(Frame::Seq(&subst.0, 0, 1));
-                            } else {
-                                *acc = acc.saturating_add(1);
-                            }
-                        }
-                        Element::Choose(c) => {
-                            push = Some(Frame::Choose {
-                                choose: c,
-                                branch_idx: 0,
-                                max_branch: 0,
-                            });
-                        }
-                    }
-                    None
-                } else {
-                    Some(*acc)
-                }
-            }
-            Frame::Choose {
-                choose,
-                branch_idx,
-                max_branch,
-            } => {
-                let i = *branch_idx;
-                *branch_idx += 1;
-                if i == 0 {
-                    push = Some(Frame::Seq(&choose.0 .1, 0, 0));
-                    None
-                } else if i <= choose.1.len() {
-                    push = Some(Frame::Seq(&choose.1[i - 1].1, 0, 0));
-                    None
-                } else if i == choose.1.len() + 1 {
-                    push = Some(Frame::Seq(&choose.2 .0, 0, 0));
-                    None
-                } else {
-                    Some(1u64.saturating_add(*max_branch))
-                }
-            }
-        };
+    /// `self` and `other` side by side.
+    fn beside(self, other: Self) -> Self {
+        ExpandedSize {
+            elements: self.elements.saturating_add(other.elements),
+            depth: self.depth.max(other.depth),
+        }
+    }
 
-        if let Some(frame) = push {
-            stack.push(frame);
-        } else if let Some(val) = finished {
-            stack.pop();
-            match stack.last_mut() {
-                Some(Frame::Seq(_, _, acc)) => *acc = acc.saturating_add(val),
-                Some(Frame::Choose { max_branch, .. }) => *max_branch = (*max_branch).max(val),
-                None => return val,
-            }
+    /// The larger of two alternatives.
+    fn either(self, other: Self) -> Self {
+        ExpandedSize {
+            elements: self.elements.max(other.elements),
+            depth: self.depth.max(other.depth),
         }
     }
 }
 
-fn expanded_sort_count(sort: &Sort, macro_counts: &FnvHashMap<SmartString, u64>) -> u64 {
-    let mut total = 0u64;
-    for key in &sort.keys {
-        let extra = match &key.sort_source {
-            SortSource::Macro(m) => macro_counts.get(m).copied().unwrap_or(0),
-            _ => 0,
-        };
-        total = total.saturating_add(1u64.saturating_add(extra));
-    }
-    total
+/// The worst-case expanded size of `elements`, given that of each macro they call: the largest of
+/// the mutually exclusive `<choose>` branches counts. Recursive on the nesting of the XML only,
+/// which [`MAX_XML_NESTING_DEPTH`] bounds.
+fn expanded_size(
+    elements: &[Element],
+    macro_sizes: &FnvHashMap<SmartString, ExpandedSize>,
+) -> ExpandedSize {
+    let sequence = |elements: &[Element]| expanded_size(elements, macro_sizes);
+    elements
+        .iter()
+        .map(|el| match el {
+            Element::Text(t) => match &t.source {
+                TextSource::Macro(m) => macro_sizes.get(m).copied().unwrap_or_default(),
+                _ => ExpandedSize::default(),
+            },
+            Element::Label(_) | Element::Number(_) | Element::Date(_) => ExpandedSize::default(),
+            Element::Group(g) => sequence(&g.elements),
+            Element::Names(n) => n
+                .substitute
+                .as_ref()
+                .map_or_else(ExpandedSize::default, |s| sequence(&s.0)),
+            Element::Choose(c) => {
+                let Choose(if_then, else_ifs, else_) = &**c;
+                else_ifs
+                    .iter()
+                    .map(|branch| sequence(&branch.1))
+                    .fold(sequence(&if_then.1), ExpandedSize::either)
+                    .either(sequence(&else_.0))
+            }
+        })
+        .map(ExpandedSize::wrapped)
+        .fold(ExpandedSize::default(), ExpandedSize::beside)
 }
 
-/// Checks that the expanded element count of citation, bibliography, in-text layouts, and
-/// their sort keys does not exceed [`MAX_EXPANDED_ELEMENTS`]. Memoized per macro in
-/// topological order so the check runs in linear time.
+fn expanded_sort_size(
+    sort: &Sort,
+    macro_sizes: &FnvHashMap<SmartString, ExpandedSize>,
+) -> ExpandedSize {
+    sort.keys
+        .iter()
+        .map(|key| match &key.sort_source {
+            SortSource::Macro(m) => macro_sizes.get(m).copied().unwrap_or_default(),
+            _ => ExpandedSize::default(),
+        })
+        .map(ExpandedSize::wrapped)
+        .fold(ExpandedSize::default(), ExpandedSize::beside)
+}
+
+/// Checks the expanded citation, bibliography, in-text layouts and their sort keys against
+/// [`MAX_EXPANDED_ELEMENTS`] (in total) and [`MAX_EXPANDED_DEPTH`]. Each macro is sized once, in
+/// topological order, so the check runs in linear time.
 fn check_macro_expansion(
     macros: &FnvHashMap<SmartString, Vec<Element>>,
     post_order: &[SmartString],
@@ -2124,62 +2107,40 @@ fn check_macro_expansion(
     bibliography: Option<&Bibliography>,
     intext: Option<&InText>,
 ) -> Result<(), (&'static str, String)> {
-    let mut macro_counts: FnvHashMap<SmartString, u64> =
+    let mut sizes: FnvHashMap<SmartString, ExpandedSize> =
         FnvHashMap::with_capacity_and_hasher(post_order.len(), Default::default());
     for name in post_order {
-        let count = expanded_element_count(&macros[name], &macro_counts);
-        macro_counts.insert(name.clone(), count);
+        let size = expanded_size(&macros[name], &sizes);
+        sizes.insert(name.clone(), size);
     }
 
-    let mut total = 0u64;
-    let mut add = |tag: &'static str, n: u64| -> Result<(), (&'static str, String)> {
-        total = total.saturating_add(n);
-        if total > MAX_EXPANDED_ELEMENTS {
-            Err((
-                tag,
-                format!(
-                    "style expands to more than {} elements (reached at least {} in `<{}>`)",
-                    MAX_EXPANDED_ELEMENTS, total, tag
-                ),
-            ))
-        } else {
-            Ok(())
-        }
-    };
-
-    add(
-        "citation",
-        expanded_element_count(&citation.layout.elements, &macro_counts),
-    )?;
-    for loc in &citation.locale_layouts {
-        add(
-            "citation",
-            expanded_element_count(&loc.elements, &macro_counts),
-        )?;
-    }
-    if let Some(sort) = &citation.sort {
-        add("citation", expanded_sort_count(sort, &macro_counts))?;
-    }
+    let mut parts = vec![("citation", expanded_size(&citation.layout.elements, &sizes))];
+    parts.extend(citation.locale_layouts.iter().map(|l| ("citation", expanded_size(&l.elements, &sizes))));
+    parts.extend(citation.sort.iter().map(|s| ("citation", expanded_sort_size(s, &sizes))));
     if let Some(bib) = bibliography {
-        add(
-            "bibliography",
-            expanded_element_count(&bib.layout.elements, &macro_counts),
-        )?;
-        for loc in &bib.locale_layouts {
-            add(
-                "bibliography",
-                expanded_element_count(&loc.elements, &macro_counts),
-            )?;
-        }
-        if let Some(sort) = &bib.sort {
-            add("bibliography", expanded_sort_count(sort, &macro_counts))?;
-        }
+        parts.push(("bibliography", expanded_size(&bib.layout.elements, &sizes)));
+        parts.extend(bib.locale_layouts.iter().map(|l| ("bibliography", expanded_size(&l.elements, &sizes))));
+        parts.extend(bib.sort.iter().map(|s| ("bibliography", expanded_sort_size(s, &sizes))));
     }
-    if let Some(it) = intext {
-        add(
-            "intext",
-            expanded_element_count(&it.layout.elements, &macro_counts),
-        )?;
+    parts.extend(intext.map(|it| ("intext", expanded_size(&it.layout.elements, &sizes))));
+
+    let mut total = ExpandedSize::default();
+    for (tag, size) in parts {
+        total = total.beside(size);
+        let (what, limit, reached) = if total.elements > MAX_EXPANDED_ELEMENTS {
+            ("more than", MAX_EXPANDED_ELEMENTS, total.elements)
+        } else if total.depth > MAX_EXPANDED_DEPTH {
+            ("a nesting of more than", MAX_EXPANDED_DEPTH, total.depth)
+        } else {
+            continue;
+        };
+        return Err((
+            tag,
+            format!(
+                "style expands to {} {} elements (reached at least {} in `<{}>`)",
+                what, limit, reached, tag
+            ),
+        ));
     }
     Ok(())
 }

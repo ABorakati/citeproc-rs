@@ -619,7 +619,7 @@ fn long_macro_chain_and_deep_groups_are_rejected_on_2mib_stack() {
 }
 
 #[test]
-fn style_with_20x_depth_and_saturation_handles_cleanly() {
+fn doubling_macros_saturate_and_are_ignored_when_unused() {
     // Sort-key macro DAG that doubles 100 times (saturates u64).
     let mut macros = String::new();
     for i in 0..100 {
@@ -650,45 +650,40 @@ fn style_with_20x_depth_and_saturation_handles_cleanly() {
         macros
     );
     Style::parse_for_test(&unused_xml, None).expect("unused doubling macros parse without overflow");
+}
 
-    // Verify styles just under the XML and macro depth limits still parse on a 2 MiB debug stack.
-    let deep_groups = MAX_XML_NESTING_DEPTH - 4; // account for <style><citation><layout> + <text>
-    let deep_xml = format!(
-        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0"><citation><layout>{}<text value="x"/>{}</layout></citation></style>"#,
-        "<group>".repeat(deep_groups),
-        "</group>".repeat(deep_groups)
-    );
-    let mut chain = String::new();
-    for i in 0..MAX_MACRO_CALL_DEPTH {
-        let name = if i == 0 {
-            "a".to_string()
+/// A chain of `macros` macros, each with the call of the next one inside `groups` groups. Its
+/// expanded depth is `macros * (groups + 1) + 1`.
+fn macro_chain_in_groups(macros: usize, groups: usize) -> String {
+    let mut xml = String::new();
+    for i in 1..=macros {
+        let name = if i == 1 { "a".to_string() } else { format!("m{}", i) };
+        let call = if i == macros {
+            r#"<text value="x"/>"#.to_string()
         } else {
-            format!("m{}", i)
+            format!(r#"<text macro="m{}"/>"#, i + 1)
         };
-        if i + 1 < MAX_MACRO_CALL_DEPTH {
-            chain.push_str(&format!(
-                r#"<macro name="{}"><text macro="m{}"/></macro>"#,
-                name,
-                i + 1
-            ));
-        } else {
-            chain.push_str(&format!(
-                r#"<macro name="{}"><text value="x"/></macro>"#,
-                name
-            ));
-        }
+        xml.push_str(&format!(
+            r#"<macro name="{}">{}{}{}</macro>"#,
+            name,
+            "<group>".repeat(groups),
+            call,
+            "</group>".repeat(groups)
+        ));
     }
-    let deep_macro_xml = style_with_macros(&chain);
-    std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            Style::parse_for_test(&deep_xml, None).expect("XML just under limit parses");
-            Style::parse_for_test(&deep_macro_xml, None)
-                .expect("macro chain just under limit parses");
-        })
-        .unwrap()
-        .join()
-        .expect("no stack overflow on 2 MiB debug stack");
+    style_with_macros(&xml)
+}
+
+/// Neither the macro chain nor the groups in a macro are long, but rendering nests both.
+#[test]
+fn expanded_depth_is_limited() {
+    // `style_with_macros` calls the first macro from the layout
+    for &(macros, groups) in &[(9, 10), (33, 2), (99, 0)] {
+        assert_eq!(macros * (groups + 1) + 1, MAX_EXPANDED_DEPTH as usize);
+        Style::parse_for_test(&macro_chain_in_groups(macros, groups), None).expect("at the limit");
+        let msg = parse_err_message(&macro_chain_in_groups(macros + 1, groups));
+        assert!(msg.contains("nesting of more than 100 elements"), "{}", msg);
+    }
 }
 
 #[test]
