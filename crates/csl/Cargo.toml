@@ -22,7 +22,6 @@ serde1 = ["serde", "smartstring/serde"]
 roxmltree = "0.21"
 log = "0.4.11"
 smartstring = "1.0.1"
-parking_lot = "0.12"
 
 [dependencies.serde]
 version = "1.0"

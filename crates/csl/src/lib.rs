@@ -111,6 +111,8 @@ pub(crate) mod attr;
 pub use self::attr::GetAttribute;
 pub mod locale;
 pub mod style;
+#[doc(hidden)]
+pub mod sync;
 pub mod terms;
 pub mod variables;
 pub mod version;

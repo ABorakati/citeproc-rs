@@ -18,7 +18,7 @@
 //!    for `ir_gen0`, `intext`, `ir_gen2_add_given_name`, `ir_gen2_matching_refs`, and
 //!    `ir_fully_disambiguated`.
 //!
-//! **Lock discipline:** No `parking_lot::RwLock` guard is ever held while invoking `db.*` or any
+//! **Lock discipline:** No `RwLock` guard is ever held while invoking `db.*` or any
 //! compute function. Every cache probe clones/copies the value and releases its lock before any
 //! downstream call.
 
@@ -39,7 +39,7 @@ use csl::style::{Name, Style};
 use csl::{Atom, Collapse, GivenNameDisambiguationRule as GNDR, NameVariable, Position};
 use csl::{FnvHashMap, FnvHashSet, FnvHasher};
 use indexmap::set::IndexSet;
-use parking_lot::RwLock;
+use csl::sync::RwLock;
 use std::cell::RefCell;
 use std::convert::TryFrom;
 use std::hash::{Hash, Hasher};

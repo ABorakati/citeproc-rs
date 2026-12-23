@@ -15,7 +15,7 @@ use crate::fast_hash::{FastHasher, FnvHashMap};
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::ops::Deref;
-use parking_lot::{Mutex, RwLock};
+use crate::sync::{Mutex, RwLock};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 

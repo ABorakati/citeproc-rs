@@ -18,7 +18,7 @@ use indexmap::set::IndexSet;
 #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use parking_lot::{Mutex, RwLock};
+use csl::sync::{Mutex, RwLock};
 
 use csl::{Lang, Style, StyleError};
 
