@@ -575,7 +575,7 @@ impl Processor {
     pub fn remove_reference(&mut self, id: Atom) {
         let keys = self.all_keys();
         let mut keys = IndexSet::clone(&keys);
-        keys.remove(&id);
+        keys.swap_remove(&id);
         self.set_all_keys(Arc::new(keys));
     }
 

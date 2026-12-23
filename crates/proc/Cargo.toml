@@ -17,7 +17,7 @@ citeproc-parse = { path = "../parse" }
 serde = "1.0.116"
 serde_derive = "1.0.116"
 parking_lot = "0.12"
-indexmap = { version = "1.6.2", features = ["std"] }
+indexmap = "2"
 citeproc-db = { path = "../db" }
 log = "0.4.11"
 smallvec = "1.4.2"
