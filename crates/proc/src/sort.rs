@@ -785,17 +785,19 @@ pub(crate) fn grouped_sort_cluster(
     }
 
     // citeproc-js groups by the author string of the ambiguity form, not by the names each cite
-    // shows. They can only differ if the style renders by position.
+    // shows. That form is a subsequent cite with no locator, so the two can only differ if the style
+    // renders by position, or by the locator that this cite has.
     let deps = db.style_direct_deps().0;
-    let by_ambiguity_form =
-        deps.pos_first_or_subsequent || deps.pos_any_fine || deps.uses_locator;
+    let renders_by_position = deps.pos_first_or_subsequent || deps.pos_any_fine;
 
     let order: Vec<usize> = with_collator(&lang, |key_collator| {
         let mut entries: Vec<Entry> = irs
             .iter()
             .enumerate()
             .map(|(orig_idx, cite_in_cluster)| {
-                let ambiguity_form = if by_ambiguity_form {
+                let differs = renders_by_position
+                    || (deps.uses_locator && cite_in_cluster.has_input_locator);
+                let ambiguity_form = if differs {
                     crate::db::ir_ambiguity_form(db, cite_in_cluster.cite_id)
                 } else {
                     None
