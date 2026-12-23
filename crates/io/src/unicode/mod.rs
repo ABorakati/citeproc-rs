@@ -2,6 +2,8 @@
 #[rustfmt::skip]
 pub(crate) mod sup_sub;
 
+mod trie_set;
+
 #[allow(clippy::all)]
 #[rustfmt::skip]
 #[allow(dead_code)]

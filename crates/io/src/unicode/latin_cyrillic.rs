@@ -6,12 +6,12 @@
 //
 // ucd-generate 0.2.8 is available on crates.io.
 
-pub const BY_NAME: &'static [(&'static str, &'static ::ucd_trie::TrieSet)] = &[
+pub const BY_NAME: &'static [(&'static str, &'static super::trie_set::TrieSet)] = &[
   ("Arabic", ARABIC), ("Common", COMMON), ("Cyrillic", CYRILLIC),
   ("Greek", GREEK), ("Latin", LATIN),
 ];
 
-pub const ARABIC: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
+pub const ARABIC: &'static super::trie_set::TrieSet = &super::trie_set::TrieSet {
   tree1_level1: &[
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0xFFFFFFFF57FFEFDF, 0xFFFEFFFFFFC007FE, 0xFFFFFFFFFFFFFFFF,
@@ -94,7 +94,7 @@ pub const ARABIC: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
   ],
 };
 
-pub const COMMON: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
+pub const COMMON: &'static super::trie_set::TrieSet = &super::trie_set::TrieSet {
   tree1_level1: &[
     0xFFFFFFFFFFFFFFFF, 0xF8000001F8000001, 0xFBFFFBFFFFFFFFFF,
     0x80000000800000, 0, 0, 0, 0, 0, 0, 0xFE00000000000000,
@@ -212,7 +212,7 @@ pub const COMMON: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
   ],
 };
 
-pub const CYRILLIC: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
+pub const CYRILLIC: &'static super::trie_set::TrieSet = &super::trie_set::TrieSet {
   tree1_level1: &[
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFFFFFFFFFFFFFFFF,
     0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFF9F, 0xFFFFFFFFFFFFFFFF,
@@ -272,7 +272,7 @@ pub const CYRILLIC: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
   ],
 };
 
-pub const GREEK: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
+pub const GREEK: &'static super::trie_set::TrieSet = &super::trie_set::TrieSet {
   tree1_level1: &[
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xBCEF000000000000,
     0xFFFFFFFBFFFFD750, 0xFFFF0003FFFFFFFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -353,7 +353,7 @@ pub const GREEK: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
   ],
 };
 
-pub const LATIN: &'static ::ucd_trie::TrieSet = &::ucd_trie::TrieSet {
+pub const LATIN: &'static super::trie_set::TrieSet = &super::trie_set::TrieSet {
   tree1_level1: &[
     0, 0x7FFFFFE07FFFFFE, 0x400040000000000, 0xFF7FFFFFFF7FFFFF,
     0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,

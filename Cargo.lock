@@ -133,7 +133,6 @@ dependencies = [
  "serde_path_to_error",
  "smallvec",
  "smartstring",
- "ucd-trie",
  "url",
 ]
 
@@ -1279,12 +1278,6 @@ dependencies = [
  "serde",
  "serde_json",
 ]
-
-[[package]]
-name = "ucd-trie"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 
 [[package]]
 name = "unicode-ident"
